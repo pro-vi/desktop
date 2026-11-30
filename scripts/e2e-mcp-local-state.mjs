@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
+import { ALL_MCP_TOOL_NAMES } from '../mcp-tool-profile.mjs';
 import { readState, readToken } from '../state.mjs';
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
@@ -211,7 +212,7 @@ async function main() {
     first = await connectClient(owned.stateDir, 'agentify-mcp-local-state-e2e-1');
 
     const tools = await first.client.listTools();
-    assert.equal(tools.tools.length, 47);
+    assert.equal(tools.tools.length, ALL_MCP_TOOL_NAMES.length);
 
     const watchBefore = await callTool(first.client, 'agentify_list_watch_folders');
     assert.equal(watchBefore.folders.some(({ name }) => name === watchName), false);
