@@ -5274,19 +5274,27 @@ test('chatgpt-controller: query fails closed when mode intent cannot be confirme
 });
 
 test('chatgpt-controller: response mode comes from its message metadata rather than the next prompt setting', async (t) => {
-  for (const { modelSlug = null, expectedMode = null, stalledCommand = null, unavailableUrl = false, readerShape = null, expectedReason = null } of [
+  const failed = (reason, detail = null) => ({ reason, detail });
+  for (const { modelSlug = null, expectedMode = null, stalledCommand = null, unavailableUrl = false, readerShape = null, expectedReason = null, firstReads = [], expectedReads = 1, expectedFailures = null } of [
     { modelSlug: 'gpt-5-6-pro', expectedMode: 'extended-pro' },
     { modelSlug: 'gpt-6-thinking', expectedMode: 'thinking' },
-    { expectedReason: 'conversation_response_not_seen' },
+    // A failure another read can cure is read again, up to three reads in all.
+    { expectedReason: 'conversation_response_not_seen', expectedReads: 3, expectedFailures: Array(3).fill(failed('conversation_response_not_seen')) },
+    { modelSlug: 'gpt-5-6-pro', expectedMode: 'extended-pro', firstReads: [{ unavailable: 'conversation_body_unreadable', detail: 'No resource with given identifier found' }], expectedReads: 2, expectedFailures: [failed('conversation_body_unreadable', 'No resource with given identifier found')] },
+    { modelSlug: 'gpt-5-6-pro', expectedMode: 'extended-pro', firstReads: [{ unavailable: 'page_reload_failed' }, { unavailable: 'conversation_response_status_503' }], expectedReads: 3, expectedFailures: [failed('page_reload_failed'), failed('conversation_response_status_503')] },
+    // A final reason ends the read at once, although the next read would have named the mode.
+    { modelSlug: 'gpt-5-6-pro', firstReads: [{ unavailable: 'answer_metadata_invalid' }], expectedReason: 'answer_metadata_invalid', expectedFailures: [failed('answer_metadata_invalid')] },
+    { modelSlug: 'gpt-5-6-pro', firstReads: [{ unavailable: 'conversation_response_status_403' }], expectedReason: 'conversation_response_status_403', expectedFailures: [failed('conversation_response_status_403')] },
     { modelSlug: 'gpt-6', expectedReason: 'model_slug_unrecognized' },
     { modelSlug: 'gpt-5-6-pro', expectedMode: 'extended-pro', unavailableUrl: true },
-    ...['Network.enable', 'Page.reload', 'Network.getResponseBody', 'Network.disable'].map((command) => ({ modelSlug: 'gpt-5-6-pro', stalledCommand: command, expectedReason: 'response_metadata_deadline' })),
+    // A read that ran into the deadline is not repeated while its browser command is still pending.
+    ...['Network.enable', 'Page.reload', 'Network.getResponseBody', 'Network.disable'].map((command) => ({ modelSlug: 'gpt-5-6-pro', stalledCommand: command, expectedReason: 'response_metadata_deadline', expectedFailures: [failed('response_metadata_deadline')] })),
     // The real reader under the controller's deadline: its own timeout reason must reach the record.
-    { readerShape: 'silent', expectedReason: 'conversation_response_not_seen' },
-    { readerShape: 'unfinished', expectedReason: 'conversation_body_timeout' },
-    { readerShape: 'throws', expectedReason: 'response_metadata_read_failed' }
+    { readerShape: 'silent', expectedReason: 'conversation_response_not_seen', expectedReads: 3, expectedFailures: Array(3).fill(failed('conversation_response_not_seen')) },
+    { readerShape: 'unfinished', expectedReason: 'conversation_body_timeout', expectedReads: 3, expectedFailures: Array(3).fill(failed('conversation_body_timeout')) },
+    { readerShape: 'throws', expectedReason: 'response_metadata_read_failed', expectedReads: 3, expectedFailures: Array(3).fill(failed('response_metadata_read_failed', 'reader_crashed')) }
   ]) {
-    await t.test(unavailableUrl ? 'captured answer does not need another URL read' : stalledCommand ? `stalled ${stalledCommand}` : readerShape ? `reader ${readerShape}` : modelSlug || 'metadata unavailable', async () => {
+    await t.test(unavailableUrl ? 'captured answer does not need another URL read' : stalledCommand ? `stalled ${stalledCommand}` : readerShape ? `reader ${readerShape}` : firstReads.length ? `${firstReads.map((read) => read.unavailable).join(', ')} first` : modelSlug || 'metadata unavailable', async () => {
   const realNow = Date.now;
   let fakeNow = 7_500_000;
   Date.now = () => {
@@ -5298,6 +5306,8 @@ test('chatgpt-controller: response mode comes from its message metadata rather t
   let sendAttempted = false;
   const instantPageText = 'Answer received\nChatGPT can make mistakes. Check important info.\nLatest response\nMedium';
   let metadataRead = false;
+  let metadataReads = 0;
+  let verifyingPhases = 0;
   let readerStarted;
   let releaseCommand;
   let metadataOperation;
@@ -5313,6 +5323,8 @@ test('chatgpt-controller: response mode comes from its message metadata rather t
       assert.equal(conversationUrl, 'https://chatgpt.com/c/instant-mode-run');
       assert.equal(providerMessageId, 'answer-message');
       readerStarted();
+      metadataReads += 1;
+      if (metadataReads <= firstReads.length) return firstReads[metadataReads - 1];
       if (readerShape === 'throws') throw new Error('reader_crashed');
       if (stalledCommand || readerShape) {
         const handlers = new Map();
@@ -5399,6 +5411,7 @@ test('chatgpt-controller: response mode comes from its message metadata rather t
     vendorId: 'chatgpt',
     navigationTimeoutMs: readerShape ? 20 : stalledCommand || unavailableUrl ? 5 : 30_000,
     responseSettlementTimeoutMs: readerShape ? 500 : 1,
+    modeReadRetryDelayMs: 0,
     selectors: {
       promptTextarea: '#prompt-textarea',
       sendButton: 'button[data-testid="send-button"]',
@@ -5410,7 +5423,7 @@ test('chatgpt-controller: response mode comes from its message metadata rather t
   let request;
   let cutoff;
   try {
-    request = controller.runExclusive(async () => await controller.query({ prompt: 'agentify', timeoutMs: 20_000, modeIntent: 'extended-pro', onProgress: (progress) => { if (progress.phase === 'verifying_response_mode') verificationStarted(); } }));
+    request = controller.runExclusive(async () => await controller.query({ prompt: 'agentify', timeoutMs: 20_000, modeIntent: 'extended-pro', onProgress: (progress) => { if (progress.phase === 'verifying_response_mode') { verifyingPhases += 1; verificationStarted(); } } }));
     let queued;
     let queuedEntered = false;
     if (stalledCommand) {
@@ -5433,6 +5446,9 @@ test('chatgpt-controller: response mode comes from its message metadata rather t
     assert.deepEqual(result.meta.degradedFrom || null, expectedMode === 'thinking' ? { modeIntent: 'extended-pro' } : null);
     assert.equal(result.text, instantPageText);
     assert.equal(metadataRead, true);
+    assert.equal(metadataReads, expectedReads);
+    assert.equal(verifyingPhases, expectedReads);
+    assert.deepEqual(result.meta.modeReadFailures ?? null, expectedFailures);
     if (stalledCommand) {
       await assert.rejects(queued, (error) => error.code === 'tab_busy');
       assert.equal(queuedEntered, false);

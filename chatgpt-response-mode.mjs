@@ -7,6 +7,10 @@ export function modeIntentForResponseModelSlug(value) {
   return match[1] === 'pro' ? 'extended-pro' : match[1];
 }
 
+// An answer's mode is read at most this many times before a run reports that
+// it could not be read.
+export const MODE_READ_LIMIT = 3;
+
 // A read that failed for one of these reasons may succeed when made again: a
 // browser step failed, the page's conversation response was not seen or not
 // read, or the saved conversation did not yet hold the answer's metadata. Any
