@@ -92,18 +92,17 @@ general question about the DevTools Protocol, with no attachment.
 
 A second Pro query, from another MCP caller, started on this build at
 09:09:32Z. Run `3158852f` ended `error` at 10:09:52Z, at the hard deadline,
-labelled "Response reconciliation timed out". Its record shows a visible stop
-control and no assistant node at that moment, and recovery reports
-`compatibility_drift`. A read-only capture of the run's conversation about 16
-minutes later held a complete assistant turn. When ChatGPT finished that answer
-is not known.
+labelled "Response reconciliation timed out", with a visible stop control and
+no assistant node.
 
-The phase that failed, the wait for the response, comes before the mode read,
-and the repeat does not touch it. The same label, with the same recovery reason
-and no assistant node, ended run `cf3ec629` on 2026-11-03 and run `41393b43` on
-2026-09-17, both on earlier builds. Whether `272e113` or the restart played a
-part was not established. `BACKLOG.md` holds the entry, "A Pro run ends at the
-hard deadline while its conversation holds the answer".
+ChatGPT was still generating then. The caller's read-only capture of the
+conversation 12 seconds after the error held only the user turn, and captures
+15 minutes later held a complete assistant turn, so the answer took between 60
+and 76 minutes. The wait matched what ChatGPT was doing, so this failure does
+not point at the repeat, at `272e113` or at the restart. ADR 0002 names the
+consequence: a response that arrives after the hard deadline is not attached to
+the run. `BACKLOG.md` holds the entry, "A Pro answer that arrives after the
+60-minute hard deadline is not attached to its run".
 
 ## Cleanup
 
