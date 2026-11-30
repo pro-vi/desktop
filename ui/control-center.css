@@ -54,6 +54,7 @@ body {
 }
 .iconOnlyHeaderBtn {
   min-width: 36px;
+  width: 36px;
   padding: 8px;
 }
 .headerBtnInner {
@@ -69,6 +70,15 @@ body {
 }
 .headerLabel {
   white-space: nowrap;
+}
+.iconShowTabs {
+  display: none;
+}
+.tabsAreHidden .iconHideTabs {
+  display: none;
+}
+.tabsAreHidden .iconShowTabs {
+  display: block;
 }
 .badge {
   display: inline-block;
@@ -312,6 +322,50 @@ select:focus-visible {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
   overflow-wrap: anywhere;
   word-break: break-word;
+}
+.linkButton {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: #93c5fd;
+  cursor: pointer;
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.linkButton:hover { color: #bfdbfe; }
+.modal {
+  max-width: min(560px, calc(100vw - 32px));
+  border: 1px solid rgba(255,255,255,0.12);
+  border-radius: 12px;
+  padding: 0;
+  background: #10131a;
+  color: #e9ecf2;
+  box-shadow: 0 22px 70px rgba(0,0,0,0.52);
+}
+.modal::backdrop { background: rgba(0,0,0,0.58); }
+.modalPanel { padding: 14px; }
+.modalHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.modalTitle { font-weight: 700; }
+.modalBody {
+  margin-top: 12px;
+  color: rgba(233,236,242,0.78);
+  font-size: 13px;
+  line-height: 1.45;
+}
+.modalBody p { margin: 0 0 10px; }
+.modalBody p:last-child { margin-bottom: 0; }
+.compactBtn {
+  flex: 0 0 auto;
+  padding: 7px 10px;
+  border-radius: 10px;
+  line-height: 1;
+  white-space: nowrap;
 }
 
 .footer {

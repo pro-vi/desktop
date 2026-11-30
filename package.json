@@ -2,8 +2,15 @@
   "name": "agentify-desktop",
   "private": true,
   "version": "0.1.0",
+  "description": "Agentify Desktop control center and MCP server for local AI web sessions",
+  "license": "MPL-2.0",
   "type": "module",
   "main": "main.mjs",
+  "bin": {
+    "agentify-desktop": "bin/agentify-desktop.mjs",
+    "agentify-desktop-gui": "bin/agentify-desktop.mjs",
+    "agentify-desktop-mcp": "bin/agentify-desktop.mjs"
+  },
   "scripts": {
     "start": "electron .",
     "bench": "electron . --state-dir \"$HOME/.agentify-bench\" --port 47811",

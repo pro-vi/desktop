@@ -804,6 +804,7 @@ let lastState = defaultState();
 let refreshInFlight = null;
 let lastRefreshAt = 0;
 let hasLiveUpdates = false;
+let tabsAreHidden = false;
 
 function tabSortWeight(tab, active, outcome) {
   if (active?.blocked) return 0;
@@ -813,6 +814,41 @@ function tabSortWeight(tab, active, outcome) {
   if (outcome?.status === 'stopped') return 4;
   if (outcome?.status === 'success') return 5;
   return tab?.protectedTab ? 7 : 6;
+}
+
+function updateTabsToggle(tabs = []) {
+  const btn = document.getElementById('btnToggleTabs');
+  if (!btn) return;
+  const hasTabs = Array.isArray(tabs) && tabs.length > 0;
+  const label = tabsAreHidden ? 'Show all managed tabs' : 'Hide all managed tabs';
+  btn.disabled = !hasTabs;
+  btn.title = hasTabs ? label : 'No managed tabs are currently open';
+  btn.setAttribute('aria-label', btn.title);
+  btn.setAttribute('aria-pressed', tabsAreHidden ? 'true' : 'false');
+  btn.classList.toggle('tabsAreHidden', tabsAreHidden);
+}
+
+async function setAllTabsVisible(visible) {
+  const tabs = Array.isArray(lastState.tabs) ? lastState.tabs : [];
+  if (!tabs.length) {
+    statusText('No managed tabs are currently open.');
+    return;
+  }
+  const out = await callApi('setTabsVisible', { visible }, { required: true });
+  const changed = out?.changed ?? tabs.length;
+  tabsAreHidden = !visible;
+  updateTabsToggle(tabs);
+  statusText(`${visible ? 'Showed' : 'Hid'} ${changed} managed tab${changed === 1 ? '' : 's'}.`);
+}
+
+function openDialog(dialog) {
+  if (typeof dialog.showModal === 'function') dialog.showModal();
+  else dialog.setAttribute('open', 'open');
+}
+
+function closeDialog(dialog) {
+  if (typeof dialog.close === 'function') dialog.close();
+  else dialog.removeAttribute('open');
 }
 
 async function refresh() {
@@ -846,6 +882,7 @@ async function refresh() {
     }
 
     const tabs = Array.isArray(lastState.tabs) ? lastState.tabs : [];
+    updateTabsToggle(tabs);
     const runtime = lastState.runtime || { inflightQueries: 0, providerSlots: { max: 2, activeLeases: [], queued: [] }, activeQueries: [], lastOutcomes: [] };
     const activeQueries = Array.isArray(runtime.activeQueries) ? runtime.activeQueries : [];
     const lastOutcomes = Array.isArray(runtime.lastOutcomes) ? runtime.lastOutcomes : [];
@@ -1291,6 +1328,7 @@ async function main() {
   };
 
   el('btnRefresh').onclick = () => refresh().catch((e) => statusText(`Refresh failed: ${safeControlCenterError(e)}`));
+  el('btnToggleTabs').onclick = () => setAllTabsVisible(tabsAreHidden).catch((e) => statusText(`${tabsAreHidden ? 'Show' : 'Hide'} all failed: ${safeControlCenterError(e)}`));
   el('btnOpenState').onclick = async () => {
     try {
       await callApi('openStateDir', undefined, { required: true });
@@ -1385,6 +1423,16 @@ async function main() {
   };
   el('setAcknowledge').onchange = updateSaveEnabled;
   syncChromeProfileFields();
+
+  const riskModal = el('riskModal');
+  el('btnRiskDetails').onclick = (event) => {
+    event.preventDefault();
+    openDialog(riskModal);
+  };
+  el('btnCloseRiskModal').onclick = () => closeDialog(riskModal);
+  riskModal.onclick = (event) => {
+    if (event.target === riskModal) closeDialog(riskModal);
+  };
 
   el('btnResetSettings').onclick = async () => {
     el('settingsHint').textContent = '';

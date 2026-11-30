@@ -22,6 +22,40 @@ async function fileExists(p) {
   }
 }
 
+// Windows starts node_modules/.bin/electron.cmd, which Node spawns only
+// through a shell, so there Electron's cli.js runs under this Node instead.
+// Other platforms run node_modules/.bin/electron directly.
+async function electronLaunch({ platform, allowFallback = false }) {
+  if (platform !== 'win32') {
+    let command = path.resolve(__dirname, 'node_modules', '.bin', 'electron');
+    if (!(await fileExists(command))) {
+      if (!allowFallback) throw new Error('missing_electron_binary');
+      command = process.env.AGENTIFY_DESKTOP_ELECTRON_BIN || 'electron';
+    }
+    return { command, argsPrefix: [], shell: false };
+  }
+
+  const override = String(process.env.AGENTIFY_DESKTOP_ELECTRON_BIN || '').trim();
+  if (override) {
+    return {
+      command: override,
+      argsPrefix: [],
+      shell: /\.(cmd|bat)$/i.test(override)
+    };
+  }
+
+  const electronCli = path.resolve(__dirname, 'node_modules', 'electron', 'cli.js');
+  if (await fileExists(electronCli)) {
+    return { command: process.execPath, argsPrefix: [electronCli], shell: false };
+  }
+
+  if (allowFallback) {
+    return { command: 'electron', argsPrefix: [], shell: true };
+  }
+
+  throw new Error('missing_electron_binary');
+}
+
 async function loadConnection({ stateDir }) {
   const state = await readState(stateDir);
   const token = await readToken(stateDir);
@@ -76,7 +110,8 @@ export async function ensureDesktopRunning({
   fetchImpl = fetch,
   spawnImpl = spawn,
   timeoutMs = 30_000,
-  showTabs = false
+  showTabs = false,
+  platform = process.platform
 }) {
   const deadline = Date.now() + timeoutMs;
   const signal = AbortSignal.timeout(timeoutMs);
@@ -90,22 +125,8 @@ export async function ensureDesktopRunning({
     }
   }
 
-  const defaultElectronBin = path.resolve(
-    __dirname,
-    'node_modules',
-    '.bin',
-    process.platform === 'win32' ? 'electron.cmd' : 'electron'
-  );
   const entry = path.join(__dirname, 'main.mjs');
-  const usingCustomSpawn = spawnImpl !== spawn;
-  let electronBin = defaultElectronBin;
-  if (!(await fileExists(electronBin))) {
-    if (usingCustomSpawn) {
-      electronBin = process.env.AGENTIFY_DESKTOP_ELECTRON_BIN || 'electron';
-    } else {
-      throw new Error('missing_electron_binary');
-    }
-  }
+  const launch = await electronLaunch({ platform, allowFallback: spawnImpl !== spawn });
   if (!(await fileExists(entry))) throw new Error('missing_desktop_entry');
 
   let spawned = false;
@@ -122,14 +143,15 @@ export async function ensureDesktopRunning({
     // Lock denial exits normally. Retry after that launcher exits, since
     // shutdown can close HTTP before Electron releases its instance lock.
     if (!spawned || launcher?.exitCode === 0) {
-      launcher = spawnImpl(electronBin, [entry], {
+      launcher = spawnImpl(launch.command, [...launch.argsPrefix, entry], {
         detached: true,
         stdio: 'ignore',
         env: {
           ...process.env,
           AGENTIFY_DESKTOP_STATE_DIR: stateDir,
           ...(showTabs ? { AGENTIFY_DESKTOP_SHOW_TABS: 'true' } : {})
-        }
+        },
+        shell: launch.shell
       });
       spawned = true;
       launcher?.unref?.();

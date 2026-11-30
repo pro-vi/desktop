@@ -47,6 +47,7 @@ test('browser-backend: normalizes aliases', () => {
   assert.equal(normalizeBrowserBackend('cdp'), 'chrome-cdp');
   assert.equal(normalizeBrowserBackend('electron'), 'electron');
   assert.equal(normalizeBrowserBackend('unknown'), 'electron');
+  assert.equal(normalizeBrowserBackend(''), 'electron');
 });
 
 test('browser-backend: argv overrides env and settings', () => {
