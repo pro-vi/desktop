@@ -2,7 +2,7 @@
 title: A finished ChatGPT query reads its answer's mode again before it reports "unverified"
 objective: A caller that requires a verified mode gets it from the finished run, with no second tool call, whenever a repeat read can obtain it.
 type: fix
-status: active
+status: completed
 builder: cold
 date: 2026-11-29
 origin: conversation
