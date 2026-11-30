@@ -7,6 +7,37 @@ export function modeIntentForResponseModelSlug(value) {
   return match[1] === 'pro' ? 'extended-pro' : match[1];
 }
 
+// A read that failed for one of these reasons may succeed when made again: a
+// browser step failed, the page's conversation response was not seen or not
+// read, or the saved conversation did not yet hold the answer's metadata. Any
+// other reason, known or new, is final, because another read returns the same.
+export const RETRYABLE_MODE_READ_REASONS = Object.freeze([
+  'conversation_response_not_seen',
+  'conversation_body_timeout',
+  'conversation_body_unreadable',
+  'conversation_body_not_json',
+  'network_enable_failed',
+  'page_reload_failed',
+  'response_metadata_read_failed',
+  'debugger_unavailable',
+  'answer_message_not_found',
+  'answer_model_slug_missing'
+]);
+
+export function isRetryableModeReadFailure(reason) {
+  if (RETRYABLE_MODE_READ_REASONS.includes(reason)) return true;
+  const status = /^conversation_response_status_(\d{3})$/.exec(String(reason || ''));
+  return Boolean(status) && (status[1] === '429' || Number(status[1]) >= 500);
+}
+
+// The browser's own words for a read step that threw, kept so a run record can
+// say why the read failed. Only the message is kept, as printable ASCII of
+// bounded length.
+export function modeReadFailureDetail(error) {
+  const message = typeof error?.message === 'string' ? error.message : '';
+  return message.replace(/[^\x20-\x7E]+/g, ' ').trim().slice(0, 200) || null;
+}
+
 export function responseModeEvidenceForMessage(value, { conversationUrl, providerMessageId } = {}) {
   if (!value || value.source !== 'response_metadata' || !providerMessageId || value.providerMessageId !== providerMessageId) return null;
   let conversationId;
@@ -76,7 +107,11 @@ export async function readChatGptResponseMode({ conversationUrl, providerMessage
       const response = await reading;
       payload = JSON.parse(response.base64Encoded ? Buffer.from(response.body, 'base64').toString('utf8') : response.body);
     } catch (error) {
-      return finish({ unavailable: error instanceof SyntaxError ? 'conversation_body_not_json' : 'conversation_body_unreadable' });
+      // A parse error's message quotes the body it could not parse, so only a
+      // failed browser command keeps its text.
+      return finish(error instanceof SyntaxError
+        ? { unavailable: 'conversation_body_not_json' }
+        : { unavailable: 'conversation_body_unreadable', detail: modeReadFailureDetail(error) });
     } finally { bodyReads.delete(reading); }
     finish(responseModeFromConversation(payload, { conversationUrl, providerMessageId }));
   });
@@ -91,8 +126,8 @@ export async function readChatGptResponseMode({ conversationUrl, providerMessage
     step = 'page_reload_failed';
     if (!settled) await sendCommand('Page.reload', { ignoreCache: false });
     return await outcome;
-  } catch {
-    return { unavailable: step };
+  } catch (error) {
+    return { unavailable: step, detail: modeReadFailureDetail(error) };
   } finally {
     settled = true;
     clearTimeout(timer);
