@@ -662,12 +662,7 @@ export class ChatGPTController {
       parsedResponseSettlementTimeoutMs >= 1 && parsedResponseSettlementTimeoutMs <= 30_000
       ? parsedResponseSettlementTimeoutMs
       : 5_000;
-    // The wait before an answer's mode is read again after a failed read.
-    const parsedModeReadRetryDelayMs = Math.floor(Number(modeReadRetryDelayMs));
-    this.modeReadRetryDelayMs = Number.isSafeInteger(parsedModeReadRetryDelayMs) &&
-      parsedModeReadRetryDelayMs >= 0 && parsedModeReadRetryDelayMs <= 60_000
-      ? parsedModeReadRetryDelayMs
-      : 2_000;
+    this.modeReadRetryDelayMs = modeReadRetryDelayMs;
     this.onBlocked = onBlocked;
     this.onUnblocked = onUnblocked;
     this.stateDir = stateDir;
@@ -1038,18 +1033,26 @@ export class ChatGPTController {
 
   // Reads which model wrote one saved answer by reloading the page, which must
   // already be on that answer's conversation. A read that fails for a reason
-  // another read can cure is made again after a short wait, up to
+  // another read may cure is made again after a short wait, up to
   // MODE_READ_LIMIT reads, and `modeReadFailures` lists every failed read in
   // order. A read that ran into the deadline is not repeated: its browser
   // commands have not settled, and the tab stays quarantined until they do.
-  // A query runs this once its answer completes, and a finished run left
-  // unverified can run it again later. `onRepeat` is called before each read
-  // after the first. `unverifiedReason` applies only when the evidence maps to
-  // no mode.
-  async readAnswerMode({ conversationUrl, providerMessageId, onRepeat = null } = {}) {
+  // Nor is a read repeated once a stop was requested for the running query.
+  // A query calls this when its answer completes, and a finished run left
+  // unverified can call it again later. `onRepeat` is called before each read
+  // after the first. `unverifiedReason` is the last failed read's reason, or
+  // `model_slug_unrecognized` when the evidence maps to no mode.
+  async readAnswerMode({ conversationUrl, providerMessageId, onRepeat = async () => {} } = {}) {
     if (typeof this.page.readResponseMode !== 'function') return { responseModeEvidence: null, unverifiedReason: 'response_metadata_unsupported' };
     const modeReadFailures = [];
-    for (let read = 1; ; read += 1) {
+    let reason = 'response_metadata_unavailable';
+    for (let read = 1; read <= MODE_READ_LIMIT; read += 1) {
+      if (read > 1) {
+        if (this.currentRun?.requested) break;
+        await sleep(this.modeReadRetryDelayMs);
+        if (this.currentRun?.requested) break;
+        await onRepeat();
+      }
       const observation = await this.#runResponseObservationWithDeadline(
         async () => await this.page.readResponseMode({ conversationUrl, providerMessageId, timeoutMs: this.navigationTimeoutMs }),
         // The reader's own timer ends its wait for the network; this deadline
@@ -1058,19 +1061,14 @@ export class ChatGPTController {
         { terminateEvaluation: false }
       ).catch((error) => error?.code === 'response_observation_deadline'
         ? { unavailable: 'response_metadata_deadline' }
-        : { unavailable: 'response_metadata_read_failed', detail: modeReadFailureDetail(error) });
+        : { unavailable: 'response_metadata_read_failed', detail: modeReadFailureDetail(error?.message) });
       const responseModeEvidence = responseModeEvidenceForMessage(observation, { conversationUrl, providerMessageId });
-      if (responseModeEvidence) {
-        return { responseModeEvidence, unverifiedReason: 'model_slug_unrecognized', ...(modeReadFailures.length ? { modeReadFailures } : {}) };
-      }
-      const reason = observation?.unavailable ?? 'response_metadata_unavailable';
-      modeReadFailures.push({ reason, detail: modeReadFailureDetail({ message: observation?.detail }) });
-      if (read >= MODE_READ_LIMIT || !isRetryableModeReadFailure(reason)) {
-        return { responseModeEvidence: null, unverifiedReason: reason, modeReadFailures };
-      }
-      await sleep(this.modeReadRetryDelayMs);
-      if (typeof onRepeat === 'function') await onRepeat();
+      if (responseModeEvidence) return { responseModeEvidence, unverifiedReason: 'model_slug_unrecognized', modeReadFailures };
+      reason = observation?.unavailable ?? 'response_metadata_unavailable';
+      modeReadFailures.push({ reason, detail: modeReadFailureDetail(observation?.detail) });
+      if (!isRetryableModeReadFailure(reason)) break;
     }
+    return { responseModeEvidence: null, unverifiedReason: reason, modeReadFailures };
   }
 
   async #evalDeepResearch(js) {

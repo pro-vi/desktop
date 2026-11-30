@@ -6,6 +6,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 
 import { ElectronBrowserBackend } from '../electron-browser-backend.mjs';
+import { isRetryableModeReadFailure } from '../chatgpt-response-mode.mjs';
 
 class MockBrowserWindow {
   constructor() {
@@ -229,6 +230,8 @@ test('electron-browser-backend: response metadata names a debugger that cannot a
     await page.readResponseMode({ conversationUrl: 'https://chatgpt.com/c/response', providerMessageId: 'answer' }),
     { unavailable: 'debugger_unavailable' }
   );
+  // The adapter names this reason and the reader module decides that it is read again.
+  assert.equal(isRetryableModeReadFailure('debugger_unavailable'), true);
   assert.equal(commands, 0);
   await backend.dispose();
 });

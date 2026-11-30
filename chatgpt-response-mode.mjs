@@ -15,7 +15,7 @@ export const MODE_READ_LIMIT = 3;
 // browser step failed, the page's conversation response was not seen or not
 // read, or the saved conversation did not yet hold the answer's metadata. Any
 // other reason, known or new, is final, because another read returns the same.
-export const RETRYABLE_MODE_READ_REASONS = Object.freeze([
+const RETRYABLE_MODE_READ_REASONS = Object.freeze([
   'conversation_response_not_seen',
   'conversation_body_timeout',
   'conversation_body_unreadable',
@@ -29,17 +29,14 @@ export const RETRYABLE_MODE_READ_REASONS = Object.freeze([
 ]);
 
 export function isRetryableModeReadFailure(reason) {
-  if (RETRYABLE_MODE_READ_REASONS.includes(reason)) return true;
-  const status = /^conversation_response_status_(\d{3})$/.exec(String(reason || ''));
-  return Boolean(status) && (status[1] === '429' || Number(status[1]) >= 500);
+  return RETRYABLE_MODE_READ_REASONS.includes(reason) || /^conversation_response_status_(?:429|[5-9]\d\d)$/.test(reason);
 }
 
 // The browser's own words for a read step that threw, kept so a run record can
-// say why the read failed. Only the message is kept, as printable ASCII of
-// bounded length.
-export function modeReadFailureDetail(error) {
-  const message = typeof error?.message === 'string' ? error.message : '';
-  return message.replace(/[^\x20-\x7E]+/g, ' ').trim().slice(0, 200) || null;
+// say why the read failed: the text as printable ASCII of bounded length, or
+// null when there is none.
+export function modeReadFailureDetail(text) {
+  return typeof text === 'string' ? text.replace(/[^\x20-\x7E]+/g, ' ').trim().slice(0, 200) || null : null;
 }
 
 export function responseModeEvidenceForMessage(value, { conversationUrl, providerMessageId } = {}) {
@@ -111,11 +108,11 @@ export async function readChatGptResponseMode({ conversationUrl, providerMessage
       const response = await reading;
       payload = JSON.parse(response.base64Encoded ? Buffer.from(response.body, 'base64').toString('utf8') : response.body);
     } catch (error) {
-      // A parse error's message quotes the body it could not parse, so only a
-      // failed browser command keeps its text.
+      // A SyntaxError's message can quote part of the body it could not parse
+      // (V8 in Node 25.2.1), so only a failed browser command keeps its text.
       return finish(error instanceof SyntaxError
         ? { unavailable: 'conversation_body_not_json' }
-        : { unavailable: 'conversation_body_unreadable', detail: modeReadFailureDetail(error) });
+        : { unavailable: 'conversation_body_unreadable', detail: modeReadFailureDetail(error?.message) });
     } finally { bodyReads.delete(reading); }
     finish(responseModeFromConversation(payload, { conversationUrl, providerMessageId }));
   });
@@ -131,7 +128,7 @@ export async function readChatGptResponseMode({ conversationUrl, providerMessage
     if (!settled) await sendCommand('Page.reload', { ignoreCache: false });
     return await outcome;
   } catch (error) {
-    return { unavailable: step, detail: modeReadFailureDetail(error) };
+    return { unavailable: step, detail: modeReadFailureDetail(error?.message) };
   } finally {
     settled = true;
     clearTimeout(timer);

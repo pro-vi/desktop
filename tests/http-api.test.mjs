@@ -2948,12 +2948,20 @@ test('http-api: response verification controls downgrade errors and saved-answer
       readFailures: [{ reason: 'Not A Code', detail: 'x' }, 'not-an-entry', { reason: 'first_kept', detail: 7 }, { reason: 'second_kept', detail: 'y'.repeat(300) }, { reason: 'third_kept' }, { reason: 'over_the_limit', detail: null }],
       expectedFailures: [{ reason: 'first_kept', detail: null }, { reason: 'second_kept', detail: 'y'.repeat(200) }, { reason: 'third_kept', detail: null }],
       expectedStatus: 200
+    },
+    {
+      name: 'failed reads with no usable entry are saved nowhere and do not reach the caller',
+      capturedUrl: true,
+      unavailableReason: 'conversation_body_unreadable',
+      readFailures: [{ reason: 'Not A Code', detail: 'x' }, 'not-an-entry'],
+      expectedFailures: null,
+      expectedStatus: 200
     }
   ]) await t.test(scenario.name, async (t) => {
   const unverified = Boolean(scenario.wrongEvidence || scenario.unavailableReason);
   const verifiedPro = scenario.modelSlug === 'gpt-5-6-pro' && !unverified;
   const answeredSlug = scenario.modelSlug || 'gpt-6-thinking';
-  const expectedFailures = scenario.expectedFailures ?? scenario.readFailures ?? null;
+  const expectedFailures = Object.hasOwn(scenario, 'expectedFailures') ? scenario.expectedFailures : scenario.readFailures ?? null;
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-mode-downgrade-'));
   let urlReads = 0;
   const controller = {
@@ -3039,7 +3047,7 @@ test('http-api: response verification controls downgrade errors and saved-answer
   assert.equal(Object.hasOwn(outputManifest, 'modeReadFailures'), Boolean(expectedFailures));
   assert.equal(Object.hasOwn(savedMetadata, 'modeReadFailures'), Boolean(expectedFailures));
   // When every read failed, the run's reason is the last failed read's reason.
-  if (unverified && scenario.readFailures && !scenario.expectedFailures) assert.equal(outputManifest.modeVerificationReason, scenario.readFailures.at(-1).reason);
+  if (unverified && scenario.readFailures && !Object.hasOwn(scenario, 'expectedFailures')) assert.equal(outputManifest.modeVerificationReason, scenario.readFailures.at(-1).reason);
 
   const runs = await req({ port, token: 'secret', method: 'POST', pth: '/runs/list', body: { includeArchived: true } });
   assert.equal(runs.res.status, 200);
@@ -3050,7 +3058,10 @@ test('http-api: response verification controls downgrade errors and saved-answer
   assert.deepEqual(runs.data.runs[0]?.degradedFrom, unverified || verifiedPro ? null : { modeIntent: 'extended-pro' });
   assert.equal(runs.data.runs[0]?.outputManifest.responsePath, outputManifest.responsePath);
   assert.deepEqual(runs.data.runs[0]?.outputManifest.modeReadFailures ?? null, expectedFailures);
-  if (response.data.result) assert.deepEqual(response.data.result.meta.modeReadFailures ?? null, expectedFailures);
+  if (response.data.result) {
+    assert.deepEqual(response.data.result.meta.modeReadFailures ?? null, expectedFailures);
+    assert.equal(Object.hasOwn(response.data.result.meta, 'modeReadFailures'), Boolean(expectedFailures));
+  }
   if (verifiedPro) {
     assert.ok(runs.data.runs[0]?.completionReceipt);
     assert.equal(outputManifest.modeVerification, 'observed');

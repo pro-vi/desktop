@@ -1799,10 +1799,10 @@ registerTool(
 registerTool(
   'agentify_recheck_run_mode',
   {
-    description: 'Read again which ChatGPT mode answered a finished query whose mode is "unverified". A query already reads the mode up to three times before it reports "unverified", so this is for a run that stayed unverified. Reloads the run\'s saved conversation and reads its answer\'s model metadata; nothing is sent. On success the run record and metadata.json record `modeUsed` with `modeVerification: "observed"` and `modeRecheck`; `updatedPaths` names the files to read again. Check `modeUsed` itself: a mode other than the requested one sets `degradedFrom` and the run stays success. A failed read returns `changed: false` with its `reason` and changes nothing.',
+    description: 'Read again which ChatGPT mode answered a finished query whose mode is "unverified". A query reads the mode up to three times before it reports "unverified"; this call repeats a failed read the same way, so a failing recheck takes longer than one read. Reloads the run\'s saved conversation and reads its answer\'s model metadata; nothing is sent. On success the run record and metadata.json record `modeUsed` with `modeVerification: "observed"` and `modeRecheck`; `updatedPaths` names the files to read again. Check `modeUsed` itself: a mode other than the requested one sets `degradedFrom` and the run stays success. If every read fails it returns `changed: false` with the last read\'s `reason` and changes nothing.',
     inputSchema: {
       runId: z.string().describe('Durable run id of a finished query.'),
-      timeoutMs: z.number().optional().describe('Milliseconds to reopen the run\'s conversation (default 30000); the metadata read after it has its own limit.')
+      timeoutMs: z.number().optional().describe('Milliseconds to reopen the run\'s conversation (default 30000); each metadata read after it has its own limit.')
     }
   },
   async ({ runId, timeoutMs }) => {

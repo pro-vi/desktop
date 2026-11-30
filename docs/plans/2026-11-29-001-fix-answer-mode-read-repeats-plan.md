@@ -12,9 +12,9 @@ origin: conversation
 
 ## Objective and background
 
-After a ChatGPT answer completes, the controller reads which model wrote it. It reloads the conversation page and reads the page's own `/backend-api/conversations/<id>` response through the debugger (`readChatGptResponseMode` in `chatgpt-response-mode.mjs`, called through `readAnswerMode` in `chatgpt-controller.mjs`). The query completion path calls that read once. When the read fails, the run still finishes as `success`, with `modeVerification: "unverified"` and no `modeUsed`.
+After a ChatGPT answer completes, the controller reads which model wrote it. It reloads the conversation page and reads the page's own `/backend-api/conversations/<id>` response through the debugger (`readChatGptResponseMode` in `chatgpt-response-mode.mjs`, called through `readAnswerMode` in `chatgpt-controller.mjs`). At `965e479` the query completion path calls that read once. When the read fails, the run still finishes as `success`, with `modeVerification: "unverified"` and no `modeUsed`.
 
-A caller that requires a mode checks `modeUsed` (README, "if that metadata cannot be read"), so such a run fails that caller whatever its label says. The only second read is `agentify_recheck_run_mode`, a tool the caller must know to call, listed only in the `operations` tool profile. A caller started with the `core` profile cannot reach it.
+A caller that requires a mode checks `modeUsed` (README, "if that metadata cannot be read"), so such a run fails that caller whatever its label says. At that commit the only second read is `agentify_recheck_run_mode`, a tool the caller must know to call, listed only in the `operations` tool profile. A caller started with the `core` profile cannot reach it.
 
 What the local run history shows, read 2026-11-29:
 
@@ -51,7 +51,7 @@ Not known: whether a read repeated seconds after a failure succeeds. The four re
 
 **Trade-offs:**
 
-- A run whose mode cannot be read reports up to about 94 s later than today (three reads of at most 30 s, two waits of 2 s).
+- A run whose mode cannot be read spends up to about 94 s on its mode reads (three reads of at most 30 s, two waits of 2 s), where it spent at most 30 s on one: about 64 s more, and a few seconds beyond that when the last read runs into its deadline.
 - A run that today ends `success` with "mode unverified" can end as `error` when a repeat read shows a mode other than the requested one. That is the existing rule for an observed mismatch; more runs now reach it.
 - The repeat is a bet until live runs record failures: nothing yet shows that a read seconds later succeeds.
 
@@ -65,10 +65,11 @@ Not known: whether a read repeated seconds after a failure succeeds. The four re
 
 ### C1. The read loop (owner: `readAnswerMode`)
 
-- It reads at most `MODE_READ_LIMIT` times (3) and waits `MODE_READ_RETRY_DELAY_MS` (2000) before each repeat. Both are named constants; the wait is injectable the way `navigationTimeoutMs` is, so a test sets it to 0. The loop counts reads; it does not compare clock times, because the controller's table test fakes `Date.now`.
+- It reads at most `MODE_READ_LIMIT` times (3) and waits 2 s before each repeat. The limit is a named constant; the wait is the constructor option `modeReadRetryDelayMs` (default 2000), so a test sets it to 0. The loop counts reads; it does not compare clock times, because the controller's table test fakes `Date.now`.
 - It repeats only after a failure for which `isRetryableModeReadFailure(reason)` is true. Any other reason, known or unknown, ends the loop at once.
 - `RETRYABLE_MODE_READ_REASONS`: `conversation_response_not_seen`, `conversation_body_timeout`, `conversation_body_unreadable`, `conversation_body_not_json`, `network_enable_failed`, `page_reload_failed`, `response_metadata_read_failed`, `debugger_unavailable`, `answer_message_not_found`, `answer_model_slug_missing`. The predicate also accepts `conversation_response_status_<n>` for `n` of 429 or 500 and above.
 - It never repeats after `response_metadata_deadline`: that outcome quarantines the tab until the first read's browser commands settle, and a second read would collide with them.
+- It does not repeat once a stop was requested for the running query.
 - `answer_message_not_found` and `answer_model_slug_missing` repeat because the saved conversation can lag the answer; the backlog's rechecks found the metadata present later. `answer_metadata_invalid`, `answer_message_ambiguous`, `answer_message_not_assistant`, `conversation_url_unowned`, `answer_message_id_missing`, `response_metadata_unsupported` and `model_slug_unrecognized` do not repeat: another read returns the same thing.
 - It returns what it returns today, plus `modeReadFailures`. It never rejects.
 
@@ -77,7 +78,7 @@ Not known: whether a read repeated seconds after a failure succeeds. The four re
 - An array, in read order, of `{ reason, detail }`, at most `MODE_READ_LIMIT` long. `reason` matches the pattern `parseResponseRecovery` already uses for reasons; the pattern is shared, not copied. `detail` is the thrown error's message cut to 200 printable ASCII characters, or `null`.
 - The key is left out when no read failed, so records of clean runs keep today's shape.
 - It is a diagnostic. Nothing may treat it as evidence of a mode, and `modeVerification` and `modeUsed` are derived exactly as today.
-- `parseModeReadFailures` in `run-store.mjs`, beside `parseResponseRecovery`, is the one parser. It drops a malformed entry and cuts an over-long array. `queryUsageForResult` runs it on the controller's value; `recheckRunModeAction` runs it on what it loads.
+- `parseModeReadFailures` in `run-store.mjs`, beside `parseResponseRecovery`, is the one parser. It drops a malformed entry and cuts an over-long array. `queryUsageForResult` runs it on the controller's value, the one place the list enters a record. A recheck leaves the saved list as it is.
 - Invariants: `modeUsed` set implies `modeVerification === "observed"` (holds today; the loop must not break it). When every read failed, `modeVerificationReason` equals the last entry's `reason`.
 
 ### C3. One list of persisted mode fields (owner: `modeFieldsFromUsage`)
@@ -95,6 +96,7 @@ Not known: whether a read repeated seconds after a failure succeeds. The four re
 | Evidence maps to the requested mode | run `success`, `observed`, `modeUsed` set; earlier failures kept in `modeReadFailures`; test "transient then observed" | record moves `unverified` to `observed`, `modeRecheck` written, completion's failures kept; existing recheck tests | accepts the run |
 | Evidence maps to another mode | run `error`, `mode_intent_activation_failed`, answer retained as today; existing downgrade test | `degradedFrom` recorded as today | rejects the run |
 | Retryable failure, reads left | waits, reads again, emits `verifying_response_mode` again; nothing is written yet | same loop | sees a running run |
+| Retryable failure, and a stop was requested for the query | no further read; run `success`, `unverified`, reason is the last failure; test "then a stop request" | does not arise: a finished run has no running query to stop | rejects the run |
 | Retryable failure, no reads left | run `success`, `unverified`, reason is the last failure, three entries recorded, label "mode unverified"; test "limit honoured" | returns `changed: false` with the reason and writes nothing | rejects the run |
 | `response_metadata_deadline` | one read, no repeat, `unverified` with that reason; the tab stays quarantined and a second exclusive call gets `tab_busy`; existing deadline test still passes | same, nothing written | rejects the run |
 | A reason that does not repeat | one read, `unverified` with that reason; test "final reason stops at once" | `changed: false` | rejects the run |
@@ -188,13 +190,13 @@ Two states left out on purpose: the app shutting down during the loop ends the r
 U4 writes each of these into `BACKLOG.md`.
 
 - **Read the answer's mode from its response stream, so no reload is needed.** Needs a consented live probe of a Pro answer. Promoted by the trigger in U4's Verification.
-- **Mode-field cleanups found while planning:** `modeUsed` and `degradedFrom` are derived three times (the completion path, `queryUsageForResult`, `assertNoModeDowngrade`, the last without the evidence check the others make); `'unverified_after_recovery'` is written and then always overwritten; `recheckRunModeAction` does not refuse a one-shot run; `Network.enable` runs with default buffer sizes, which may be why a body read fails.
+- **Mode-field cleanups found while planning:** `modeUsed` and `degradedFrom` are derived three times (the completion path, `queryUsageForResult`, `assertNoModeDowngrade`); `'unverified_after_recovery'` is written and then always overwritten; `recheckRunModeAction` does not refuse a one-shot run; a recheck neither returns nor records its own failed reads; `Network.enable` runs with default buffer sizes, which may be why a body read fails (a guess, not tested).
 - **This fork is 23 commits behind its parent's `main`** (`d20e2e3`). A trial merge on 2026-11-29 conflicts in 13 files, among them `chatgpt-controller.mjs` and `mcp-server.mjs`. The parent has no answer-mode check, so this plan does not depend on the merge.
 
 ## System-Wide Impact
 
 - **Interaction graph:** `readChatGptResponseMode` → page adapters (`ElectronPageAdapter.readResponseMode`, `ChromeCdpPageAdapter.readResponseMode`) → `readAnswerMode` → query completion and `recheckRunModeAction` → `queryUsageForResult` → `finalizeQueryOutputs` → run record, `metadata.json`, `/query`, `/runs/get`, `/runs/wait` → MCP tools. The control center shows only `label` and `phase`.
-- **Error propagation:** a read failure never fails a run; it lengthens it. A blocking `/query` already ends in "fetch failed" with the run id when no headers arrive for 300 s; up to 94 s more can push a long Pro answer over that line, and the caller then waits on the run id as today.
+- **Error propagation:** a read failure never fails a run; it lengthens it. A blocking `/query` already ends in "fetch failed" with the run id when no headers arrive for 300 s; up to about 64 s more can push a long Pro answer over that line, and the caller then waits on the run id as today.
 
 ## Build Execution Contract
 
@@ -211,7 +213,7 @@ U4 writes each of these into `BACKLOG.md`.
 - **Human inventory:**
   - Live check, one Pro query after an app reload → consent → not granted by this plan → hold: the query row's "last verified" evidence in the method map stays as it is, with a note; U2's Runtime evidence stays `unverified`. Every unit builds without it.
   - Push to `main`, whose CI run is the check of record → consent → hold: the change is unverified by the repository's own contract until that run is green for its SHA.
-  - The read limit of 3 and the wait of 2 s → calibration → picked; they protect "an unreadable mode delays a run by at most about 94 s"; 2 to 4 reads would not change the design.
+  - The read limit of 3 and the wait of 2 s → calibration → picked; they protect "an unreadable mode costs a run at most about 94 s of reads"; 2 to 4 reads would not change the design.
   - The 200-character bound on `detail` → calibration → picked; it protects the record from holding a long or binary error body.
 
 ## Risks & Dependencies

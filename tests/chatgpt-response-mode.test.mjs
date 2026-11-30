@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  RETRYABLE_MODE_READ_REASONS,
   isRetryableModeReadFailure,
   modeIntentForResponseModelSlug,
   readChatGptResponseMode,
@@ -126,8 +125,8 @@ test('a failed browser command keeps its message as bounded printable text, and 
   }
 });
 
-test('only a failure another read can cure is retryable', () => {
-  assert.deepEqual([...RETRYABLE_MODE_READ_REASONS].sort(), [
+test('only a failure another read may cure is retryable', () => {
+  for (const reason of [
     'answer_message_not_found',
     'answer_model_slug_missing',
     'conversation_body_not_json',
@@ -137,9 +136,11 @@ test('only a failure another read can cure is retryable', () => {
     'debugger_unavailable',
     'network_enable_failed',
     'page_reload_failed',
-    'response_metadata_read_failed'
-  ]);
-  for (const reason of [...RETRYABLE_MODE_READ_REASONS, 'conversation_response_status_429', 'conversation_response_status_500', 'conversation_response_status_503']) {
+    'response_metadata_read_failed',
+    'conversation_response_status_429',
+    'conversation_response_status_500',
+    'conversation_response_status_503'
+  ]) {
     assert.equal(isRetryableModeReadFailure(reason), true, reason);
   }
   for (const reason of [

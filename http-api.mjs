@@ -2193,13 +2193,11 @@ export function startHttpApi({
     };
   };
 
-  // The answer-mode fields a finished query persists. metadata.json, the run's
+  // The fields a read of an answer's mode decides. metadata.json, the run's
   // outputManifest, the query result and a recheck's update all take them from
-  // here, so a field added once reaches every one of them. `modeReadFailures`
-  // is left out when no read failed.
+  // here, so a field added once reaches every one of them.
   const modeFieldsFromUsage = (usage) => ({
     modeUsed: usage.modeUsed || null,
-    modelUsed: usage.modelUsed || null,
     degradedFrom: usage.degradedFrom || null,
     responseModeEvidence: usage.responseModeEvidence,
     modeVerification: usage.modeVerification,
@@ -2570,6 +2568,7 @@ export function startHttpApi({
         conversationUrl: conversationUrl || null,
         modeIntent: usage.modeIntent || null,
         modelIntent: usage.modelIntent || null,
+        modelUsed: usage.modelUsed || null,
         ...modeFieldsFromUsage(usage),
         completionEvidence: { source: completionEvidence.source, observedAt: completionEvidence.observedAt },
         responsePath,
@@ -2614,6 +2613,7 @@ export function startHttpApi({
       responsePath,
       metadataPath,
       ...(oneShotRecord || {}),
+      modelUsed: usage.modelUsed || null,
       ...modeFieldsFromUsage(usage),
       // Transcript publication state persisted with the manifest: `pending`
       // means the detached post-query publication owes this run a terminal
@@ -3511,10 +3511,11 @@ export function startHttpApi({
     }
   };
 
-  // A finished query whose answer-mode read failed at completion can read it
-  // again: the run saved both inputs, its conversation URL and its answer's
-  // provider message id. The completion read's failure reason moves into
-  // `modeRecheck`, because a successful recheck clears `modeVerificationReason`.
+  // A finished query whose answer-mode reads all failed at completion can read
+  // it again: the run saved both inputs, its conversation URL and its answer's
+  // provider message id. The last completion-time failure reason moves into
+  // `modeRecheck`, because a successful recheck clears `modeVerificationReason`;
+  // the earlier ones stay in `modeReadFailures`.
   const recheckRunModeAction = async ({ runId, timeoutMs } = {}) => {
     await runsReady;
     const run = getRunRecordOrThrow(runId);
@@ -3559,19 +3560,17 @@ export function startHttpApi({
         modeIntent: current.modeIntent
       });
       if (usage.modeVerification !== 'observed') return { ok: true, runId: run.id, changed: false, modeVerification: 'unverified', reason: usage.modeVerificationReason, updatedPaths: [] };
-      // A recheck reads the answer's mode, not its model, so the saved
-      // `modelUsed` stays. The failed reads recorded when the run completed
-      // stay too: this usage carries none, so the key is not written over.
-      const { modelUsed: _savedModelStays, ...observedModeFields } = modeFieldsFromUsage(usage);
+      // The failed reads recorded when the run completed stay: the read above
+      // keeps only the evidence and the reason from `readAnswerMode`, so this
+      // usage carries no `modeReadFailures` and the saved key is not written
+      // over.
       const modeFields = {
-        ...observedModeFields,
+        ...modeFieldsFromUsage(usage),
         modeRecheck: { checkedAt: new Date().toISOString(), completionReason: current.outputManifest?.modeVerificationReason ?? null }
       };
-      const { modeReadFailures: savedFailures, ...savedMetadata } = metadata;
-      const completionFailures = parseModeReadFailures(savedFailures);
       // metadata.json first: if the record write then fails, the record still
       // says `unverified`, and a later recheck whose read succeeds rewrites both.
-      await atomicWriteFile(metadataPath, `${JSON.stringify({ ...savedMetadata, ...(completionFailures ? { modeReadFailures: completionFailures } : {}), ...modeFields }, null, 2)}\n`, { mode: 0o600 });
+      await atomicWriteFile(metadataPath, `${JSON.stringify({ ...metadata, ...modeFields }, null, 2)}\n`, { mode: 0o600 });
       await runStore.recordModeRecheck(run.id, {
         modeFields,
         label: successLabel({ promptDelivery: current.promptDelivery, modeVerification: 'observed', degradedFrom: modeFields.degradedFrom })
@@ -3841,6 +3840,9 @@ export function startHttpApi({
           meta: {
             ...(result?.meta && typeof result.meta === 'object' ? result.meta : {}),
             ...modeFieldsFromUsage(outputManifest),
+            // Only the saved, parsed list reaches the caller.
+            modeReadFailures: outputManifest.modeReadFailures,
+            modelUsed: outputManifest.modelUsed || null,
             actualModeIntent: outputManifest.modeUsed || null,
             actualModeLabel: outputManifest.modeUsed ? result?.meta?.actualModeLabel || null : null,
             actualModeSource: outputManifest.responseModeEvidence ? 'response_metadata' : null,
@@ -4934,6 +4936,9 @@ export function startHttpApi({
                 meta: {
                   ...(result?.meta && typeof result.meta === 'object' ? result.meta : {}),
                   ...modeFieldsFromUsage(outputManifest),
+                  // Only the saved, parsed list reaches the caller.
+                  modeReadFailures: outputManifest.modeReadFailures,
+                  modelUsed: outputManifest.modelUsed || null,
                   actualModeIntent: outputManifest.modeUsed || null,
                   actualModeLabel: outputManifest.modeUsed ? result?.meta?.actualModeLabel || null : null,
                   actualModeSource: outputManifest.responseModeEvidence ? 'response_metadata' : null,

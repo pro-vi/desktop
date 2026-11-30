@@ -103,17 +103,16 @@ export function parseResponseRecovery(value) {
   };
 }
 
-// The failed reads of an answer's mode that a run met before its final mode
-// outcome, in order: a reason code and the browser's bounded error text for
-// each, at most MODE_READ_LIMIT of them. A malformed entry is dropped, and a
-// value with no usable entry is null. The list explains a run; it is never
-// evidence of the mode.
+// Every failed read of an answer's mode that a run made, in order: a reason
+// code and the browser's bounded error text for each, at most MODE_READ_LIMIT
+// of them. A malformed entry is dropped, and a value with no usable entry is
+// null. The list explains a run; it is never evidence of the mode.
 export function parseModeReadFailures(value) {
   if (!Array.isArray(value)) return null;
   const failures = value
-    .filter((entry) => entry && typeof entry === 'object' && !Array.isArray(entry) && typeof entry.reason === 'string' && REASON_CODE.test(entry.reason))
+    .filter((entry) => typeof entry?.reason === 'string' && REASON_CODE.test(entry.reason))
     .slice(0, MODE_READ_LIMIT)
-    .map((entry) => ({ reason: entry.reason, detail: modeReadFailureDetail({ message: entry.detail }) }));
+    .map((entry) => ({ reason: entry.reason, detail: modeReadFailureDetail(entry.detail) }));
   return failures.length ? failures : null;
 }
 
@@ -397,7 +396,7 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
   }
 
   // Also permitted on finalized runs: a later read of the answer's model
-  // metadata records the mode of an answer whose read failed
+  // metadata records the mode of an answer whose reads failed
   // at completion. It moves only `unverified` to `observed`; an observed mode
   // is fixed, so a second recheck never rewrites it.
   async function recordModeRecheck(runId, { modeFields, label } = {}) {
