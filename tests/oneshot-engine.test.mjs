@@ -977,7 +977,9 @@ test('oneshot-engine: a refusal notice shown after the soft deadline is recorded
     ]
   });
   await assert.rejects(
-    controllerFor(page).query({ prompt: 'probe', timeoutMs: 20 }),
+    // The notice is the 81st read. A 5 s hard limit leaves room for those reads on
+    // a slow machine, where FAST's 600 ms does not.
+    controllerFor(page, adapterFor(), { timings: { ...FAST, hardResponseMs: 5_000 } }).query({ prompt: 'probe', timeoutMs: 20 }),
     (error) => error.message === 'send_refused' && error.data.stage === 'after_send'
   );
 });
