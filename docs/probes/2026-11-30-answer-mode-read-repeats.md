@@ -28,7 +28,7 @@ stop control.
 | `agentify_shutdown`, then `agentify_status`, on the idle app | the old process exited; the status call started a new server id |
 | `agentify_recheck_run_mode` on one `unverified` run | `changed: true`, `gpt-6-pro`, `extended-pro`, both paths, after 4.2 s |
 | The same recheck a second time | `changed: false`; both files byte-identical |
-| One `agentify_query` with `modeIntent: "extended-pro"` | `success` after 363.8 s, `extended-pro` observed, receipt matches the saved bytes |
+| Three `agentify_query` runs with `modeIntent: "extended-pro"` | each `success` (364 s, 415 s, 321 s), `extended-pro` observed, receipt matches the saved bytes |
 
 ### Local script
 
@@ -55,12 +55,16 @@ through a stdio MCP server with the `full` profile; it sends nothing.
   `responseDebug` gained a null `freshStopCount`, a field `272e113` added to
   the saved shape.
 
-### Query
+### Queries
 
-Run `8a7e66fe` was accepted asynchronously. One snapshot showed it `running` in
-`navigating_to_project`; a four-minute wait returned `waitTimedOut` in
-`waiting_for_response`; the next wait returned `success`. The prompt was a
-general question about the DevTools Protocol, with no attachment.
+Three Pro runs went through the same app process, each in a new conversation:
+`8a7e66fe` alone at 09:03Z, then `c3a9bcf2` and `7f5878b7` together at 10:58Z.
+Each was accepted asynchronously, seen `running` in one snapshot, and awaited
+to `success` through `agentify_wait_run`; the first wait on `8a7e66fe` returned
+`waitTimedOut` after four minutes and the next returned `success`. The prompts
+were general technical questions with no attachment, not wiki notes.
+
+For each of the three runs:
 
 - The mode selection was confirmed before Send, and the evidence names
   `gpt-6-pro` for the run's own answer message.
@@ -70,10 +74,10 @@ general question about the DevTools Protocol, with no attachment.
   at 07:45:28Z. `modelUsed` now comes before `modeUsed` in both, a change of
   key order only.
 - The receipt's `responseSha256` equals the SHA-256 of the saved
-  `assistant_response.md` (3,074 bytes). Prompt delivery was complete and the
-  transcript reached `ready`.
-- 5.2 s passed between the answer's capture and the end of the run, the span
-  that holds the mode read.
+  `assistant_response.md`. Prompt delivery was complete and the transcript
+  reached `ready`.
+- Between 5.2 s and 7.4 s passed between the answer's capture and the end of
+  the run, the span that holds the mode read.
 
 ## What this does not show
 
@@ -86,7 +90,8 @@ general question about the DevTools Protocol, with no attachment.
   (`tests/http-api.test.mjs`, "response verification controls downgrade errors
   and saved-answer notices"). The first real failure on this build records its
   reads, and `BACKLOG.md` says what count of them reopens the design.
-- The LIVE-QUERY journey. It asks for three Pro runs; this was one.
+- A LIVE-QUERY journey to the letter. The three runs meet the query row's pass
+  condition, but their prompts were not derived from wiki notes.
 
 ## Another caller's run on this build
 
@@ -106,5 +111,5 @@ the run. `BACKLOG.md` holds the entry, "A Pro answer that arrives after the
 
 ## Cleanup
 
-The two tabs these checks opened, and the one the read-only capture opened,
-were closed. No other tab was touched.
+Every tab these checks opened was closed: one per query, one for the recheck
+and one for the read-only capture. No other tab was touched.
