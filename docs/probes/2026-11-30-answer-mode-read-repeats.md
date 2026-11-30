@@ -88,6 +88,24 @@ general question about the DevTools Protocol, with no attachment.
   reads, and `BACKLOG.md` says what count of them reopens the design.
 - The LIVE-QUERY journey. It asks for three Pro runs; this was one.
 
+## Another caller's run on this build
+
+A second Pro query, from another MCP caller, started on this build at
+09:09:32Z. Run `3158852f` ended `error` at 10:09:52Z, at the hard deadline,
+labelled "Response reconciliation timed out". Its record shows a visible stop
+control and no assistant node at that moment, and recovery reports
+`compatibility_drift`. A read-only capture of the run's conversation about 16
+minutes later held a complete assistant turn. When ChatGPT finished that answer
+is not known.
+
+The phase that failed, the wait for the response, comes before the mode read,
+and the repeat does not touch it. The same label, with the same recovery reason
+and no assistant node, ended run `cf3ec629` on 2026-11-03 and run `41393b43` on
+2026-09-17, both on earlier builds. Whether `272e113` or the restart played a
+part was not established. `BACKLOG.md` holds the entry, "A Pro run ends at the
+hard deadline while its conversation holds the answer".
+
 ## Cleanup
 
-The two tabs these checks opened were closed. No other tab was touched.
+The two tabs these checks opened, and the one the read-only capture opened,
+were closed. No other tab was touched.
