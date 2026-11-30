@@ -3,6 +3,7 @@ import path from 'node:path';
 
 import { atomicWriteFile } from './fs-utils.mjs';
 import { parseChatGptRecipient, parseDotRunFields } from './chatgpt-recipient.mjs';
+import { MODE_READ_LIMIT, modeReadFailureDetail } from './chatgpt-response-mode.mjs';
 import {
   LIVE_RUN_STATUSES,
   assertRunLifecycle,
@@ -84,12 +85,14 @@ export function parseResponseDebug(value) {
   };
 }
 
+const REASON_CODE = /^[a-z0-9_:-]{1,160}$/;
+
 export function parseResponseRecovery(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const status = String(value.status || '').trim();
   const reason = String(value.reason || '').trim();
   if (!['complete', 'partial', 'unavailable', 'error'].includes(status)) return null;
-  if (reason && !/^[a-z0-9_:-]{1,160}$/.test(reason)) return null;
+  if (reason && !REASON_CODE.test(reason)) return null;
   return {
     status,
     reason: reason || null,
@@ -98,6 +101,20 @@ export function parseResponseRecovery(value) {
       : null,
     advanced: typeof value.advanced === 'boolean' ? value.advanced : null
   };
+}
+
+// The failed reads of an answer's mode that a run met before its final mode
+// outcome, in order: a reason code and the browser's bounded error text for
+// each, at most MODE_READ_LIMIT of them. A malformed entry is dropped, and a
+// value with no usable entry is null. The list explains a run; it is never
+// evidence of the mode.
+export function parseModeReadFailures(value) {
+  if (!Array.isArray(value)) return null;
+  const failures = value
+    .filter((entry) => entry && typeof entry === 'object' && !Array.isArray(entry) && typeof entry.reason === 'string' && REASON_CODE.test(entry.reason))
+    .slice(0, MODE_READ_LIMIT)
+    .map((entry) => ({ reason: entry.reason, detail: modeReadFailureDetail({ message: entry.detail }) }));
+  return failures.length ? failures : null;
 }
 
 function normalizeRun(input = {}) {

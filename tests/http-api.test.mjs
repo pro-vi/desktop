@@ -2926,9 +2926,34 @@ test('http-api: response verification controls downgrade errors and saved-answer
     { name: 'bound downgrade', expectedStatus: 409 },
     { name: 'captured URL survives an unavailable later URL', capturedUrl: true, rejectUrl: true, expectedStatus: 409 },
     { name: 'unbound metadata clears mode claims and reports unverified', capturedUrl: true, wrongEvidence: true, expectedStatus: 200 },
-    { name: 'unavailable metadata keeps the reader reason', capturedUrl: true, unavailableReason: 'conversation_response_not_seen', expectedStatus: 200 }
+    { name: 'unavailable metadata keeps the reader reason', capturedUrl: true, unavailableReason: 'conversation_response_not_seen', expectedStatus: 200 },
+    {
+      name: 'three failed reads reach the record, the metadata file and the caller',
+      capturedUrl: true,
+      unavailableReason: 'conversation_body_unreadable',
+      readFailures: [{ reason: 'page_reload_failed', detail: null }, { reason: 'conversation_response_not_seen', detail: null }, { reason: 'conversation_body_unreadable', detail: 'No resource with given identifier found' }],
+      expectedStatus: 200
+    },
+    {
+      name: 'a mode read on the second try is observed and keeps the first failure',
+      capturedUrl: true,
+      modelSlug: 'gpt-5-6-pro',
+      readFailures: [{ reason: 'conversation_body_unreadable', detail: 'No resource with given identifier found' }],
+      expectedStatus: 200
+    },
+    {
+      name: 'malformed and surplus failed reads are dropped where the result is saved',
+      capturedUrl: true,
+      unavailableReason: 'conversation_body_unreadable',
+      readFailures: [{ reason: 'Not A Code', detail: 'x' }, 'not-an-entry', { reason: 'first_kept', detail: 7 }, { reason: 'second_kept', detail: 'y'.repeat(300) }, { reason: 'third_kept' }, { reason: 'over_the_limit', detail: null }],
+      expectedFailures: [{ reason: 'first_kept', detail: null }, { reason: 'second_kept', detail: 'y'.repeat(200) }, { reason: 'third_kept', detail: null }],
+      expectedStatus: 200
+    }
   ]) await t.test(scenario.name, async (t) => {
   const unverified = Boolean(scenario.wrongEvidence || scenario.unavailableReason);
+  const verifiedPro = scenario.modelSlug === 'gpt-5-6-pro' && !unverified;
+  const answeredSlug = scenario.modelSlug || 'gpt-6-thinking';
+  const expectedFailures = scenario.expectedFailures ?? scenario.readFailures ?? null;
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-mode-downgrade-'));
   let urlReads = 0;
   const controller = {
@@ -2943,15 +2968,16 @@ test('http-api: response verification controls downgrade errors and saved-answer
         codeBlocks: [],
         meta: {
           providerMessageId: 'downgraded-answer',
-          modeUsed: 'thinking',
-          actualModeIntent: 'thinking',
+          modeUsed: verifiedPro ? 'extended-pro' : 'thinking',
+          actualModeIntent: verifiedPro ? 'extended-pro' : 'thinking',
           actualModeSource: 'response_metadata',
           conversationUrl: scenario.capturedUrl ? 'https://chatgpt.com/c/mode-downgraded' : null,
           modeVerification: 'observed',
-          degradedFrom: { modeIntent: 'extended-pro' },
-          responseModeEvidence: { source: 'response_metadata', conversationId: scenario.wrongEvidence ? 'another-conversation' : 'mode-downgraded', providerMessageId: 'downgraded-answer', modelSlug: 'gpt-6-thinking', requestedModelSlug: 'gpt-5-6-pro' },
+          degradedFrom: verifiedPro ? null : { modeIntent: 'extended-pro' },
+          responseModeEvidence: { source: 'response_metadata', conversationId: scenario.wrongEvidence ? 'another-conversation' : 'mode-downgraded', providerMessageId: 'downgraded-answer', modelSlug: answeredSlug, requestedModelSlug: 'gpt-5-6-pro' },
           completionEvidence: { version: 1, source: 'assistant-node', observedAt: Date.now() },
-          ...unavailable
+          ...unavailable,
+          ...(scenario.readFailures ? { modeReadFailures: scenario.readFailures } : {})
         }
       };
     },
@@ -3002,20 +3028,36 @@ test('http-api: response verification controls downgrade errors and saved-answer
   const outputManifest = response.data.data?.outputManifest || response.data.result?.meta?.outputManifest;
   assert.ok(outputManifest?.responsePath);
   assert.equal(await fs.readFile(outputManifest.responsePath, 'utf8'), 'The completed answer.\n');
-  assert.equal(outputManifest.responseModeEvidence?.modelSlug || null, unverified ? null : 'gpt-6-thinking');
+  assert.equal(outputManifest.responseModeEvidence?.modelSlug || null, unverified ? null : answeredSlug);
   const expectedReason = scenario.wrongEvidence ? 'evidence_identity_mismatch' : scenario.unavailableReason || null;
   assert.equal(outputManifest.modeVerificationReason, expectedReason);
-  assert.equal(JSON.parse(await fs.readFile(outputManifest.metadataPath, 'utf8')).modeVerificationReason, expectedReason);
+  const savedMetadata = JSON.parse(await fs.readFile(outputManifest.metadataPath, 'utf8'));
+  assert.equal(savedMetadata.modeVerificationReason, expectedReason);
+  // The failed reads are saved as parsed, in both files, and the key is absent when no read failed.
+  assert.deepEqual(outputManifest.modeReadFailures ?? null, expectedFailures);
+  assert.deepEqual(savedMetadata.modeReadFailures ?? null, expectedFailures);
+  assert.equal(Object.hasOwn(outputManifest, 'modeReadFailures'), Boolean(expectedFailures));
+  assert.equal(Object.hasOwn(savedMetadata, 'modeReadFailures'), Boolean(expectedFailures));
+  // When every read failed, the run's reason is the last failed read's reason.
+  if (unverified && scenario.readFailures && !scenario.expectedFailures) assert.equal(outputManifest.modeVerificationReason, scenario.readFailures.at(-1).reason);
 
   const runs = await req({ port, token: 'secret', method: 'POST', pth: '/runs/list', body: { includeArchived: true } });
   assert.equal(runs.res.status, 200);
-  assert.equal(runs.data.runs[0]?.status, unverified ? 'success' : 'error');
-  assert.equal(runs.data.runs[0]?.phase, unverified ? 'completed' : 'failed');
+  assert.equal(runs.data.runs[0]?.status, unverified || verifiedPro ? 'success' : 'error');
+  assert.equal(runs.data.runs[0]?.phase, unverified || verifiedPro ? 'completed' : 'failed');
   assert.equal(runs.data.runs[0]?.modeIntent, 'extended-pro');
-  assert.equal(runs.data.runs[0]?.modeUsed, unverified ? null : 'thinking');
-  assert.deepEqual(runs.data.runs[0]?.degradedFrom, unverified ? null : { modeIntent: 'extended-pro' });
+  assert.equal(runs.data.runs[0]?.modeUsed, unverified ? null : verifiedPro ? 'extended-pro' : 'thinking');
+  assert.deepEqual(runs.data.runs[0]?.degradedFrom, unverified || verifiedPro ? null : { modeIntent: 'extended-pro' });
   assert.equal(runs.data.runs[0]?.outputManifest.responsePath, outputManifest.responsePath);
-  if (unverified) {
+  assert.deepEqual(runs.data.runs[0]?.outputManifest.modeReadFailures ?? null, expectedFailures);
+  if (response.data.result) assert.deepEqual(response.data.result.meta.modeReadFailures ?? null, expectedFailures);
+  if (verifiedPro) {
+    assert.ok(runs.data.runs[0]?.completionReceipt);
+    assert.equal(outputManifest.modeVerification, 'observed');
+    assert.equal(response.data.result.meta.modeVerification, 'observed');
+    assert.equal(response.data.result.meta.modeUsed, 'extended-pro');
+    assert.doesNotMatch(runs.data.runs[0]?.label, /mode unverified/);
+  } else if (unverified) {
     assert.ok(runs.data.runs[0]?.completionReceipt);
     assert.equal(outputManifest.modeVerification, 'unverified');
     assert.equal(runs.data.runs[0]?.outputManifest.modeVerificationReason, expectedReason);
@@ -3028,8 +3070,10 @@ test('http-api: response verification controls downgrade errors and saved-answer
     assert.equal(response.data.result.meta.responseModeEvidence, null);
   } else assert.equal(runs.data.runs[0]?.completionReceipt, null);
   const waited = await req({ port, token: 'secret', method: 'POST', pth: '/runs/wait', body: { runId: runs.data.runs[0].id, includeOutputText: true } });
-  assert.equal(waited.data.run.status, unverified ? 'success' : 'error');
+  assert.equal(waited.data.run.status, unverified || verifiedPro ? 'success' : 'error');
   assert.equal(waited.data.outputText, 'The completed answer.\n');
+  const fetched = await req({ port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId: runs.data.runs[0].id } });
+  assert.deepEqual(fetched.data.run.outputManifest.modeReadFailures ?? null, expectedFailures);
   });
 });
 
@@ -10133,13 +10177,20 @@ test('http-api: a query result that reports a missing prompt line keeps it on th
 
 test('http-api: a mode recheck verifies a finished unverified run from its saved answer identity', async (t) => {
   const conversationUrl = 'https://chatgpt.com/c/recheck-conversation';
-  const seedRun = async (stateDir, id, { modeIntent = 'extended-pro', modeVerification = 'unverified', preSendProviderMessageId = 'prompt-before' } = {}) => {
+  const seedRun = async (stateDir, id, { modeIntent = 'extended-pro', modeVerification = 'unverified', preSendProviderMessageId = 'prompt-before', readFailures = null } = {}) => {
     const dir = path.join(stateDir, 'artifacts', 'runs', id);
     await fs.mkdir(dir, { recursive: true });
     const responsePath = path.join(dir, 'assistant_response.md');
     const metadataPath = path.join(dir, 'metadata.json');
     await fs.writeFile(responsePath, 'APPROVE\n');
-    const modeFields = { modeUsed: null, degradedFrom: null, responseModeEvidence: null, modeVerification, modeVerificationReason: modeVerification === 'unverified' ? 'conversation_response_not_seen' : null };
+    const modeFields = {
+      modeUsed: null,
+      degradedFrom: null,
+      responseModeEvidence: null,
+      modeVerification,
+      modeVerificationReason: modeVerification === 'unverified' ? readFailures?.at(-1).reason ?? 'conversation_response_not_seen' : null,
+      ...(readFailures ? { modeReadFailures: readFailures } : {})
+    };
     await fs.writeFile(metadataPath, `${JSON.stringify({ runId: id, conversationUrl, modeIntent, ...modeFields, responsePath }, null, 2)}\n`);
     await fs.mkdir(path.join(stateDir, 'runs'), { recursive: true });
     await fs.writeFile(path.join(stateDir, 'runs', `${id}.json`), JSON.stringify({
@@ -10194,6 +10245,30 @@ test('http-api: a mode recheck verifies a finished unverified run from its saved
     return { navigations, reads, recheck: async (runId) => await req({ port, token: 'secret', method: 'POST', pth: '/runs/recheck-mode', body: { runId } }), get: async (runId) => await req({ port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId } }) };
   };
   const evidence = (modelSlug) => ({ responseModeEvidence: { source: 'response_metadata', conversationId: 'recheck-conversation', providerMessageId: 'answer-message', modelSlug, resolvedModelSlug: null, requestedModelSlug: null }, unverifiedReason: 'model_slug_unrecognized' });
+
+  await t.test('a recheck keeps the failed reads the run recorded when it completed', async (t) => {
+    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-mode-recheck-'));
+    const readFailures = [{ reason: 'page_reload_failed', detail: null }, { reason: 'conversation_body_unreadable', detail: 'No resource with given identifier found' }];
+    const { metadataPath } = await seedRun(stateDir, 'run-failed-reads', { readFailures });
+    const api = await startWith(t, stateDir, async () => evidence('gpt-5-6-pro'));
+
+    const response = await api.recheck('run-failed-reads');
+    assert.equal(response.res.status, 200);
+    assert.equal(response.data.changed, true);
+    assert.equal(response.data.modeVerification, 'observed');
+    assert.equal(response.data.modeVerificationReason, null);
+    assert.equal(response.data.modeRecheck.completionReason, 'conversation_body_unreadable');
+    assert.equal(Object.hasOwn(response.data, 'modelUsed'), false);
+
+    const { run } = (await api.get('run-failed-reads')).data;
+    assert.equal(run.outputManifest.modeVerification, 'observed');
+    assert.equal(run.outputManifest.modeUsed, 'extended-pro');
+    assert.equal(run.outputManifest.modeVerificationReason, null);
+    assert.deepEqual(run.outputManifest.modeReadFailures, readFailures);
+    const saved = JSON.parse(await fs.readFile(metadataPath, 'utf8'));
+    assert.equal(saved.modeVerification, 'observed');
+    assert.deepEqual(saved.modeReadFailures, readFailures);
+  });
 
   await t.test('a read naming Pro records the mode as observed in both files, once', async (t) => {
     const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-mode-recheck-'));

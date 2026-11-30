@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 
-import { createRunStore, parseResponseDebug, parseResponseRecovery } from '../run-store.mjs';
+import { createRunStore, parseModeReadFailures, parseResponseDebug, parseResponseRecovery } from '../run-store.mjs';
 import { initialDotSubmission, encodeDotCursor } from '../chatgpt-recipient.mjs';
 
 function completionReceipt(kind = 'assistant-response') {
@@ -310,6 +310,30 @@ test('run-store: finalize is exact-once for terminal state', async () => {
   assert.equal(second.status, 'stopped');
   assert.equal(second.detail, 'user_stop');
   assert.equal(second.finishedAt, first.finishedAt);
+});
+
+test('run-store: failed mode reads are kept as bounded reason-and-text pairs, at most three', () => {
+  for (const value of [undefined, null, 'conversation_body_unreadable', {}, [], [{ reason: 'Not A Code' }], [{ detail: 'no reason' }], [['conversation_body_unreadable']]]) {
+    assert.equal(parseModeReadFailures(value), null);
+  }
+  assert.deepEqual(parseModeReadFailures([{ reason: 'conversation_body_unreadable', detail: 'No resource with given identifier found', extra: 'dropped' }]), [
+    { reason: 'conversation_body_unreadable', detail: 'No resource with given identifier found' }
+  ]);
+  assert.deepEqual(
+    parseModeReadFailures([
+      { reason: 'private response text', detail: 'x' },
+      { reason: 'conversation_response_status_503', detail: 7 },
+      null,
+      { reason: 'page_reload_failed', detail: `${'z'.repeat(250)}\u0000` },
+      { reason: 'conversation_body_timeout' },
+      { reason: 'conversation_body_unreadable', detail: 'a fourth usable entry' }
+    ]),
+    [
+      { reason: 'conversation_response_status_503', detail: null },
+      { reason: 'page_reload_failed', detail: 'z'.repeat(200) },
+      { reason: 'conversation_body_timeout', detail: null }
+    ]
+  );
 });
 
 test('run-store: archive metadata cannot reopen or rewrite a terminal run', async () => {

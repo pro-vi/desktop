@@ -70,7 +70,7 @@ import {
 import { deleteBundle, getBundle, listBundles, saveBundle } from './bundle-store.mjs';
 import { assertWithin } from './orchestrator/security.mjs';
 import { CONTEXT_LIMIT_CAPS, prepareQueryContext } from './context-packer.mjs';
-import { createRunStore, parseResponseDebug, parseResponseRecovery, runRecordPath } from './run-store.mjs';
+import { createRunStore, parseModeReadFailures, parseResponseDebug, parseResponseRecovery, runRecordPath } from './run-store.mjs';
 import { createProviderSlotLeases } from './provider-slot-leases.mjs';
 import { providerTabOperationEvidence } from './provider-tab-operation-leases.mjs';
 import { isTerminalRunStatus } from './run-lifecycle.mjs';
@@ -2188,9 +2188,24 @@ export function startHttpApi({
         ? null
         : !responseModeEvidence && resultMeta.responseModeEvidence != null
           ? 'evidence_identity_mismatch'
-          : resultMeta.modeVerificationReason ?? 'response_metadata_unavailable'
+          : resultMeta.modeVerificationReason ?? 'response_metadata_unavailable',
+      modeReadFailures: parseModeReadFailures(resultMeta.modeReadFailures)
     };
   };
+
+  // The answer-mode fields a finished query persists. metadata.json, the run's
+  // outputManifest, the query result and a recheck's update all take them from
+  // here, so a field added once reaches every one of them. `modeReadFailures`
+  // is left out when no read failed.
+  const modeFieldsFromUsage = (usage) => ({
+    modeUsed: usage.modeUsed || null,
+    modelUsed: usage.modelUsed || null,
+    degradedFrom: usage.degradedFrom || null,
+    responseModeEvidence: usage.responseModeEvidence,
+    modeVerification: usage.modeVerification,
+    modeVerificationReason: usage.modeVerificationReason,
+    ...(usage.modeReadFailures ? { modeReadFailures: usage.modeReadFailures } : {})
+  });
 
   const assertNoModeDowngrade = ({ modeIntent, result, conversationUrl, outputManifest } = {}) => {
     const targetIntent = normalizeChatGptModeIntent(modeIntent, { fallback: null });
@@ -2555,12 +2570,7 @@ export function startHttpApi({
         conversationUrl: conversationUrl || null,
         modeIntent: usage.modeIntent || null,
         modelIntent: usage.modelIntent || null,
-        modeUsed: usage.modeUsed || null,
-        modelUsed: usage.modelUsed || null,
-        degradedFrom: usage.degradedFrom || null,
-        responseModeEvidence: usage.responseModeEvidence,
-        modeVerification: usage.modeVerification,
-        modeVerificationReason: usage.modeVerificationReason,
+        ...modeFieldsFromUsage(usage),
         completionEvidence: { source: completionEvidence.source, observedAt: completionEvidence.observedAt },
         responsePath,
         ...(oneShotRecord || {}),
@@ -2604,12 +2614,7 @@ export function startHttpApi({
       responsePath,
       metadataPath,
       ...(oneShotRecord || {}),
-      modeUsed: usage.modeUsed || null,
-      modelUsed: usage.modelUsed || null,
-      degradedFrom: usage.degradedFrom || null,
-      responseModeEvidence: usage.responseModeEvidence,
-      modeVerification: usage.modeVerification,
-      modeVerificationReason: usage.modeVerificationReason,
+      ...modeFieldsFromUsage(usage),
       // Transcript publication state persisted with the manifest: `pending`
       // means the detached post-query publication owes this run a terminal
       // state; `not_applicable` means no publication will run.
@@ -3554,17 +3559,19 @@ export function startHttpApi({
         modeIntent: current.modeIntent
       });
       if (usage.modeVerification !== 'observed') return { ok: true, runId: run.id, changed: false, modeVerification: 'unverified', reason: usage.modeVerificationReason, updatedPaths: [] };
+      // A recheck reads the answer's mode, not its model, so the saved
+      // `modelUsed` stays. The failed reads recorded when the run completed
+      // stay too: this usage carries none, so the key is not written over.
+      const { modelUsed: _savedModelStays, ...observedModeFields } = modeFieldsFromUsage(usage);
       const modeFields = {
-        modeUsed: usage.modeUsed,
-        degradedFrom: usage.degradedFrom,
-        responseModeEvidence: usage.responseModeEvidence,
-        modeVerification: 'observed',
-        modeVerificationReason: null,
+        ...observedModeFields,
         modeRecheck: { checkedAt: new Date().toISOString(), completionReason: current.outputManifest?.modeVerificationReason ?? null }
       };
+      const { modeReadFailures: savedFailures, ...savedMetadata } = metadata;
+      const completionFailures = parseModeReadFailures(savedFailures);
       // metadata.json first: if the record write then fails, the record still
       // says `unverified`, and a later recheck whose read succeeds rewrites both.
-      await atomicWriteFile(metadataPath, `${JSON.stringify({ ...metadata, ...modeFields }, null, 2)}\n`, { mode: 0o600 });
+      await atomicWriteFile(metadataPath, `${JSON.stringify({ ...savedMetadata, ...(completionFailures ? { modeReadFailures: completionFailures } : {}), ...modeFields }, null, 2)}\n`, { mode: 0o600 });
       await runStore.recordModeRecheck(run.id, {
         modeFields,
         label: successLabel({ promptDelivery: current.promptDelivery, modeVerification: 'observed', degradedFrom: modeFields.degradedFrom })
@@ -3833,15 +3840,10 @@ export function startHttpApi({
           ...result,
           meta: {
             ...(result?.meta && typeof result.meta === 'object' ? result.meta : {}),
-            modeUsed: outputManifest.modeUsed || null,
+            ...modeFieldsFromUsage(outputManifest),
             actualModeIntent: outputManifest.modeUsed || null,
             actualModeLabel: outputManifest.modeUsed ? result?.meta?.actualModeLabel || null : null,
             actualModeSource: outputManifest.responseModeEvidence ? 'response_metadata' : null,
-            responseModeEvidence: outputManifest.responseModeEvidence,
-            modeVerification: outputManifest.modeVerification,
-            modeVerificationReason: outputManifest.modeVerificationReason,
-            modelUsed: outputManifest.modelUsed || null,
-            degradedFrom: outputManifest.degradedFrom || null,
             outputManifest,
             durationMs: outcome.durationMs
           }
@@ -4931,15 +4933,10 @@ export function startHttpApi({
                 ...result,
                 meta: {
                   ...(result?.meta && typeof result.meta === 'object' ? result.meta : {}),
-                  modeUsed: outputManifest.modeUsed || null,
+                  ...modeFieldsFromUsage(outputManifest),
                   actualModeIntent: outputManifest.modeUsed || null,
                   actualModeLabel: outputManifest.modeUsed ? result?.meta?.actualModeLabel || null : null,
                   actualModeSource: outputManifest.responseModeEvidence ? 'response_metadata' : null,
-                  responseModeEvidence: outputManifest.responseModeEvidence,
-                  modeVerification: outputManifest.modeVerification,
-                  modeVerificationReason: outputManifest.modeVerificationReason,
-                  modelUsed: outputManifest.modelUsed || null,
-                  degradedFrom: outputManifest.degradedFrom || null,
                   outputManifest,
                   durationMs: outcome.durationMs
                 }
