@@ -33,7 +33,24 @@ earlier: of the 25 runs that requested Instant and recorded answer metadata
 A run that requested Pro or Thinking and whose answer carries a generation
 alone is now a mode mismatch; it read `unverified` before.
 
+## Recheck after the change
+
+The desktop app ran from a clean checkout of `44eae1d`, started
+2026-12-04T06:09:43Z. `agentify_recheck_run_mode`, through public stdio MCP,
+re-read the two Instant runs above, each saved as `unverified` with
+`model_slug_unrecognized`. A recheck sends no prompt.
+
+Each call returned `changed: true`, `modelSlug: "gpt-6-2"`,
+`modeUsed: "instant"`, `modeVerification: "observed"`, no `degradedFrom`, and
+the paths of the run record and `metadata.json`. Both files then held those
+values and the same `modeRecheck`, whose `completionReason` keeps
+`model_slug_unrecognized`. A second recheck of each run returned
+`changed: false` and left both files byte-identical.
+
 ## Not checked
+
+- A new query on the changed code. That an Instant answer is saved as
+  `observed` when its query completes has stub-test evidence only.
 
 - The High and Extra High levels. No mode intent selects them, so no answer at
   either level was read. If such an answer carries the generation alone, it
