@@ -27,6 +27,23 @@ test('response mode uses the exact assistant message, not the conversation defau
   assert.equal(modeIntentForResponseModelSlug('new-provider-model'), null);
 });
 
+test('a model slug names the answer mode, and a generation alone is Instant', () => {
+  for (const [slug, mode] of [
+    ['gpt-6-pro', 'extended-pro'],
+    ['gpt-6-2-thinking', 'thinking'],
+    ['gpt-6-instant', 'instant'],
+    ['gpt-6-2', 'instant'],
+    ['gpt-6', 'instant'],
+    ['gpt-5.5', 'instant'],
+    ['gpt-6-mini', null],
+    ['gpt-4o', null],
+    ['o3', null],
+    ['', null]
+  ]) {
+    assert.equal(modeIntentForResponseModelSlug(slug), mode, slug);
+  }
+});
+
 test('response mode names why it refuses a conversation payload', () => {
   for (const [change, reason] of [
     [(p) => { delete p.messages; }, 'conversation_messages_missing'],

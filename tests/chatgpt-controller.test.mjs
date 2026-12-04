@@ -5278,6 +5278,7 @@ test('chatgpt-controller: response mode comes from its message metadata rather t
   for (const { modelSlug = null, expectedMode = null, stalledCommand = null, unavailableUrl = false, readerShape = null, expectedReason = null, firstReads = [], stopOnRead = 0, expectedReads = 1, expectedFailures = null } of [
     { modelSlug: 'gpt-5-6-pro', expectedMode: 'extended-pro' },
     { modelSlug: 'gpt-6-thinking', expectedMode: 'thinking' },
+    { modelSlug: 'gpt-6-2', expectedMode: 'instant' },
     // A failure another read may cure is read again, up to three reads in all.
     { expectedReason: 'conversation_response_not_seen', expectedReads: 3, expectedFailures: Array(3).fill(failed('conversation_response_not_seen')) },
     { modelSlug: 'gpt-5-6-pro', expectedMode: 'extended-pro', firstReads: [{ unavailable: 'conversation_body_unreadable', detail: 'No resource with given identifier found' }], expectedReads: 2, expectedFailures: [failed('conversation_body_unreadable', 'No resource with given identifier found')] },
@@ -5287,7 +5288,7 @@ test('chatgpt-controller: response mode comes from its message metadata rather t
     { modelSlug: 'gpt-5-6-pro', firstReads: [{ unavailable: 'conversation_response_status_403' }], expectedReason: 'conversation_response_status_403', expectedFailures: [failed('conversation_response_status_403')] },
     // A stop requested for the query ends the reads, although the next read would have named the mode.
     { modelSlug: 'gpt-5-6-pro', firstReads: [{ unavailable: 'conversation_response_not_seen' }], stopOnRead: 1, expectedReason: 'conversation_response_not_seen', expectedFailures: [failed('conversation_response_not_seen')] },
-    { modelSlug: 'gpt-6', expectedReason: 'model_slug_unrecognized' },
+    { modelSlug: 'gpt-6-mini', expectedReason: 'model_slug_unrecognized' },
     { modelSlug: 'gpt-5-6-pro', expectedMode: 'extended-pro', unavailableUrl: true },
     // A read that ran into the deadline is not repeated while its browser command is still pending.
     ...['Network.enable', 'Page.reload', 'Network.getResponseBody', 'Network.disable'].map((command) => ({ modelSlug: 'gpt-5-6-pro', stalledCommand: command, expectedReason: 'response_metadata_deadline', expectedFailures: [failed('response_metadata_deadline')] })),
@@ -5448,7 +5449,7 @@ test('chatgpt-controller: response mode comes from its message metadata rather t
     assert.equal(result.meta.responseModeEvidence?.modelSlug || null, evidenceKept ? modelSlug : null);
     assert.equal(result.meta.modeVerification, expectedMode ? 'observed' : 'unverified');
     assert.equal(result.meta.modeVerificationReason, expectedReason || null);
-    assert.deepEqual(result.meta.degradedFrom || null, expectedMode === 'thinking' ? { modeIntent: 'extended-pro' } : null);
+    assert.deepEqual(result.meta.degradedFrom || null, expectedMode && expectedMode !== 'extended-pro' ? { modeIntent: 'extended-pro' } : null);
     assert.equal(result.text, instantPageText);
     assert.equal(metadataRead, true);
     assert.equal(metadataReads, expectedReads);

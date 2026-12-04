@@ -1,10 +1,18 @@
 import { locationFromConversationUrl } from './chatgpt-location.mjs';
 import { providerConversationIdFromOwnedLocation } from './conversation-identity.mjs';
 
+// The mode an answer's model slug names: a `-pro`, `-thinking` or `-instant`
+// suffix after a numbered `gpt-` generation, or that generation alone
+// (`gpt-6-2`), which is how Instant answers read on chatgpt.com as of
+// 2026-12-04. Any other slug, such as a fallback model's `gpt-6-mini`, names
+// no mode. Not checked: High and Extra High answers, which would read as
+// Instant if their slug is the generation alone. Evidence:
+// docs/probes/2026-12-04-instant-answer-model-slug.md.
 export function modeIntentForResponseModelSlug(value) {
-  const match = /^gpt-\d+(?:[.-]\d+)*-(pro|thinking|instant)$/.exec(String(value || ''));
+  const match = /^gpt-\d+(?:[.-]\d+)*(?:-(pro|thinking|instant))?$/.exec(String(value || ''));
   if (!match) return null;
-  return match[1] === 'pro' ? 'extended-pro' : match[1];
+  const [, suffix = 'instant'] = match;
+  return suffix === 'pro' ? 'extended-pro' : suffix;
 }
 
 // An answer's mode is read at most this many times before a run reports that
