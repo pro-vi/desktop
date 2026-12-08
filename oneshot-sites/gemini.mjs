@@ -2,17 +2,23 @@ import { readFileSync } from 'node:fs';
 
 import { ONESHOT_REQUIRED_ANCHORS, parseOneShotProfile } from '../oneshot-profile.mjs';
 
-// Gemini's mode picker lists options by purpose, with the model under each.
-// Read from the signed-in gemini.google.com/app picker on 2026-11-18:
+// Gemini's mode picker lists options by purpose, with the model under each,
+// and the options depend on the account's plan. Read from the signed-in
+// gemini.google.com/app picker on a free account on 2026-11-18:
 // "Everyday help" (4 Hydrogen), "Solves complex problems" (4 Hydrogen
-// Thinking), "Detailed research" (3.1 Pro). Intents name the purpose, which
-// outlives a model rename; the run records the model the page showed.
-// The Deep research tool is not offered: its final report has no completion
-// check yet (ADR 0017).
+// Thinking), "Detailed research" (3.1 Pro); on Google AI Pro on 2026-12-08:
+// "Auto", "Everyday help" (4 Hydrogen), "Deeper analysis" (4 Neon), "Code &
+// complex work" (4 Carbon). That day "Deeper analysis" answered every question
+// with a file attached by an error message. Intents name the purpose, which
+// outlives a model rename; the run records the model the page showed, so
+// "Auto", which names no model, has no intent. The Deep research tool is not
+// offered: its final report has no completion check yet (ADR 0017).
 export const GEMINI_MODE_INTENTS = Object.freeze({
   fast: Object.freeze({ option: 'Everyday help' }),
   thinking: Object.freeze({ option: 'Solves complex problems' }),
-  pro: Object.freeze({ option: 'Detailed research' })
+  pro: Object.freeze({ option: 'Detailed research' }),
+  deeper: Object.freeze({ option: 'Deeper analysis' }),
+  code: Object.freeze({ option: 'Code & complex work' })
 });
 
 // Citation chips opened per answer to read their sources; a longer answer's

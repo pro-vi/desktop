@@ -166,7 +166,19 @@ export function defaultChromeUserDataDir() {
   return path.join(os.homedir(), '.config', 'google-chrome');
 }
 
-export function buildChromeLaunchArgs({ debugPort, userDataDir, profileName = null, startUrl = 'about:blank' } = {}) {
+// A Chrome window behind other windows stops taking clicks and drawing pages
+// unless these flags are set: without them a run's model menu never opened and
+// its Send click never landed (Chrome 158.0.8127.108, 2026-12-08); with them
+// both worked.
+// They hold for every tab of the process, so only Agentify's own profile gets
+// them, never the user's everyday one.
+const KEEP_BACKGROUND_WINDOWS_LIVE = [
+  '--disable-backgrounding-occluded-windows',
+  '--disable-renderer-backgrounding',
+  '--disable-background-timer-throttling'
+];
+
+export function buildChromeLaunchArgs({ debugPort, userDataDir, profileName = null, startUrl = 'about:blank', ownProfile = false } = {}) {
   const args = [
     `--remote-debugging-port=${debugPort}`,
     `--user-data-dir=${userDataDir}`,
@@ -175,6 +187,7 @@ export function buildChromeLaunchArgs({ debugPort, userDataDir, profileName = nu
     '--disable-default-apps',
     '--disable-background-networking',
     '--disable-sync',
+    ...(ownProfile ? KEEP_BACKGROUND_WINDOWS_LIVE : []),
     startUrl
   ];
   const trimmedProfile = String(profileName || '').trim();
@@ -1042,7 +1055,8 @@ export class ChromeCdpBrowserBackend {
         debugPort: this.debugPort,
         userDataDir: this.chromeUserDataDir,
         profileName: this.profileName,
-        startUrl: 'about:blank'
+        startUrl: 'about:blank',
+        ownProfile: this.profileMode === 'isolated'
       });
       this.chromeProcess = spawn(executable, args, chromeSpawnOptions());
       this.chromeProcess.unref?.();

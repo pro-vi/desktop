@@ -107,6 +107,16 @@ test('browser-backend: builds chrome launch args with managed profile', () => {
   assert.ok(args.includes('https://chatgpt.com/'));
 });
 
+test('browser-backend: only Agentify\'s own Chrome profile keeps background windows live', () => {
+  const live = ['--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding', '--disable-background-timer-throttling'];
+  const base = { debugPort: 9222, userDataDir: '/tmp/agentify-chrome', startUrl: 'https://chatgpt.com/' };
+  const own = buildChromeLaunchArgs({ ...base, ownProfile: true });
+  assert.deepEqual(live.filter((flag) => own.includes(flag)), live);
+  assert.equal(own.at(-1), 'https://chatgpt.com/');
+  const users = buildChromeLaunchArgs(base);
+  assert.deepEqual(live.filter((flag) => users.includes(flag)), []);
+});
+
 test('browser-backend: default chrome user data dir is non-empty', () => {
   const p = defaultChromeUserDataDir();
   assert.equal(typeof p, 'string');

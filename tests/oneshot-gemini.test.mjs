@@ -12,11 +12,23 @@ import { createFakePage, el, FAST_TIMINGS as FAST } from './fixtures/oneshot-fak
 
 const sel = (anchorId) => geminiAdapter.profile.selectorsFor(anchorId)[0];
 
-const OPTIONS = [
+// The picker on a free account, read on 2026-11-18.
+const FREE_OPTIONS = [
   { label: 'Everyday help', sublabel: '4 Hydrogen' },
   { label: 'Solves complex problems', sublabel: '4 Hydrogen Thinking' },
   { label: 'Detailed research', sublabel: '3.1 Pro' }
 ];
+
+// The picker on a Google AI Pro account, read on 2026-12-08.
+const PAID_OPTIONS = [
+  { label: 'Auto', sublabel: 'Adapts to your needs' },
+  { label: 'Everyday help', sublabel: '4 Hydrogen' },
+  { label: 'Deeper analysis', sublabel: '4 Neon' },
+  { label: 'Code & complex work', sublabel: '4 Carbon' }
+];
+
+// The trigger shows the selected model shortened (live picker, 2026-11-18 and 2026-12-08).
+const TRIGGER_LABEL = { '3.1 Pro': 'Pro', '4 Neon': 'Neon' };
 
 // Sources behind each citation chip, revealed in a hover card when clicked.
 // A chip citing attached files opens a card of file names with no links.
@@ -105,11 +117,10 @@ function renderGemini(state) {
     attrs: { 'aria-expanded': String(state.menu === 'mode') },
     rect: { x: 700, y: 640, w: 120, h: 30 },
     onClick: () => { state.menu = state.menu === 'mode' ? null : 'mode'; },
-    // The live picker shortened "3.1 Pro" to "Pro" once selected (2026-11-18).
-    children: [el('div', { matches: [sel('mode-trigger-label')], text: state.model === '3.1 Pro' ? 'Pro' : state.model })]
+    children: [el('div', { matches: [sel('mode-trigger-label')], text: TRIGGER_LABEL[state.model] || state.model })]
   }));
   if (state.menu === 'mode') {
-    OPTIONS.forEach((option, i) => rows.push(el('gem-menu-item', {
+    state.options.forEach((option, i) => rows.push(el('gem-menu-item', {
       matches: [sel('mode-option')],
       attrs: { 'aria-checked': String(state.model === option.sublabel), 'aria-disabled': String(state.locked.includes(option.label)) },
       rect: { x: 700, y: 400 + i * 50, w: 200, h: 44 },
@@ -138,9 +149,9 @@ function renderGemini(state) {
   return rows;
 }
 
-function makeGemini({ model = '4 Hydrogen', locked = [], url = 'https://gemini.google.com/app' } = {}) {
+function makeGemini({ model = '4 Hydrogen', locked = [], url = 'https://gemini.google.com/app', options = FREE_OPTIONS } = {}) {
   const state = {
-    model, locked, url,
+    model, locked, url, options,
     menu: null, openCard: null, inputsCreated: false, cardClicks: [], zeroSizeChip: null, stickyCard: false,
     signedOut: false, terms: false,
     composerText: '', selectAll: false, turns: [], chips: [], stop: false, sent: 0, reads: 0
@@ -190,6 +201,23 @@ test('oneshot-gemini: pro selects the Detailed research option and records the m
   assert.equal(state.model, '3.1 Pro');
   assert.deepEqual(result.meta.modeApplied, { intent: 'pro', shown: { model: '3.1 Pro', option: 'Detailed research', selection: 'Detailed research' }, label: 'Pro' });
   assert.deepEqual(result.meta.answerSettings, { model: '3.1 Pro', mode: 'Detailed research', selection: 'Detailed research', source: 'mode-picker-menu-after-answer', unreadReason: null });
+});
+
+test('oneshot-gemini: on a Google AI Pro account, deeper selects Deeper analysis and records 4 Neon', async () => {
+  const { state, page } = makeGemini({ options: PAID_OPTIONS });
+  const result = await geminiController(page).query({ prompt: 'probe', modeIntent: 'deeper', timeoutMs: 2_000 });
+  assert.equal(state.model, '4 Neon');
+  assert.deepEqual(result.meta.modeApplied, { intent: 'deeper', shown: { model: '4 Neon', option: 'Deeper analysis', selection: 'Deeper analysis' }, label: 'Neon' });
+  assert.equal(result.meta.answerSettings.mode, 'Deeper analysis');
+});
+
+test('oneshot-gemini: a free-plan intent on a Google AI Pro menu is option_not_found, listing what the menu offers', async () => {
+  const { page } = makeGemini({ options: PAID_OPTIONS });
+  await assert.rejects(
+    geminiController(page).query({ prompt: 'probe', modeIntent: 'pro', timeoutMs: 2_000 }),
+    (error) => error.message === 'mode_intent_unavailable' && error.data.reason === 'option_not_found' &&
+      error.data.options.includes('Deeper analysis (4 Neon)')
+  );
 });
 
 test('oneshot-gemini: a disabled option fails closed before the composer is touched', async () => {
@@ -266,7 +294,7 @@ test('oneshot-gemini: a terms gate blocks the run as needing the page made ready
 });
 
 test('oneshot-gemini: intents name purposes, not ChatGPT modes', async () => {
-  assert.deepEqual(Object.keys(GEMINI_MODE_INTENTS), ['fast', 'thinking', 'pro']);
+  assert.deepEqual(Object.keys(GEMINI_MODE_INTENTS), ['fast', 'thinking', 'pro', 'deeper', 'code']);
   const { page } = makeGemini();
   await assert.rejects(geminiController(page).query({ prompt: 'probe', modeIntent: 'extended-pro' }), /mode_intent_unsupported/);
 });

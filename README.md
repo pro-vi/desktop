@@ -85,6 +85,7 @@ If Google/Microsoft/Apple SSO is fighting Electron, switch to **Settings → Bro
 - Default remote debugging port is `9222`
 - Prefers your local Chrome install, but also works with Chromium / Brave / Edge
 - Uses real browser login flows, which is the main reason to choose it
+- With the isolated profile, Chrome starts with background throttling off, so a run's window keeps taking clicks and drawing pages while other windows cover it; `Existing Chrome profile` leaves your own Chrome as it is
 
 Profile options in the Control Center:
 - `Agentify isolated profile` (default): safest and most predictable
@@ -469,7 +470,7 @@ Gemini and Kimi queries run on a separate engine (ADR 0017): every `agentify_que
 
 | Site | `modeIntent` values |
 |---|---|
-| Gemini | `fast`, `thinking`, `pro` |
+| Gemini | `fast`, `thinking`, `pro` on a free account; `fast`, `deeper`, `code` on Google AI Pro |
 | Kimi | `instant`, `k2.8-preview`, `k3`, `k3.1-pro` |
 
 An intent the page cannot confirm fails the run before anything is typed (`mode_intent_unavailable`); omitting it, or passing `none`, leaves the page's selection alone. Deep research is not offered on either site yet: its final report has no completion check. `modelIntent`, `imageGeneration`, `chatUrl`, `projectUrl` and `liveSourceId` are refused, and `POST /send` is refused for these tabs (`oneshot_send_unsupported`). Beside `assistant_response.md` (Markdown with inline links and a Sources list), each run writes `assistant_response.txt` (plain text), `sources.json`, and `tool_use.json`: the web searches and pages the page showed for the answer, `none` when it showed none, or `unread` with the reason. `metadata.json` and the run's `outputManifest` record the model and mode the page showed after the answer (`answerSettings`), the attachments as matched, the tool-use counts (`toolUseCounts`), and what the engine did beyond typing and sending: typing attempts, characters deleted after the prompt, files removed from a refused draft, and the source-capture notes. A capture that could not read every citation is labeled "sources incomplete". On Gemini, web pages the answer's citation chips name are recorded as `cited_pages` tool use. ChatGPT runs do not capture tool use yet.
