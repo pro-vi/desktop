@@ -1,8 +1,8 @@
 # Gemini image generation on the one-shot engine: live probes
 
-Gemini image generation (ADR 0019) was run live on 2026-12-09 (PST; 2026-12-10 UTC), with the maintainer's consent for these probes and inside the limits they set: one separate Agentify instance, at most 12 image generations, at least 90 seconds between two generations and 5 seconds between two page loads, one Gemini tab at a time, and a stop at any sign-in page, rate-check page or CAPTCHA. Seven generations were made. None of those pages appeared.
+Gemini image generation (ADR 0019) was run live on 2026-12-09 (PST; 2026-12-10 UTC), with the maintainer's consent for these probes and inside the limits they set: one separate Agentify instance, at most 12 image generations, at least 90 seconds between two generations and 5 seconds between two page loads, one Gemini tab at a time, and a stop at any sign-in page, rate-check page or CAPTCHA. Eight generations were made. None of those pages appeared.
 
-The prompts were prompts 1 to 3, each a 16:9 illustration request of 360 to 390 characters; one plain prompt of this session's (a watercolor of a red bicycle against a white picket fence); and one reference-image request: an image attached as the reference, with a prompt asking for its subject in a new pose. A second plain prompt of this session's (a watercolor of a lighthouse on a rocky shore at dusk) was used once, after download captures began taking turns.
+The prompts were prompts 1 to 3, each a 16:9 illustration request of 360 to 390 characters; one plain prompt of this session's (a watercolor of a red bicycle against a white picket fence); and one reference-image request: an image attached as the reference, with a prompt asking for its subject in a new pose. A second plain prompt of this session's (a watercolor of a lighthouse on a rocky shore at dusk) was used once after download captures began taking turns, and a third (a watercolor of a red fishing boat at a pier in fog) once after captures began dropping other tabs' downloads.
 
 ## Runtime
 
@@ -33,16 +33,17 @@ Before writing the image path, the page was read through Chrome's debugging port
 | `f18c9242` | reference image, new pose | `00fbfd8` | page (Deeper analysis) | **success**; the reference matched by its file name, read from its tooltip | 52.6 | `Gemini_Generated_Image_6nyf9c6nyf9c6nyf.jpeg` | 2720×1530 | 2,872,588 | 1.87 s | Nano Banana 3 |
 | `c97ced69` | prompt 1 | `00fbfd8` | `fast` (Everyday help, 4 Hydrogen) | **success** | 35.2 | `Gemini_Generated_Image_nuha21nuha21nuha.jpeg` | 2720×1530 | 2,947,684 | 1.57 s | Nano Banana 3 |
 | `b33decd9` | lighthouse (plain) | `3005272` | page (Deeper analysis) | **success** | 46.7 | `Gemini_Generated_Image_eoly22eoly22eoly.jpeg` | 2720×1530 | 3,639,716 | 1.74 s | Nano Banana 3 |
+| `6a54cdd6` | fishing boat (plain) | before `16c1252` (see below) | page (Deeper analysis) | **success** | 42.1 | `Gemini_Generated_Image_dtxfspdtxfspdtxf.jpeg` | 2720×1530 | 2,904,761 | 1.75 s | Nano Banana 3 |
 
 "Seconds" is the MCP call from start to return; "Download" is from the click on the full-size control to the completed file. Each success ended `success` with an `image-output` completion receipt, one image in `outputManifest.images` whose width and height (read from the saved file) matched `sips`, the same SHA-256 in the record as the file on disk, `answerSettings.imageModel: "Nano Banana 3"`, complete prompt delivery, one typing attempt, and tool use `none`. The reference image was uploaded through the existing attachment path and its checks (`matchedBy: "name"`); the profile names no file cards in the user turn, so attachment delivery after Send is `not checked`.
 
-The four images of prompts 1 to 3 and the reference request were opened, and each matched its prompt. The reference run kept the subject's likeness. The lighthouse image matched its prompt too.
+The four images of prompts 1 to 3 and the reference request were opened, and each matched its prompt. The reference run kept the subject's likeness. The lighthouse and boat images matched their prompts too.
 
 ## What the runs found
 
 ### A hidden tab takes no clicks
 
-Run `36dd18ed` created its Gemini tab hidden (the instance's default), so its Chrome window was minimized and the page read `visibilityState: "hidden"`. The click on the tools button never opened the menu, and the run reported `image_tool_not_found`, which named the wrong cause. With the tab shown (`/show`), the same click opened the menu at once. The adapter now reports a menu that never opened as `image_tool_not_confirmed` (`reason: tools_menu_not_opened`), and the engine records `pageVisibility: "hidden"` in the error of any failure before Send on a hidden page; a mode or image-tool failure's detail then says to show the tab. Instances 3 and 4 were started with `AGENTIFY_DESKTOP_SHOW_TABS=true`. Whether Agentify should show or raise a one-shot tab itself is not decided; `BACKLOG.md` records it.
+Run `36dd18ed` created its Gemini tab hidden (the instance's default), so its Chrome window was minimized and the page read `visibilityState: "hidden"`. The click on the tools button never opened the menu, and the run reported `image_tool_not_found`, which named the wrong cause. With the tab shown (`/show`), the same click opened the menu at once. The adapter now reports a menu that never opened as `image_tool_not_confirmed` (`reason: tools_menu_not_opened`), and the engine records `pageVisibility: "hidden"` in the error of any failure before Send on a hidden page; a mode or image-tool failure's detail then says to show the tab. Instances 3 to 6 were started with `AGENTIFY_DESKTOP_SHOW_TABS=true`. Whether Agentify should show or raise a one-shot tab itself is not decided; `BACKLOG.md` records it.
 
 ### A dropped click on "Create image"
 
@@ -52,16 +53,25 @@ Run `f4385403` opened the tools menu and clicked "Create image", and the page di
 
 A review of the branch found that Chrome's download folder (`Browser.setDownloadBehavior`) and its `Browser.downloadWillBegin` events are browser-wide, so two captures open at once in two tabs could each take the other's file; a stub-backend test showed one capture returning the other tab's file as its own. It was not seen live. Since `00c628d` captures on the Chrome backend take turns. Run `b33decd9` at `3005272`, with no other capture open, saved its full-size file 1.74 s after the click, as the runs before it did.
 
+A second review found that turns alone leave one way in: a download that begins after its own capture ended (the capture timed out before Chrome reported the download, so it could not cancel it) reaches whichever capture holds the next turn. Since `16c1252` a capture drops a download another of our tabs started, from the frame `Browser.downloadWillBegin` names.
+
+### Which frame starts Gemini's download
+
+Run `6a54cdd6` ran on an earlier form of `16c1252` that dropped only downloads from another tab's main frame. A second CDP client, attached to the Gemini page with only the Page domain on, saw no download event during the run. On the same open tab, with no prompt sent, the saved image's "Download full size image" control was clicked once more and the events were read. Chrome named an out-of-process iframe of the Gemini page as the download's frame (an opaque-origin frame, hence the `blob:null` URL), not the page's target id. `DOM.getFrameOwner` for that frame found its owner element on the Gemini page's session and answered "Frame with the given id was not found" on the ChatGPT tab and on a blank tab. A rule on main frames alone would not have stopped one Gemini tab's late download from reaching another tab's capture.
+
+A throwaway Chrome 158.0.8127.108 on local pages showed the same: a main-frame download names the tab's target id, a same-origin iframe's names its own frame id, a cross-site iframe's names the iframe target's id, and only the owning tab's session finds an owner for either iframe. `16c1252` uses both answers. It was not run end to end with a generation: one generation was allowed for this check, and `6a54cdd6` used it.
+
 ### The mode does not change the image model shown
 
 With "Deeper analysis" (4 Neon) and with "Everyday help" (4 Hydrogen) the answer named "Nano Banana 3" and saved a 2720×1530 file. The Everyday help run was the fastest (35 s against 47 to 65 s); one run each is not enough to say the mode sets the speed. The run left the account's picker on "Everyday help"; it was set back to "Deeper analysis" by hand afterwards.
 
 ### Downloads
 
-Seven full-size downloads took 1.4 to 1.9 s from click to file. The engine's limit is 120 s per image because another browser signed in to the same account had downloads slower than 30 s; none was measured here beyond 2 s.
+Eight full-size downloads took 1.4 to 1.9 s from click to file. The engine's limit is 120 s per image because another browser signed in to the same account had downloads slower than 30 s; none was measured here beyond 2 s.
 
 ## Not seen live
 
 - `image_not_generated` (text and no image) and `image_download_failed`, including its `capture_busy` reason (another tab's download held Chrome's download folder for the whole limit): no run produced them; they rest on stub-page tests.
+- Two tabs downloading at once, and one tab's late download reaching another tab's capture: stub-backend tests only.
 - Google's rate-check page: never served. The engine treats `google.com/sorry/` as a blocked page (stub-page test).
 - `agentify_download_images` on the Gemini tab returned `image_download_unsupported` through MCP (checked live, nothing sent to Gemini).
