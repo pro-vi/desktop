@@ -1847,15 +1847,15 @@ registerTool(
   'agentify_image_gen',
   {
     description:
-      'Generate images via ChatGPT web UI (best-effort): sends the prompt, then downloads any images from the latest assistant message to a local folder and returns file paths. Use a dedicated key/projectUrl if your normal ChatGPT project is pinned to a Pro model that cannot create images.',
+      'Generate images. Supported vendors: ChatGPT and Gemini. Kimi refuses image requests (`image_generation_unsupported`); the other vendors run ChatGPT\'s page steps best-effort, untested on them. ChatGPT (default): sends the prompt, then downloads the images of the latest assistant message (best-effort) and returns their paths; use a dedicated key/projectUrl if your normal ChatGPT project is pinned to a Pro model that cannot create images. Gemini (model "gemini"): opens a fresh chat, turns on and confirms the "Create image" tool, sends the prompt, waits for the generated image, and saves each full-size image through the page\'s own download into the run\'s artifacts; `files` lists each saved image with its pixel width and height read from the file, and a run that saved no image is an error (`image_not_generated` keeps the text Gemini answered with). Reference images go in `attachments` on either vendor.',
     inputSchema: {
-      model: z.string().optional().describe('Target vendor hint for tab selection (e.g., "chatgpt" or "claude"); does not switch the provider UI model picker.'),
+      model: z.string().optional().describe('Vendor to generate with: "chatgpt" (default) or "gemini". Also selects the tab; does not switch the provider UI model picker.'),
       tabId: z.string().optional().describe('Tab/session id to use.'),
       key: z.string().optional().describe('Stable tab key; creates a tab if missing.'),
-      projectUrl: z.string().optional().describe('ChatGPT Project URL (e.g., https://chatgpt.com/g/g-p-{id}/project). Useful for routing image requests to a separate Instant/Thinking project.'),
-      modeIntent: z.string().optional().describe('ChatGPT mode intent for image creation. Defaults to the configured image intent when omitted.'),
-      prompt: z.string().describe('Prompt to send to ChatGPT for image generation.'),
-      attachments: z.array(z.string()).optional().describe('Local file paths to upload before sending the prompt.'),
+      projectUrl: z.string().optional().describe('ChatGPT only: Project URL (e.g., https://chatgpt.com/g/g-p-{id}/project). Useful for routing image requests to a separate Instant/Thinking project. Gemini refuses it.'),
+      modeIntent: z.string().optional().describe('ChatGPT: mode intent for image creation, defaulting to the configured image intent. Gemini: one of its mode intents (fast, thinking, pro, deeper, code), or omit to keep the page\'s selection.'),
+      prompt: z.string().describe('Prompt that describes the image.'),
+      attachments: z.array(z.string()).optional().describe('Local file paths to upload before sending the prompt, such as reference images.'),
       timeoutMs: z.number().optional().describe('Maximum time to wait for completion.'),
       maxImages: z.number().optional().describe('Maximum images to download.')
     }
@@ -1879,32 +1879,49 @@ registerTool(
         imageGeneration: true,
         prompt,
         attachments: resolvedAttachments,
-        timeoutMs: timeoutMs || 10 * 60_000
+        timeoutMs: timeoutMs || 10 * 60_000,
+        ...(maxImages ? { maxImages } : {})
       }
     }).catch((error) => rethrowQueryTransport(error, {
       tool: 'agentify_image_gen',
       runId,
-      next: 'call agentify_wait_run with this runId, then agentify_download_images on the same tab or key'
+      next: 'call agentify_wait_run with this runId; on Gemini its outputManifest.images lists the saved images, on ChatGPT then call agentify_download_images on the same tab or key'
     })).catch(rethrowPromptStaging);
+    // A one-shot site (Gemini) saved its full-size images during the run;
+    // its tab has no latest-image download to call afterwards.
+    if (q.result?.meta?.oneShot) {
+      const manifest = q.result.meta.outputManifest || {};
+      const structuredContent = {
+        runId: q.runId || runId,
+        text: q.result?.text || '',
+        files: Array.isArray(manifest.images) ? manifest.images : [],
+        dir: manifest.dir || null,
+        answerSettings: manifest.answerSettings || null
+      };
+      return imageGenResult(q.tabId || tabId || null, structuredContent);
+    }
     const d = await requestJson({
       ...conn,
       method: 'POST',
       path: '/artifacts/save',
       body: { model, tabId: q.tabId || tabId, key, mode: 'images', maxImages: maxImages || 6 }
     });
-    const structuredContent = { text: q.result?.text || '', files: d.artifacts || [], dir: d.dir || null };
-    return {
-      content: [{ type: 'text', text: JSON.stringify(structuredContent, null, 2) }],
-      structuredContent: { tabId: q.tabId || tabId || null, ...structuredContent }
-    };
+    return imageGenResult(q.tabId || tabId || null, { text: q.result?.text || '', files: d.artifacts || [], dir: d.dir || null });
   }
 );
+
+function imageGenResult(tabId, structuredContent) {
+  return {
+    content: [{ type: 'text', text: JSON.stringify(structuredContent, null, 2) }],
+    structuredContent: { tabId, ...structuredContent }
+  };
+}
 
 registerTool(
   'agentify_download_images',
   {
     description:
-      'Download images from the latest assistant message (best-effort). Useful if you generated images manually in the UI or via agentify_query.',
+      'Download images from the latest assistant message (best-effort). Supported vendor: ChatGPT; the other vendors on ChatGPT\'s page steps (Claude, Grok, Perplexity, AI Studio) are tried best-effort, untested. Useful if you generated images manually in the UI or via agentify_query. Gemini and Kimi tabs refuse it (`image_download_unsupported`): a Gemini image run from agentify_image_gen saves its full-size images itself and lists them in the run\'s outputManifest.images.',
     inputSchema: {
       model: z.string().optional().describe('Target vendor hint for tab selection (e.g., "chatgpt" or "claude"); does not switch the provider UI model picker.'),
       tabId: z.string().optional().describe('Tab/session id to use.'),
@@ -2118,7 +2135,7 @@ registerTool(
   'agentify_save_artifacts',
   {
     description:
-      'Save the latest assistant-generated images/files from a tab to the local artifacts folder. Returns local paths you can reuse as attachments in the next prompt.',
+      'Save the latest assistant-generated images/files from a tab to the local artifacts folder. Returns local paths you can reuse as attachments in the next prompt. Gemini and Kimi tabs refuse `mode` "images" and "all" (`image_download_unsupported`); a Gemini image run saves its images itself.',
     inputSchema: {
       model: z.string().optional().describe('Target vendor hint for tab selection (e.g., "chatgpt" or "claude"); does not switch the provider UI model picker.'),
       tabId: z.string().optional().describe('Tab/session id to use.'),

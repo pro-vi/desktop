@@ -1892,6 +1892,87 @@ test('mcp image generation resolves and forwards reference attachments', async (
   });
 });
 
+test('mcp image generation on Gemini returns the images its run saved and calls no latest-image download', async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-gemini-image-state-'));
+  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const requests = [];
+  const token = 'mcp-gemini-image-token';
+  const serverId = 'mcp-gemini-image-server';
+  const savedImage = { path: '/tmp/run/Gemini_Generated_Image_a.jpeg', name: 'Gemini_Generated_Image_a.jpeg', mime: 'image/jpeg', bytes: 3881430, sha256: 'b'.repeat(64), width: 2720, height: 1530, downloadMs: 1500 };
+  const api = http.createServer(async (req, res) => {
+    if (req.url === '/health') {
+      requests.push({ path: req.url });
+      sendJson(res, { ok: true, serverId });
+      return;
+    }
+    if (req.url === '/status') {
+      requests.push({ path: req.url });
+      sendJson(res, { ok: true, url: 'https://gemini.google.com/app' });
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/query') {
+      requests.push({ path: req.url, body: await readJsonBody(req) });
+      sendJson(res, {
+        tabId: 'gemini-tab',
+        runId: 'run-gemini-image',
+        result: {
+          text: `![${savedImage.name}](<${savedImage.path}>)`,
+          meta: {
+            oneShot: true,
+            outputManifest: { dir: '/tmp/run', images: [savedImage], answerSettings: { imageModel: 'Nano Banana 3' } }
+          }
+        }
+      });
+      return;
+    }
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'not_found' }));
+  });
+  await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    api.closeAllConnections();
+    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
+  });
+  await writeToken(token, stateDir);
+  await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [serverPath, '--tool-profile', 'core'],
+    env: { ...process.env, AGENTIFY_DESKTOP_STATE_DIR: stateDir, AGENTIFY_DESKTOP_TOKEN: token },
+    stderr: 'pipe'
+  });
+  const client = new Client({ name: 'agentify-gemini-image-test', version: '1.0.0' }, { capabilities: {} });
+  let result;
+  try {
+    await client.connect(transport);
+    result = await client.callTool({ name: 'agentify_image_gen', arguments: { prompt: 'A red bicycle.', model: 'gemini', key: 'gemini-images', maxImages: 2 } });
+  } finally {
+    await client.close();
+  }
+  assert.deepEqual(requests.map((request) => request.path), ['/health', '/status', '/query']);
+  const queryBody = requests.find((request) => request.path === '/query').body;
+  assert.equal(queryBody.model, 'gemini');
+  assert.equal(queryBody.imageGeneration, true);
+  assert.equal(queryBody.maxImages, 2);
+  assert.deepEqual(result.structuredContent, {
+    tabId: 'gemini-tab',
+    runId: 'run-gemini-image',
+    text: `![${savedImage.name}](<${savedImage.path}>)`,
+    files: [savedImage],
+    dir: '/tmp/run',
+    answerSettings: { imageModel: 'Nano Banana 3' }
+  });
+});
+
+test('mcp image tool descriptions name the vendors each one supports', async () => {
+  const toolDefinitions = await listedToolDefinitions('full');
+  const imageGen = toolDefinitions.find((tool) => tool.name === 'agentify_image_gen');
+  const download = toolDefinitions.find((tool) => tool.name === 'agentify_download_images');
+  assert.match(imageGen.description, /Supported vendors: ChatGPT and Gemini\. Kimi refuses image requests/);
+  assert.match(download.description, /Supported vendor: ChatGPT;/);
+  assert.match(download.description, /Gemini and Kimi tabs refuse it \(`image_download_unsupported`\)/);
+});
+
 test('mcp query names its run id when the connection ends before the response', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-query-transport-'));
   t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
