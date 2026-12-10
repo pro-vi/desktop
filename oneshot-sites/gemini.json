@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "vendorId": "gemini",
-  "contractVersion": "2026-11-18",
-  "capturedAt": "2026-11-18T11:20:00.000Z",
+  "contractVersion": "2026-12-09",
+  "capturedAt": "2026-12-10T04:03:00.000Z",
   "capabilities": [
     { "id": "readiness", "anchorIds": ["composer", "signed-out-marker", "terms-gate"] },
     { "id": "composer", "anchorIds": ["composer"] },
@@ -11,7 +11,8 @@
     { "id": "response", "anchorIds": ["user-turn", "assistant-turn", "answer-body", "answer-exclude", "answer-error", "stop-button", "idle-signal"] },
     { "id": "answer", "anchorIds": ["answer-body", "answer-skip", "code-language", "citation", "citation-button", "source-card-link", "source-card-file"] },
     { "id": "mode", "anchorIds": ["mode-trigger", "mode-trigger-label", "mode-option", "mode-option-label", "mode-option-sublabel"] },
-    { "id": "tool-use", "anchorIds": ["sources-list", "thoughts-panel"] }
+    { "id": "tool-use", "anchorIds": ["sources-list", "thoughts-panel"] },
+    { "id": "image", "anchorIds": ["tool-menu-item", "image-tool-chip", "composer-placeholder", "image-output", "image-output-img", "image-download"] }
   ],
   "anchors": [
     {
@@ -193,6 +194,44 @@
       "id": "source-card-file",
       "branches": [
         { "id": "hover-card-file-title", "kind": "canonical", "source": "live-page", "selector": ".luminous-hover-card inline-source-card .title" }
+      ]
+    },
+    {
+      "id": "tool-menu-item",
+      "branches": [
+        { "id": "tools-menu-item", "kind": "canonical", "source": "live-page", "selector": ".cdk-overlay-pane gem-menu-item" }
+      ]
+    },
+    {
+      "id": "image-tool-chip",
+      "branches": [
+        { "id": "deselect-images", "kind": "canonical", "source": "live-page", "selector": "button[aria-label=\"Deselect Images\"]" },
+        { "id": "close-images", "kind": "legacy", "source": "live-page", "selector": "button[aria-label=\"close Images\"]" }
+      ]
+    },
+    {
+      "id": "composer-placeholder",
+      "branches": [
+        { "id": "rich-textarea-placeholder", "kind": "canonical", "source": "live-page", "selector": "rich-textarea [data-placeholder]" }
+      ]
+    },
+    {
+      "id": "image-output",
+      "branches": [
+        { "id": "single-image", "kind": "canonical", "source": "live-page", "selector": "single-image" }
+      ]
+    },
+    {
+      "id": "image-output-img",
+      "branches": [
+        { "id": "generated-img", "kind": "canonical", "source": "live-page", "selector": "img.image" }
+      ]
+    },
+    {
+      "id": "image-download",
+      "branches": [
+        { "id": "download-full-size", "kind": "canonical", "source": "live-page", "selector": "button[aria-label=\"Download full size image\"]" },
+        { "id": "download-test-id", "kind": "legacy", "source": "live-page", "selector": "[data-test-id=\"download-generated-image-button\"] button" }
       ]
     }
   ]

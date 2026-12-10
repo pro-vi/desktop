@@ -72,6 +72,8 @@ export function readPageState(a, h) {
   return {
     url: String(location.href || ''),
     readyState: String(document.readyState || ''),
+    // A minimized Chrome window reads "hidden" and takes no clicks (2026-12-09).
+    visibility: String(document.visibilityState || ''),
     composerVisible: !!composer,
     signedOut: h.all(a.signedOut).some(h.visible),
     termsGate: h.all(a.termsGate).some(h.visible),
@@ -115,6 +117,9 @@ export function readSendButton(a, h) {
 
 // Read on every poll while an answer streams, so it returns counts and the
 // answer text only; the user turn's text is read once, by readLastUserText.
+// An image run (a.withImages) also reads each generated image in the turn,
+// and on request (a.withTurnText) the turn's own text, where a site can name
+// the model that is drawing.
 export function readTurns(a, h) {
   const assistants = h.all(a.assistantTurn);
   const last = assistants[assistants.length - 1] || null;
@@ -127,6 +132,21 @@ export function readTurns(a, h) {
       // A control the page shows only on a finished answer, such as its action bar.
       idle: !!h.first(a.idle, last)
     };
+    if (a.withImages) {
+      lastAssistant.images = h.all(a.imageOutput, last).map((item) => {
+        const img = h.all(a.imageOutputImg, item)[0] || null;
+        const width = Number(img?.naturalWidth || 0);
+        return {
+          // An image whose source is set and decoded; a placeholder has neither.
+          loaded: !!img && !!String(img.getAttribute('src') || '').trim() && !!img.complete && width > 0,
+          width,
+          height: Number(img?.naturalHeight || 0),
+          // The full-size control can need a hover to take size, so presence counts.
+          download: h.all(a.imageDownload, item).length > 0
+        };
+      });
+      if (a.withTurnText) lastAssistant.turnText = h.textOf(last).slice(0, 2000);
+    }
   }
   const notice = h.first(a.notice);
   return {
@@ -150,8 +170,14 @@ export function readAttachments(a, h) {
   const nodes = roots.flatMap((root) => h.all(a.attachmentItem, root)).filter(h.visible);
   // A chip's own child nodes can match the same selector; keep only chips.
   const outermost = nodes.filter((node) => !nodes.some((other) => other !== node && other.contains(node)));
+  // An image chip shows a thumbnail and no text; Gemini names its file only
+  // in the chip's tooltip, which aria-describedby points to (2026-12-09).
+  const describedText = (node) => [node, ...node.querySelectorAll('[aria-describedby]')]
+    .flatMap((each) => String(each.getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean))
+    .map((id) => String(document.getElementById(id)?.textContent || '').trim())
+    .find(Boolean) || '';
   const items = outermost.map((node) => ({
-    text: h.textOf(node).replace(/\s+/g, ' ').trim().slice(0, 200),
+    text: (h.textOf(node).replace(/\s+/g, ' ').trim() || describedText(node).replace(/\s+/g, ' ')).slice(0, 200),
     pending: h.matchesAny(node, a.attachmentPending) || h.all(a.attachmentPending, node).some(h.visible),
     error: h.matchesAny(node, a.attachmentError) || h.all(a.attachmentError, node).some(h.visible)
   }));
@@ -188,6 +214,24 @@ export function injectFiles(a, h) {
   input.dispatchEvent(new Event('input', { bubbles: true }));
   input.dispatchEvent(new Event('change', { bubbles: true }));
   return { ok: true };
+}
+
+// The full-size download control of one generated image in the last answer.
+// The image is scrolled into view; its rect is returned so the caller can
+// hover it, since a site may size the control only on hover.
+export function locateImageDownload(a, h) {
+  const turns = h.all(a.assistantTurn);
+  const turn = turns[turns.length - 1];
+  const item = turn ? h.all(a.imageOutput, turn)[a.index] : null;
+  if (!item) return { found: false };
+  item.scrollIntoView?.({ block: 'center' });
+  const img = h.all(a.imageOutputImg, item)[0] || null;
+  const button = h.first(a.imageDownload, item);
+  return {
+    found: !!button,
+    rect: button ? h.rectOf(button) : null,
+    image: img && h.visible(img) ? h.rectOf(img) : null
+  };
 }
 
 export function readPageText(a) {

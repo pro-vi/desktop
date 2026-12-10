@@ -429,7 +429,7 @@ test('oneshot-engine: a page that stays signed out times out waiting for the pro
   assert.equal(state.sendClicks, 0);
 });
 
-test('oneshot-engine: model intents and image generation are refused, since sites take modeIntent only', async () => {
+test('oneshot-engine: a model intent, and image generation on an adapter with no image tool, are refused before any page work', async () => {
   const { page } = makeSite();
   const controller = controllerFor(page);
   await assert.rejects(controller.query({ prompt: 'p', modelIntent: 'gpt-5.5-pro' }), /model_intent_unsupported/);

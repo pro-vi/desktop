@@ -25,6 +25,14 @@ export const GEMINI_MODE_INTENTS = Object.freeze({
 // remaining chips keep their inline text without a link.
 const MAX_CITATION_CHIPS = 40;
 
+// The image tool, as the signed-in Ultra page showed it on 2026-12-09: a
+// checkbox item in the "Upload & tools" menu. Once on, the composer shows an
+// "Images" chip and this placeholder; both stay while text is typed.
+const IMAGE_TOOL_ITEM = 'Create image';
+const IMAGE_TOOL_PLACEHOLDER = 'Describe your image';
+
+
+
 export function geminiFreshChatUrl(currentUrl) {
   try {
     const url = new URL(String(currentUrl || ''));
@@ -59,6 +67,24 @@ export function readGeminiModePicker(a, h) {
 export function readGeminiUploadMenu(a, h) {
   const upload = h.first(a.uploadMenu);
   return { upload: upload ? h.rectOf(upload) : null, fileInputs: h.all(a.fileInput).length };
+}
+
+// The tools menu's items while it is open, and the two marks the composer
+// shows once the image tool is on.
+export function readGeminiImageTool(a, h) {
+  const upload = h.first(a.uploadMenu);
+  const placeholder = h.all(a.placeholder)[0]?.getAttribute('data-placeholder') ?? null;
+  const chip = h.first(a.imageChip);
+  return {
+    upload: upload ? h.rectOf(upload) : null,
+    placeholder,
+    chip: chip ? chip.getAttribute('aria-label') : null,
+    items: h.all(a.toolItem).filter(h.visible).map((node) => ({
+      label: h.textOf(node).replace(/\s+/g, ' ').trim(),
+      checked: node.getAttribute('aria-checked') === 'true',
+      rect: h.rectOf(node)
+    }))
+  };
 }
 
 // Chips in the answer only: one inside the thinking area, or with no size,
@@ -154,14 +180,21 @@ function selectors(ctx) {
     cardLink: ctx.selectorsFor('source-card-link'),
     cardFile: ctx.selectorsFor('source-card-file'),
     sourcesList: ctx.selectorsFor('sources-list'),
-    thoughtsPanel: ctx.selectorsFor('thoughts-panel')
+    thoughtsPanel: ctx.selectorsFor('thoughts-panel'),
+    toolItem: ctx.selectorsFor('tool-menu-item'),
+    imageChip: ctx.selectorsFor('image-tool-chip'),
+    placeholder: ctx.selectorsFor('composer-placeholder')
   };
 }
 
-function selectionError(reason, data = {}) {
-  const error = new Error('mode_intent_unavailable');
-  error.data = { reason, ...data };
+function errorWithData(message, data = {}) {
+  const error = new Error(message);
+  error.data = data;
   return error;
+}
+
+function selectionError(reason, data = {}) {
+  return errorWithData('mode_intent_unavailable', { reason, ...data });
 }
 
 // The picker renders a moment after the composer on a fresh chat, so it is
@@ -218,6 +251,56 @@ async function applyGeminiMode(ctx, mode) {
 async function readGeminiModeLabel(ctx) {
   const picker = await ctx.evaluate(readGeminiModePicker, selectors(ctx));
   return picker.found ? picker.model : null;
+}
+
+// On takes both marks: the placeholder alone or the chip alone is not proof.
+function imageToolOn(state) {
+  return state.placeholder === IMAGE_TOOL_PLACEHOLDER && !!state.chip;
+}
+
+function imageToolReading(state) {
+  return { on: imageToolOn(state), shown: { placeholder: state.placeholder, chip: state.chip } };
+}
+
+async function readGeminiImageToolState(ctx) {
+  return imageToolReading(await ctx.evaluate(readGeminiImageTool, selectors(ctx)));
+}
+
+// Opens "Upload & tools" and checks "Create image"; the item toggles, so a
+// checked one is never clicked again.
+async function enableGeminiImageTool(ctx) {
+  const sel = selectors(ctx);
+  const read = () => ctx.evaluate(readGeminiImageTool, sel);
+  // The tools button renders a moment after the composer on a fresh chat.
+  let state = await ctx.waitFor(read, (value) => !!value.upload || imageToolOn(value), ctx.timings.controlMs);
+  if (imageToolOn(state)) return imageToolReading(state);
+  if (!state.upload) throw errorWithData('image_tool_not_found', { reason: 'tools_button_missing' });
+  if (!state.items.length) await ctx.click(state.upload);
+  state = await ctx.waitFor(read, (value) => value.items.length > 0);
+  // A menu that never opened says nothing about which tools the page has.
+  if (!state.items.length) {
+    throw errorWithData('image_tool_not_confirmed', { reason: 'tools_menu_not_opened', shown: imageToolReading(state).shown });
+  }
+  const item = state.items.find((entry) => entry.label === IMAGE_TOOL_ITEM);
+  if (!item) {
+    await ctx.closeMenus();
+    throw errorWithData('image_tool_not_found', { reason: 'menu_item_missing', items: state.items.map((entry) => entry.label) });
+  }
+  if (!item.checked) await ctx.click(item.rect);
+  state = await ctx.waitFor(read, imageToolOn);
+  // Choosing the item closed the menu on 2026-12-09; one left open would cover the composer.
+  if (state.items.length) {
+    await ctx.closeMenus();
+    state = await read();
+  }
+  return imageToolReading(state);
+}
+
+// While it draws, a Gemini answer shows "Creating your image with Nano Banana
+// 3" on its own line, and drops the line once the image is in (2026-12-09).
+export function geminiImageModelFromTurnText(text) {
+  const match = /(?:^|\n)[ \t]*Creating your image with ([^\n]+)/.exec(String(text || ''));
+  return match ? match[1].replace(/[.…\s]+$/u, '').trim() || null : null;
 }
 
 // The documents input exists only after "Upload & tools" is opened.
@@ -304,7 +387,13 @@ export const geminiAdapter = Object.freeze({
   // Exact answer-body texts that are progress, not an answer. Neither was
   // seen live yet; both only delay completion if an answer is exactly that.
   progressLabels: Object.freeze(['just a sec', 'thinking']),
+  // Google's rate check ("unusual traffic") answers on google.com/sorry/; a
+  // script that loaded ten chats in about 40 seconds was sent there (2026-12-09).
+  blockedUrls: Object.freeze([/^https?:\/\/[^/]*\bgoogle\.[a-z.]+\/sorry\//i]),
   freshChatUrl: geminiFreshChatUrl,
+  enableImageTool: enableGeminiImageTool,
+  readImageTool: readGeminiImageToolState,
+  imageModelFromTurnText: geminiImageModelFromTurnText,
   applyMode: applyGeminiMode,
   readModeLabel: readGeminiModeLabel,
   revealFileInput: revealGeminiFileInput,

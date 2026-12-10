@@ -7,6 +7,7 @@ import {
   captureAnswer,
   focusComposer,
   injectFiles,
+  locateImageDownload,
   pageScript,
   readAttachments,
   readComposer,
@@ -45,10 +46,15 @@ const DEFAULT_TIMINGS = Object.freeze({
   hardResponseMs: 2 * 60 * 60_000,
   // Past the soft deadline, a finished turn (idle signal, answer text) gets
   // this long to settle; only a showing stop control holds the run longer.
-  idleSettleMs: 30_000
+  idleSettleMs: 30_000,
+  // How long one generated image's full-size download may take after its
+  // control is clicked; Gemini's can take longer than 30 s (ADR 0019).
+  imageDownloadMs: 120_000
 });
 
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+// A full-size Gemini image was 2.7 to 3.9 MB on 2026-12-09.
+const MAX_IMAGE_BYTES = 50 * 1024 * 1024;
 const MIME_BY_EXTENSION = Object.freeze({
   '.pdf': 'application/pdf',
   '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
@@ -65,6 +71,9 @@ const MIME_BY_EXTENSION = Object.freeze({
   '.webp': 'image/webp'
 });
 
+// A menu that never opens on a hidden tab is the window, not the site.
+const hiddenWindowNote = (d) => (d?.pageVisibility === 'hidden' ? ' The tab\'s window was hidden, and a minimized Chrome window takes no clicks: show the tab.' : '');
+
 // The engine's own error codes, with the HTTP status and run outcome each one
 // gets. A code raised after Send, or after the page took part of the prompt,
 // records the chat's URL.
@@ -79,14 +88,45 @@ export const ONESHOT_ERRORS = Object.freeze({
     label: 'Location not supported',
     detail: (d) => `${d?.vendorId || 'This site'} runs every query in a fresh chat; ${(d?.fields || []).join(', ') || 'a chat location'} cannot be used. No prompt was sent.`
   },
-  image_generation_unsupported: { status: 400, label: 'Image generation unsupported', detail: () => 'This site runs text queries only. No prompt was sent.' },
+  image_generation_unsupported: { status: 400, label: 'Image generation unsupported', detail: (d) => `${d?.vendorId || 'This site'} runs text queries only. No prompt was sent.` },
+  image_download_unsupported: {
+    status: 400,
+    label: 'Image download unsupported',
+    detail: (d) => `${d?.vendorId || 'This site'} saves its images during the image run (agentify_image_gen); its tab has no latest-image download.`
+  },
+  image_tool_not_found: {
+    status: 409,
+    label: 'Image tool not found',
+    detail: (d) => `The page offered no image tool${d?.reason === 'tools_button_missing' ? ' (no tools button)' : ''}. No prompt was sent.`
+  },
+  image_tool_not_confirmed: {
+    status: 409,
+    label: 'Image tool not on',
+    detail: (d) => (d?.reason === 'tools_menu_not_opened'
+      ? `The tools menu did not open when clicked.${hiddenWindowNote(d)} No prompt was sent.`
+      : `The page did not show the image tool as on${d?.stage === 'before_send' ? ' when the prompt was ready to send' : ''}.${hiddenWindowNote(d)} No prompt was sent.`)
+  },
+  image_not_generated: {
+    status: 409,
+    label: 'No image generated',
+    imageDebug: true,
+    detail: (d) => `The provider answered with text and no image${d?.preview ? `: "${d.preview}"` : ''}. No image was saved.`
+  },
+  image_download_failed: {
+    status: 409,
+    label: 'Image not saved',
+    imageDebug: true,
+    detail: (d) => (d?.reason === 'timeout'
+      ? `The full-size image did not arrive within ${Math.round((d?.limitMs || 0) / 1000)} s of clicking its download control. No image was saved as the run's output.`
+      : `The full-size image could not be saved (${d?.reason || 'unknown'}). No image was saved as the run's output.`)
+  },
   oneshot_send_unsupported: { status: 400, label: 'Send not supported', detail: (d) => `${d?.vendorId || 'This site'} answers one query per fresh chat; use agentify_query. Nothing was sent.` },
   attachment_unreadable: { status: 400, attachment: true, label: 'Attachment unreadable', detail: (d) => `An attachment could not be read from disk${d?.file ? `: ${d.file}` : ''}. No prompt was sent.` },
   attachment_too_large: { status: 400, attachment: true, label: 'Attachment too large', detail: () => 'The attachments exceed the size limit. No prompt was sent.' },
   mode_intent_unavailable: {
     status: 409,
     label: 'Mode unavailable',
-    detail: (d) => `The page did not confirm mode "${d?.modeIntent || ''}" (${d?.reason || 'unconfirmed'}). No prompt was sent.`
+    detail: (d) => `The page did not confirm mode "${d?.modeIntent || ''}" (${d?.reason || 'unconfirmed'}).${hiddenWindowNote(d)} No prompt was sent.`
   },
   fresh_chat_unavailable: { status: 409, label: 'Fresh chat unavailable', detail: (d) => (d?.reason === 'draft_attachments' ? 'The new chat still held files from an earlier draft, and they could not be removed. No prompt was sent.' : 'The provider did not open an empty chat. No prompt was sent.') },
   attachment_input_missing: { status: 409, attachment: true, label: 'Attachment not sent', detail: () => 'No file input was found on the page. No prompt was sent.' },
@@ -202,6 +242,42 @@ export function modeVerificationFor({ mode, modeApplied, answerSettings }) {
     };
   }
   return {};
+}
+
+// The pixel size a saved image file declares in its header, for JPEG, PNG
+// and WebP; null for any other file. Read from the saved bytes, never from
+// the page, whose preview can be smaller than the file.
+export function imagePixelSize(b) {
+  if (b.length >= 24 && b.readUInt32BE(0) === 0x89504e47 && b.toString('latin1', 12, 16) === 'IHDR') {
+    return { mime: 'image/png', width: b.readUInt32BE(16), height: b.readUInt32BE(20) };
+  }
+  if (b.length >= 30 && b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP') {
+    const chunk = b.toString('latin1', 12, 16);
+    if (chunk === 'VP8 ') return { mime: 'image/webp', width: b.readUInt16LE(26) & 0x3fff, height: b.readUInt16LE(28) & 0x3fff };
+    if (chunk === 'VP8L') {
+      const [b0, b1, b2, b3] = [b[21], b[22], b[23], b[24]];
+      return { mime: 'image/webp', width: 1 + (((b1 & 0x3f) << 8) | b0), height: 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6)) };
+    }
+    if (chunk === 'VP8X') return { mime: 'image/webp', width: 1 + b.readUIntLE(24, 3), height: 1 + b.readUIntLE(27, 3) };
+    return null;
+  }
+  if (b.length >= 4 && b[0] === 0xff && b[1] === 0xd8) {
+    // Walk the segments to the first start-of-frame marker, which holds the size.
+    const startOfFrame = new Set([0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf]);
+    let at = 2;
+    while (at + 3 < b.length) {
+      if (b[at] !== 0xff) return null;
+      const marker = b[at + 1];
+      if (marker === 0xff) { at += 1; continue; }
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) { at += 2; continue; }
+      if (startOfFrame.has(marker)) {
+        if (at + 8 >= b.length) return null;
+        return { mime: 'image/jpeg', width: b.readUInt16BE(at + 7), height: b.readUInt16BE(at + 5) };
+      }
+      at += 2 + b.readUInt16BE(at + 2);
+    }
+  }
+  return null;
 }
 
 // Citation and panel sources are listed under the answer; inline links are
@@ -326,6 +402,13 @@ export function matchAttachments(expected, after) {
   };
 }
 
+// The image model as the page named it while drawing, or why it is unread.
+function imageModelFields(imageModel) {
+  return imageModel
+    ? { imageModel, imageModelSource: 'answer-progress-label' }
+    : { imageModel: null, imageModelSource: null, imageModelUnreadReason: 'not_shown' };
+}
+
 export class OneShotController {
   constructor({
     page,
@@ -375,7 +458,10 @@ export class OneShotController {
       termsGate: sel('terms-gate'),
       idle: sel('idle-signal'),
       notice: sel('blocking-notice'),
-      sourcePanel: sel('source-panel')
+      sourcePanel: sel('source-panel'),
+      imageOutput: sel('image-output'),
+      imageOutputImg: sel('image-output-img'),
+      imageDownload: sel('image-download')
     });
   }
 
@@ -419,7 +505,10 @@ export class OneShotController {
 
   async detectChallenge() {
     const state = await this.#eval(readPageState);
-    const kind = state.captcha || state.verifyText
+    // A page the adapter names by URL as a challenge (Google's rate check) is
+    // blocked whatever language its text is in.
+    const blockedUrl = (this.adapter.blockedUrls || []).some((pattern) => pattern.test(String(state.url || '')));
+    const kind = state.captcha || state.verifyText || blockedUrl
       ? 'captcha'
       : state.signedOut || state.authInput
         ? 'login'
@@ -429,6 +518,7 @@ export class OneShotController {
     return {
       url: state.url,
       readyState: state.readyState,
+      visibility: state.visibility,
       blocked: !!kind,
       promptVisible: state.composerVisible && !kind,
       kind,
@@ -436,6 +526,7 @@ export class OneShotController {
       indicators: {
         captcha: state.captcha,
         verifyText: state.verifyText,
+        blockedUrl,
         signedOut: state.signedOut,
         authInput: state.authInput,
         termsGate: state.termsGate,
@@ -490,12 +581,20 @@ export class OneShotController {
     modeIntent = null,
     modelIntent = null,
     imageGeneration = false,
+    // Where an image run saves the full-size images it downloads.
+    imageOutDir = null,
+    maxImages = 6,
     recipient = undefined
   } = {}) {
     if (recipient?.kind && recipient.kind !== 'chat') throw new Error('recipient_conflict');
     if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('missing_prompt');
     if (prompt.length > 200_000) throw new Error('prompt_too_large');
-    if (imageGeneration) throw namedError('image_generation_unsupported', { vendorId: this.vendorId });
+    // A site generates images only when its adapter can turn its image tool
+    // on and read it back.
+    if (imageGeneration && (typeof this.adapter.enableImageTool !== 'function' || typeof this.adapter.readImageTool !== 'function')) {
+      throw namedError('image_generation_unsupported', { vendorId: this.vendorId });
+    }
+    if (imageGeneration && !String(imageOutDir || '').trim()) throw namedError('image_output_dir_missing');
     if (modelIntent) {
       throw namedError('model_intent_unsupported', {
         modelIntent,
@@ -510,37 +609,47 @@ export class OneShotController {
     try {
       const freshChat = await this.#openFreshChat({ timeoutMs });
       const modeApplied = mode ? await this.#applyMode(mode) : null;
+      const imageTool = imageGeneration ? await this.#enableImageTool() : null;
       const attachmentReport = await this.#attachFiles(attachments);
+      // Uploading files must not have turned the tool off before typing starts.
+      if (imageTool) await this.#confirmImageTool('before_typing');
       const baseline = await this.#eval(readTurns);
       const typing = await this.#typePrompt(prompt, baseline);
-      const sendDebug = await this.#clickSend(baseline, { prompt, modeApplied, attachmentReport });
+      const sendDebug = await this.#clickSend(baseline, { prompt, modeApplied, attachmentReport, imageTool });
       sent = true;
-      await this.#waitForAnswer({ baseline, timeoutMs });
+      const waited = await this.#waitForAnswer({ baseline, timeoutMs, image: !!imageTool });
+      // An image run saves its images first, while the page still shows them.
+      const saved = imageTool ? await this.#downloadImages({ outDir: imageOutDir, maxImages, shown: waited.imageCount }) : null;
       // Opening citation cards only adds sources; a failure there must not
-      // cost the finished answer.
-      const captureNotes = await this.#prepareCapture();
-      const capture = await this.#eval(captureAnswer);
-      if (!capture?.found || !String(capture.markdown || '').trim()) {
+      // cost the finished answer. An image answer has none to open.
+      const captureNotes = imageTool ? null : await this.#prepareCapture();
+      // An image answer can hold words beside its images, and often has none.
+      const capture = imageTool ? await this.#eval(captureAnswer).catch(() => null) : await this.#eval(captureAnswer);
+      const markdown = capture?.found ? String(capture.markdown || '').trim() : '';
+      if (!imageTool && !markdown) {
         throw namedError('answer_capture_failed', { reason: capture?.reason || 'answer_empty' });
       }
       const toolUse = await this.#readToolUse();
       const promptDelivery = await this.#readPromptDelivery(prompt);
       const attachmentDelivery = await this.#readAttachmentDelivery(attachmentReport);
-      const answerSettings = await this.#readAnswerSettings();
+      const answerSettings = { ...(await this.#readAnswerSettings()), ...(imageTool ? imageModelFields(waited.imageModel) : {}) };
       const conversationUrl = await this.getUrl().catch(() => null);
       const verification = modeVerificationFor({ mode, modeApplied, answerSettings });
       await this.#emitProgress({ phase: 'answer_captured' });
+      // Angle brackets keep a path with spaces one Markdown link destination.
+      const imageLines = (saved?.images || []).map((image) => `![${image.name}](<${image.path}>)`).join('\n');
       return {
-        text: appendSourcesSection(capture.markdown, capture.sources),
+        text: imageTool ? [markdown, imageLines].filter(Boolean).join('\n\n') : appendSourcesSection(capture.markdown, capture.sources),
         meta: {
           oneShot: true,
           vendorId: this.vendorId,
-          completionEvidence: completionEvidenceFor('assistant-node'),
+          completionEvidence: completionEvidenceFor(imageTool ? 'image-output' : 'assistant-node'),
           conversationUrl,
           freshChatUrl: freshChat.url,
-          plainText: capture.text,
-          sources: capture.sources,
+          plainText: capture?.found ? String(capture.text || '') : '',
+          sources: capture?.found && Array.isArray(capture.sources) ? capture.sources : [],
           toolUse,
+          ...(saved ? { images: saved.images, imagesShown: saved.imagesShown, imageTool } : {}),
           requestedModeIntent: mode?.intent || null,
           modeApplied,
           answerSettings,
@@ -561,6 +670,11 @@ export class OneShotController {
       if ((sent || run.sendClicked) && error && typeof error === 'object') {
         const conversationUrl = await this.getUrl().catch(() => null);
         error.data = { ...(error.data || {}), conversationUrl: error.data?.conversationUrl || conversationUrl };
+      }
+      // A hidden window takes no clicks on the Chrome backend, so a menu that
+      // never opened before Send is most likely that.
+      if (!run.sendClicked && run.pageVisibility === 'hidden' && error && typeof error === 'object') {
+        error.data = { ...(error.data || {}), pageVisibility: 'hidden' };
       }
       if (run.pageNotices.length && error && typeof error === 'object') {
         error.data = { ...(error.data || {}), pageNotices: run.pageNotices };
@@ -594,6 +708,7 @@ export class OneShotController {
     const url = this.adapter.freshChatUrl(currentUrl);
     await this.navigate(url);
     const ready = await this.ensureReady({ timeoutMs });
+    if (this.currentRun) this.currentRun.pageVisibility = ready.visibility;
     if (ready.turns.user || ready.turns.assistant) {
       throw namedError('fresh_chat_unavailable', {
         requestedUrl: url,
@@ -651,6 +766,37 @@ export class OneShotController {
     }
     await this.#emitProgress({ phase: 'mode_intent_confirmed', modeIntent: mode.intent });
     return { intent: mode.intent, shown: applied.shown || null, label: applied.label ?? null };
+  }
+
+  // The image tool must show as on before the composer is touched; it is read
+  // again before typing and just before Send.
+  async #enableImageTool() {
+    this.#throwIfStopRequested();
+    await this.#emitProgress({ phase: 'enabling_image_tool' });
+    let applied;
+    try {
+      applied = await this.adapter.enableImageTool(this.#adapterContext());
+    } catch (error) {
+      if (error?.message === 'query_aborted') throw error;
+      throw namedError(error?.message === 'image_tool_not_found' ? 'image_tool_not_found' : 'image_tool_not_confirmed', {
+        vendorId: this.vendorId,
+        stage: 'enable',
+        reason: error?.data?.reason || error?.message || null,
+        ...(error?.data?.items ? { items: error.data.items } : {}),
+        shown: error?.data?.shown || null
+      });
+    }
+    if (!applied?.on) {
+      throw namedError('image_tool_not_confirmed', { vendorId: this.vendorId, stage: 'enable', shown: applied?.shown || null });
+    }
+    await this.#emitProgress({ phase: 'image_tool_confirmed' });
+    return { shown: applied.shown || null };
+  }
+
+  async #confirmImageTool(stage) {
+    this.#throwIfStopRequested();
+    const now = await this.adapter.readImageTool(this.#adapterContext()).catch(() => null);
+    if (!now?.on) throw namedError('image_tool_not_confirmed', { vendorId: this.vendorId, stage, shown: now?.shown || null });
   }
 
   async #attachFiles(files) {
@@ -779,7 +925,8 @@ export class OneShotController {
   // Run after the wait for Send to enable, right before the click: a site can
   // keep Send disabled for a minute while it reads the files (Kimi did), and
   // the composer, the picker or a chip can change in that time.
-  async #recheckBeforeSend({ prompt, modeApplied, attachmentReport }) {
+  async #recheckBeforeSend({ prompt, modeApplied, attachmentReport, imageTool = null }) {
+    if (imageTool) await this.#confirmImageTool('before_send');
     const staged = await this.#eval(readComposer);
     const mismatch = compareStagedPrompt(prompt, staged?.text, { usesValue: staged?.usesValue });
     if (mismatch) throw namedError('prompt_staging_failed', { ...mismatch, stage: 'before_send' });
@@ -863,7 +1010,14 @@ export class OneShotController {
   // stableMs, with no stop control showing, the turn's idle signal showing,
   // and no provider error in the turn. A missing stop control alone is not
   // proof the answer is done: a search pause can look like that.
-  async #waitForAnswer({ baseline, timeoutMs }) {
+  //
+  // An image run (image) finishes instead on a new turn whose every generated
+  // image has loaded and shows its full-size control, under the same rules
+  // for the stop control, idle signal and stable window. A finished new turn
+  // with text and no image is a refusal or a question back: it fails as
+  // image_not_generated and keeps the text. The page shows a stop control and
+  // a full-size control before the image has loaded (Gemini, 2026-12-09).
+  async #waitForAnswer({ baseline, timeoutMs, image = false }) {
     await this.#emitProgress({ phase: 'waiting_for_response' });
     const start = Date.now();
     const hardMs = Math.max(timeoutMs, this.timings.hardResponseMs);
@@ -871,18 +1025,24 @@ export class OneShotController {
     let stableSince = null;
     let last = null;
     let pastDeadline = false;
+    let imageModel = null;
     // The last read that showed the provider working (a stop control).
     let lastWorkAt = start;
     while (Date.now() - start < hardMs) {
       this.#throwIfStopRequested();
       await sleep(this.timings.pollMs);
-      last = await this.#eval(readTurns);
+      // The turn's whole text is read only until it names the image model.
+      last = await this.#eval(readTurns, image ? { ...this.selectors, withImages: true, withTurnText: !imageModel } : this.selectors);
       if (last.stopVisible) lastWorkAt = Date.now();
       const answer = last.lastAssistant;
       // A fresh chat has no assistant turn before send, so a new turn is one
       // more than the baseline count (ADR 0009's rule, without message ids).
       const isNew = !!answer && last.assistantTurns > baseline.assistantTurns;
       const text = String(answer?.answerText || '');
+      // The page names the image model only while it draws (Gemini's "Creating
+      // your image with …" line), so it is read on the polls of the new turn.
+      if (image && isNew && answer.turnText) imageModel = this.adapter.imageModelFromTurnText?.(answer.turnText) || null;
+      const images = image && isNew && Array.isArray(answer.images) ? answer.images : [];
       // Kimi took a prompt, opened a chat, then showed its capacity notice and
       // went back to an empty page (2026-11-18): no answer will come.
       if (this.#isRefusal(last.notice) && !(isNew && text.trim())) {
@@ -894,18 +1054,25 @@ export class OneShotController {
         await this.#emitProgress({ phase: 'waiting_past_deadline', softDeadlineMs: timeoutMs, hardDeadlineMs: hardMs, idleSettleMs: this.timings.idleSettleMs });
       }
       // A progress label or empty text is never a finished answer.
-      const finished = isNew && !last.stopVisible && answer.idle && !this.#isProgressOnly(text);
+      const finished = isNew && !last.stopVisible && answer.idle && (images.length
+        ? images.every((item) => item.loaded && item.download)
+        : !this.#isProgressOnly(text));
+      // What must hold still: the images' count, sizes and controls, else the text.
+      const signature = images.length ? JSON.stringify(images) : text;
       if (!finished) {
         lastText = null;
         stableSince = null;
-      } else if (text !== lastText) {
-        lastText = text;
+      } else if (signature !== lastText) {
+        lastText = signature;
         stableSince = Date.now();
       } else if (Date.now() - stableSince >= this.timings.stableMs) {
         if (answer.error) {
           throw namedError('provider_response_error', { preview: clipText(text, 180) });
         }
-        return;
+        if (image && !images.length) {
+          throw namedError('image_not_generated', { preview: clipText(text, 180), answerText: text.slice(0, 4000), imageModel });
+        }
+        return { imageModel, imageCount: images.length };
       }
       // Past the soft deadline only a showing stop control holds the run to
       // the ceiling. A finished turn gets a settle window measured from the
@@ -923,8 +1090,67 @@ export class OneShotController {
       assistantTurns: last?.assistantTurns ?? null,
       stopVisible: last?.stopVisible ?? null,
       idleVisible: last?.lastAssistant?.idle ?? null,
-      answerChars: String(last?.lastAssistant?.answerText || '').length
+      answerChars: String(last?.lastAssistant?.answerText || '').length,
+      ...(image ? { images: last?.lastAssistant?.images || [], imageModel } : {})
     });
+  }
+
+  // Saves each generated image of the finished answer through the page's own
+  // full-size download, then reads its pixel size from the saved bytes.
+  async #downloadImages({ outDir, maxImages, shown }) {
+    await this.#emitProgress({ phase: 'saving_images' });
+    const limit = Math.max(1, Math.floor(Number(maxImages) || 6));
+    const saved = [];
+    const fail = (reason, extra = {}) => namedError('image_download_failed', {
+      reason,
+      limitMs: this.timings.imageDownloadMs,
+      imagesShown: shown,
+      savedImages: saved.map((item) => item.name),
+      ...extra
+    });
+    if (!shown) throw fail('image_missing');
+    if (typeof this.page.beginDownloadCapture !== 'function') throw fail('capture_unavailable');
+    await fs.mkdir(outDir, { recursive: true });
+    for (let index = 0; index < Math.min(shown, limit); index += 1) {
+      this.#throwIfStopRequested();
+      const capture = this.page.beginDownloadCapture({ timeoutMs: this.timings.imageDownloadMs, outDir, maxBytes: MAX_IMAGE_BYTES });
+      if (!(await capture.ready)) {
+        await capture.outcome;
+        throw fail('capture_unavailable', { index });
+      }
+      const usable = (value) => value?.found && value.rect?.w > 0 && value.rect?.h > 0;
+      let target = await this.#eval(locateImageDownload, { ...this.selectors, index });
+      // A site can give the control its size only while the image is hovered.
+      if (!usable(target) && target?.image) {
+        await this.#hoverRect(target.image);
+        await sleep(Math.min(300, this.timings.menuMs));
+        target = await this.#eval(locateImageDownload, { ...this.selectors, index });
+      }
+      if (!usable(target)) {
+        capture.cancel?.();
+        await capture.outcome;
+        throw fail('download_control_missing', { index });
+      }
+      const clickedAt = Date.now();
+      await this.#clickRect(target.rect);
+      const outcome = await capture.outcome;
+      const downloadMs = Date.now() - clickedAt;
+      if (outcome?.status !== 'completed' || !outcome.path) throw fail(outcome?.status || 'unavailable', { index, waitedMs: downloadMs });
+      const bytes = await fs.readFile(outcome.path);
+      const size = imagePixelSize(bytes);
+      if (!size) throw fail('not_an_image', { index, name: path.basename(outcome.path) });
+      saved.push({
+        path: outcome.path,
+        name: path.basename(outcome.path),
+        mime: size.mime,
+        bytes: bytes.length,
+        sha256: crypto.createHash('sha256').update(bytes).digest('hex'),
+        width: size.width,
+        height: size.height,
+        downloadMs
+      });
+    }
+    return { images: saved, imagesShown: shown };
   }
 
   // Only a notice the adapter names as a refusal ends a run; any other notice
@@ -1008,7 +1234,7 @@ export class OneShotController {
       selectorsFor: (anchorId) => this.adapter.profile.selectorsFor(anchorId),
       click: async (rect) => await this.#clickRect(rect),
       pressKey: async (key, options) => await this.page.sendKey(key, options),
-      hover: async (rect) => await this.page.moveMouse(Math.floor(rect.x + rect.w / 2), Math.floor(rect.y + rect.h / 2)),
+      hover: async (rect) => await this.#hoverRect(rect),
       // Reads until accept() holds or timeoutMs passes; returns the last reading.
       waitFor: async (read, accept, timeoutMs = this.timings.menuMs) => {
         const start = Date.now();
@@ -1031,11 +1257,15 @@ export class OneShotController {
     };
   }
 
+  async #hoverRect(rect) {
+    await this.page.moveMouse(Math.floor(rect.x + rect.w / 2), Math.floor(rect.y + rect.h / 2));
+  }
+
   async #clickRect(rect) {
     if (!rect || !(rect.w > 0) || !(rect.h > 0)) throw namedError('click_target_missing', { rect: rect || null });
     const x = Math.floor(rect.x + rect.w / 2);
     const y = Math.floor(rect.y + rect.h / 2);
-    await this.page.moveMouse(x, y);
+    await this.#hoverRect(rect);
     await this.page.mouseDown(x, y, { button: 'left', clickCount: 1 });
     await this.page.mouseUp(x, y, { button: 'left', clickCount: 1 });
   }

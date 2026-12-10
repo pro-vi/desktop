@@ -11,7 +11,7 @@ function textNode(value) {
 }
 
 // Engine timings scaled down for stub pages.
-export const FAST_TIMINGS = Object.freeze({ pollMs: 1, stableMs: 15, sendAckMs: 200, sendEnableMs: 20, uploadMs: 200, uiCheckMs: 50, promptDeliveryMs: 200, menuMs: 50, controlMs: 100, hardResponseMs: 600, idleSettleMs: 30 });
+export const FAST_TIMINGS = Object.freeze({ pollMs: 1, stableMs: 15, sendAckMs: 200, sendEnableMs: 20, uploadMs: 200, uiCheckMs: 50, promptDeliveryMs: 200, menuMs: 50, controlMs: 100, hardResponseMs: 600, idleSettleMs: 30, imageDownloadMs: 100 });
 
 export function el(tag, {
   attrs = {},
@@ -85,12 +85,13 @@ function descendants(root) {
   return out;
 }
 
-export function createDocument({ url = 'https://site.example/', readyState = 'complete', body = [] } = {}) {
+export function createDocument({ url = 'https://site.example/', readyState = 'complete', visibilityState = 'visible', body = [] } = {}) {
   const bodyNode = el('body', { children: body, rect: { x: 0, y: 0, w: 1200, h: 800 } });
   const focused = () => descendants(bodyNode).find((node) => node.focused) || bodyNode;
   return {
     url,
     readyState,
+    visibilityState,
     body: bodyNode,
     get activeElement() { return focused(); },
     querySelectorAll: (selector) => bodyNode.querySelectorAll(selector),
@@ -157,7 +158,7 @@ export function createFakePage({ state, render, url = 'https://site.example/', o
     async evaluate(js) {
       page.evaluations.push(js);
       onEvaluate?.(js, page);
-      const document = createDocument({ url: page.url, body: render(page.state, page) });
+      const document = createDocument({ url: page.url, visibilityState: page.state.visibilityState, body: render(page.state, page) });
       page.lastDocument = document;
       return await runInDocument(js, document);
     },
