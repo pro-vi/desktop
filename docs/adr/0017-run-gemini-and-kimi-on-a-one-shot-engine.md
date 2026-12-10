@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-11-18
+- **Amended:** 2026-12-09 (ADR 0019 — a site whose adapter can turn its image tool on runs image requests; Gemini's does, Kimi still refuses)
 - **Deciders:** the maintainer, who approved this design on 2026-11-18, and the 2026-11-18 build session
 - **References:** `oneshot-engine.mjs`, `oneshot-page-scripts.mjs`, `oneshot-profile.mjs`, `oneshot-sites/`; ADR 0002 (receipt-backed completion), ADR 0005 (fail closed on an unhonored intent), ADR 0007 (completion evidence), ADR 0009 (turn identity), ADR 0014 (prompt delivery)
 
