@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
-import { OneShotController, imagePixelSize } from '../oneshot-engine.mjs';
+import { ONESHOT_ERRORS, OneShotController, imagePixelSize } from '../oneshot-engine.mjs';
 import { geminiAdapter, geminiImageModelFromTurnText } from '../oneshot-sites/gemini.mjs';
 import { kimiAdapter } from '../oneshot-sites/kimi.mjs';
 import { createFakePage, el, FAST_TIMINGS as FAST } from './fixtures/oneshot-fake-dom.mjs';
@@ -220,6 +220,8 @@ function makeImagePage({ timeline = IMAGE_TIMELINE, toolMenu = TOOL_MENU } = {})
   // in outDir, or the capture times out.
   page.beginDownloadCapture = ({ timeoutMs, outDir, maxBytes }) => {
     state.captures.push({ outDir, timeoutMs, maxBytes });
+    // Another tab's download held the browser's folder for the whole limit.
+    if (state.downloadBusy) return { ready: Promise.resolve(false), outcome: Promise.resolve({ status: 'busy' }), cancel: () => {} };
     let resolveOutcome;
     const outcome = new Promise((resolve) => { resolveOutcome = resolve; });
     const timer = setTimeout(() => resolveOutcome({ status: 'timeout' }), timeoutMs);
@@ -229,7 +231,15 @@ function makeImagePage({ timeline = IMAGE_TIMELINE, toolMenu = TOOL_MENU } = {})
       await fs.writeFile(filePath, bytes);
       resolveOutcome({ status: 'completed', path: filePath, name });
     };
-    return { ready: Promise.resolve(true), outcome, cancel: () => { clearTimeout(timer); resolveOutcome({ status: 'cancelled' }); } };
+    return {
+      ready: Promise.resolve(true),
+      outcome,
+      cancel: () => {
+        state.captures.at(-1).cancelled = true;
+        clearTimeout(timer);
+        resolveOutcome({ status: 'cancelled' });
+      }
+    };
   };
   state.onDownloadClick = (turn, index) => {
     const image = turn.images[index];
@@ -407,6 +417,36 @@ test('oneshot-gemini-image: a download that never arrives fails as image_downloa
       error.data.limitMs === FAST.imageDownloadMs && error.data.imagesShown === 1 && error.data.savedImages.length === 0
   );
   assert.equal(state.downloadClicks.length, 1);
+});
+
+test('oneshot-gemini-image: a download folder another tab holds for the whole limit fails as image_download_failed before any click', async () => {
+  const { state, page } = makeImagePage();
+  state.downloadBusy = true;
+  await assert.rejects(
+    imageController(page).query({ prompt: 'a red bicycle', imageGeneration: true, imageOutDir: await outDir(), timeoutMs: 2_000 }),
+    (error) => error.message === 'image_download_failed' && error.data.reason === 'capture_busy' &&
+      /Another tab's download held the browser's download folder/.test(ONESHOT_ERRORS.image_download_failed.detail(error.data))
+  );
+  assert.equal(state.downloadClicks.length, 0);
+});
+
+test('oneshot-gemini-image: a download step that throws closes its capture, so other tabs need not wait it out', async () => {
+  const { state, page } = makeImagePage();
+  page.mouseUp = ((mouseUp) => async (...args) => {
+    if (state.phaseDownload) throw new Error('page_gone');
+    return await mouseUp(...args);
+  })(page.mouseUp);
+  const onDownloadPhase = page.beginDownloadCapture;
+  page.beginDownloadCapture = (options) => {
+    state.phaseDownload = true;
+    return onDownloadPhase(options);
+  };
+  await assert.rejects(
+    imageController(page).query({ prompt: 'a red bicycle', imageGeneration: true, imageOutDir: await outDir(), timeoutMs: 2_000 }),
+    /page_gone/
+  );
+  assert.equal(state.captures.length, 1);
+  assert.equal(state.captures[0].cancelled, true);
 });
 
 test('oneshot-gemini-image: a full-size control that sizes only on hover is clicked after hovering its image', async () => {

@@ -708,6 +708,45 @@ test('electron-browser-backend: beginDownloadCapture cancels oversized files and
   assert.equal(createdWindow.sessionListeners.get('will-download')?.length, 0);
 });
 
+test('electron-browser-backend: overlapping captures in two windows of one session each keep their own window\'s download', async (t) => {
+  // Electron's tabs share the default session, whose will-download fires for
+  // every window's download; each capture takes only its own window's.
+  const shared = new Map();
+  const windows = [];
+  class SharedSessionWindow extends MockBrowserWindow {
+    constructor(...args) {
+      super(...args);
+      this.sessionListeners = shared;
+      windows.push(this);
+    }
+
+    async loadURL() {
+      return true;
+    }
+  }
+  const backend = new ElectronBrowserBackend({ BrowserWindowClass: SharedSessionWindow });
+  const tabA = (await backend.createSession({ url: 'https://gemini.google.com/app' })).page;
+  const tabB = (await backend.createSession({ url: 'https://chatgpt.com/' })).page;
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-electron-shared-session-'));
+  t.after(async () => await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+
+  const captureA = tabA.beginDownloadCapture({ outDir: path.join(root, 'a'), timeoutMs: 2_000 });
+  const captureB = tabB.beginDownloadCapture({ outDir: path.join(root, 'b'), timeoutMs: 2_000 });
+  assert.deepEqual([await captureA.ready, await captureB.ready], [true, true]);
+  const itemA = new MockDownloadItem({ filename: 'image-a.jpeg', mime: 'image/jpeg' });
+  const itemB = new MockDownloadItem({ filename: 'image-b.jpeg', mime: 'image/jpeg' });
+  windows[0].emitSession('will-download', {}, itemA, windows[0].webContents);
+  windows[1].emitSession('will-download', {}, itemB, windows[1].webContents);
+  assert.equal(itemA.savePath, path.join(root, 'a', 'image-a.jpeg'));
+  assert.equal(itemB.savePath, path.join(root, 'b', 'image-b.jpeg'));
+  for (const item of [itemB, itemA]) {
+    await fs.writeFile(item.savePath, item.filename, 'utf8');
+    item.emitDone('completed');
+  }
+  assert.equal((await captureA.outcome).path, path.join(root, 'a', 'image-a.jpeg'));
+  assert.equal((await captureB.outcome).path, path.join(root, 'b', 'image-b.jpeg'));
+});
+
 test('electron-browser-backend: waitForDownload reserves a suffixed filename when the target already exists', async (t) => {
   let createdWindow = null;
   class OkBrowserWindow extends MockBrowserWindow {

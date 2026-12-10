@@ -116,9 +116,15 @@ export const ONESHOT_ERRORS = Object.freeze({
     status: 409,
     label: 'Image not saved',
     imageDebug: true,
-    detail: (d) => (d?.reason === 'timeout'
-      ? `The full-size image did not arrive within ${Math.round((d?.limitMs || 0) / 1000)} s of clicking its download control. No image was saved as the run's output.`
-      : `The full-size image could not be saved (${d?.reason || 'unknown'}). No image was saved as the run's output.`)
+    detail: (d) => {
+      const seconds = Math.round((d?.limitMs || 0) / 1000);
+      const cause = d?.reason === 'timeout'
+        ? `The full-size image did not arrive within ${seconds} s of clicking its download control.`
+        : d?.reason === 'capture_busy'
+          ? `Another tab's download held the browser's download folder for ${seconds} s, so the full-size image was not requested.`
+          : `The full-size image could not be saved (${d?.reason || 'unknown'}).`;
+      return `${cause} No image was saved as the run's output.`;
+    }
   },
   oneshot_send_unsupported: { status: 400, label: 'Send not supported', detail: (d) => `${d?.vendorId || 'This site'} answers one query per fresh chat; use agentify_query. Nothing was sent.` },
   attachment_unreadable: { status: 400, attachment: true, label: 'Attachment unreadable', detail: (d) => `An attachment could not be read from disk${d?.file ? `: ${d.file}` : ''}. No prompt was sent.` },
@@ -1115,26 +1121,32 @@ export class OneShotController {
       this.#throwIfStopRequested();
       const capture = this.page.beginDownloadCapture({ timeoutMs: this.timings.imageDownloadMs, outDir, maxBytes: MAX_IMAGE_BYTES });
       if (!(await capture.ready)) {
-        await capture.outcome;
-        throw fail('capture_unavailable', { index });
+        throw fail((await capture.outcome)?.status === 'busy' ? 'capture_busy' : 'capture_unavailable', { index });
       }
-      const usable = (value) => value?.found && value.rect?.w > 0 && value.rect?.h > 0;
-      let target = await this.#eval(locateImageDownload, { ...this.selectors, index });
-      // A site can give the control its size only while the image is hovered.
-      if (!usable(target) && target?.image) {
-        await this.#hoverRect(target.image);
-        await sleep(Math.min(300, this.timings.menuMs));
-        target = await this.#eval(locateImageDownload, { ...this.selectors, index });
+      let outcome;
+      let downloadMs;
+      // An open capture holds the browser's download folder, which other tabs
+      // wait for: a step that throws must not leave it open.
+      try {
+        const usable = (value) => value?.found && value.rect?.w > 0 && value.rect?.h > 0;
+        let target = await this.#eval(locateImageDownload, { ...this.selectors, index });
+        // A site can give the control its size only while the image is hovered.
+        if (!usable(target) && target?.image) {
+          await this.#hoverRect(target.image);
+          await sleep(Math.min(300, this.timings.menuMs));
+          target = await this.#eval(locateImageDownload, { ...this.selectors, index });
+        }
+        if (!usable(target)) throw fail('download_control_missing', { index });
+        const clickedAt = Date.now();
+        await this.#clickRect(target.rect);
+        outcome = await capture.outcome;
+        downloadMs = Date.now() - clickedAt;
+      } finally {
+        if (!outcome) {
+          capture.cancel?.();
+          await capture.outcome;
+        }
       }
-      if (!usable(target)) {
-        capture.cancel?.();
-        await capture.outcome;
-        throw fail('download_control_missing', { index });
-      }
-      const clickedAt = Date.now();
-      await this.#clickRect(target.rect);
-      const outcome = await capture.outcome;
-      const downloadMs = Date.now() - clickedAt;
       if (outcome?.status !== 'completed' || !outcome.path) throw fail(outcome?.status || 'unavailable', { index, waitedMs: downloadMs });
       const bytes = await fs.readFile(outcome.path);
       const size = imagePixelSize(bytes);

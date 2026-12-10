@@ -361,12 +361,32 @@ export class ChromeCdpConnection {
   }
 }
 
+// Chrome keeps one download folder for the whole browser
+// (Browser.setDownloadBehavior) and sends every tab's Browser.downloadWillBegin
+// to every listener, so two captures open at once could each take the other's
+// file. Captures in one browser therefore take turns. A capture waits at most
+// its own time limit for its turn, and that limit starts again with the turn.
+class DownloadTurns {
+  #last = Promise.resolve();
+
+  async take(timeoutMs) {
+    const previous = this.#last;
+    let release;
+    const mine = new Promise((resolve) => { release = resolve; });
+    this.#last = previous.then(() => mine);
+    if (await settleWithin(previous.then(() => true), timeoutMs)) return release;
+    release();
+    return null;
+  }
+}
+
 class ChromeCdpPageAdapter {
-  constructor({ client, targetId, sessionId, windowId = null }) {
+  constructor({ client, targetId, sessionId, windowId = null, downloadTurns }) {
     this.client = client;
     this.targetId = targetId;
     this.sessionId = sessionId;
     this.windowId = windowId;
+    this.downloadTurns = downloadTurns;
     this.closed = false;
     this.minimized = false;
   }
@@ -616,6 +636,16 @@ class ChromeCdpPageAdapter {
   async waitForDownload({ timeoutMs = 15_000, outDir } = {}) {
     const targetDir = String(outDir || '').trim();
     if (!targetDir) return null;
+    const releaseTurn = await this.downloadTurns.take(timeoutMs);
+    if (!releaseTurn) return null;
+    try {
+      return await this.#waitForDownloadInTurn({ timeoutMs, targetDir });
+    } finally {
+      releaseTurn();
+    }
+  }
+
+  async #waitForDownloadInTurn({ timeoutMs, targetDir }) {
     await fs.mkdir(targetDir, { recursive: true });
 
     const startedAt = Date.now();
@@ -751,6 +781,7 @@ class ChromeCdpPageAdapter {
     let offBegin = null;
     let offProgress = null;
     let beforeNames = new Set();
+    let releaseTurn = null;
     const startedAt = Date.now();
 
     const cleanup = () => {
@@ -781,7 +812,12 @@ class ChromeCdpPageAdapter {
       cleanup();
       if (cancelDownload) await cancel();
       if (discard) await removePartial();
+      releaseTurn?.();
       resolveOutcome(value || { status: 'unavailable' });
+    };
+    const notReady = async (status) => {
+      resolveReady(false);
+      await finish({ status });
     };
     const cancelCapture = () => {
       void finish({ status: 'cancelled' }, { cancelDownload: true, discard: true });
@@ -810,21 +846,32 @@ class ChromeCdpPageAdapter {
 
     void (async () => {
       if (!targetDir) {
-        resolveReady(false);
-        await finish({ status: 'unavailable' });
+        await notReady('unavailable');
         return;
       }
       try {
+        // Read before the wait, so a cancel while waiting keeps the folder's
+        // earlier files.
         await fs.mkdir(targetDir, { recursive: true });
         beforeNames = new Set(await fs.readdir(targetDir).catch(() => []));
+        releaseTurn = await this.downloadTurns.take(timeoutMs);
+        if (!releaseTurn) {
+          await notReady('busy');
+          return;
+        }
+        // Cancelled while it waited: finish ran before the turn came.
+        if (settled) {
+          releaseTurn();
+          resolveReady(false);
+          return;
+        }
         await this.client.send('Browser.setDownloadBehavior', {
           behavior: 'allow',
           downloadPath: targetDir,
           eventsEnabled: true
         });
       } catch {
-        resolveReady(false);
-        await finish({ status: 'unavailable' });
+        await notReady('unavailable');
         return;
       }
 
@@ -1015,6 +1062,7 @@ export class ChromeCdpBrowserBackend {
     this.client = null;
     this.started = false;
     this.tabClosers = new Map();
+    this.downloadTurns = new DownloadTurns();
     this.chromeUserDataDir =
       this.profileMode === 'existing' ? defaultChromeUserDataDir() : path.join(this.stateDir, 'chrome-user-data');
     this.boundTargetDestroyed = null;
@@ -1156,7 +1204,7 @@ export class ChromeCdpBrowserBackend {
         if (browserWindow && Number.isFinite(browserWindow.windowId)) windowId = browserWindow.windowId;
       } catch {}
 
-      const page = new ChromeCdpPageAdapter({ client: this.client, targetId, sessionId, windowId });
+      const page = new ChromeCdpPageAdapter({ client: this.client, targetId, sessionId, windowId, downloadTurns: this.downloadTurns });
       await page.initialize({ userAgent: this.userAgent });
       if (show) await page.bringToFront().catch(() => {});
       else await page.minimize().catch(() => {});

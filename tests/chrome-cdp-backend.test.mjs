@@ -307,6 +307,120 @@ test('chrome-cdp-backend: beginDownloadCapture cancels oversized files and remov
   await assert.rejects(fs.access(partialPath));
 });
 
+// Two tabs on one fake Chrome that, like Chrome, keeps one download folder for
+// the whole browser: the folder the latest Browser.setDownloadBehavior named.
+async function createSharedDownloadBrowser(t) {
+  const listeners = new Map();
+  let folder = null;
+  let targets = 0;
+  const client = {
+    connected: true,
+    ws: {},
+    async send(method, params = {}) {
+      if (method === 'Target.createTarget') return { targetId: `target-${++targets}` };
+      if (method === 'Target.attachToTarget') return { sessionId: `session-${targets}` };
+      if (method === 'Browser.getWindowForTarget') return { windowId: targets };
+      if (method === 'Browser.setDownloadBehavior') folder = params.downloadPath;
+      return {};
+    },
+    on(method, handler) {
+      listeners.set(method, [...(listeners.get(method) || []), handler]);
+      return () => listeners.set(method, (listeners.get(method) || []).filter((h) => h !== handler));
+    }
+  };
+  const backend = new ChromeCdpBrowserBackend({ stateDir: '/tmp/agentify-download-turns-test' });
+  backend.started = true;
+  backend.client = client;
+  const tabA = (await backend.createSession({ url: 'https://gemini.google.com/app' })).page;
+  const tabB = (await backend.createSession({ url: 'https://chatgpt.com/' })).page;
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-download-turns-'));
+  t.after(async () => await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  // A download Chrome starts: it lands in the browser's folder of the moment.
+  const download = async (guid, name) => {
+    for (const handler of listeners.get('Browser.downloadWillBegin') || []) handler({ guid, suggestedFilename: name, url: `blob:${guid}` });
+    await fs.writeFile(path.join(folder, name), name, 'utf8');
+    for (const handler of listeners.get('Browser.downloadProgress') || []) handler({ guid, state: 'completed', receivedBytes: name.length });
+  };
+  return { tabA, tabB, download, folder: () => folder, dir: (name) => path.join(root, name) };
+}
+
+const tick = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test('chrome-cdp-backend: download captures in two tabs take turns, and each keeps its own tab\'s file', async (t) => {
+  const { tabA, tabB, download, folder, dir } = await createSharedDownloadBrowser(t);
+  const captureA = tabA.beginDownloadCapture({ outDir: dir('a'), timeoutMs: 2_000 });
+  assert.equal(await captureA.ready, true);
+  const captureB = tabB.beginDownloadCapture({ outDir: dir('b'), timeoutMs: 2_000 });
+  let bReady = false;
+  void captureB.ready.then(() => { bReady = true; });
+  await tick(50);
+  assert.equal(bReady, false, 'B waits while A holds the browser\'s download folder');
+  assert.equal(folder(), dir('a'));
+
+  await download('dl-a', 'image-a.jpeg');
+  const outcomeA = await captureA.outcome;
+  assert.equal(outcomeA.status, 'completed');
+  assert.equal(outcomeA.path, path.join(dir('a'), 'image-a.jpeg'));
+
+  assert.equal(await captureB.ready, true);
+  assert.equal(folder(), dir('b'));
+  await download('dl-b', 'image-b.jpeg');
+  const outcomeB = await captureB.outcome;
+  assert.equal(outcomeB.status, 'completed');
+  assert.equal(outcomeB.path, path.join(dir('b'), 'image-b.jpeg'));
+});
+
+test('chrome-cdp-backend: a capture that gets no turn within its limit ends busy, and the next capture still gets its turn', async (t) => {
+  const { tabA, tabB, download, folder, dir } = await createSharedDownloadBrowser(t);
+  const captureA = tabA.beginDownloadCapture({ outDir: dir('a'), timeoutMs: 2_000 });
+  assert.equal(await captureA.ready, true);
+  const busy = tabB.beginDownloadCapture({ outDir: dir('busy'), timeoutMs: 100 });
+  assert.equal(await busy.ready, false);
+  assert.deepEqual(await busy.outcome, { status: 'busy' });
+  assert.equal(folder(), dir('a'));
+
+  const captureC = tabB.beginDownloadCapture({ outDir: dir('c'), timeoutMs: 2_000 });
+  await download('dl-a', 'image-a.jpeg');
+  assert.equal((await captureA.outcome).status, 'completed');
+  const startedWaiting = Date.now();
+  assert.equal(await captureC.ready, true);
+  assert.ok(Date.now() - startedWaiting < 1_000, 'C was not held up by the capture that gave up');
+  await download('dl-c', 'image-c.jpeg');
+  assert.equal((await captureC.outcome).path, path.join(dir('c'), 'image-c.jpeg'));
+});
+
+test('chrome-cdp-backend: a capture\'s time limit starts with its turn, not with the call', async (t) => {
+  const { tabA, tabB, download, dir } = await createSharedDownloadBrowser(t);
+  const captureA = tabA.beginDownloadCapture({ outDir: dir('a'), timeoutMs: 2_000 });
+  assert.equal(await captureA.ready, true);
+  const captureB = tabB.beginDownloadCapture({ outDir: dir('b'), timeoutMs: 500 });
+  await tick(300);
+  await download('dl-a', 'image-a.jpeg');
+  assert.equal(await captureB.ready, true);
+  // 300 ms into B's turn, 600 ms after B was asked for: within B's 500 ms limit
+  // only if the limit counts from the turn.
+  await tick(300);
+  await download('dl-b', 'image-b.jpeg');
+  const outcomeB = await captureB.outcome;
+  assert.equal(outcomeB.status, 'completed');
+  assert.equal(outcomeB.path, path.join(dir('b'), 'image-b.jpeg'));
+});
+
+test('chrome-cdp-backend: a report download waits for an open capture and keeps its own file', async (t) => {
+  const { tabA, tabB, download, folder, dir } = await createSharedDownloadBrowser(t);
+  const captureA = tabA.beginDownloadCapture({ outDir: dir('a'), timeoutMs: 2_000 });
+  assert.equal(await captureA.ready, true);
+  const report = tabB.waitForDownload({ outDir: dir('report'), timeoutMs: 2_000 });
+  await tick(50);
+  assert.equal(folder(), dir('a'), 'the report download did not move the browser\'s folder under the open capture');
+  await download('dl-a', 'image-a.jpeg');
+  assert.equal((await captureA.outcome).path, path.join(dir('a'), 'image-a.jpeg'));
+  while (folder() !== dir('report')) await tick(5);
+  await tick(10);
+  await download('dl-report', 'report.md');
+  assert.equal((await report)?.path, path.join(dir('report'), 'report.md'));
+});
+
 test('chrome-cdp-backend: stale socket close does not tear down a newer healthy connection', async () => {
   const first = new DelayedMockWebSocket();
   let second = null;
