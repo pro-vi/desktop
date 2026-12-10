@@ -258,6 +258,10 @@ function imageToolOn(state) {
   return state.placeholder === IMAGE_TOOL_PLACEHOLDER && !!state.chip;
 }
 
+function toolItem(state) {
+  return state.items.find((entry) => entry.label === IMAGE_TOOL_ITEM) || null;
+}
+
 function imageToolReading(state) {
   return { on: imageToolOn(state), shown: { placeholder: state.placeholder, chip: state.chip } };
 }
@@ -266,8 +270,9 @@ async function readGeminiImageToolState(ctx) {
   return imageToolReading(await ctx.evaluate(readGeminiImageTool, selectors(ctx)));
 }
 
-// Opens "Upload & tools" and checks "Create image"; the item toggles, so a
-// checked one is never clicked again.
+// Opens "Upload & tools" and clicks "Create image" unless it is checked: the
+// item toggles. A click the page dropped (one did on 2026-12-09, cause not
+// found) leaves the menu open on the unchecked item, so it is clicked once more.
 async function enableGeminiImageTool(ctx) {
   const sel = selectors(ctx);
   const read = () => ctx.evaluate(readGeminiImageTool, sel);
@@ -281,18 +286,20 @@ async function enableGeminiImageTool(ctx) {
   if (!state.items.length) {
     throw errorWithData('image_tool_not_confirmed', { reason: 'tools_menu_not_opened', shown: imageToolReading(state).shown });
   }
-  const item = state.items.find((entry) => entry.label === IMAGE_TOOL_ITEM);
-  if (!item) {
+  if (!toolItem(state)) {
     await ctx.closeMenus();
     throw errorWithData('image_tool_not_found', { reason: 'menu_item_missing', items: state.items.map((entry) => entry.label) });
   }
-  if (!item.checked) await ctx.click(item.rect);
-  state = await ctx.waitFor(read, imageToolOn);
+  for (let clicks = 0, item = toolItem(state); clicks < 2 && item && !item.checked; clicks += 1, item = toolItem(state)) {
+    await ctx.click(item.rect);
+    state = await ctx.waitFor(read, imageToolOn);
+  }
   // Choosing the item closed the menu on 2026-12-09; one left open would cover the composer.
   if (state.items.length) {
     await ctx.closeMenus();
     state = await read();
   }
+  if (!imageToolOn(state)) throw errorWithData('image_tool_not_confirmed', { reason: 'click_not_applied', shown: imageToolReading(state).shown });
   return imageToolReading(state);
 }
 

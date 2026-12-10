@@ -116,7 +116,11 @@ function renderImagePage(state) {
     matches: [sel('upload-menu-button')],
     rect: { x: 60, y: 650, w: 32, h: 32 },
     // A minimized Chrome window takes no clicks (2026-12-09).
-    onClick: () => { if (state.visibilityState === 'hidden') return; state.menu = state.menu === 'tools' ? null : 'tools'; state.inputsCreated = true; }
+    onClick: () => {
+      if (state.visibilityState === 'hidden') return;
+      state.menu = state.menu === 'tools' ? null : 'tools';
+      state.inputsCreated = true;
+    }
   }));
   if (state.menu === 'tools') {
     state.toolMenu.forEach((label, i) => rows.push(el('gem-menu-item', {
@@ -125,6 +129,11 @@ function renderImagePage(state) {
       rect: { x: 60, y: 200 + i * 36, w: 224, h: 36 },
       text: label,
       onClick: () => {
+        if (label === 'Create image' && state.dropItemClicks > 0) {
+          state.dropItemClicks -= 1;
+          state.droppedClicks += 1;
+          return;
+        }
         if (label === 'Create image') {
           state.toolClicks += 1;
           state.imageTool = !state.imageTool;
@@ -162,6 +171,7 @@ function renderImagePage(state) {
 function makeImagePage({ timeline = IMAGE_TIMELINE, toolMenu = TOOL_MENU } = {}) {
   const state = {
     toolMenu, imageTool: false, menu: null, inputsCreated: false, toolClicks: 0, hovering: false,
+    dropItemClicks: 0, droppedClicks: 0,
     composerText: '', turns: [], chips: [], stop: false, sent: 0,
     timeline: timeline.map((step) => ({ ...step })), stepStartedAt: null, nextTurn: 1,
     captures: [], downloadClicks: [], pendingDownload: null, downloadNever: false
@@ -284,6 +294,23 @@ test('oneshot-gemini-image: an image still on screen from before Send is not tak
   const result = await imageController(page).query({ prompt: 'a red bicycle', imageGeneration: true, imageOutDir: await outDir(), timeoutMs: 2_000 });
   assert.deepEqual(state.downloadClicks.map((click) => click.turn), ['t1']);
   assert.equal(result.meta.images[0].width, 2688);
+});
+
+test('oneshot-gemini-image: a click on Create image that the page drops is made once more, and two dropped clicks fail', async () => {
+  const once = makeImagePage();
+  once.state.dropItemClicks = 1;
+  const result = await imageController(once.page).query({ prompt: 'a red bicycle', imageGeneration: true, imageOutDir: await outDir(), timeoutMs: 2_000 });
+  assert.deepEqual([once.state.droppedClicks, once.state.toolClicks], [1, 1]);
+  assert.equal(result.meta.images.length, 1);
+
+  const always = makeImagePage();
+  always.state.dropItemClicks = 5;
+  await assert.rejects(
+    imageController(always.page).query({ prompt: 'a red bicycle', imageGeneration: true, imageOutDir: await outDir(), timeoutMs: 2_000 }),
+    (error) => error.message === 'image_tool_not_confirmed' && error.data.stage === 'enable' && error.data.reason === 'click_not_applied'
+  );
+  assert.equal(always.state.droppedClicks, 2);
+  assert.equal(always.state.sent, 0);
 });
 
 test('oneshot-gemini-image: a menu without Create image fails as image_tool_not_found before the composer is touched', async () => {
