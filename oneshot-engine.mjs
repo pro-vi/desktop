@@ -74,6 +74,11 @@ const MIME_BY_EXTENSION = Object.freeze({
 // A menu that never opens on a hidden tab is the window, not the site.
 const hiddenWindowNote = (d) => (d?.pageVisibility === 'hidden' ? ' The tab\'s window was hidden, and a minimized Chrome window takes no clicks: show the tab.' : '');
 
+// A site generates images only when its adapter can turn its image tool on
+// and read it back.
+export const adapterGeneratesImages = (adapter) =>
+  typeof adapter?.enableImageTool === 'function' && typeof adapter?.readImageTool === 'function';
+
 // The engine's own error codes, with the HTTP status and run outcome each one
 // gets. A code raised after Send, or after the page took part of the prompt,
 // records the chat's URL.
@@ -92,7 +97,9 @@ export const ONESHOT_ERRORS = Object.freeze({
   image_download_unsupported: {
     status: 400,
     label: 'Image download unsupported',
-    detail: (d) => `${d?.vendorId || 'This site'} saves its images during the image run (agentify_image_gen); its tab has no latest-image download.`
+    detail: (d) => (d?.generatesImages
+      ? `${d?.vendorId || 'This site'} saves its images during the image run (agentify_image_gen); its tab has no latest-image download.`
+      : `${d?.vendorId || 'This site'} does not generate images; its tab has no latest-image download.`)
   },
   image_tool_not_found: {
     status: 409,
@@ -595,9 +602,7 @@ export class OneShotController {
     if (recipient?.kind && recipient.kind !== 'chat') throw new Error('recipient_conflict');
     if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('missing_prompt');
     if (prompt.length > 200_000) throw new Error('prompt_too_large');
-    // A site generates images only when its adapter can turn its image tool
-    // on and read it back.
-    if (imageGeneration && (typeof this.adapter.enableImageTool !== 'function' || typeof this.adapter.readImageTool !== 'function')) {
+    if (imageGeneration && !adapterGeneratesImages(this.adapter)) {
       throw namedError('image_generation_unsupported', { vendorId: this.vendorId });
     }
     if (imageGeneration && !String(imageOutDir || '').trim()) throw namedError('image_output_dir_missing');

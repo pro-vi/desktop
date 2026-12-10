@@ -5,6 +5,7 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 
 import { startHttpApi } from '../http-api.mjs';
+import { ONESHOT_ERRORS } from '../oneshot-engine.mjs';
 import { createProviderTabOperationLeases } from '../provider-tab-operation-leases.mjs';
 
 const VENDORS = [
@@ -331,17 +332,22 @@ test('oneshot-http: a refusal after Kimi took the prompt says so and keeps its s
 });
 
 // A Gemini tab beside ChatGPT's default tab, each with its own controller.
-async function startWithGemini(t, { gemini, chatgpt = null }) {
+async function startWithGemini(t, { gemini, chatgpt = null, geminiTab = true }) {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-oneshot-image-http-'));
   t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const listed = [
     { id: 't0', key: 'default', vendorId: 'chatgpt', vendorName: 'ChatGPT' },
-    { id: 'tg', key: 'gemini-images', vendorId: 'gemini', vendorName: 'Gemini' }
+    ...(geminiTab ? [{ id: 'tg', key: 'gemini-images', vendorId: 'gemini', vendorName: 'Gemini' }] : [])
   ];
+  const opened = [];
+  const open = async ({ key, vendorId }) => {
+    opened.push(vendorId);
+    return listed.find((tab) => tab.key === key)?.id || (vendorId === 'gemini' ? 'tg' : 't0');
+  };
   const tabs = {
     listTabs: () => listed,
-    ensureTab: async ({ vendorId }) => (vendorId === 'gemini' ? 'tg' : 't0'),
-    createTab: async ({ vendorId }) => (vendorId === 'gemini' ? 'tg' : 't0'),
+    ensureTab: open,
+    createTab: open,
     closeTab: async () => true,
     getControllerById: (id) => (id === 'tg' ? gemini : id === 't0' ? chatgpt : null)
   };
@@ -358,7 +364,7 @@ async function startWithGemini(t, { gemini, chatgpt = null }) {
     getStatus: async ({ tabId }) => ({ ok: true, tabId, url: 'https://gemini.google.com/app', blocked: false, promptVisible: true, kind: null, tabs: tabs.listTabs() })
   });
   t.after(() => server.close());
-  return { stateDir, port: server.address().port };
+  return { stateDir, port: server.address().port, opened };
 }
 
 function imageResult({ images }) {
@@ -472,4 +478,34 @@ test('oneshot-http: a latest-image download on a Gemini tab is refused, and a Ch
   assert.equal(chatgpt.calls[0].imageGeneration, true);
   assert.equal('imageOutDir' in chatgpt.calls[0], false);
   assert.equal('maxImages' in chatgpt.calls[0], false);
+});
+
+test('oneshot-http: a latest-image download for Gemini is refused before any tab is opened', async (t) => {
+  const gemini = engineController(async () => assert.fail('no query expected'));
+  const { port, opened } = await startWithGemini(t, { gemini, geminiTab: false });
+  for (const [pth, body] of [
+    ['/download-images', { vendorId: 'gemini' }],
+    ['/download-images', { key: 'new-gemini-key', vendorId: 'gemini' }],
+    ['/artifacts/save', { vendorId: 'gemini' }]
+  ]) {
+    const response = await req({ port, method: 'POST', pth, body });
+    assert.equal(response.status, 400, pth);
+    assert.equal(response.data.error, 'image_download_unsupported');
+  }
+  assert.deepEqual(opened, []);
+});
+
+test('oneshot-http: the latest-image refusal says Gemini saved its images in the run and Kimi makes none', async (t) => {
+  const gemini = engineController(async () => assert.fail('no query expected'));
+  const geminiServer = await startWithGemini(t, { gemini });
+  const geminiRefusal = await req({ port: geminiServer.port, method: 'POST', pth: '/download-images', body: { key: 'gemini-images' } });
+  assert.equal(geminiRefusal.data.error, 'image_download_unsupported');
+  assert.equal(ONESHOT_ERRORS.image_download_unsupported.detail(geminiRefusal.data.data),
+    'gemini saves its images during the image run (agentify_image_gen); its tab has no latest-image download.');
+  const kimi = engineController(async () => assert.fail('no query expected'));
+  const kimiServer = await startWithController(t, kimi);
+  const kimiRefusal = await req({ port: kimiServer.port, method: 'POST', pth: '/download-images', body: { key: 'bench-kimi' } });
+  assert.equal(kimiRefusal.data.error, 'image_download_unsupported');
+  assert.equal(ONESHOT_ERRORS.image_download_unsupported.detail(kimiRefusal.data.data),
+    'kimi does not generate images; its tab has no latest-image download.');
 });

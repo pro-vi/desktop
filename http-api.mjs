@@ -79,7 +79,7 @@ import {
   catalogHttpStatusForErrorCode,
   transcriptHttpStatusForErrorCode
 } from './library-http-errors.mjs';
-import { ONESHOT_ERRORS, normalizeToolUse, toolUseCounts } from './oneshot-engine.mjs';
+import { ONESHOT_ERRORS, adapterGeneratesImages, normalizeToolUse, toolUseCounts } from './oneshot-engine.mjs';
 import { oneShotAdapterFor } from './oneshot-sites/index.mjs';
 
 function isLoopback(remoteAddress) {
@@ -658,7 +658,9 @@ function advisoryTabIdForRequest({ tabs, defaultTabId, body, url, vendors = [], 
   return rows.find((item) => item?.key === vendorKey)?.id || null;
 }
 
-async function resolveTab({ tabs, defaultTabId, body, url, showTabsByDefault = false, createIfMissing = true, vendors = [] }) {
+// beforeEnsureTab(vendor) runs before resolveTab asks for a tab it may open,
+// so a caller can refuse a vendor without loading its page.
+async function resolveTab({ tabs, defaultTabId, body, url, showTabsByDefault = false, createIfMissing = true, vendors = [], beforeEnsureTab = null }) {
   const tabId = (body?.tabId ? String(body.tabId).trim() : '') || getTabIdFromUrl(url) || null;
   const key = (body?.key ? String(body.key).trim() : '') || null;
   const name = (body?.name ? String(body.name).trim() : '') || null;
@@ -673,6 +675,7 @@ async function resolveTab({ tabs, defaultTabId, body, url, showTabsByDefault = f
       if (existing?.id) return existing.id;
       throw new Error('tab_not_found');
     }
+    beforeEnsureTab?.(vendor);
     return await tabs.ensureTab({
       key,
       name,
@@ -688,6 +691,7 @@ async function resolveTab({ tabs, defaultTabId, body, url, showTabsByDefault = f
     const defaultTab = rows.find((item) => String(item?.id || '') === String(defaultTabId || '')) || null;
     if (listedTabMatchesVendor(defaultTab, explicitVendor)) return defaultTabId;
     if (!createIfMissing) throw new Error('tab_not_found');
+    beforeEnsureTab?.(explicitVendor);
     return await tabs.ensureTab({
       key: `vendor:${explicitVendor.id}`,
       name: explicitVendor.name || explicitVendor.id,
@@ -2436,14 +2440,30 @@ export function startHttpApi({
 
   const researchTimeoutMs = (value, fallback = 45 * 60_000) => positiveIntOr(value, fallback, 90 * 60_000);
 
-  // A one-shot tab has no latest-image download: its image run saved the
-  // images already, and an empty list here would read as "no images".
-  const assertLatestImageDownload = (tabId) => {
-    const vendorId = getTabMeta(tabs, tabId)?.vendorId || null;
-    if (!oneShotAdapterFor(vendorId)) return;
+  // A one-shot vendor has no latest-image download: Gemini's image run saved
+  // its images already and Kimi makes none, and an empty list here would read
+  // as "no images". It is checked on the vendor before a tab is opened, so a
+  // refusal loads no page, and again on the tab resolveTab returned.
+  const assertLatestImageDownload = (vendorId) => {
+    const adapter = oneShotAdapterFor(vendorId);
+    if (!adapter) return;
     const error = new Error('image_download_unsupported');
-    error.data = { vendorId };
+    error.data = { vendorId, generatesImages: adapterGeneratesImages(adapter) };
     throw error;
+  };
+  const resolveLatestImageTab = async ({ body, url, showTabsByDefault }) => {
+    const tabId = await resolveTab({
+      tabs,
+      defaultTabId,
+      body,
+      url,
+      showTabsByDefault,
+      createIfMissing: true,
+      vendors,
+      beforeEnsureTab: (vendor) => assertLatestImageDownload(vendor?.id)
+    });
+    assertLatestImageDownload(getTabMeta(tabs, tabId)?.vendorId);
+    return tabId;
   };
 
   const assertResearchTab = (tabId) => {
@@ -5748,8 +5768,7 @@ export function startHttpApi({
       if (url.pathname === '/download-images' && req.method === 'POST') {
         const body = await parseBody(req);
         const maxImages = positiveIntOr(body.maxImages, 6, 50);
-        const tabId = await resolveTab({ tabs, defaultTabId, body, url, showTabsByDefault: governor.showTabsByDefault, createIfMissing: true, vendors });
-        assertLatestImageDownload(tabId);
+        const tabId = await resolveLatestImageTab({ body, url, showTabsByDefault: governor.showTabsByDefault });
         const controller = tabs.getControllerById(tabId);
         let saved;
         try {
@@ -5772,16 +5791,17 @@ export function startHttpApi({
         const mode = String(body.mode || 'all').trim().toLowerCase();
         const maxImages = positiveIntOr(body.maxImages, 6, 50);
         const maxFiles = positiveIntOr(body.maxFiles, 6, 50);
-        const tabId = await resolveTab({
-          tabs,
-          defaultTabId,
-          body,
-          url,
-          showTabsByDefault: governor.showTabsByDefault,
-          createIfMissing: true,
-          vendors
-        });
-        if (mode === 'images' || mode === 'all') assertLatestImageDownload(tabId);
+        const tabId = mode === 'images' || mode === 'all'
+          ? await resolveLatestImageTab({ body, url, showTabsByDefault: governor.showTabsByDefault })
+          : await resolveTab({
+            tabs,
+            defaultTabId,
+            body,
+            url,
+            showTabsByDefault: governor.showTabsByDefault,
+            createIfMissing: true,
+            vendors
+          });
         const controller = tabs.getControllerById(tabId);
         let saved;
         try {
