@@ -182,8 +182,11 @@ function normalizeRun(input = {}) {
     promptDelivery: normalizeObject(input.promptDelivery),
     promptStaging: normalizeObject(input.promptStaging),
     attachmentDebug: normalizeObject(input.attachmentDebug),
+    // What a one-shot image run's page showed when it saved no image: the
+    // answer's text, or why the full-size download failed.
+    imageDebug: normalizeObject(input.imageDebug),
     // Where a one-shot run failed: before_send, at_send (clicked, not yet
-    // acknowledged) or after_send.
+    // acknowledged) or after_send; an image run also enable or before_typing.
     failureStage: normalizeString(input.failureStage),
     revision: Math.max(0, Number(input.revision) || 0)
   };

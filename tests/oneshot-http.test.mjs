@@ -329,3 +329,147 @@ test('oneshot-http: a refusal after Kimi took the prompt says so and keeps its s
   assert.match(run.detail, /may have reached the provider/);
   assert.equal(run.conversationUrl, 'https://www.kimi.ai/');
 });
+
+// A Gemini tab beside ChatGPT's default tab, each with its own controller.
+async function startWithGemini(t, { gemini, chatgpt = null }) {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-oneshot-image-http-'));
+  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const listed = [
+    { id: 't0', key: 'default', vendorId: 'chatgpt', vendorName: 'ChatGPT' },
+    { id: 'tg', key: 'gemini-images', vendorId: 'gemini', vendorName: 'Gemini' }
+  ];
+  const tabs = {
+    listTabs: () => listed,
+    ensureTab: async ({ vendorId }) => (vendorId === 'gemini' ? 'tg' : 't0'),
+    createTab: async ({ vendorId }) => (vendorId === 'gemini' ? 'tg' : 't0'),
+    closeTab: async () => true,
+    getControllerById: (id) => (id === 'tg' ? gemini : id === 't0' ? chatgpt : null)
+  };
+  const server = await startHttpApi({
+    providerTabOperations: createProviderTabOperationLeases(),
+    port: 0,
+    token: 'secret',
+    tabs,
+    vendors: [...VENDORS, { id: 'gemini', name: 'Gemini', url: 'https://gemini.google.com/', status: 'supported' }],
+    defaultTabId: 't0',
+    serverId: 'sid-test',
+    stateDir,
+    getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
+    getStatus: async ({ tabId }) => ({ ok: true, tabId, url: 'https://gemini.google.com/app', blocked: false, promptVisible: true, kind: null, tabs: tabs.listTabs() })
+  });
+  t.after(() => server.close());
+  return { stateDir, port: server.address().port };
+}
+
+function imageResult({ images }) {
+  return {
+    text: images.map((image) => `![${image.name}](<${image.path}>)`).join('\n'),
+    meta: {
+      oneShot: true,
+      completionEvidence: { source: 'image-output', observedAt: 1 },
+      conversationUrl: 'https://gemini.google.com/app/25456718fcb2c7ae',
+      freshChatUrl: 'https://gemini.google.com/app',
+      plainText: '',
+      sources: [],
+      toolUse: { state: 'none' },
+      images,
+      imagesShown: images.length,
+      answerSettings: { model: '4 Neon', mode: 'Deeper analysis', selection: 'Deeper analysis', source: 'mode-picker-menu-after-answer', unreadReason: null, imageModel: 'Nano Banana 3', imageModelSource: 'answer-progress-label' },
+      promptDelivery: { checked: true, complete: true, missingLineCount: 0 }
+    }
+  };
+}
+
+test('oneshot-http: a Gemini image run saves into its own run folder and the record lists each image with its pixel size', async (t) => {
+  const gemini = engineController(async (args) => {
+    const name = 'Gemini_Generated_Image_nfsdhlnfsdhlnfsd.jpeg';
+    const filePath = path.join(args.imageOutDir, name);
+    // The engine read the pixel size; the HTTP layer only records it.
+    const bytes = Buffer.from('synthetic jpeg');
+    await fs.writeFile(filePath, bytes);
+    return imageResult({ images: [{ path: filePath, name, mime: 'image/jpeg', bytes: bytes.length, sha256: 'c'.repeat(64), width: 2720, height: 1530, downloadMs: 1507 }] });
+  });
+  gemini.getUrl = async () => 'https://gemini.google.com/app/25456718fcb2c7ae';
+  const { port, stateDir } = await startWithGemini(t, { gemini });
+  const response = await req({ port, method: 'POST', pth: '/query', body: { prompt: 'A red bicycle.', vendorId: 'gemini', key: 'gemini-images', imageGeneration: true, maxImages: 3 } });
+  assert.equal(response.status, 200, JSON.stringify(response.data));
+  const call = gemini.calls.query[0];
+  assert.equal(call.imageGeneration, true);
+  assert.equal(call.maxImages, 3);
+  assert.equal(path.dirname(call.imageOutDir), path.join(stateDir, 'artifacts', 'runs'));
+
+  const run = (await req({ port, method: 'POST', pth: '/runs/get', body: { runId: response.data.runId } })).data.run;
+  assert.equal(run.status, 'success');
+  assert.equal(run.completionReceipt?.kind, 'assistant-response');
+  const manifest = run.outputManifest;
+  assert.equal(manifest.dir, call.imageOutDir);
+  assert.deepEqual(manifest.images.map((image) => [image.name, image.width, image.height, image.mime]), [['Gemini_Generated_Image_nfsdhlnfsdhlnfsd.jpeg', 2720, 1530, 'image/jpeg']]);
+  assert.equal(manifest.answerSettings.imageModel, 'Nano Banana 3');
+  assert.equal(manifest.transcript?.state, 'not_applicable');
+  const imageFile = manifest.files.find((file) => file.role === 'generated_image');
+  assert.equal(imageFile.path, manifest.images[0].path);
+  const metadata = JSON.parse(await fs.readFile(manifest.metadataPath, 'utf8'));
+  assert.deepEqual(metadata.images, manifest.images);
+  assert.equal(response.data.result.meta.outputManifest.images[0].width, 2720);
+});
+
+test('oneshot-http: an image answer that saved no image is not a success', async (t) => {
+  const gemini = engineController(async () => imageResult({ images: [] }));
+  const { port } = await startWithGemini(t, { gemini });
+  const response = await req({ port, method: 'POST', pth: '/query', body: { prompt: 'A red bicycle.', vendorId: 'gemini', key: 'gemini-images', imageGeneration: true } });
+  assert.notEqual(response.status, 200);
+  const run = (await req({ port, method: 'POST', pth: '/runs/get', body: { runId: (await req({ port, method: 'POST', pth: '/runs/list', body: {} })).data.runs[0].id } })).data.run;
+  assert.equal(run.status, 'error');
+  assert.equal(run.label, 'No image saved');
+  assert.equal(run.outputManifest, null);
+  assert.equal(run.completionReceipt, null);
+});
+
+test('oneshot-http: a text answer in place of an image keeps its text in the run record', async (t) => {
+  const answerText = 'I can\'t create that image. Could you describe the scene another way?';
+  const gemini = engineController(async () => {
+    const error = new Error('image_not_generated');
+    error.data = { preview: answerText, answerText, imageModel: 'Nano Banana 3', conversationUrl: 'https://gemini.google.com/app/abc' };
+    throw error;
+  });
+  const { port } = await startWithGemini(t, { gemini });
+  const response = await req({ port, method: 'POST', pth: '/query', body: { prompt: 'A red bicycle.', vendorId: 'gemini', key: 'gemini-images', imageGeneration: true } });
+  assert.equal(response.status, 409);
+  assert.equal(response.data.error, 'image_not_generated');
+  const runId = (await req({ port, method: 'POST', pth: '/runs/list', body: {} })).data.runs[0].id;
+  const run = (await req({ port, method: 'POST', pth: '/runs/get', body: { runId } })).data.run;
+  assert.equal(run.status, 'error');
+  assert.equal(run.label, 'No image generated');
+  assert.match(run.detail, /answered with text and no image/);
+  assert.equal(run.imageDebug.answerText, answerText);
+  assert.equal(run.conversationUrl, 'https://gemini.google.com/app/abc');
+});
+
+test('oneshot-http: a latest-image download on a Gemini tab is refused, and a ChatGPT image query gets no image folder', async (t) => {
+  const gemini = engineController(async () => assert.fail('no query expected'));
+  const chatgpt = {
+    calls: [],
+    runExclusive: async (fn) => await fn(),
+    getUrl: async () => 'https://chatgpt.com/c/abc',
+    query: async (args) => {
+      chatgpt.calls.push(args);
+      return { text: 'image created', meta: { completionEvidence: { source: 'image-output', observedAt: 1 }, conversationUrl: 'https://chatgpt.com/c/abc' } };
+    }
+  };
+  const { port } = await startWithGemini(t, { gemini, chatgpt });
+  for (const [pth, body] of [
+    ['/download-images', { key: 'gemini-images', vendorId: 'gemini' }],
+    ['/artifacts/save', { key: 'gemini-images', vendorId: 'gemini', mode: 'images' }],
+    ['/artifacts/save', { key: 'gemini-images', vendorId: 'gemini' }]
+  ]) {
+    const response = await req({ port, method: 'POST', pth, body });
+    assert.equal(response.status, 400, pth);
+    assert.equal(response.data.error, 'image_download_unsupported');
+    assert.equal(response.data.data.vendorId, 'gemini');
+  }
+  await req({ port, method: 'POST', pth: '/query', body: { prompt: 'A red bicycle.', vendorId: 'chatgpt', imageGeneration: true, maxImages: 3 } });
+  assert.equal(chatgpt.calls.length, 1);
+  assert.equal(chatgpt.calls[0].imageGeneration, true);
+  assert.equal('imageOutDir' in chatgpt.calls[0], false);
+  assert.equal('maxImages' in chatgpt.calls[0], false);
+});

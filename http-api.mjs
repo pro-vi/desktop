@@ -1870,7 +1870,9 @@ export function startHttpApi({
         detail: known.detail(detail),
         ...(detail?.stage ? { failureStage: detail.stage } : {}),
         ...(detail?.conversationUrl ? { conversationUrl: detail.conversationUrl } : {}),
-        ...(known.attachment ? { attachmentDebug: detail || null } : {})
+        ...(known.attachment ? { attachmentDebug: detail || null } : {}),
+        // The answer's text, or why the full-size download failed.
+        ...(known.imageDebug ? { imageDebug: detail || null } : {})
       };
     }
     if (message === 'missing_staged_prompt') {
@@ -2043,6 +2045,14 @@ export function startHttpApi({
         conversationUrl: detail?.conversationUrl || null
       };
     }
+    if (message === 'image_output_missing') {
+      return {
+        ...base,
+        status: 'error',
+        label: 'No image saved',
+        detail: 'The image answer finished, but no image file was saved, so the run has no output.'
+      };
+    }
     if (message === 'completion_evidence_missing') {
       return {
         ...base,
@@ -2096,6 +2106,7 @@ export function startHttpApi({
     chatUrl: String(chatUrl || '').trim() || null,
     projectUrl: String(projectUrl || '').trim() || null,
     imageGeneration: !!imageGeneration,
+    ...(oneShot && imageGeneration && body?.maxImages !== undefined ? { maxImages: positiveIntOr(body.maxImages, 6, 50) } : {}),
     // A one-shot site's intents are its own words; ChatGPT normalization would drop them.
     modeIntent: oneShot ? trimOrNull(modeIntent) : normalizeChatGptModeIntent(modeIntent, { fallback: null }),
     modelIntent: normalizeChatGptModelIntent(modelIntent, { fallback: null }),
@@ -2325,6 +2336,7 @@ export function startHttpApi({
       ...(outcome.promptDelivery ? { promptDelivery: outcome.promptDelivery } : {}),
       ...(outcome.promptStaging ? { promptStaging: outcome.promptStaging } : {}),
       ...(outcome.attachmentDebug ? { attachmentDebug: outcome.attachmentDebug } : {}),
+      ...(outcome.imageDebug ? { imageDebug: outcome.imageDebug } : {}),
       ...(outcome.failureStage ? { failureStage: outcome.failureStage } : {}),
       ...(outcome.responseDebug ? { responseDebug: outcome.responseDebug } : {}),
       ...(outcome.recovery ? { recovery: outcome.recovery } : {}),
@@ -2424,6 +2436,16 @@ export function startHttpApi({
 
   const researchTimeoutMs = (value, fallback = 45 * 60_000) => positiveIntOr(value, fallback, 90 * 60_000);
 
+  // A one-shot tab has no latest-image download: its image run saved the
+  // images already, and an empty list here would read as "no images".
+  const assertLatestImageDownload = (tabId) => {
+    const vendorId = getTabMeta(tabs, tabId)?.vendorId || null;
+    if (!oneShotAdapterFor(vendorId)) return;
+    const error = new Error('image_download_unsupported');
+    error.data = { vendorId };
+    throw error;
+  };
+
   const assertResearchTab = (tabId) => {
     const tabMeta = getTabMeta(tabs, tabId);
     const vendorId = normalizeVendorToken(tabMeta?.vendorId || '');
@@ -2516,6 +2538,21 @@ export function startHttpApi({
     };
   };
 
+  const queryOutDir = async ({ runId, tabMeta }) => await ensureRunArtifactsDir({
+    stateDir,
+    runId,
+    kind: 'query',
+    tabKey: tabMeta?.key || null,
+    vendorId: tabMeta?.vendorId || null
+  });
+
+  // A one-shot image run saves its full-size images while the page still
+  // shows them, into the folder its outputs are registered from afterwards.
+  const oneShotImageArgs = async ({ runId, tabMeta, imageGeneration, maxImages }) => {
+    if (!imageGeneration || !oneShotAdapterFor(tabMeta?.vendorId)) return {};
+    return { imageOutDir: await queryOutDir({ runId, tabMeta }), maxImages: positiveIntOr(maxImages, 6, 50) };
+  };
+
   const finalizeQueryOutputs = async ({
     runId,
     tabId,
@@ -2540,13 +2577,7 @@ export function startHttpApi({
       };
       throw err;
     }
-    const outDir = await ensureRunArtifactsDir({
-      stateDir,
-      runId,
-      kind: 'query',
-      tabKey: tabMeta?.key || null,
-      vendorId: tabMeta?.vendorId || null
-    });
+    const outDir = await queryOutDir({ runId, tabMeta });
     // A one-shot site's mode intent is its own word, which ChatGPT
     // normalization would drop; what its page showed is in answerSettings.
     const oneShot = result?.meta?.oneShot === true;
@@ -2554,8 +2585,21 @@ export function startHttpApi({
       ...queryUsageForResult({ result, conversationUrl, modeIntent, modelIntent, activeQuery }),
       ...(oneShot ? { modeIntent: trimOrNull(modeIntent), degradedFrom: result.meta.degradedFrom || null } : {})
     };
+    // A one-shot image answer is its saved images: one that saved none is not a success.
+    const savedImages = oneShot && completionEvidence.source === 'image-output'
+      ? (Array.isArray(result.meta.images) ? result.meta.images : [])
+      : null;
+    if (savedImages && !savedImages.length) {
+      const err = new Error('image_output_missing');
+      err.data = { reason: 'no_saved_image', imagesShown: result.meta.imagesShown ?? null };
+      throw err;
+    }
     const responsePath = await writeQueryResponseFile({ outDir, text: result?.text || '' });
     const oneShotRecord = oneShot ? await writeOneShotAnswerFiles({ outDir, meta: result.meta }) : null;
+    // The registered artifact keeps the file's real path, so the record does too.
+    const images = savedImages
+      ? await Promise.all(savedImages.map(async (image) => ({ ...image, path: await fs.realpath(image.path).catch(() => image.path) })))
+      : null;
     const metadataPath = path.join(outDir, 'metadata.json');
     await atomicWriteFile(
       metadataPath,
@@ -2573,6 +2617,7 @@ export function startHttpApi({
         completionEvidence: { source: completionEvidence.source, observedAt: completionEvidence.observedAt },
         responsePath,
         ...(oneShotRecord || {}),
+        ...(images ? { images } : {}),
         capturedAt: new Date().toISOString()
       }, null, 2)}\n`,
       { mode: 0o600 }
@@ -2605,7 +2650,15 @@ export function startHttpApi({
           { kind: 'file', filePath: oneShotRecord.responseTextPath, originalName: path.basename(oneShotRecord.responseTextPath), mime: 'text/plain', source: 'agentify_query', meta: { role: 'assistant_response_text' } },
           { kind: 'file', filePath: oneShotRecord.sourcesPath, originalName: path.basename(oneShotRecord.sourcesPath), mime: 'application/json', source: 'agentify_query', meta: { role: 'sources' } },
           { kind: 'file', filePath: oneShotRecord.toolUsePath, originalName: path.basename(oneShotRecord.toolUsePath), mime: 'application/json', source: 'agentify_query', meta: { role: 'tool_use' } }
-        ] : [])
+        ] : []),
+        ...(images ? images.map((image) => ({
+          kind: 'image',
+          filePath: image.path,
+          originalName: image.name,
+          mime: image.mime,
+          source: 'agentify_image_gen',
+          meta: { role: 'generated_image', width: image.width, height: image.height }
+        })) : [])
       ]
     });
     const outputManifest = {
@@ -2613,6 +2666,7 @@ export function startHttpApi({
       responsePath,
       metadataPath,
       ...(oneShotRecord || {}),
+      ...(images ? { images } : {}),
       modelUsed: usage.modelUsed || null,
       ...modeFieldsFromUsage(usage),
       // Transcript publication state persisted with the manifest: `pending`
@@ -3791,6 +3845,7 @@ export function startHttpApi({
             timeoutMs: effectiveTimeoutMs,
             onProgress: (patch) => patchActiveQuery(tabId, patch),
             imageGeneration,
+            ...(await oneShotImageArgs({ runId: op.id, tabMeta, imageGeneration, maxImages: original.logicalRequest?.maxImages })),
             modeIntent: originalModeIntent,
             modelIntent: originalModelIntent,
             durableObservation: true
@@ -4877,6 +4932,7 @@ export function startHttpApi({
                   timeoutMs,
                   onProgress: (patch) => patchActiveQuery(tabId, patch),
                   imageGeneration,
+                  ...(await oneShotImageArgs({ runId: op.id, tabMeta, imageGeneration, maxImages: body.maxImages })),
                   modeIntent,
                   modelIntent,
                   durableObservation: true
@@ -5693,6 +5749,7 @@ export function startHttpApi({
         const body = await parseBody(req);
         const maxImages = positiveIntOr(body.maxImages, 6, 50);
         const tabId = await resolveTab({ tabs, defaultTabId, body, url, showTabsByDefault: governor.showTabsByDefault, createIfMissing: true, vendors });
+        assertLatestImageDownload(tabId);
         const controller = tabs.getControllerById(tabId);
         let saved;
         try {
@@ -5724,6 +5781,7 @@ export function startHttpApi({
           createIfMissing: true,
           vendors
         });
+        if (mode === 'images' || mode === 'all') assertLatestImageDownload(tabId);
         const controller = tabs.getControllerById(tabId);
         let saved;
         try {
