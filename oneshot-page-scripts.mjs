@@ -72,7 +72,7 @@ export function readPageState(a, h) {
   return {
     url: String(location.href || ''),
     readyState: String(document.readyState || ''),
-    // A minimized Chrome window reads "hidden" and takes no clicks (2026-12-09).
+    // A minimized Chrome window reads "hidden" and takes no clicks (Chrome 158.0.8127.108, 2026-12-09).
     visibility: String(document.visibilityState || ''),
     composerVisible: !!composer,
     signedOut: h.all(a.signedOut).some(h.visible),

@@ -682,8 +682,9 @@ export class OneShotController {
         const conversationUrl = await this.getUrl().catch(() => null);
         error.data = { ...(error.data || {}), conversationUrl: error.data?.conversationUrl || conversationUrl };
       }
-      // A hidden window takes no clicks on the Chrome backend, so a menu that
-      // never opened before Send is most likely that.
+      // A hidden window takes no clicks on the Chrome backend (Chrome
+      // 158.0.8127.108, 2026-12-09), so a menu that never opened before Send
+      // is most likely that.
       if (!run.sendClicked && run.pageVisibility === 'hidden' && error && typeof error === 'object') {
         error.data = { ...(error.data || {}), pageVisibility: 'hidden' };
       }

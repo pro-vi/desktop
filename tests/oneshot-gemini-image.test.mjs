@@ -115,7 +115,7 @@ function renderImagePage(state) {
   rows.push(el('button', {
     matches: [sel('upload-menu-button')],
     rect: { x: 60, y: 650, w: 32, h: 32 },
-    // A minimized Chrome window takes no clicks (2026-12-09).
+    // A minimized Chrome window takes no clicks (Chrome 158.0.8127.108, 2026-12-09).
     onClick: () => {
       if (state.visibilityState === 'hidden') return;
       state.menu = state.menu === 'tools' ? null : 'tools';
