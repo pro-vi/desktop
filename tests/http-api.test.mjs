@@ -9251,8 +9251,8 @@ for (const exceptionSource of ['renderer', 'host']) {
   });
 }
 
-test('http-api: composer focus and staging failures return conflicts without success receipts', async (t) => {
-  for (const errorCode of ['prompt_focus_failed', 'prompt_staging_failed']) {
+test('http-api: composer focus, staging and disabled-send failures return conflicts without success receipts', async (t) => {
+  for (const errorCode of ['prompt_focus_failed', 'prompt_staging_failed', 'composer_submit_disabled']) {
     await t.test(errorCode, async (t) => {
       const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-composer-failure-'));
       t.after(() => fs.rm(stateDir, { recursive: true, force: true }));

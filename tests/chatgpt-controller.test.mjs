@@ -6069,7 +6069,7 @@ function composerInputController(page) {
   return new ChatGPTController({ page, selectors: { promptTextarea: '[role="textbox"]' } });
 }
 
-async function nativeSubmitterFixture(t, { tag = 'button', type = 'submit', foreignForm = false, changeType = false, secondary = false } = {}) {
+async function nativeSubmitterFixture(t, { tag = 'button', type = 'submit', foreignForm = false, changeType = false, secondary = false, disabledChecks = 0, submitReadyTimeoutMs, expectError = null } = {}) {
   const realNow = Date.now;
   let now = 15_000_000;
   Date.now = () => now += 1_000;
@@ -6109,7 +6109,12 @@ async function nativeSubmitterFixture(t, { tag = 'button', type = 'submit', fore
   const originalEvaluate = page.evaluate.bind(page);
   const originalMouseUp = page.mouseUp.bind(page);
   let phase = null;
+  let chooseChecks = 0;
   page.evaluate = async js => {
+    if (js.includes('already_generating')) {
+      chooseChecks += 1;
+      send.disabled = chooseChecks <= disabledChecks;
+    }
     if (js.includes('already_generating') || js.includes('form.requestSubmit(submitBtn);') || js.includes('prompt?.focus?.();')) {
       prompt.value = sent ? '' : page.draft;
       prompt.textContent = prompt.value;
@@ -6136,25 +6141,49 @@ async function nativeSubmitterFixture(t, { tag = 'button', type = 'submit', fore
       if (!secondary) sent = true;
     } else clicks.push(file);
   };
-  const controller = new ChatGPTController({ page, vendorId: 'chatgpt', selectors: {
+  const controller = new ChatGPTController({ page, vendorId: 'chatgpt', submitReadyTimeoutMs, selectors: {
     promptTextarea: '#prompt-textarea',
     sendButton: 'button[title*="run" i], [data-testid="send-button"], input[type="submit"], input[type="image"]',
     stopButton: '[data-testid="stop-button"]'
   } });
-  const result = await controller.send({ text: 'fixture', onProgress: patch => {
+  const sending = controller.send({ text: 'fixture', onProgress: patch => {
     phase = patch.phase || phase;
     if (patch.sendDebug?.stage === 'choose_action') {
       decisions.push(patch.sendDebug);
       if (changeType) send.attrs.type = 'button';
     }
   } });
+  if (expectError) {
+    await assert.rejects(sending, { message: expectError });
+    return { submissions, clicks, keys, send, chooseChecks };
+  }
+  const result = await sending;
   assert.equal(result.ok, true);
   assert.equal(sent, true);
   assert.ok(clicks.every(node => node === send), 'The file card must never be clicked to submit');
   assert.equal(decisions[0].requestSubmit, type !== 'button');
   if (type !== 'button') assert.equal(decisions[0].submitter.testId, 'send-button');
-  return { submissions, clicks, keys, send };
+  return { submissions, clicks, keys, send, chooseChecks };
 }
+
+// A file still uploading keeps ChatGPT's Send disabled; seen 2026-12-09 with nine
+// attachments, when the send pressed Enter on the disabled composer instead.
+test('chatgpt-controller: send waits for the composer submit control to enable', async t => {
+  const { submissions, clicks, keys, chooseChecks } = await nativeSubmitterFixture(t, { disabledChecks: 2 });
+  assert.equal(chooseChecks, 3);
+  assert.equal(submissions.length, 1);
+  assert.equal(clicks.length, 0);
+  assert.equal(keys.length, 0);
+});
+
+test('chatgpt-controller: send fails closed when the composer submit control stays disabled', async t => {
+  const { submissions, clicks, keys } = await nativeSubmitterFixture(t, {
+    disabledChecks: Infinity, submitReadyTimeoutMs: 4_000, expectError: 'composer_submit_disabled'
+  });
+  assert.equal(submissions.length, 0);
+  assert.equal(clicks.length, 0);
+  assert.equal(keys.length, 0);
+});
 
 for (const [name, options] of [
   ['submit button', {}],

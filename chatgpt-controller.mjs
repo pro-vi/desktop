@@ -634,6 +634,7 @@ export class ChatGPTController {
     captureHostTimeoutMs = 330_000,
     navigationTimeoutMs = 30_000,
     responseSettlementTimeoutMs = 5_000,
+    submitReadyTimeoutMs = 180_000,
     modeReadRetryDelayMs = 2_000
   }) {
     this.page = page;
@@ -662,6 +663,11 @@ export class ChatGPTController {
       parsedResponseSettlementTimeoutMs >= 1 && parsedResponseSettlementTimeoutMs <= 30_000
       ? parsedResponseSettlementTimeoutMs
       : 5_000;
+    const parsedSubmitReadyTimeoutMs = Math.floor(Number(submitReadyTimeoutMs));
+    this.submitReadyTimeoutMs = Number.isSafeInteger(parsedSubmitReadyTimeoutMs) &&
+      parsedSubmitReadyTimeoutMs >= 1 && parsedSubmitReadyTimeoutMs <= 10 * 60_000
+      ? parsedSubmitReadyTimeoutMs
+      : 180_000;
     this.modeReadRetryDelayMs = modeReadRetryDelayMs;
     this.onBlocked = onBlocked;
     this.onUnblocked = onUnblocked;
@@ -6187,7 +6193,7 @@ export class ChatGPTController {
     const stopSel = JSON.stringify(this.selectors.stopButton);
     let lastSendDebug = null;
     const preSendStopToken = crypto.randomUUID();
-    const res = await this.#eval(`(() => {
+    const chooseActionJs = `(() => {
       const host = location.hostname || '';
       const visible = (n) => {
         const r = n.getBoundingClientRect();
@@ -6297,6 +6303,16 @@ export class ChatGPTController {
       const promptRect = prompt ? prompt.getBoundingClientRect() : null;
       if (!prompt || promptLen <= 0) return { ok:false, error:'missing_staged_prompt', host };
       const form = prompt?.closest('form') || null;
+      // With the prompt staged, ChatGPT keeps the form's submit control disabled
+      // until every attached file has uploaded, and any other control sends
+      // nothing (seen 2026-12-09 with nine attachments).
+      const formSubmits = form
+        ? Array.from(form.querySelectorAll('button, [role=\"button\"]')).filter((n) =>
+            visible(n) && !looksVoiceLike(n) && n.form === form && n.type === 'submit')
+        : [];
+      if (formSubmits.length > 0 && formSubmits.every(disabled)) {
+        return { ok:false, error:'composer_submit_disabled', host, promptLen, submitter: describeControl(formSubmits[0]) };
+      }
       const submitter = form
         ? Array.from(form.querySelectorAll(${sendSel})).find((n) =>
             visible(n) && !disabled(n) && !looksVoiceLike(n) && n.form === form && (
@@ -6362,7 +6378,14 @@ export class ChatGPTController {
         composerHasForm: !!form,
         candidateCount: pool.length
       };
-    })()`);
+    })()`;
+    const submitReadyDeadline = Date.now() + this.submitReadyTimeoutMs;
+    let res = await this.#eval(chooseActionJs);
+    while (res?.error === 'composer_submit_disabled' && Date.now() < submitReadyDeadline) {
+      await sleep(500);
+      this.#throwIfStopRequested();
+      res = await this.#eval(chooseActionJs);
+    }
     if (!res?.ok) {
       const err = new Error(res?.error || 'send_failed');
       err.data = res;

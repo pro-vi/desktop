@@ -176,6 +176,7 @@ function mapErrorToHttp(error) {
   if (msg === 'prompt_focus_failed') return { code: 409, body: { error: msg, data: error?.data || null } };
   if (msg === 'prompt_staging_failed') return { code: 409, body: { error: msg, ...stagingFailureFields(error?.data), data: error?.data || null } };
   if (msg === 'send_not_triggered') return { code: 409, body: { error: 'send_not_triggered', data: error?.data || null } };
+  if (msg === 'composer_submit_disabled') return { code: 409, body: { error: 'composer_submit_disabled', data: error?.data || null } };
   if (msg === 'shared_chat_materialization_failed') return { code: 409, body: { error: 'shared_chat_materialization_failed', data: error?.data || null } };
   if (msg === 'conversation-not-live-bound') return { code: 409, body: { error: 'conversation-not-live-bound' } };
   if (msg === 'missing_tabId') return { code: 400, body: { error: 'missing_tabId' } };
@@ -1910,6 +1911,14 @@ export function startHttpApi({
         label: 'Prompt not sent',
         detail: 'The provider UI never acknowledged the send action.',
         sendDebug: detail?.sendDebug || null
+      };
+    }
+    if (message === 'composer_submit_disabled') {
+      return {
+        ...base,
+        status: 'error',
+        label: 'Prompt not sent',
+        detail: 'Send stayed disabled, usually because an attachment never finished uploading. No prompt was sent.'
       };
     }
     if (message === 'rate_limited') {
