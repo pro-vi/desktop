@@ -362,10 +362,12 @@ export class ChromeCdpConnection {
 }
 
 // Chrome keeps one download folder for the whole browser
-// (Browser.setDownloadBehavior) and sends every tab's Browser.downloadWillBegin
-// to every listener, so two captures open at once could each take the other's
-// file. Captures in one browser therefore take turns. A capture waits at most
-// its own time limit for its turn, and that limit starts again with the turn.
+// (Browser.setDownloadBehavior): a file lands in the folder the last capture
+// set, whichever tab started it, and every tab's download events reach every
+// capture. Captures in one browser therefore take turns, and each drops the
+// downloads another of our tabs started (#downloadEventsNotFromOtherTabs). A
+// capture waits at most its own time limit for its turn, and that limit
+// starts again with the turn.
 class DownloadTurns {
   #last = Promise.resolve();
 
@@ -381,12 +383,13 @@ class DownloadTurns {
 }
 
 class ChromeCdpPageAdapter {
-  constructor({ client, targetId, sessionId, windowId = null, downloadTurns }) {
+  constructor({ client, targetId, sessionId, windowId = null, downloadTurns, downloadTab }) {
     this.client = client;
     this.targetId = targetId;
     this.sessionId = sessionId;
     this.windowId = windowId;
     this.downloadTurns = downloadTurns;
+    this.downloadTab = downloadTab;
     this.closed = false;
     this.minimized = false;
   }
@@ -633,6 +636,32 @@ class ChromeCdpPageAdapter {
     );
   }
 
+  // Passes a capture the download events of every download except those
+  // another of our tabs started, even after that tab's own capture ended; a
+  // download whose owner is not one of our open tabs passes. Finding the
+  // owner can take a CDP call, so a download's events wait for the answer and
+  // then follow in order. A progress event whose start this capture did not
+  // see passes at once.
+  #downloadEventsNotFromOtherTabs({ onBegin, onProgress }) {
+    const passes = new Map();
+    let closed = false;
+    const offBegin = this.client.on('Browser.downloadWillBegin', (params) => {
+      const pass = this.downloadTab(params?.frameId).catch(() => null).then((tab) => !tab || tab === this.targetId);
+      passes.set(String(params?.guid || '').trim(), pass);
+      void pass.then((ok) => ok && !closed && onBegin(params));
+    });
+    const offProgress = this.client.on('Browser.downloadProgress', (params) => {
+      const pass = passes.get(String(params?.guid || '').trim());
+      if (!pass) onProgress(params);
+      else void pass.then((ok) => ok && !closed && onProgress(params));
+    });
+    return () => {
+      closed = true;
+      offBegin();
+      offProgress();
+    };
+  }
+
   async waitForDownload({ timeoutMs = 15_000, outDir } = {}) {
     const targetDir = String(outDir || '').trim();
     if (!targetDir) return null;
@@ -716,8 +745,7 @@ class ChromeCdpPageAdapter {
       let timer = null;
 
       const cleanup = () => {
-        try { offBegin?.(); } catch {}
-        try { offProgress?.(); } catch {}
+        try { offEvents?.(); } catch {}
         if (timer) clearTimeout(timer);
       };
 
@@ -741,22 +769,23 @@ class ChromeCdpPageAdapter {
         });
       };
 
-      const offBegin = this.client.on('Browser.downloadWillBegin', (params) => {
-        if (guid) return;
-        guid = String(params?.guid || '').trim() || guid;
-        suggestedFilename = String(params?.suggestedFilename || '').trim() || suggestedFilename;
-        sourceUrl = String(params?.url || '').trim() || sourceUrl;
-      });
-
-      const offProgress = this.client.on('Browser.downloadProgress', (params) => {
-        const eventGuid = String(params?.guid || '').trim();
-        if (guid && eventGuid && eventGuid !== guid) return;
-        if (!guid && eventGuid) guid = eventGuid;
-        const state = String(params?.state || '').trim().toLowerCase();
-        if (state === 'completed') {
-          void finish('completed');
-        } else if (state === 'canceled' || state === 'interrupted') {
-          void finish(state);
+      const offEvents = this.#downloadEventsNotFromOtherTabs({
+        onBegin: (params) => {
+          if (guid) return;
+          guid = String(params?.guid || '').trim() || guid;
+          suggestedFilename = String(params?.suggestedFilename || '').trim() || suggestedFilename;
+          sourceUrl = String(params?.url || '').trim() || sourceUrl;
+        },
+        onProgress: (params) => {
+          const eventGuid = String(params?.guid || '').trim();
+          if (guid && eventGuid && eventGuid !== guid) return;
+          if (!guid && eventGuid) guid = eventGuid;
+          const state = String(params?.state || '').trim().toLowerCase();
+          if (state === 'completed') {
+            void finish('completed');
+          } else if (state === 'canceled' || state === 'interrupted') {
+            void finish(state);
+          }
         }
       });
 
@@ -778,15 +807,13 @@ class ChromeCdpPageAdapter {
     let suggestedFilename = null;
     let sourceUrl = null;
     let timer = null;
-    let offBegin = null;
-    let offProgress = null;
+    let offEvents = null;
     let beforeNames = new Set();
     let releaseTurn = null;
     const startedAt = Date.now();
 
     const cleanup = () => {
-      try { offBegin?.(); } catch {}
-      try { offProgress?.(); } catch {}
+      try { offEvents?.(); } catch {}
       if (timer) clearTimeout(timer);
     };
     const removePartial = async () => {
@@ -875,56 +902,59 @@ class ChromeCdpPageAdapter {
         return;
       }
 
-      offBegin = this.client.on('Browser.downloadWillBegin', (params) => {
-        if (guid || settled) return;
-        guid = String(params?.guid || '').trim() || null;
-        suggestedFilename = String(params?.suggestedFilename || '').trim() || null;
-        sourceUrl = String(params?.url || '').trim() || null;
-      });
-      offProgress = this.client.on('Browser.downloadProgress', (params) => {
-        if (settled) return;
-        const eventGuid = String(params?.guid || '').trim();
-        if (guid && eventGuid && eventGuid !== guid) return;
-        if (!guid && eventGuid) guid = eventGuid;
-        const receivedBytes = Number(params?.receivedBytes || 0);
-        if (byteLimit !== null && Number.isFinite(receivedBytes) && receivedBytes > byteLimit) {
-          void finish(
-            { status: 'size_limit_exceeded', maxBytes: byteLimit },
-            { cancelDownload: true, discard: true }
-          );
-          return;
-        }
-        const state = String(params?.state || '').trim().toLowerCase();
-        if (state === 'completed') {
-          void (async () => {
-            await sleep(150);
-            const filePath = await findDownloadedFile();
-            if (!filePath) {
-              await finish({ status: 'interrupted' }, { discard: true });
-              return;
-            }
-            if (byteLimit !== null) {
-              const stat = await fs.stat(filePath).catch(() => null);
-              if (Number(stat?.size || 0) > byteLimit) {
-                suggestedFilename = path.basename(filePath);
-                await finish(
-                  { status: 'size_limit_exceeded', maxBytes: byteLimit },
-                  { discard: true }
-                );
+      // The caller clicks only once the capture is ready, so its own download
+      // always shows its start here; only a start this capture saw is taken.
+      offEvents = this.#downloadEventsNotFromOtherTabs({
+        onBegin: (params) => {
+          if (guid || settled) return;
+          guid = String(params?.guid || '').trim() || null;
+          suggestedFilename = String(params?.suggestedFilename || '').trim() || null;
+          sourceUrl = String(params?.url || '').trim() || null;
+        },
+        onProgress: (params) => {
+          if (settled) return;
+          const eventGuid = String(params?.guid || '').trim();
+          if (!guid || (eventGuid && eventGuid !== guid)) return;
+          const receivedBytes = Number(params?.receivedBytes || 0);
+          if (byteLimit !== null && Number.isFinite(receivedBytes) && receivedBytes > byteLimit) {
+            void finish(
+              { status: 'size_limit_exceeded', maxBytes: byteLimit },
+              { cancelDownload: true, discard: true }
+            );
+            return;
+          }
+          const state = String(params?.state || '').trim().toLowerCase();
+          if (state === 'completed') {
+            void (async () => {
+              await sleep(150);
+              const filePath = await findDownloadedFile();
+              if (!filePath) {
+                await finish({ status: 'interrupted' }, { discard: true });
                 return;
               }
-            }
-            await finish({
-              status: 'completed',
-              path: filePath,
-              name: path.basename(filePath),
-              suggestedName: suggestedFilename || path.basename(filePath),
-              mime: null,
-              source: sourceUrl
-            });
-          })();
-        } else if (state === 'canceled' || state === 'interrupted') {
-          void finish({ status: state }, { discard: true });
+              if (byteLimit !== null) {
+                const stat = await fs.stat(filePath).catch(() => null);
+                if (Number(stat?.size || 0) > byteLimit) {
+                  suggestedFilename = path.basename(filePath);
+                  await finish(
+                    { status: 'size_limit_exceeded', maxBytes: byteLimit },
+                    { discard: true }
+                  );
+                  return;
+                }
+              }
+              await finish({
+                status: 'completed',
+                path: filePath,
+                name: path.basename(filePath),
+                suggestedName: suggestedFilename || path.basename(filePath),
+                mime: null,
+                source: sourceUrl
+              });
+            })();
+          } else if (state === 'canceled' || state === 'interrupted') {
+            void finish({ status: state }, { discard: true });
+          }
         }
       });
       timer = setTimeout(() => {
@@ -1063,6 +1093,10 @@ export class ChromeCdpBrowserBackend {
     this.started = false;
     this.tabClosers = new Map();
     this.downloadTurns = new DownloadTurns();
+    // Every tab this backend opened (never shrinks), and the open ones'
+    // sessions, for downloadTab.
+    this.tabTargetIds = new Set();
+    this.tabSessions = new Map();
     this.chromeUserDataDir =
       this.profileMode === 'existing' ? defaultChromeUserDataDir() : path.join(this.stateDir, 'chrome-user-data');
     this.boundTargetDestroyed = null;
@@ -1138,6 +1172,7 @@ export class ChromeCdpBrowserBackend {
       this.client = new ChromeCdpConnection(wsUrl);
       await this.client.connect();
       this.boundTargetDestroyed = this.client.on('Target.targetDestroyed', ({ targetId }) => {
+        this.tabSessions.delete(String(targetId || ''));
         const closer = this.tabClosers.get(String(targetId || ''));
         if (!closer) return;
         this.tabClosers.delete(String(targetId || ''));
@@ -1182,6 +1217,23 @@ export class ChromeCdpBrowserBackend {
 
   setQuitting() {}
 
+  // The tab of ours whose page started a download, from the frame
+  // Browser.downloadWillBegin names, or null. A page's main frame has the
+  // page's target id; a frame inside a page, in its process or not, has an id
+  // of its own that only that page's session finds an owner element for
+  // (DOM.getFrameOwner; Chrome 158.0.8127.108, checked 2026-12-09). Gemini's
+  // full-size download starts in such an iframe. A closed tab's main frame
+  // still counts; its iframes no longer can. The first tab that answers wins,
+  // and no answer within 2 s counts as no tab of ours.
+  async downloadTab(frameId) {
+    const id = String(frameId || '');
+    if (!id) return null;
+    if (this.tabTargetIds.has(id)) return id;
+    const owner = Promise.any([...this.tabSessions].map(([targetId, sessionId]) =>
+      this.client.send('DOM.getFrameOwner', { frameId: id }, sessionId).then(() => targetId))).catch(() => null);
+    return (await settleWithin(owner, 2_000)) || null;
+  }
+
   async createSession({ url, show = false, onClosed } = {}) {
     await this.start();
 
@@ -1193,6 +1245,7 @@ export class ChromeCdpBrowserBackend {
     }
     const targetId = String(target?.targetId || '').trim();
     if (!targetId) throw new Error('chrome_cdp_target_create_failed');
+    this.tabTargetIds.add(targetId);
     try {
       const attach = await this.client.send('Target.attachToTarget', { targetId, flatten: true });
       const sessionId = String(attach?.sessionId || '').trim();
@@ -1204,7 +1257,14 @@ export class ChromeCdpBrowserBackend {
         if (browserWindow && Number.isFinite(browserWindow.windowId)) windowId = browserWindow.windowId;
       } catch {}
 
-      const page = new ChromeCdpPageAdapter({ client: this.client, targetId, sessionId, windowId, downloadTurns: this.downloadTurns });
+      const page = new ChromeCdpPageAdapter({
+        client: this.client,
+        targetId,
+        sessionId,
+        windowId,
+        downloadTurns: this.downloadTurns,
+        downloadTab: (frameId) => this.downloadTab(frameId)
+      });
       await page.initialize({ userAgent: this.userAgent });
       if (show) await page.bringToFront().catch(() => {});
       else await page.minimize().catch(() => {});
@@ -1213,6 +1273,7 @@ export class ChromeCdpBrowserBackend {
         page.markClosed();
         onClosed?.();
       });
+      this.tabSessions.set(targetId, sessionId);
       this.onChanged?.();
 
       return {
@@ -1220,6 +1281,7 @@ export class ChromeCdpBrowserBackend {
         presenter: new ChromeCdpPresenter(page),
         close: async () => {
           this.tabClosers.delete(targetId);
+          this.tabSessions.delete(targetId);
           try {
             await page.close();
           } catch {}
@@ -1253,5 +1315,6 @@ export class ChromeCdpBrowserBackend {
     this.chromeProcess = null;
     this.started = false;
     this.tabClosers.clear();
+    this.tabSessions.clear();
   }
 }

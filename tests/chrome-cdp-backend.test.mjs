@@ -309,6 +309,15 @@ test('chrome-cdp-backend: beginDownloadCapture cancels oversized files and remov
 
 // Two tabs on one fake Chrome that, like Chrome, keeps one download folder for
 // the whole browser: the folder the latest Browser.setDownloadBehavior named.
+// A frame inside a tab has an id of its own, and only that tab's session finds
+// its owner (DOM.getFrameOwner), a little later, as a CDP call does.
+const FRAMES_IN_TABS = new Map([
+  ['IFRAME-IN-A', 'session-1'],
+  ['DOWNLOADER-IN-A', 'session-1'],
+  ['DOWNLOADER-IN-B', 'session-2'],
+  ['REPORT-IFRAME-IN-B', 'session-2']
+]);
+
 async function createSharedDownloadBrowser(t) {
   const listeners = new Map();
   let folder = null;
@@ -316,11 +325,17 @@ async function createSharedDownloadBrowser(t) {
   const client = {
     connected: true,
     ws: {},
-    async send(method, params = {}) {
+    async send(method, params = {}, sessionId) {
       if (method === 'Target.createTarget') return { targetId: `target-${++targets}` };
       if (method === 'Target.attachToTarget') return { sessionId: `session-${targets}` };
       if (method === 'Browser.getWindowForTarget') return { windowId: targets };
       if (method === 'Browser.setDownloadBehavior') folder = params.downloadPath;
+      if (method === 'DOM.getFrameOwner') {
+        if (params.frameId === 'FRAME-NO-ANSWER') return await new Promise(() => {});
+        await tick(15);
+        if (FRAMES_IN_TABS.get(params.frameId) !== sessionId) throw new Error('Frame with the given id was not found.');
+        return { backendNodeId: 1 };
+      }
       return {};
     },
     on(method, handler) {
@@ -331,17 +346,25 @@ async function createSharedDownloadBrowser(t) {
   const backend = new ChromeCdpBrowserBackend({ stateDir: '/tmp/agentify-download-turns-test' });
   backend.started = true;
   backend.client = client;
-  const tabA = (await backend.createSession({ url: 'https://gemini.google.com/app' })).page;
+  const sessionA = await backend.createSession({ url: 'https://gemini.google.com/app' });
+  const tabA = sessionA.page;
   const tabB = (await backend.createSession({ url: 'https://chatgpt.com/' })).page;
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-download-turns-'));
   t.after(async () => await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   // A download Chrome starts: it lands in the browser's folder of the moment.
-  const download = async (guid, name) => {
-    for (const handler of listeners.get('Browser.downloadWillBegin') || []) handler({ guid, suggestedFilename: name, url: `blob:${guid}` });
+  // frameId is the frame that started it; a tab's main frame has the tab's
+  // target id, as in Chrome.
+  const download = async (guid, name, frameId = undefined) => {
+    for (const handler of listeners.get('Browser.downloadWillBegin') || []) handler({ guid, frameId, suggestedFilename: name, url: `blob:${guid}` });
     await fs.writeFile(path.join(folder, name), name, 'utf8');
     for (const handler of listeners.get('Browser.downloadProgress') || []) handler({ guid, state: 'completed', receivedBytes: name.length });
   };
-  return { tabA, tabB, download, folder: () => folder, dir: (name) => path.join(root, name) };
+  // Only the progress of a download whose start no capture saw.
+  const progressOnly = async (guid, name) => {
+    await fs.writeFile(path.join(folder, name), name, 'utf8');
+    for (const handler of listeners.get('Browser.downloadProgress') || []) handler({ guid, state: 'completed', receivedBytes: name.length });
+  };
+  return { tabA, tabB, closeTabA: sessionA.close, download, progressOnly, folder: () => folder, dir: (name) => path.join(root, name) };
 }
 
 const tick = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -419,6 +442,119 @@ test('chrome-cdp-backend: a report download waits for an open capture and keeps 
   await tick(10);
   await download('dl-report', 'report.md');
   assert.equal((await report)?.path, path.join(dir('report'), 'report.md'));
+});
+
+test('chrome-cdp-backend: a download another tab started after its own capture ended is not taken by the next capture', async (t) => {
+  const { tabA, tabB, download, folder, dir } = await createSharedDownloadBrowser(t);
+  const captureA = tabA.beginDownloadCapture({ outDir: dir('a'), timeoutMs: 200 });
+  assert.equal(await captureA.ready, true);
+  const captureB = tabB.beginDownloadCapture({ outDir: dir('b'), timeoutMs: 2_000 });
+  assert.equal((await captureA.outcome).status, 'timeout');
+  assert.equal(await captureB.ready, true);
+  assert.equal(folder(), dir('b'));
+  // A's download begins late, in B's folder; B's own comes after it.
+  await download('dl-a', 'image-a.jpeg', tabA.targetId);
+  await download('dl-b', 'image-b.jpeg', tabB.targetId);
+  const outcomeB = await captureB.outcome;
+  assert.equal(outcomeB.status, 'completed');
+  assert.equal(outcomeB.path, path.join(dir('b'), 'image-b.jpeg'));
+});
+
+test('chrome-cdp-backend: a download another tab\'s iframe started after its capture ended is not taken by the next capture', async (t) => {
+  const { tabA, tabB, download, dir } = await createSharedDownloadBrowser(t);
+  const captureA = tabA.beginDownloadCapture({ outDir: dir('a'), timeoutMs: 200 });
+  assert.equal(await captureA.ready, true);
+  const captureB = tabB.beginDownloadCapture({ outDir: dir('b'), timeoutMs: 2_000 });
+  assert.equal((await captureA.outcome).status, 'timeout');
+  assert.equal(await captureB.ready, true);
+  // Gemini starts its full-size download in an iframe of its page.
+  await download('dl-a', 'image-a.jpeg', 'DOWNLOADER-IN-A');
+  await download('dl-b', 'image-b.jpeg', 'DOWNLOADER-IN-B');
+  const outcomeB = await captureB.outcome;
+  assert.equal(outcomeB.status, 'completed');
+  assert.equal(outcomeB.path, path.join(dir('b'), 'image-b.jpeg'));
+});
+
+test('chrome-cdp-backend: a download from a frame no tab of ours owns is taken', async (t) => {
+  const { tabA, download, dir } = await createSharedDownloadBrowser(t);
+  const captureA = tabA.beginDownloadCapture({ outDir: dir('a'), timeoutMs: 2_000 });
+  assert.equal(await captureA.ready, true);
+  await download('dl-x', 'unowned.txt', 'FRAME-NO-TAB-OWNS');
+  assert.equal((await captureA.outcome).path, path.join(dir('a'), 'unowned.txt'));
+});
+
+test('chrome-cdp-backend: a download whose frame owner never answers passes after the lookup limit', { timeout: 6_000 }, async (t) => {
+  const { tabA, download, dir } = await createSharedDownloadBrowser(t);
+  const captureA = tabA.beginDownloadCapture({ outDir: dir('a'), timeoutMs: 4_000 });
+  assert.equal(await captureA.ready, true);
+  await download('dl-x', 'slow-owner.txt', 'FRAME-NO-ANSWER');
+  const outcomeA = await captureA.outcome;
+  assert.equal(outcomeA.status, 'completed');
+  assert.equal(outcomeA.path, path.join(dir('a'), 'slow-owner.txt'));
+});
+
+test('chrome-cdp-backend: a download from a tab that has closed since is still not taken', async (t) => {
+  const { tabA, tabB, closeTabA, download, dir } = await createSharedDownloadBrowser(t);
+  await closeTabA();
+  const captureB = tabB.beginDownloadCapture({ outDir: dir('b'), timeoutMs: 2_000 });
+  assert.equal(await captureB.ready, true);
+  await download('dl-a', 'image-a.jpeg', tabA.targetId);
+  // Let the owner lookup of A's download finish before B's own begins.
+  await tick(100);
+  await download('dl-b', 'image-b.jpeg', tabB.targetId);
+  assert.equal((await captureB.outcome).path, path.join(dir('b'), 'image-b.jpeg'));
+});
+
+test('chrome-cdp-backend: a capture does not take a download whose start it did not see', async (t) => {
+  const { tabB, download, progressOnly, dir } = await createSharedDownloadBrowser(t);
+  const captureB = tabB.beginDownloadCapture({ outDir: dir('b'), timeoutMs: 2_000 });
+  assert.equal(await captureB.ready, true);
+  // A download that began before B listened: B sees only its progress. B's
+  // own download comes after the time a capture takes to settle on a file.
+  await progressOnly('dl-earlier', 'earlier.jpeg');
+  await tick(400);
+  await download('dl-b', 'image-b.jpeg', tabB.targetId);
+  const outcomeB = await captureB.outcome;
+  assert.equal(outcomeB.status, 'completed');
+  assert.equal(outcomeB.path, path.join(dir('b'), 'image-b.jpeg'));
+});
+
+test('chrome-cdp-backend: a capture that skipped another tab\'s download and saw none of its own ends at its own limit', async (t) => {
+  const { tabA, tabB, download, dir } = await createSharedDownloadBrowser(t);
+  const captureB = tabB.beginDownloadCapture({ outDir: dir('b'), timeoutMs: 300 });
+  assert.equal(await captureB.ready, true);
+  await download('dl-a', 'image-a.jpeg', tabA.targetId);
+  const outcome = await Promise.race([captureB.outcome, tick(1_500).then(() => 'still open')]);
+  assert.deepEqual(outcome, { status: 'timeout' });
+});
+
+test('chrome-cdp-backend: a download from a frame inside the capture\'s own tab is taken', async (t) => {
+  const { tabA, download, dir } = await createSharedDownloadBrowser(t);
+  const captureA = tabA.beginDownloadCapture({ outDir: dir('a'), timeoutMs: 2_000 });
+  assert.equal(await captureA.ready, true);
+  // A cross-site iframe's download carries the iframe's own id.
+  await download('dl-frame', 'from-iframe.txt', 'IFRAME-IN-A');
+  assert.equal((await captureA.outcome).path, path.join(dir('a'), 'from-iframe.txt'));
+});
+
+test('chrome-cdp-backend: a report download skips another tab\'s late download and keeps its own iframe\'s', async (t) => {
+  const { tabA, tabB, download, dir } = await createSharedDownloadBrowser(t);
+  const report = tabB.waitForDownload({ outDir: dir('report'), timeoutMs: 2_000 });
+  await tick(50);
+  await download('dl-a', 'image-a.jpeg', tabA.targetId);
+  await download('dl-report', 'report.md', 'REPORT-IFRAME-IN-B');
+  assert.equal((await report)?.path, path.join(dir('report'), 'report.md'));
+});
+
+test('chrome-cdp-backend: an open capture does not take a download another tab\'s page started while it waited for its turn', async (t) => {
+  const { tabA, tabB, download, dir } = await createSharedDownloadBrowser(t);
+  const captureA = tabA.beginDownloadCapture({ outDir: dir('a'), timeoutMs: 300 });
+  assert.equal(await captureA.ready, true);
+  const report = tabB.waitForDownload({ outDir: dir('report'), timeoutMs: 300 });
+  // The report's caller clicks at once; its download begins in A's turn.
+  await download('dl-report', 'report.md', tabB.targetId);
+  assert.deepEqual(await captureA.outcome, { status: 'timeout' });
+  assert.equal(await report, null);
 });
 
 test('chrome-cdp-backend: stale socket close does not tear down a newer healthy connection', async () => {
