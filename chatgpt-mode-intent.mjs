@@ -16,11 +16,17 @@ function trimOrNull(value) {
   return typeof value === 'string' && value.trim() ? value.trim() : null;
 }
 
+// A value that asks for no reasoning selection at all.
+export function isChatGptModeIntentOptOut(value) {
+  const normalized = String(value || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '');
+  return normalized === 'none' || normalized === 'off' || normalized === 'skip';
+}
+
 export function normalizeChatGptModeIntent(value, { fallback = DEFAULT_CHAT_MODE_INTENT } = {}) {
   const raw = String(value || '').trim().toLowerCase();
   const normalized = raw.replace(/[^a-z0-9]+/g, '');
   // Explicit opt-out: skip reasoning selection (no fallback).
-  if (normalized === 'none' || normalized === 'off' || normalized === 'skip') return null;
+  if (isChatGptModeIntentOptOut(raw)) return null;
   if (normalized === 'extendedpro' || normalized === 'pro' || normalized === 'extended') return 'extended-pro';
   if (normalized === 'thinking' || normalized === 'reasoning') return 'thinking';
   if (normalized === 'instant' || normalized === 'fast') return 'instant';

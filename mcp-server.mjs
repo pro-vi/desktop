@@ -199,6 +199,7 @@ function rethrowPromptStaging(error) {
 }
 
 function conversationReadText(data = {}) {
+  const incomplete = data.complete === false;
   const lines = [
     data.transcriptPath ? `transcriptPath=${data.transcriptPath}` : null,
     data.servedUrl ? `servedUrl=${data.servedUrl}` : null,
@@ -208,13 +209,22 @@ function conversationReadText(data = {}) {
     `complete=${!!data.complete}`,
     data.captureReason ? `captureReason=${data.captureReason}` : null,
     data.structuredCaptureReason ? `structuredCaptureReason=${data.structuredCaptureReason}` : null,
-    data.previewTruncated ? 'previewTruncated=true' : null
+    data.previewTruncated && !incomplete ? 'previewTruncated=true' : null
   ].filter(Boolean);
   const diag = data.captureDiagnostics;
   if (diag && typeof diag === 'object') {
     if (Number.isFinite(Number(diag.pageTextChars))) lines.push(`pageTextChars=${Number(diag.pageTextChars)}`);
     if (diag.blocked && typeof diag.blocked === 'object') lines.push(`blockedIndicators=${JSON.stringify(diag.blocked)}`);
     if (diag.selectorCounts && typeof diag.selectorCounts === 'object') lines.push(`selectorCounts=${JSON.stringify(diag.selectorCounts)}`);
+  }
+  // An incomplete capture can begin mid-conversation, and its result is an
+  // error, whose preview Claude Code 2.1.346 cut in the middle under its own
+  // "[N characters truncated]" marker, which previewTruncated cannot report.
+  // So the result names the saved file and carries no preview. Whether that
+  // client cuts results that are not errors was not checked.
+  if (incomplete) {
+    if (data.transcriptPath) lines.push('The capture saved at transcriptPath is incomplete and can lack turns; read it from that file.');
+    return lines.join('\n');
   }
   const preview = String(data.preview ?? data.text ?? '');
   if (preview) lines.push(`preview:\n${preview}`);
@@ -1158,13 +1168,13 @@ registerTool(
   'agentify_read_conversation',
   {
     description:
-      'Read a complete ChatGPT conversation into Agentify private storage and return its local transcriptPath, integrity metadata, and a bounded inline preview. Pass chatUrl to read a specific conversation; Agentify navigates there read-only and never sends a prompt, so reading cannot add a turn. Without chatUrl the active tab is read. servedUrl is the page the tab served after the capture. When chatUrl names a conversation (not a shared link), the read fails with read_location_mismatch and saves nothing unless the tab is confirmed to have ended on that conversation. complete describes browser capture completeness; structuredCaptureReason is the specific capture failure, which captureReason may fold into conversation_capture_invalid; where the two disagree, structuredCaptureReason is what the capture found; previewTruncated describes only the inline preview. artifactInventory has its own complete/partial status because file-card coverage is independent from transcript text coverage. captureReason=leading_turn_missing means the scroll reached the top and the provider never served the opening turn, so retrying returns the same capture -- recover that conversation with agentify_import_selected_chatgpt_export instead.',
+      'Read a complete ChatGPT conversation into Agentify private storage and return its local transcriptPath, integrity metadata, and a bounded inline preview. Pass chatUrl to read a specific conversation; Agentify navigates there read-only and never sends a prompt, so reading cannot add a turn. Without chatUrl the active tab is read. servedUrl is the page the tab served after the capture. When chatUrl names a conversation (not a shared link), the read fails with read_location_mismatch and saves nothing unless the tab is confirmed to have ended on that conversation. complete describes browser capture completeness; structuredCaptureReason is the specific capture failure, which captureReason may fold into conversation_capture_invalid; where the two disagree, structuredCaptureReason is what the capture found; previewTruncated describes only the inline preview. artifactInventory has its own complete/partial status because file-card coverage is independent from transcript text coverage. captureReason=leading_turn_missing means the scroll reached the top and the provider never served the opening turn, so retrying returns the same capture -- recover that conversation with agentify_import_selected_chatgpt_export instead. An incomplete read (complete=false) is returned as an error with no inline preview: its capture, which can lack turns, is saved at transcriptPath when it holds any text.',
     inputSchema: {
       model: z.string().optional().describe('Target vendor hint for tab selection. Use ChatGPT for complete conversation capture.'),
       tabId: z.string().optional().describe('Tab/session id to use.'),
       key: z.string().optional().describe('Stable tab key; creates a tab if missing.'),
       chatUrl: z.string().optional().describe('ChatGPT conversation or shared-chat URL to read. Navigates the tab before capturing, without sending anything to the conversation.'),
-      maxChars: z.number().optional().describe('Maximum inline preview characters to return. Defaults to 20000; the complete rendered capture remains available at transcriptPath.')
+      maxChars: z.number().optional().describe('Maximum inline preview characters to return for a complete read. Defaults to 20000; an incomplete read returns no preview. The rendered capture remains available at transcriptPath.')
     }
   },
   async ({ model, tabId, key, chatUrl, maxChars }) => {
@@ -1761,15 +1771,16 @@ registerTool(
 registerTool(
   'agentify_retry_run',
   {
-    description: 'Retry a durable run by replaying its stored packed prompt and resolved attachments.',
+    description: 'Retry a durable run by replaying its stored packed prompt and resolved attachments, optionally at another mode, for example after the run failed before Send with "ChatGPT mode unavailable".',
     inputSchema: {
       runId: z.string().describe('Durable run id.'),
       timeoutMs: z.number().optional().describe('Maximum time to wait for the retried run.'),
       fireAndForget: z.boolean().optional().describe('Queue the retry and return immediately.'),
-      show: z.boolean().optional().describe('Show the tab window before retrying.')
+      show: z.boolean().optional().describe('Show the tab window before retrying.'),
+      modeIntent: z.string().optional().describe('Mode for this retry. ChatGPT: extended-pro, thinking, instant, or none to skip selection; a value naming no ChatGPT mode is refused with mode_intent_unsupported and nothing is sent. Gemini and Kimi take the mode names their queries take. Omit to replay the recorded mode (a run recorded with none is replayed at its key\'s saved mode).')
     }
   },
-  async ({ runId, timeoutMs, fireAndForget, show }) => {
+  async ({ runId, timeoutMs, fireAndForget, show, modeIntent }) => {
     const conn = await getConn();
     const data = await requestJson({
       ...conn,
@@ -1780,6 +1791,7 @@ registerTool(
         timeoutMs: timeoutMs || undefined,
         fireAndForget: !!fireAndForget,
         show: !!show,
+        modeIntent,
         source: 'mcp'
       }
     }).catch(rethrowPromptStaging);

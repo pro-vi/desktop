@@ -4085,6 +4085,102 @@ test('chatgpt-controller: the mode picker browser eval stays parseable', async (
   assert.match(modeEvalJs, /modeOptionLooksSelected/);
 });
 
+// Two trigger clicks that never open the menu, then no mode control at all, as
+// a ChatGPT conversation behaved on 2026-12-14. The failure carries the same
+// provenance record a confirmed selection leaves, plus the picker's last state,
+// so a failed run keeps at least the evidence a confirmed one does.
+test('chatgpt-controller: a failed mode selection keeps its attempts and the picker state', async () => {
+  const realNow = Date.now;
+  let fakeNow = 9_100_000;
+  const script = [
+    { signature: 'S1', y: 600 },
+    { signature: 'S1', y: 600 },
+    { signature: 'S2', y: 604 },
+    { signature: 'S2', y: 604 }
+  ];
+  let served = 0;
+  Date.now = () => {
+    fakeNow += served > script.length ? 30_000 : 1;
+    return fakeNow;
+  };
+  const composerHints = ['project sidebar options', 'add new project', 'project actions for alpha'];
+  const page = {
+    async navigate() {},
+    async evaluate(js) {
+      if (js.includes('const hasTurnstile')) return readyState();
+      if (js.includes('missing_prompt_textarea')) return { ok: true, rect: { x: 10, y: 10, w: 240, h: 48 } };
+      if (js.includes('mode_controls_not_found') && js.includes('clicked_mode_trigger') && js.includes('clicked_mode_option')) {
+        const step = script[served];
+        served += 1;
+        if (step) {
+          return {
+            active: false,
+            action: 'pointer_trigger',
+            reason: 'clicked_mode_trigger',
+            targetIntent: 'extended-pro',
+            label: 'select chatgpt model medium',
+            rect: { x: 400, y: step.y, w: 90, h: 32 },
+            signature: step.signature,
+            menuOpen: false,
+            menuText: '',
+            optionHints: []
+          };
+        }
+        return {
+          active: false,
+          action: 'none',
+          reason: 'mode_controls_not_found',
+          targetIntent: 'extended-pro',
+          menuOpen: false,
+          menuText: '',
+          optionHints: [],
+          composerHints
+        };
+      }
+      throw new Error(`unexpected_eval:${js.slice(0, 80)}`);
+    },
+    async getUrl() {
+      return 'https://chatgpt.com/c/failed-mode-selection';
+    },
+    async sendKey() {},
+    async insertText() {},
+    async moveMouse() {},
+    async mouseDown() {},
+    async mouseUp() {},
+    async setFileInputFiles() {}
+  };
+  const controller = new ChatGPTController({
+    page,
+    selectors: {
+      promptTextarea: '#prompt-textarea',
+      sendButton: 'button[data-testid="send-button"]',
+      stopButton: 'button[data-testid="stop-button"]',
+      assistantMessage: '[data-message-author-role="assistant"]'
+    }
+  });
+
+  let failure = null;
+  try {
+    await controller.query({ prompt: 'agentify', timeoutMs: 20_000, modeIntent: 'extended-pro' });
+  } catch (error) {
+    failure = error;
+  } finally {
+    Date.now = realNow;
+  }
+  assert.equal(failure?.message, 'mode_intent_activation_failed');
+  assert.equal(failure.data.stage, 'before_send');
+  const provenance = failure.data?.modeIntentProvenance;
+  assert.equal(provenance?.requestedIntent, 'extended-pro');
+  assert.equal(provenance.confirmed, false);
+  assert.equal(provenance.reason, 'mode_controls_not_found');
+  assert.equal(provenance.stage, 'before_send');
+  assert.equal(provenance.clicked, true);
+  assert.deepEqual(provenance.attempts.map((item) => item.label), ['select chatgpt model medium', 'select chatgpt model medium']);
+  assert.equal(typeof provenance.failedAt, 'string');
+  assert.equal('confirmedAt' in provenance, false);
+  assert.deepEqual(provenance.lastState, { action: 'none', menuOpen: false, menuText: null, composerHints });
+});
+
 let modePickerEvalJsCache = null;
 async function modePickerEvalJs() {
   if (modePickerEvalJsCache) return modePickerEvalJsCache;

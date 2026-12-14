@@ -24,6 +24,8 @@ import { parseCompletionEvidence } from './chatgpt-completion-evidence.mjs';
 import { modeIntentForResponseModelSlug, responseModeEvidenceForMessage } from './chatgpt-response-mode.mjs';
 import { parseChatGptCompatibilityStatus } from './chatgpt-compatibility.mjs';
 import {
+  CHATGPT_MODE_INTENTS,
+  isChatGptModeIntentOptOut,
   normalizeChatGptModelIntent,
   normalizeChatGptModeIntent,
   normalizePersistedChatGptKeyMeta,
@@ -421,6 +423,23 @@ function normalizeVendorToken(value) {
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '');
+}
+
+// The mode a retry is asked to use instead of the run's own; undefined when
+// none is named. For ChatGPT, none skips selection as on a query, and a value
+// naming no ChatGPT mode is refused before anything is reserved, with the code
+// a one-shot site gives a mode it does not offer. Other vendors take their own
+// mode names, lowercased as their queries take them.
+function retryModeIntentOverride(value, { vendorId = null } = {}) {
+  const token = trimOrNull(value);
+  if (!token) return undefined;
+  if (vendorId && normalizeVendorToken(vendorId) !== 'chatgpt') return token.toLowerCase();
+  if (isChatGptModeIntentOptOut(token)) return null;
+  const intent = normalizeChatGptModeIntent(token, { fallback: null });
+  if (intent) return intent;
+  const err = new Error('mode_intent_unsupported');
+  err.data = { vendorId: 'chatgpt', modeIntent: token.slice(0, 60), supported: [...CHATGPT_MODE_INTENTS, 'none'] };
+  throw err;
 }
 
 function builtinChatGPTVendor() {
@@ -2007,6 +2026,8 @@ export function startHttpApi({
         ...base,
         status: 'error',
         label: 'ChatGPT mode unavailable',
+        ...(detail?.stage ? { failureStage: detail.stage } : {}),
+        ...(detail?.modeIntentProvenance ? { modeIntentProvenance: detail.modeIntentProvenance } : {}),
         detail: detail?.reason
           ? `ChatGPT mode intent could not be confirmed before send: ${detail.reason}${debugSuffix ? ` (${debugSuffix})` : ''}`
           : 'ChatGPT mode intent could not be confirmed before send.'
@@ -2040,6 +2061,10 @@ export function startHttpApi({
         ...base,
         status: 'error',
         label: 'ChatGPT model unavailable',
+        // The check after an answer arrives (assertConfirmedModelIntent) also
+        // throws this, with no stage: its prompt was sent.
+        ...(detail?.stage ? { failureStage: detail.stage } : {}),
+        ...(detail?.modelIntentProvenance ? { modelIntentProvenance: detail.modelIntentProvenance } : {}),
         detail: detail?.reason
           ? `ChatGPT model intent could not be confirmed before send: ${detail.reason}${debugSuffix ? ` (${debugSuffix})` : ''}`
           : 'ChatGPT model intent could not be confirmed before send.'
@@ -2351,6 +2376,8 @@ export function startHttpApi({
       ...(outcome.attachmentDebug ? { attachmentDebug: outcome.attachmentDebug } : {}),
       ...(outcome.imageDebug ? { imageDebug: outcome.imageDebug } : {}),
       ...(outcome.failureStage ? { failureStage: outcome.failureStage } : {}),
+      ...(outcome.modeIntentProvenance ? { modeIntentProvenance: outcome.modeIntentProvenance } : {}),
+      ...(outcome.modelIntentProvenance ? { modelIntentProvenance: outcome.modelIntentProvenance } : {}),
       ...(outcome.responseDebug ? { responseDebug: outcome.responseDebug } : {}),
       ...(outcome.recovery ? { recovery: outcome.recovery } : {}),
       ...(terminalProviderSlot ? { providerSlot: terminalProviderSlot } : {})
@@ -3664,9 +3691,10 @@ export function startHttpApi({
     return value;
   };
 
-  const retryRunAction = async ({ runId, timeoutMs = null, fireAndForget = false, show = false, source = 'ui' } = {}) => {
+  const retryRunAction = async ({ runId, timeoutMs = null, fireAndForget = false, show = false, modeIntent, source = 'ui' } = {}) => {
     await runsReady;
     const original = getRunRecordOrThrow(runId);
+    const modeIntentOverride = retryModeIntentOverride(modeIntent, { vendorId: original.vendorId });
     if (original.recipient?.kind === 'dot') {
       const fields = parseDotRunFields(original);
       if (fields.dotSubmission.state === 'submitted') return { ok: true, runId: original.id, ...fields };
@@ -3688,7 +3716,9 @@ export function startHttpApi({
     const originalConversationUrl = hasLiveContinuation
       ? liveContinuationUrl
       : original.conversationUrl || (imageGeneration ? null : savedMeta?.conversationUrl || null);
-    const originalModeIntent = original.modeIntent || original.logicalRequest?.modeIntent || savedMeta?.modeIntent || null;
+    const retryModeIntent = modeIntentOverride !== undefined
+      ? modeIntentOverride
+      : original.modeIntent || original.logicalRequest?.modeIntent || savedMeta?.modeIntent || null;
     const originalModelIntent = original.modelIntent || original.logicalRequest?.modelIntent || null;
     const replay = original.materializedReplay || null;
     if (!replay?.prompt) throw new Error('run_not_retryable');
@@ -3747,7 +3777,7 @@ export function startHttpApi({
           ...original,
           projectUrl: originalProjectUrl,
           conversationUrl: originalConversationUrl,
-          modeIntent: originalModeIntent,
+          modeIntent: retryModeIntent,
           modelIntent: originalModelIntent
         },
         show
@@ -3756,7 +3786,7 @@ export function startHttpApi({
       reserveOperationScopes({ heldScopes, scopes: scopesForListedTab(tabId), operation: op, tabId });
       let tabMeta = getTabMeta(tabs, tabId);
       if (hasLiveContinuation) assertLiveContinuationTab(liveContinuationSource, tabMeta);
-      const retryTabPatch = chatGptTabMetaPatch({ projectUrl: originalProjectUrl, modeIntent: originalModeIntent, modelIntent: originalModelIntent });
+      const retryTabPatch = chatGptTabMetaPatch({ projectUrl: originalProjectUrl, modeIntent: retryModeIntent, modelIntent: originalModelIntent });
       if (Object.keys(retryTabPatch).length) tabs.updateTabMeta?.(tabId, retryTabPatch);
       op.tabId = tabId;
       if (nextKind === 'research') {
@@ -3781,7 +3811,7 @@ export function startHttpApi({
         vendorId: tabMeta?.vendorId || original.vendorId || null,
         vendorName: tabMeta?.vendorName || original.vendorName || null,
         projectUrl: originalProjectUrl,
-        modeIntent: originalModeIntent,
+        modeIntent: retryModeIntent,
         modelIntent: originalModelIntent,
         conversationUrl: originalConversationUrl,
         promptPreview: op.promptPreview,
@@ -3796,7 +3826,7 @@ export function startHttpApi({
           tabId,
           vendorId: tabMeta?.vendorId || original.vendorId || null,
           projectUrl: originalProjectUrl,
-          modeIntent: originalModeIntent,
+          modeIntent: retryModeIntent,
           modelIntent: originalModelIntent
         },
         materializedReplay: {
@@ -3818,7 +3848,7 @@ export function startHttpApi({
         vendorId: tabMeta?.vendorId || original.vendorId || null,
         vendorName: tabMeta?.vendorName || original.vendorName || null,
         projectUrl: originalProjectUrl,
-        modeIntent: originalModeIntent,
+        modeIntent: retryModeIntent,
         modelIntent: originalModelIntent,
         conversationUrl: originalConversationUrl,
         persistKeyLocation: persistKeyLocationForRun,
@@ -3875,7 +3905,7 @@ export function startHttpApi({
             onProgress: (patch) => patchActiveQuery(tabId, patch),
             imageGeneration,
             ...(await oneShotImageArgs({ runId: op.id, tabMeta, imageGeneration, maxImages: original.logicalRequest?.maxImages })),
-            modeIntent: originalModeIntent,
+            modeIntent: retryModeIntent,
             modelIntent: originalModelIntent,
             durableObservation: true
           });
@@ -3907,7 +3937,7 @@ export function startHttpApi({
             tabMeta,
             result,
             conversationUrl,
-            modeIntent: originalModeIntent,
+            modeIntent: retryModeIntent,
             modelIntent: originalModelIntent,
             activeQuery,
             transcriptState: imageGeneration || !effectiveKey || !conversationUrl || !transcriptSync || !isCanonicalConversationUrl(conversationUrl) ? 'not_applicable' : 'pending'
@@ -5472,6 +5502,7 @@ export function startHttpApi({
           timeoutMs: body.timeoutMs,
           fireAndForget: !!body.fireAndForget,
           show: !!body.show,
+          modeIntent: body.modeIntent,
           source: requestSourceForBody(body)
         });
         return sendJson(res, retried.async ? 202 : 200, retried);

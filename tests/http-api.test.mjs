@@ -2919,6 +2919,66 @@ test('http-api: explicit model intent fails if controller returns without confir
   assert.equal(runs.data.runs[0]?.status, 'error');
   assert.equal(runs.data.runs[0]?.phase, 'failed');
   assert.equal(runs.data.runs[0]?.modelIntent, 'gpt-5.4-pro');
+  // This failure comes after the answer arrived, so the prompt was sent.
+  const run = (await req({ port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId: runs.data.runs[0].id } })).data.run;
+  assert.equal(run.failureStage, null);
+  assert.equal(run.modelIntentProvenance, null);
+});
+
+test('http-api: a model selection that fails before the prompt keeps its record', async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-model-selection-failed-'));
+  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const provenance = {
+    requestedIntent: 'gpt-5.4-pro',
+    targetIntent: 'gpt-5.4-pro',
+    confirmed: false,
+    reason: 'model_activation_timeout',
+    clicked: true,
+    attempts: [{ action: 'pointer_trigger', label: 'select chatgpt model' }],
+    stage: 'before_prompt',
+    failedAt: '2026-12-14T14:00:00.000Z',
+    lastState: { action: 'none', menuOpen: true, menuText: 'Pro', optionHints: ['pro'] }
+  };
+  const controller = {
+    runExclusive: async (fn) => await fn(),
+    query: async () => {
+      const err = new Error('model_intent_activation_failed');
+      err.data = { reason: 'model_activation_timeout', targetIntent: 'gpt-5.4-pro', attempts: provenance.attempts, state: { menuOpen: true }, stage: 'before_send', modelIntentProvenance: provenance };
+      throw err;
+    },
+    getUrl: async () => 'https://chatgpt.com/',
+    navigate: async () => {},
+    ensureReady: async () => ({ ok: true })
+  };
+  const tabs = {
+    listTabs: () => [{ id: 't0', key: 'default', vendorId: 'chatgpt', vendorName: 'ChatGPT' }],
+    ensureTab: async () => 't0',
+    createTab: async () => 't0',
+    updateTabMeta: () => {},
+    closeTab: async () => true,
+    getControllerById: () => controller
+  };
+  const server = await startHttpApi({
+    providerTabOperations: createProviderTabOperationLeases(),
+    port: 0,
+    token: 'secret',
+    tabs,
+    defaultTabId: 't0',
+    serverId: 'sid-test',
+    stateDir,
+    getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
+    getStatus: async ({ tabId }) => ({ ok: true, tabId, url: 'https://chatgpt.com/', blocked: false, promptVisible: true, kind: null, tabs: tabs.listTabs() })
+  });
+  t.after(() => server.close());
+  const port = server.address().port;
+
+  const response = await req({ port, token: 'secret', method: 'POST', pth: '/query', body: { prompt: 'needs the legacy model', source: 'mcp', modelIntent: 'gpt-5.4-pro' } });
+  assert.equal(response.res.status, 409);
+  const runs = await req({ port, token: 'secret', method: 'POST', pth: '/runs/list', body: {} });
+  const run = (await req({ port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId: runs.data.runs[0].id } })).data.run;
+  assert.equal(run.label, 'ChatGPT model unavailable');
+  assert.equal(run.failureStage, 'before_send');
+  assert.deepEqual(run.modelIntentProvenance, provenance);
 });
 
 test('http-api: response verification controls downgrade errors and saved-answer notices', async (t) => {
@@ -3086,6 +3146,98 @@ test('http-api: response verification controls downgrade errors and saved-answer
   const fetched = await req({ port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId: runs.data.runs[0].id } });
   assert.deepEqual(fetched.data.run.outputManifest.modeReadFailures ?? null, expectedFailures);
   });
+});
+
+// A run refused before Send because its mode could not be selected keeps the
+// selection's record, and is replayed at another mode without its prompt being
+// sent again by the caller.
+test('http-api: a failed mode selection keeps its record and a retry can name another mode', async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-mode-failure-retry-'));
+  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const queries = [];
+  const failedProvenance = {
+    requestedIntent: 'extended-pro',
+    targetIntent: 'extended-pro',
+    confirmed: false,
+    reason: 'mode_controls_not_found',
+    clicked: true,
+    attempts: [{ action: 'pointer_trigger', label: 'select chatgpt model medium' }, { action: 'pointer_trigger', label: 'select chatgpt model medium' }],
+    stage: 'before_send',
+    failedAt: '2026-12-14T13:37:00.000Z',
+    lastState: { action: 'none', menuOpen: false, menuText: null, composerHints: ['project sidebar options', 'add new project'] }
+  };
+  const controller = {
+    runExclusive: async (fn) => await fn(),
+    query: async ({ prompt, modeIntent }) => {
+      queries.push({ prompt, modeIntent });
+      if (modeIntent === 'extended-pro') {
+        const err = new Error('mode_intent_activation_failed');
+        err.data = {
+          reason: 'mode_controls_not_found',
+          targetIntent: 'extended-pro',
+          attempts: failedProvenance.attempts,
+          state: { menuOpen: false, composerHints: failedProvenance.lastState.composerHints },
+          stage: 'before_send',
+          modeIntentProvenance: failedProvenance
+        };
+        throw err;
+      }
+      return {
+        text: 'Answered at the replacement mode.',
+        codeBlocks: [],
+        meta: { providerMessageId: 'retry-answer', conversationUrl: 'https://chatgpt.com/c/mode-retry', completionEvidence: { version: 1, source: 'assistant-node', observedAt: Date.now() } }
+      };
+    },
+    getUrl: async () => 'https://chatgpt.com/c/mode-retry'
+  };
+  const tabs = {
+    listTabs: () => [{ id: 't0', key: 'default', vendorId: 'chatgpt', vendorName: 'ChatGPT' }],
+    ensureTab: async () => 't0',
+    createTab: async () => 't0',
+    updateTabMeta: () => {},
+    closeTab: async () => true,
+    getControllerById: () => controller
+  };
+  const server = await startHttpApi({
+    providerTabOperations: createProviderTabOperationLeases(),
+    port: 0,
+    token: 'secret',
+    tabs,
+    defaultTabId: 't0',
+    serverId: 'sid-test',
+    stateDir,
+    getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
+    getStatus: async ({ tabId }) => ({ ok: true, tabId, url: 'https://chatgpt.com/', blocked: false, promptVisible: true, kind: null, tabs: tabs.listTabs() })
+  });
+  t.after(() => server.close());
+  const port = server.address().port;
+
+  const failed = await req({ port, token: 'secret', method: 'POST', pth: '/query', body: { prompt: 'a long reply, sent once', source: 'mcp', modeIntent: 'extended-pro' } });
+  assert.equal(failed.res.status, 409);
+  const runs = await req({ port, token: 'secret', method: 'POST', pth: '/runs/list', body: {} });
+  const failedRunId = runs.data.runs[0].id;
+  const failedRun = (await req({ port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId: failedRunId } })).data.run;
+  assert.equal(failedRun.label, 'ChatGPT mode unavailable');
+  assert.equal(failedRun.failureStage, 'before_send');
+  assert.deepEqual(failedRun.modeIntentProvenance, failedProvenance);
+
+  const refused = await req({ port, token: 'secret', method: 'POST', pth: '/runs/retry', body: { runId: failedRunId, modeIntent: 'medium-ish' } });
+  assert.equal(refused.res.status, 400);
+  assert.equal(refused.data.error, 'mode_intent_unsupported');
+  assert.deepEqual(refused.data.data, { vendorId: 'chatgpt', modeIntent: 'medium-ish', supported: ['extended-pro', 'thinking', 'instant', 'none'] });
+  assert.equal(queries.length, 1);
+  assert.equal((await req({ port, token: 'secret', method: 'POST', pth: '/runs/list', body: {} })).data.runs.length, 1);
+
+  const retried = await req({ port, token: 'secret', method: 'POST', pth: '/runs/retry', body: { runId: failedRunId, modeIntent: 'thinking' } });
+  assert.equal(retried.res.status, 200);
+  assert.deepEqual(queries[1], { prompt: 'a long reply, sent once', modeIntent: 'thinking' });
+  const retriedRun = (await req({ port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId: retried.data.runId } })).data.run;
+  assert.equal(retriedRun.retryOf, failedRunId);
+  assert.equal(retriedRun.modeIntent, 'thinking');
+  assert.equal(retriedRun.logicalRequest.modeIntent, 'thinking');
+
+  await req({ port, token: 'secret', method: 'POST', pth: '/runs/retry', body: { runId: failedRunId, modeIntent: 'none' } });
+  assert.deepEqual(queries[2], { prompt: 'a long reply, sent once', modeIntent: null });
 });
 
 test('http-api: runs list/get/archive expose durable query history', async (t) => {

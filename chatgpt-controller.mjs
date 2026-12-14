@@ -483,6 +483,28 @@ function modeIntentClickAttempt(snap = {}) {
   };
 }
 
+// What the picker showed at its last look, kept on a selection that failed:
+// whether a menu was open, its text, and every list of controls it read.
+function intentPickerLastState(activation = {}) {
+  const state = {
+    action: activation?.action ? String(activation.action) : null,
+    menuOpen: typeof activation?.menuOpen === 'boolean' ? activation.menuOpen : null,
+    menuText: clipText(activation?.menuText || '', 240) || null
+  };
+  for (const field of ['optionHints', 'composerHints', 'configureHints', 'versionDropdownHints']) {
+    const labels = Array.isArray(activation?.[field]) ? activation[field].map((item) => clipText(item, 160)).filter(Boolean) : [];
+    if (labels.length) state[field] = labels;
+  }
+  return state;
+}
+
+// The outcome fields of a selection's provenance record: confirmedAt when the
+// selection held, else failedAt and the picker's last state.
+function intentProvenanceOutcome(activation) {
+  const at = new Date().toISOString();
+  return activation?.active ? { confirmedAt: at } : { failedAt: at, lastState: intentPickerLastState(activation) };
+}
+
 function buildModeIntentProvenance({ activation, modeIntent, stage = 'before_send' } = {}) {
   if (!activation?.targetIntent && !modeIntent) return null;
   return {
@@ -500,7 +522,7 @@ function buildModeIntentProvenance({ activation, modeIntent, stage = 'before_sen
     powerIndex: Number.isInteger(activation?.powerIndex) ? activation.powerIndex : null,
     targetPowerIndex: Number.isInteger(activation?.targetPowerIndex) ? activation.targetPowerIndex : null,
     stage,
-    confirmedAt: new Date().toISOString()
+    ...intentProvenanceOutcome(activation)
   };
 }
 
@@ -527,7 +549,7 @@ function buildModelIntentProvenance({ activation, modelIntent, stage = 'before_p
     clicked: Array.isArray(activation?.attempts) && activation.attempts.length > 0,
     attempts: Array.isArray(activation?.attempts) ? activation.attempts.map((item) => ({ ...item })) : [],
     stage,
-    confirmedAt: new Date().toISOString()
+    ...intentProvenanceOutcome(activation)
   };
 }
 
@@ -4879,11 +4901,17 @@ export class ChatGPTController {
     }
 
     const err = new Error('model_intent_activation_failed');
+    const reason = clipText(last?.reason || 'model_activation_timeout', 160) || 'model_activation_timeout';
     err.data = {
-      reason: clipText(last?.reason || 'model_activation_timeout', 160) || 'model_activation_timeout',
+      reason,
       targetIntent: normalizedIntent,
       attempts: attempts.map((item) => ({ ...item })),
-      state: last || null
+      state: last || null,
+      stage: 'before_send',
+      modelIntentProvenance: buildModelIntentProvenance({
+        activation: { ...(last || {}), active: false, targetIntent: normalizedIntent, reason, attempts },
+        stage: 'before_prompt'
+      })
     };
     throw err;
   }
@@ -5507,11 +5535,17 @@ export class ChatGPTController {
       ? 'mode_power_click_ineffective'
       : last?.reason;
     const err = new Error('mode_intent_activation_failed');
+    const reason = clipText(finalReason || 'mode_activation_timeout', 160) || 'mode_activation_timeout';
     err.data = {
-      reason: clipText(finalReason || 'mode_activation_timeout', 160) || 'mode_activation_timeout',
+      reason,
       targetIntent: normalizedIntent,
       attempts: attempts.map((item) => ({ ...item })),
-      state: last || null
+      state: last || null,
+      stage: 'before_send',
+      modeIntentProvenance: buildModeIntentProvenance({
+        activation: { ...(last || {}), active: false, targetIntent: normalizedIntent, reason, attempts },
+        stage: 'before_send'
+      })
     };
     throw err;
   }

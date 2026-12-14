@@ -187,8 +187,10 @@ function normalizeRun(input = {}) {
     // What a one-shot image run's page showed when it saved no image: the
     // answer's text, or why the full-size download failed.
     imageDebug: normalizeObject(input.imageDebug),
-    // Where a one-shot run failed: before_send, at_send (clicked, not yet
-    // acknowledged) or after_send; an image run also enable or before_typing.
+    // Where a run failed: before_send, at_send (clicked, not yet acknowledged)
+    // or after_send; a one-shot image run also enable or before_typing. A
+    // ChatGPT run sets it only when its mode or model could not be selected
+    // (before_send).
     failureStage: normalizeString(input.failureStage),
     revision: Math.max(0, Number(input.revision) || 0)
   };

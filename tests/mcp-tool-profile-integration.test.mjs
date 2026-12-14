@@ -383,6 +383,118 @@ test('mcp conversation read returns artifact metadata without duplicating the co
   assert.equal(JSON.stringify(result).includes(hiddenMiddle), false);
 });
 
+// A client can cut the middle out of a long error text, so an incomplete read,
+// which is an error, points at its saved file instead of carrying a preview.
+test('mcp incomplete conversation read is an error that names its saved file and carries no preview', async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-read-incomplete-'));
+  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const token = 'mcp-read-incomplete-token';
+  const serverId = 'mcp-read-incomplete-server';
+  const capturedText = 'CAPTURED_TURN_TEXT_MUST_STAY_IN_THE_FILE';
+  const api = http.createServer(async (req, res) => {
+    if (req.url === '/health') return sendJson(res, { ok: true, serverId });
+    if (req.url === '/status') return sendJson(res, { ok: true, url: 'https://chatgpt.com/' });
+    if (req.url === '/read-conversation') {
+      await readJsonBody(req);
+      return sendJson(res, {
+        ok: true,
+        tabId: 'tab-read',
+        text: capturedText,
+        preview: capturedText,
+        transcriptPath: '/tmp/agentify/conversation-transcript-incomplete.md',
+        totalChars: capturedText.length,
+        totalBytes: Buffer.byteLength(capturedText),
+        sha256: 'b'.repeat(64),
+        servedUrl: 'https://chatgpt.com/c/read-conversation-2',
+        complete: false,
+        truncated: false,
+        previewTruncated: false,
+        captureReason: 'conversation_capture_invalid',
+        structuredCaptureReason: 'ambiguous_message_overlap',
+        reason: 'conversation_capture_invalid',
+        messageCount: 10,
+        scrollPasses: 2,
+        artifactInventory: { status: 'complete', items: [] }
+      });
+    }
+    return sendJsonStatus(res, 404, { error: 'not_found' });
+  });
+  await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    api.closeAllConnections();
+    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
+  });
+  await writeToken(token, stateDir);
+  await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [serverPath, '--tool-profile', 'core'],
+    env: { ...process.env, AGENTIFY_DESKTOP_STATE_DIR: stateDir, AGENTIFY_DESKTOP_TOKEN: token },
+    stderr: 'pipe'
+  });
+  const client = new Client({ name: 'agentify-read-incomplete-test', version: '1.0.0' }, { capabilities: {} });
+
+  let result;
+  try {
+    await client.connect(transport);
+    result = await client.callTool({ name: 'agentify_read_conversation', arguments: {} });
+  } finally {
+    await client.close();
+  }
+
+  const text = result.content[0].text;
+  assert.equal(result.isError, true);
+  assert.match(text, /^transcriptPath=\/tmp\/agentify\/conversation-transcript-incomplete\.md$/m);
+  assert.match(text, /^complete=false$/m);
+  assert.match(text, /^structuredCaptureReason=ambiguous_message_overlap$/m);
+  assert.match(text, /saved at transcriptPath is incomplete/);
+  assert.doesNotMatch(text, /preview:/);
+  assert.equal(text.includes(capturedText), false);
+  assert.equal(result.structuredContent.complete, false);
+  assert.equal(result.structuredContent.transcriptPath, '/tmp/agentify/conversation-transcript-incomplete.md');
+});
+
+test('mcp retry passes a replacement mode intent to the app, and omits it when not given', async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-retry-mode-'));
+  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const token = 'mcp-retry-mode-token';
+  const serverId = 'mcp-retry-mode-server';
+  const retryBodies = [];
+  const api = http.createServer(async (req, res) => {
+    if (req.url === '/health') return sendJson(res, { ok: true, serverId });
+    if (req.url === '/status') return sendJson(res, { ok: true, url: 'https://chatgpt.com/' });
+    if (req.url === '/runs/retry') {
+      retryBodies.push(await readJsonBody(req));
+      return sendJson(res, { ok: true, async: true, runId: `retry-${retryBodies.length}` });
+    }
+    return sendJsonStatus(res, 404, { error: 'not_found' });
+  });
+  await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    api.closeAllConnections();
+    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
+  });
+  await writeToken(token, stateDir);
+  await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [serverPath, '--tool-profile', 'operations'],
+    env: { ...process.env, AGENTIFY_DESKTOP_STATE_DIR: stateDir, AGENTIFY_DESKTOP_TOKEN: token },
+    stderr: 'pipe'
+  });
+  const client = new Client({ name: 'agentify-retry-mode-test', version: '1.0.0' }, { capabilities: {} });
+  try {
+    await client.connect(transport);
+    await client.callTool({ name: 'agentify_retry_run', arguments: { runId: 'failed-run', modeIntent: 'thinking', fireAndForget: true } });
+    await client.callTool({ name: 'agentify_retry_run', arguments: { runId: 'failed-run', fireAndForget: true } });
+  } finally {
+    await client.close();
+  }
+
+  assert.equal(retryBodies[0].modeIntent, 'thinking');
+  assert.equal('modeIntent' in retryBodies[1], false);
+});
+
 test('mcp page read keeps plain text and exposes resolved tab provenance', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-read-page-'));
   t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
