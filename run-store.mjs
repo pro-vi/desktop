@@ -81,7 +81,9 @@ export function parseResponseDebug(value) {
     pageTextChars: numberOrNull(value.pageTextChars),
     providerMessageId: stringOrNull(value.providerMessageId),
     preSendProviderMessageId: stringOrNull(value.preSendProviderMessageId),
-    nodeBasis: stringOrNull(value.nodeBasis)
+    nodeBasis: stringOrNull(value.nodeBasis),
+    renderReloads: numberOrNull(value.renderReloads),
+    renderReloadFailure: stringOrNull(value.renderReloadFailure)
   };
 }
 

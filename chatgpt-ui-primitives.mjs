@@ -122,6 +122,18 @@ export function parseModePowerInteger(value) {
   return Number.isSafeInteger(parsed) ? parsed : null;
 }
 
+// The element a click on the power slider is aimed along. ChatGPT's current
+// thumb (role=slider, live 2026-12-13) carries data-orientation itself, so a
+// closest() lookup from the thumb returns the 28px thumb, and a click aimed
+// along it lands on the thumb. The Power row holding the thumb spans the rail;
+// its five marks are evenly spaced, inset about half a thumb at each end.
+// A generic slider with no Power row around it keeps the nearest horizontal
+// element above its thumb.
+export function modePowerTrack(thumb, powerControl) {
+  if (powerControl?.contains?.(thumb)) return powerControl;
+  return thumb.parentElement?.closest?.('[data-orientation="horizontal"]') || thumb.parentElement || null;
+}
+
 export function modePowerIntentForSupportedScale({ min, max, current, intents } = {}) {
   if (!modePowerScaleLooksSupported({ min, max, current }) || !Array.isArray(intents)) return null;
   const intent = String(intents[current] || '').trim();
@@ -461,6 +473,7 @@ export const CHATGPT_MODE_PICKER_PRIMITIVES_JS = String.raw`
     ${modeOptionLooksSelected.toString()}
     ${parseModePowerInteger.toString()}
     ${modePowerScaleLooksSupported.toString()}
+    ${modePowerTrack.toString()}
     ${modePowerIntentForSupportedScale.toString()}
     ${modelPickerControlText.toString()}
     ${descriptorText.toString()}
@@ -473,6 +486,7 @@ export const CHATGPT_MODE_PICKER_PRIMITIVES_JS = String.raw`
       modeOptionLooksSelected,
       parseModePowerInteger,
       modePowerScaleLooksSupported,
+      modePowerTrack,
       modePowerIntentForSupportedScale,
       modePickerControlText: modelPickerControlText,
       isHighConfidenceModeControlDescriptor,

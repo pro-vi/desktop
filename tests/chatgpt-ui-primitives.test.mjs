@@ -16,6 +16,7 @@ import {
   modeOptionLooksSelected,
   modePowerIntentForSupportedScale,
   modePowerScaleLooksSupported,
+  modePowerTrack,
   parseModePowerInteger,
   modelIntentForLabel,
   modelIntentLabelLooksUsable,
@@ -466,6 +467,47 @@ test('chatgpt-ui-primitives: accepts only the observed five-step power scale', (
   assert.equal(modePowerScaleLooksSupported({ min: 0, max: 5, current: 4 }), false);
   assert.equal(modePowerScaleLooksSupported({ min: 1, max: 5, current: 1 }), false);
   assert.equal(modePowerScaleLooksSupported({ min: 0, max: 4, current: 5 }), false);
+});
+
+// Minimal element stand-ins: the track lookup only walks parents, matches the
+// data-orientation selector and asks containment.
+function fakeElement(name, { parent = null, horizontal = false } = {}) {
+  const element = {
+    name,
+    horizontal,
+    parentElement: parent,
+    closest(selector) {
+      for (let node = this; node; node = node.parentElement) {
+        if (selector === '[data-orientation="horizontal"]' && node.horizontal) return node;
+      }
+      return null;
+    },
+    contains(other) {
+      for (let node = other; node; node = node.parentElement) if (node === this) return true;
+      return false;
+    }
+  };
+  return element;
+}
+
+test('chatgpt-ui-primitives: the power track is the row around the thumb, never the thumb itself', () => {
+  // Live 2026-12-13: the thumb carries data-orientation="horizontal" itself
+  // and sits inside the Power row, which spans the rail.
+  const menu = fakeElement('menu');
+  const powerRow = fakeElement('power-row', { parent: menu });
+  const rail = fakeElement('rail', { parent: powerRow });
+  const thumb = fakeElement('thumb', { parent: rail, horizontal: true });
+  assert.equal(modePowerTrack(thumb, powerRow), powerRow);
+
+  // Without a Power row around it, the nearest horizontal ancestor above the
+  // thumb, else its parent.
+  const root = fakeElement('slider-root', { horizontal: true });
+  const wrapper = fakeElement('wrapper', { parent: root });
+  const looseThumb = fakeElement('loose-thumb', { parent: wrapper, horizontal: true });
+  assert.equal(modePowerTrack(looseThumb, null), root);
+  assert.equal(modePowerTrack(looseThumb, fakeElement('other-row')), root);
+  const bareThumb = fakeElement('bare-thumb', { parent: fakeElement('bare-parent'), horizontal: true });
+  assert.equal(modePowerTrack(bareThumb, null).name, 'bare-parent');
 });
 
 test('chatgpt-ui-primitives: rejects missing and malformed power attributes before numeric conversion', () => {

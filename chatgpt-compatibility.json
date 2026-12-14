@@ -2000,7 +2000,7 @@
     "capabilityId": "mode-model",
     "kind": "dependency",
     "dependency": "mode-power-track-generic",
-    "reason": "the provider-visible generic effort slider exposes its clickable horizontal track as the closest data-orientation ancestor of the thumb",
+    "reason": "the provider-visible generic effort slider's clickable track is the Power row around the thumb; the thumb carries data-orientation itself, so a slider outside a Power row takes the nearest data-orientation element above the thumb",
     "selector": "[data-orientation=\"horizontal\"]"
   },
   {

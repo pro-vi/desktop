@@ -2000,6 +2000,177 @@ test('chatgpt-controller: a previous reply that is never replaced times out inst
   }
 });
 
+// Live 2026-12-13: ChatGPT finished a follow-up ("Worked for 1m 16s") but the
+// tab never rendered the answer; the stop control was gone and the last reply
+// on the page stayed the pre-send one. A fresh load of the conversation showed
+// the answer. The page below renders the new reply only once it has been
+// reloaded, when the reload recovers at all.
+function stalledRenderPage({ recoversOnReload = true, navigationFails = false, unrenderedText = 'The previous answer' } = {}) {
+  const conversationUrl = 'https://chatgpt.com/c/stalled-render';
+  const navigations = [];
+  let documentEpoch = 1;
+  let polls = 0;
+  const snapshot = (rendered) => ({
+    stop: polls <= 2,
+    stopCount: polls <= 2 ? 1 : 0,
+    sendEnabled: false,
+    sendFound: false,
+    txt: rendered ? 'The new answer' : unrenderedText,
+    count: 2,
+    usedFallback: false,
+    hasError: false,
+    hasContinue: false,
+    hasRegenerate: false,
+    isThinking: false,
+    imageCandidateCount: 0,
+    pageText: rendered ? 'Q1\nThe previous answer\nQ2\nThe new answer' : 'Q1\nThe previous answer\nQ2',
+    providerMessageId: rendered ? 'msg-new' : 'msg-old',
+    currentUrl: conversationUrl
+  });
+  const page = {
+    async navigate(url) {
+      navigations.push(url);
+      if (navigationFails) throw new Error('navigation_failed_in_test');
+      documentEpoch += 1;
+    },
+    async evaluate(js) {
+      if (js.includes('const hasTurnstile')) return readyState();
+      if (js.includes('performance?.timeOrigin')) return documentEpoch;
+      if (js.includes('missing_prompt_textarea')) return { ok: true, rect: { x: 10, y: 10, w: 240, h: 48 } };
+      if (js.includes('already_generating')) return { ok: true, rect: { x: 320, y: 320, w: 30, h: 30 }, host: 'chatgpt.com', promptLen: 8 };
+      if (js.includes('return { count: nodes.length')) {
+        return { count: 2, lastText: 'The previous answer', pageText: 'Q1\nThe previous answer', providerMessageId: 'msg-old' };
+      }
+      if (js.includes('promptLen')) return { stopVisible: false, sendDisabled: true, promptLen: 0 };
+      if (js.includes('codeBlocks')) return { codeBlocks: [] };
+      if (js.includes('fallbackMainText') && js.includes('imageCandidateCount')) {
+        polls += 1;
+        return snapshot(recoversOnReload && navigations.length > 0);
+      }
+      throw new Error(`unexpected_eval:${js.slice(0, 80)}`);
+    },
+    async getUrl() { return conversationUrl; },
+    async sendKey() {},
+    async insertText() {},
+    async moveMouse() {},
+    async mouseDown() {},
+    async mouseUp() {},
+    async setFileInputFiles() {}
+  };
+  const controller = new ChatGPTController({ page, selectors: {
+    promptTextarea: '#prompt-textarea',
+    sendButton: 'button[data-testid="send-button"]',
+    stopButton: 'button[data-testid="stop-button"]',
+    assistantMessage: '[data-message-author-role="assistant"]'
+  } });
+  return { controller, navigations, conversationUrl };
+}
+
+test('chatgpt-controller: a finished reply that never renders is read after reloading the conversation', async () => {
+  const realNow = Date.now;
+  let fakeNow = 7_000_000;
+  Date.now = () => {
+    fakeNow += 1_000;
+    return fakeNow;
+  };
+  const progress = [];
+  const { controller, navigations, conversationUrl } = stalledRenderPage();
+  try {
+    const result = await controller.query({
+      prompt: 'Follow-up question',
+      timeoutMs: 600_000,
+      onProgress: (patch) => progress.push(patch)
+    });
+    assert.equal(result.text, 'The new answer');
+    assert.equal(result.meta.providerMessageId, 'msg-new');
+    assert.deepEqual(navigations, [conversationUrl]);
+    assert.equal(progress.some((patch) => patch?.responseDebug?.renderReloads === 1), true);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('chatgpt-controller: a durable wait reloads an unrendered reply the same way', async () => {
+  const realNow = Date.now;
+  let fakeNow = 7_200_000;
+  Date.now = () => {
+    fakeNow += 1_000;
+    return fakeNow;
+  };
+  const { controller, navigations, conversationUrl } = stalledRenderPage();
+  try {
+    const result = await controller.query({ prompt: 'Follow-up question', timeoutMs: 600_000, durableObservation: true });
+    assert.equal(result.text, 'The new answer');
+    assert.equal(result.meta.completionEvidence?.source, 'assistant-node');
+    assert.deepEqual(navigations, [conversationUrl]);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('chatgpt-controller: a reply showing only a progress label is not reloaded', async () => {
+  // "Pro thinking" with no stop control matched is still generating; a
+  // reload mid-generation is not known to be safe.
+  const realNow = Date.now;
+  let fakeNow = 7_400_000;
+  Date.now = () => {
+    fakeNow += 1_000;
+    return fakeNow;
+  };
+  const { controller, navigations } = stalledRenderPage({ unrenderedText: 'Pro thinking' });
+  try {
+    await assert.rejects(
+      controller.query({ prompt: 'Follow-up question', timeoutMs: 150_000 }),
+      /timeout_waiting_for_response/
+    );
+    assert.equal(navigations.length, 0);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('chatgpt-controller: a failed reload is recorded and leaves the run unblocked', async () => {
+  const realNow = Date.now;
+  let fakeNow = 7_800_000;
+  Date.now = () => {
+    fakeNow += 1_000;
+    return fakeNow;
+  };
+  const progress = [];
+  const { controller, navigations } = stalledRenderPage({ recoversOnReload: false, navigationFails: true });
+  try {
+    await assert.rejects(
+      controller.query({ prompt: 'Follow-up question', timeoutMs: 150_000, onProgress: (patch) => progress.push(patch) }),
+      /timeout_waiting_for_response/
+    );
+    assert.equal(navigations.length, 2);
+    assert.equal(progress.some((patch) => patch?.responseDebug?.renderReloadFailure === 'navigation_failed_in_test'), true);
+    const firstReload = progress.findIndex((patch) => patch?.responseDebug?.renderReloads === 1);
+    assert.equal(progress.slice(firstReload).some((patch) => patch?.blocked === true), false);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('chatgpt-controller: a reply that stays unrendered stops reloading after two reloads', async () => {
+  const realNow = Date.now;
+  let fakeNow = 7_500_000;
+  Date.now = () => {
+    fakeNow += 1_000;
+    return fakeNow;
+  };
+  const { controller, navigations } = stalledRenderPage({ recoversOnReload: false });
+  try {
+    await assert.rejects(
+      controller.query({ prompt: 'Follow-up question', timeoutMs: 150_000 }),
+      /timeout_waiting_for_response/
+    );
+    assert.equal(navigations.length, 2);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
 test('chatgpt-controller: only transient text through the deadline keeps the existing non-success terminal', async () => {
   const page = {
     async navigate() {},
@@ -3402,9 +3573,13 @@ test('chatgpt-controller: a power slider immune to pointer input is set by keybo
   };
   const harness = freshTabPowerPage({ escapeRoute: 'keyboard' });
   harness.setPickerPhase('instant');
+  // ChatGPT's current slider (live 2026-12-13) moves one level per arrow key
+  // and ignores End.
+  let rights = 0;
   harness.setSendKeyHandler(async (key) => {
     harness.keys.push(key);
-    if (key === 'End') harness.setPickerPhase('pro');
+    if (key === 'ArrowRight') rights += 1;
+    if (rights === 4) harness.setPickerPhase('pro');
   });
   const controller = new ChatGPTController({
     page: harness.page,
@@ -3424,7 +3599,10 @@ test('chatgpt-controller: a power slider immune to pointer input is set by keybo
       onProgress: (patch) => harness.progress.push(patch)
     });
     assert.equal(result.text, 'Final answer');
-    assert.equal(harness.keys.includes('End'), true);
+    assert.deepEqual(
+      harness.keys.filter((key) => /^Arrow|^Home$|^End$/.test(key)),
+      ['ArrowRight', 'ArrowRight', 'ArrowRight', 'ArrowRight']
+    );
     const provenancePatch = harness.progress.find((patch) => patch?.phase === 'mode_intent_confirmed');
     assert.deepEqual(
       provenancePatch?.modeIntentProvenance?.attempts?.map((item) => item.action),
@@ -3513,6 +3691,57 @@ test('chatgpt-controller: an unmovable power slider falls back to the menu optio
     assert.deepEqual(
       provenancePatch?.modeIntentProvenance?.attempts?.map((item) => item.action),
       ['pointer_power', 'pointer_power', 'pointer_power', 'pointer_option']
+    );
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('chatgpt-controller: a slider that will not move fails as the slider, not as the last menu click', async () => {
+  // Live 2026-12-13: after the power path gave up, the current menu offered
+  // no Pro option row, the fallback clicked the composer trigger until the
+  // window ended, and the error named clicked_mode_trigger.
+  const realNow = Date.now;
+  let fakeNow = 6_700_000;
+  Date.now = () => {
+    fakeNow += 1_000;
+    return fakeNow;
+  };
+  const harness = freshTabPowerPage({ escapeRoute: 'none' });
+  harness.setPickerPhase('instant');
+  const originalEvaluate = harness.page.evaluate;
+  harness.page.evaluate = async (js) => {
+    if (js.includes('mode_controls_not_found') && js.includes('powerPathDismissed = true')) {
+      return {
+        active: false,
+        action: 'pointer_trigger',
+        reason: 'clicked_mode_trigger',
+        targetIntent: 'extended-pro',
+        activeIntent: 'thinking',
+        label: 'select chatgpt model thinking effort',
+        rect: { x: 40, y: 40, w: 100, h: 28 },
+        signature: '40:40:100:28:effort',
+        menuOpen: true
+      };
+    }
+    return await originalEvaluate(js);
+  };
+  const controller = new ChatGPTController({
+    page: harness.page,
+    selectors: {
+      promptTextarea: '#prompt-textarea',
+      sendButton: 'button[data-testid="send-button"]',
+      stopButton: 'button[data-testid="stop-button"]',
+      assistantMessage: '[data-message-author-role="assistant"]'
+    }
+  });
+  try {
+    await assert.rejects(
+      controller.query({ prompt: 'agentify', timeoutMs: 60_000, modeIntent: 'extended-pro' }),
+      (error) => {
+        assert.equal(error?.data?.reason, 'mode_power_click_ineffective');
+        return true;
+      }
     );
   } finally {
     Date.now = realNow;
@@ -3939,6 +4168,7 @@ function makeModePickerNode({ tag = 'div', text = '', attrs = {}, rect = { x: 0,
     disabled: false,
     readOnly: false,
     get localName() { return this.tagName.toLowerCase(); },
+    get parentElement() { return this.parent; },
     get type() {
       const type = String(this.attrs.type || '').toLowerCase();
       if (this.tagName === 'button') return ['button', 'reset', 'submit'].includes(type) ? type : 'submit';
@@ -7868,6 +8098,64 @@ test('chatgpt-controller: a hydrating conversation read waits for the first mess
   assert.equal(probeCalls, 3);
   assert.equal(bundleRan, true);
   assert.equal(result.messageCount, 2);
+  assert.equal(result.complete, true);
+});
+
+test('chatgpt-controller: a conversation read waits while its mounted messages have no text yet', async () => {
+  // Live 2026-12-13: a read found 6 message nodes while the page held only
+  // 117 characters of composer chrome, and failed as drift. Mounted nodes
+  // without text are not yet a conversation to capture.
+  let probeCalls = 0;
+  let bundleRanAfterProbe = 0;
+  const rawTurns = [
+    { ordinal: 0, providerMessageId: 'm-1', role: 'user', text: 'Question' },
+    { ordinal: 1, providerMessageId: 'm-2', role: 'assistant', text: 'Answer' }
+  ];
+  const page = {
+    async navigate() {},
+    async evaluate(js) {
+      if (js.includes('first-message probe')) {
+        probeCalls += 1;
+        return { count: 6, hasText: probeCalls >= 3 };
+      }
+      bundleRanAfterProbe = probeCalls;
+      return {
+        status: 'complete',
+        rawTurns,
+        evidence: {
+          topBoundary: true,
+          bottomBoundary: true,
+          orderedWindowStitching: true,
+          messageCount: 2,
+          providerIdCount: 2,
+          byteCount: rawTurns.reduce((total, turn) =>
+            total + Buffer.byteLength(turn.role) + Buffer.byteLength(turn.text) + Buffer.byteLength(turn.providerMessageId), 0),
+          windowCount: 2,
+          scrollPasses: 2
+        }
+      };
+    },
+    async getUrl() { return 'https://chatgpt.com/c/text-hydrating-thread'; },
+    async sendKey() {},
+    async insertText() {},
+    async moveMouse() {},
+    async mouseDown() {},
+    async mouseUp() {},
+    async setFileInputFiles() {}
+  };
+  const controller = new ChatGPTController({
+    page,
+    selectors: {
+      promptTextarea: '#prompt-textarea',
+      sendButton: 'button[data-testid="send-button"]',
+      stopButton: 'button[data-testid="stop-button"]',
+      assistantMessage: '[data-message-author-role="assistant"]'
+    }
+  });
+
+  const result = await controller.readConversationText({ firstMessageWaitMs: 2_000, firstMessagePollMs: 5 });
+  assert.equal(probeCalls, 3);
+  assert.equal(bundleRanAfterProbe, 3);
   assert.equal(result.complete, true);
 });
 

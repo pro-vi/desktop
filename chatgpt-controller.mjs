@@ -50,6 +50,12 @@ const EVALUATION_TERMINATION_TIMEOUT_MS = 5_000;
 const PROMPT_DELIVERY_READ_TIMEOUT_MS = 2_000;
 const RESPONSE_BACKSTOP_MARGIN_MS = 10_000;
 const DEEP_RESEARCH_OBSERVATION_INTERVAL_MS = 5_000;
+// A finished generation that shows no new reply for this long makes the wait
+// reload the conversation, at most this many times per wait. The time counts
+// from the latest of the stop control going away, the observed reply text
+// last changing, and the previous reload.
+const RESPONSE_RENDER_STALL_MS = 30_000;
+const MAX_RESPONSE_RENDER_RELOADS = 2;
 // Deep Research selected in the composer shows inside the prompt editor: as
 // an inline pill or system hint earlier, and as an app-mention token linking
 // app://connector_openai_deep_research now (observed 2026-09-26). The prompt
@@ -896,27 +902,30 @@ export class ChatGPTController {
     const currentUrl = await this.getUrl().catch(() => '');
     const effectiveTimeoutMs = Math.max(1, Math.floor(Number(timeoutMs) || 30_000));
     const deadline = Date.now() + effectiveTimeoutMs;
-    const mustNavigate = forceNavigation || currentUrl !== target.chatUrl;
-    let priorDocumentEpoch = null;
     if (forceNavigation) {
-      priorDocumentEpoch = await this.#readDocumentEpoch().catch(() => null);
-      if (priorDocumentEpoch === null) {
-        const error = new Error('navigation_document_epoch_unavailable');
-        error.code = 'compatibility_drift';
-        throw error;
-      }
-    }
-    if (mustNavigate) await this.navigate(target.chatUrl);
-    if (forceNavigation) {
-      await this.#waitForDocumentReplacement(priorDocumentEpoch, deadline);
+      await this.#navigateToNewDocument(target.chatUrl, deadline);
       await this.ensureReady({ timeoutMs: Math.max(1, deadline - Date.now()) });
     } else {
+      if (currentUrl !== target.chatUrl) await this.navigate(target.chatUrl);
       // Ordinary query and sync navigation historically received a full readiness
       // window after navigation completed. Route verification opts into the
       // combined navigation/replacement deadline above.
       await this.ensureReady({ timeoutMs: effectiveTimeoutMs });
     }
     return target;
+  }
+
+  // Navigates and returns once the page holds a new document, so a reload of
+  // the URL the tab already shows is told apart from no navigation at all.
+  async #navigateToNewDocument(url, deadline) {
+    const priorDocumentEpoch = await this.#readDocumentEpoch().catch(() => null);
+    if (priorDocumentEpoch === null) {
+      const error = new Error('navigation_document_epoch_unavailable');
+      error.code = 'compatibility_drift';
+      throw error;
+    }
+    await this.navigate(url);
+    await this.#waitForDocumentReplacement(priorDocumentEpoch, deadline);
   }
 
   async #readDocumentEpoch() {
@@ -1370,8 +1379,9 @@ export class ChatGPTController {
   // The transcript capability resolves its assistant-message anchor before
   // the capture runs, and an absent anchor turns even a sound capture into
   // compatibility drift. Right after navigation a conversation can still be
-  // hydrating, so on a canonical conversation page wait (bounded) for a served
-  // assistant message before that resolution.
+  // hydrating, so on a canonical conversation page wait (bounded) for an
+  // assistant message node before that resolution, text or not; the capture
+  // bundle's own first-message wait then holds for text.
   async #waitForServedAssistantMessage({ waitMs, pollMs }) {
     const assistantSelector = this.selectors?.assistantMessage;
     if (!assistantSelector || !(waitMs > 0)) return;
@@ -1565,19 +1575,27 @@ export class ChatGPTController {
     // the capture eval runs — its first read finds zero messages and the
     // bundle would report conversation_messages_not_found immediately (the
     // 2026-08-03 shape: messageCount 0 ~3s after tab creation, warm rerun
-    // fine). On canonical conversations, wait (bounded) for the first
-    // role-bearing message before capturing.
+    // fine). On canonical conversations, wait (bounded) for a role-bearing
+    // message node with text before capturing. Message nodes can mount before
+    // their text: a read on 2026-12-13 found 6 message nodes while the page
+    // held 117 characters of composer chrome, and failed as drift; the error
+    // did not record which capture check reported it. So the wait holds while
+    // every mounted message node is empty, read as the capture reads text.
     if (providerConversationId != null && messageSelector && firstMessageWaitMs > 0) {
       const firstMessageDeadline = Date.now() + firstMessageWaitMs;
       while (Date.now() < firstMessageDeadline) {
         const probe = await this.#eval(`(() => {
           // first-message probe for the capture bundle
           const probeMessageSel = ${JSON.stringify(messageSelector)};
-          const count = probeMessageSel ? document.querySelectorAll(probeMessageSel).length : -1;
-          return { count };
+          const messageText = ${extractChatGptTranscriptMessageText.toString()};
+          const nodes = Array.from(document.querySelectorAll(probeMessageSel));
+          return {
+            count: nodes.length,
+            hasText: nodes.some((node) => messageText(node).trim().length > 0)
+          };
         })()`).catch(() => null);
         const probeCount = Number(probe?.count);
-        if (!Number.isFinite(probeCount) || probeCount !== 0) break;
+        if (!Number.isFinite(probeCount) || (probeCount !== 0 && probe?.hasText !== false)) break;
         await sleep(firstMessagePollMs);
       }
     }
@@ -5168,7 +5186,7 @@ export class ChatGPTController {
         const powerThumb = legacyPowerThumb || genericPowerThumb;
         const legacyPowerTrack = powerControl?.querySelector('[data-model-reasoning-effort-slider] > [data-orientation="horizontal"]') || null;
         const genericPowerTrack = genericPowerThumb
-          ? genericPowerThumb.closest('[data-orientation="horizontal"]') || genericPowerThumb.parentElement || null
+          ? modePickerPrimitives.modePowerTrack(genericPowerThumb, powerControl)
           : null;
         const powerTrack = legacyPowerTrack || (genericPowerTrack && visible(genericPowerTrack) ? genericPowerTrack : null);
         const powerMin = modePickerPrimitives.parseModePowerInteger(powerThumb?.getAttribute?.('aria-valuemin'));
@@ -5453,23 +5471,16 @@ export class ChatGPTController {
             const thumbCy = Math.round((snap.thumbRect?.y || snap.rect.y) + ((snap.thumbRect?.h || snap.rect.h) / 2));
             await this.#clickAt(thumbCx, thumbCy);
             await sleep(jitter(120, 220));
+            // One arrow press per level, in either direction (Pro down to
+            // Medium needs ArrowLeft). ChatGPT's current slider (live
+            // 2026-12-13) moves on ArrowLeft and ArrowRight and ignores End.
             const targetIndex = Number(snap.targetPowerIndex);
-            const maxIndex = Number.isInteger(Number(snap.powerMax)) ? Number(snap.powerMax) : null;
-            const minIndex = Number.isInteger(Number(snap.powerMin)) ? Number(snap.powerMin) : null;
-            if (maxIndex !== null && targetIndex >= maxIndex) {
-              await this.#sendKey('End');
-            } else if (minIndex !== null && targetIndex <= minIndex) {
-              await this.#sendKey('Home');
-            } else {
-              // The slider moves toward a middle target in either direction:
-              // Pro down to Medium needs ArrowLeft.
-              const delta = Number.isInteger(targetIndex) && Number.isInteger(Number(snap.powerIndex))
-                ? targetIndex - Number(snap.powerIndex)
-                : 0;
-              for (let i = 0; i < Math.abs(delta); i += 1) {
-                await this.#sendKey(delta > 0 ? 'ArrowRight' : 'ArrowLeft');
-                await sleep(jitter(40, 90));
-              }
+            const delta = Number.isInteger(targetIndex) && Number.isInteger(Number(snap.powerIndex))
+              ? targetIndex - Number(snap.powerIndex)
+              : 0;
+            for (let i = 0; i < Math.abs(delta); i += 1) {
+              await this.#sendKey(delta > 0 ? 'ArrowRight' : 'ArrowLeft');
+              await sleep(jitter(40, 90));
             }
           }
           if (shouldTrackPendingModeTrigger(snap)) pendingTriggerSignature = snap.signature;
@@ -5489,9 +5500,15 @@ export class ChatGPTController {
       await sleep(250);
     }
 
+    // After the power path gave up, the menu fallback can spend the rest of the
+    // window clicking triggers (live 2026-12-13: the current menu has no Pro
+    // option row); a trigger or option click is then not what failed.
+    const finalReason = powerPathDismissed && /^clicked_mode_(trigger|option)$/.test(String(last?.reason || ''))
+      ? 'mode_power_click_ineffective'
+      : last?.reason;
     const err = new Error('mode_intent_activation_failed');
     err.data = {
-      reason: clipText(last?.reason || 'mode_activation_timeout', 160) || 'mode_activation_timeout',
+      reason: clipText(finalReason || 'mode_activation_timeout', 160) || 'mode_activation_timeout',
       targetIntent: normalizedIntent,
       attempts: attempts.map((item) => ({ ...item })),
       state: last || null
@@ -7305,6 +7322,9 @@ export class ChatGPTController {
     let lastWaitDebugAt = 0;
     let lastResponseDebug = null;
     let reconciling = false;
+    let renderReloads = 0;
+    let renderReloadFailure = null;
+    let lastRenderReloadAt = 0;
     let deepResearchObservationPoll = 0;
     let lastDeepResearchText = '';
     const deepResearchObservationPollInterval = Math.max(
@@ -7511,7 +7531,9 @@ export class ChatGPTController {
         textPreview: clipText(txt, 180) || null,
         pageTextChanged: pageText !== preSendPageText,
         preSendPageTextChars: String(preSendPageText || '').length,
-        pageTextChars: pageText.length
+        pageTextChars: pageText.length,
+        ...(renderReloads ? { renderReloads } : {}),
+        ...(renderReloadFailure ? { renderReloadFailure } : {})
       };
       if (Date.now() - lastWaitDebugAt >= 10_000) {
         lastWaitDebugAt = Date.now();
@@ -7651,6 +7673,45 @@ export class ChatGPTController {
             completionEvidence: completionEvidenceFor(completionSource)
           }
         };
+      }
+
+      // ChatGPT can finish a reply without rendering it in this tab (live
+      // 2026-12-13; why is not known), so ended generation with no completing
+      // reply reloads the conversation page, and the polls that follow read
+      // the new page as any other. No readiness check: a page without a
+      // prompt must not mark the run blocked. Left alone: image and Deep
+      // Research runs, which complete through other surfaces, and a node
+      // showing only a progress label ("Pro thinking"), which is still
+      // working. stopGoneAt is set only while nothing is generating.
+      if (
+        generationObserved && stopGoneAt != null && !progressOnlyCapture &&
+        !imageGeneration && !deepResearchObservation && renderReloads < MAX_RESPONSE_RENDER_RELOADS &&
+        Date.now() - Math.max(stopGoneAt, lastChange, lastRenderReloadAt) >= RESPONSE_RENDER_STALL_MS &&
+        // Room for a reload that runs to the navigation limit, so it never
+        // carries the wait past its deadline.
+        (durableObservation ? hardDeadlineMs : effectiveTimeoutMs) - (Date.now() - start) > this.navigationTimeoutMs + 5_000
+      ) {
+        let reloadTarget = null;
+        try {
+          reloadTarget = parseChatGptEntryTarget(snap?.currentUrl || '');
+        } catch {}
+        if (reloadTarget?.kind === 'canonical-conversation') {
+          renderReloads += 1;
+          renderReloadFailure = null;
+          try {
+            await this.#navigateToNewDocument(reloadTarget.chatUrl, Date.now() + this.navigationTimeoutMs);
+          } catch (error) {
+            renderReloadFailure = modeReadFailureDetail(error?.message) || error?.code || 'reload_failed';
+          }
+          lastRenderReloadAt = Date.now();
+          lastResponseDebug = {
+            ...lastResponseDebug,
+            renderReloads,
+            ...(renderReloadFailure ? { renderReloadFailure } : {})
+          };
+          await this.#emitProgress({ responseDebug: { ...lastResponseDebug } });
+          continue;
+        }
       }
 
       await sleep(pollMs);
