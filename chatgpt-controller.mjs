@@ -344,8 +344,8 @@ function captureExtendsAssistantBaseline(capture, baseline) {
   return current.length >= 2 && current[current.length - 2] === baseline.signature;
 }
 
-// Applies the role-qualified node basis to a wait-loop poll or pre-send
-// snapshot. The selector's broad alternatives (model-response, chat-message,
+// Applies the role-qualified node basis to a wait-loop poll or a read of
+// the last reply. The selector's broad alternatives (model-response, chat-message,
 // …) can match whole-section containers while a page hydrates; the qualifying
 // set is the matches that themselves carry data-message-author-role="assistant"
 // — the same authority the structured capture narrows by. On strict
@@ -7236,7 +7236,7 @@ export class ChatGPTController {
     return id ? { kind: 'provider-tail', signature: `provider:${id}` } : null;
   }
 
-  async #readPreSendAssistantState({ durableObservation = false } = {}) {
+  async #readLastAssistantState({ durableObservation = false } = {}) {
     const assistantSel = JSON.stringify(this.selectors.assistantMessage);
     const assistantOwnerSel = JSON.stringify(this.#transcriptDependencySelector(
       'transcript-message-id',
@@ -7287,6 +7287,63 @@ export class ChatGPTController {
         })
       : null;
     return { snapshot, structuredAssistantBaseline };
+  }
+
+  // Loads the conversation page again as a new document. Returns null once it
+  // has loaded, else why it did not.
+  async #reloadConversationPage(currentUrl) {
+    let target = null;
+    try {
+      target = parseChatGptEntryTarget(currentUrl || '');
+    } catch {}
+    if (target?.kind !== 'canonical-conversation') return 'not_a_conversation_page';
+    try {
+      await this.#navigateToNewDocument(target.chatUrl, Date.now() + this.navigationTimeoutMs);
+      return null;
+    } catch (error) {
+      return modeReadFailureDetail(error?.message) || error?.code || 'reload_failed';
+    }
+  }
+
+  // Loads the conversation again and reads its last reply, for a reply whose
+  // message was replaced while the live tab kept showing both messages. The
+  // reloaded reply is taken only once it holds still and is the end of the
+  // text the live tab showed, so a page that shows another message, an early
+  // message alone or nothing leaves that text as the answer.
+  async #rereadReplacedReply({ heldText, currentUrl, readUntil, stableMs, pollMs, durableObservation }) {
+    const reloadFailure = await this.#reloadConversationPage(currentUrl);
+    if (reloadFailure) return { outcome: reloadFailure };
+    const squash = (text) => String(text || '').replace(/\s+/g, ' ').trim();
+    const held = squash(heldText);
+    const deadline = Math.min(Date.now() + RESPONSE_RENDER_STALL_MS, readUntil);
+    let candidate = '';
+    let candidateSince = 0;
+    while (Date.now() < deadline) {
+      this.#throwIfStopRequested();
+      let snapshot;
+      try {
+        ({ snapshot } = durableObservation
+          ? await this.#runResponseObservationWithDeadline(
+              async () => await this.#readLastAssistantState(),
+              Math.max(1, deadline - Date.now())
+            )
+          : await this.#readLastAssistantState());
+      } catch {
+        // The answer is already in hand; a failed read keeps it.
+        break;
+      }
+      const text = String(snapshot?.lastText || '').trim();
+      if (!text || isProgressOnlyAssistantText(text) || !held.endsWith(squash(text))) {
+        candidate = '';
+      } else if (text !== candidate) {
+        candidate = text;
+        candidateSince = Date.now();
+      } else if (Date.now() - candidateSince >= stableMs) {
+        return { outcome: 'reloaded', text };
+      }
+      await sleep(pollMs);
+    }
+    return { outcome: 'reloaded_reply_not_matched' };
   }
 
   async #waitForAssistantStableImpl({
@@ -7359,6 +7416,13 @@ export class ChatGPTController {
     let renderReloads = 0;
     let renderReloadFailure = null;
     let lastRenderReloadAt = 0;
+    // Every message id the reply showed after the send, in order. More than
+    // one was seen when ChatGPT replaced the reply's message while generating it.
+    const replyMessageIds = [];
+    const waitLimitMs = durableObservation ? hardDeadlineMs : effectiveTimeoutMs;
+    // Room for a reload that runs to the navigation limit, so it never
+    // carries the wait past its deadline.
+    const reloadFitsDeadline = () => waitLimitMs - (Date.now() - start) > this.navigationTimeoutMs + 5_000;
     let deepResearchObservationPoll = 0;
     let lastDeepResearchText = '';
     const deepResearchObservationPollInterval = Math.max(
@@ -7368,7 +7432,7 @@ export class ChatGPTController {
     const baselineStopCount = Math.max(0, Number(preSendStopCount) || 0);
     const freshStopCountExpr = freshStopCountScript(preSendStopToken);
 
-    while (Date.now() - start < (durableObservation ? hardDeadlineMs : effectiveTimeoutMs)) {
+    while (Date.now() - start < waitLimitMs) {
       this.#throwIfStopRequested();
       if (durableObservation && !reconciling && Date.now() - start >= effectiveTimeoutMs) {
         reconciling = true;
@@ -7539,11 +7603,20 @@ export class ChatGPTController {
         emittedConversationUrl = conversationUrl;
         await this.#emitProgress({ conversationUrl });
       }
+      const replyMessageId = snap?.providerMessageId || null;
+      // Only on the page the send ran in: after a render-stall reload the
+      // page is already a fresh load.
+      if (
+        renderReloads === 0 && replyMessageId &&
+        replyMessageId !== preSendProviderMessageId && !replyMessageIds.includes(replyMessageId)
+      ) {
+        replyMessageIds.push(replyMessageId);
+      }
       lastResponseDebug = {
         version: 1,
         softDeadlineMs: effectiveTimeoutMs,
         reconcileGraceMs: effectiveReconcileGraceMs || null,
-        hardDeadlineMs: durableObservation ? hardDeadlineMs : effectiveTimeoutMs,
+        hardDeadlineMs: waitLimitMs,
         elapsedMs: Date.now() - start,
         count: snap?.count || 0,
         usedFallback: nestedResearchReport ? false : !!snap?.usedFallback,
@@ -7567,7 +7640,8 @@ export class ChatGPTController {
         preSendPageTextChars: String(preSendPageText || '').length,
         pageTextChars: pageText.length,
         ...(renderReloads ? { renderReloads } : {}),
-        ...(renderReloadFailure ? { renderReloadFailure } : {})
+        ...(renderReloadFailure ? { renderReloadFailure } : {}),
+        ...(replyMessageIds.length > 1 ? { replyMessageIds: [...replyMessageIds] } : {})
       };
       if (Date.now() - lastWaitDebugAt >= 10_000) {
         lastWaitDebugAt = Date.now();
@@ -7666,11 +7740,15 @@ export class ChatGPTController {
         (!generating && stopGoneLongEnough && sendReady && stable && responseReady && contentReady) ||
         (!generating && !effectiveThinking && !activeStop && fallbackStableLongEnough && contentReady));
       if (done) {
-        // The 10s-gated wait debug above leaves the run record frozen at the
-        // first poll; emit the completing snapshot so post-mortems see the state
-        // that actually satisfied the done condition.
-        await this.#emitProgress({ phase: 'response_received', responseDebug: { ...lastResponseDebug } });
-        const extra = await this.#eval(`(() => {
+        // ChatGPT shows a reply's messages in one content element (a reply and
+        // the Deep Research report after it share one, per
+        // docs/probes/2026-09-26-search-unit-markup-probe.md). When the reply's
+        // message is replaced mid-generation, the tab can keep the first
+        // message's cut text above the final one, while a fresh load shows only
+        // the final one (live 2026-12-14). So a reply that showed more than one
+        // message id is read again from a reloaded page. Image and Deep
+        // Research runs are left alone, as the render-stall reload leaves them.
+        const readCodeBlocks = async () => await this.#eval(`(() => {
           const nodes = Array.from(document.querySelectorAll(${assistantSel}));
           const lastNode = nodes[nodes.length - 1];
           const codes = Array.from(lastNode?.querySelectorAll('pre code') || []).map(c => {
@@ -7680,6 +7758,36 @@ export class ChatGPTController {
           }).filter(c => c.text);
           return { codeBlocks: codes };
         })()`);
+        // Read before any reload, so the code blocks come from the page whose
+        // text is saved.
+        let extra = await readCodeBlocks();
+        let finalText = txt;
+        // A page reloaded for a render stall is already a fresh load.
+        if (replyMessageIds.length > 1 && renderReloads === 0 && !imageGeneration && !deepResearchObservation) {
+          const reread = reloadFitsDeadline()
+            ? await this.#rereadReplacedReply({
+                heldText: txt,
+                currentUrl: snap?.currentUrl,
+                readUntil: start + waitLimitMs,
+                stableMs: dynamicStableMs,
+                pollMs,
+                durableObservation
+              })
+            : { outcome: 'no_time_for_reload' };
+          if (reread.text) {
+            finalText = reread.text;
+            extra = await readCodeBlocks();
+          }
+          lastResponseDebug = {
+            ...lastResponseDebug,
+            textPreview: clipText(finalText, 180) || null,
+            replacedReplyReload: reread.outcome
+          };
+        }
+        // The 10s-gated wait debug above leaves the run record frozen at the
+        // first poll; emit the completing snapshot so post-mortems see the state
+        // that actually satisfied the done condition.
+        await this.#emitProgress({ phase: 'response_received', responseDebug: { ...lastResponseDebug } });
         // Qualify the surface this completion came from. Error surfaces carry
         // no evidence (they are not final output); fallback page text without
         // an assistant node is not a qualified surface either — only image
@@ -7692,7 +7800,7 @@ export class ChatGPTController {
               ? 'assistant-node'
               : (imageGeneration && finalImageOutput ? 'image-output' : null);
         return {
-          text: txt,
+          text: finalText,
           codeBlocks: extra?.codeBlocks || [],
           meta: {
             count: snap?.count || 0,
@@ -7721,22 +7829,12 @@ export class ChatGPTController {
         generationObserved && stopGoneAt != null && !progressOnlyCapture &&
         !imageGeneration && !deepResearchObservation && renderReloads < MAX_RESPONSE_RENDER_RELOADS &&
         Date.now() - Math.max(stopGoneAt, lastChange, lastRenderReloadAt) >= RESPONSE_RENDER_STALL_MS &&
-        // Room for a reload that runs to the navigation limit, so it never
-        // carries the wait past its deadline.
-        (durableObservation ? hardDeadlineMs : effectiveTimeoutMs) - (Date.now() - start) > this.navigationTimeoutMs + 5_000
+        reloadFitsDeadline()
       ) {
-        let reloadTarget = null;
-        try {
-          reloadTarget = parseChatGptEntryTarget(snap?.currentUrl || '');
-        } catch {}
-        if (reloadTarget?.kind === 'canonical-conversation') {
+        const reloadFailure = await this.#reloadConversationPage(snap?.currentUrl);
+        if (reloadFailure !== 'not_a_conversation_page') {
           renderReloads += 1;
-          renderReloadFailure = null;
-          try {
-            await this.#navigateToNewDocument(reloadTarget.chatUrl, Date.now() + this.navigationTimeoutMs);
-          } catch (error) {
-            renderReloadFailure = modeReadFailureDetail(error?.message) || error?.code || 'reload_failed';
-          }
+          renderReloadFailure = reloadFailure;
           lastRenderReloadAt = Date.now();
           lastResponseDebug = {
             ...lastResponseDebug,
@@ -7886,7 +7984,7 @@ export class ChatGPTController {
       await this.#attachFiles(attachments);
       // Read before typing because fallback page text can include staged composer text.
       const { snapshot: prePrompt, structuredAssistantBaseline } =
-        await this.#readPreSendAssistantState({ durableObservation });
+        await this.#readLastAssistantState({ durableObservation });
       await this.#typePrompt(prompt);
       const sendDebug = await this.#clickSend();
       const result = await this.#waitForAssistantStable({
@@ -8476,7 +8574,7 @@ export class ChatGPTController {
         await this.#attachFiles(attachments);
         const preSendDeepResearchText = await this.#readDeepResearchText({ maxChars: 200_000 }).catch(() => '');
         const { snapshot: preSend, structuredAssistantBaseline } =
-          await this.#readPreSendAssistantState({ durableObservation: true });
+          await this.#readLastAssistantState({ durableObservation: true });
         if (researchActivation?.inlinePromptSelection === true) {
           await this.#typePromptAfterInlineResearchSelection(prompt);
         } else {

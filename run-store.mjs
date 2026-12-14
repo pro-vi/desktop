@@ -58,6 +58,9 @@ export function parseResponseDebug(value) {
   };
   const booleanOrNull = (input) => typeof input === 'boolean' ? input : null;
   const stringOrNull = (input) => typeof input === 'string' && input ? input : null;
+  const stringsOrNull = (input) => Array.isArray(input) && input.length && input.every((item) => stringOrNull(item))
+    ? [...input]
+    : null;
   return {
     version: 1,
     softDeadlineMs: numberOrNull(value.softDeadlineMs),
@@ -83,7 +86,9 @@ export function parseResponseDebug(value) {
     preSendProviderMessageId: stringOrNull(value.preSendProviderMessageId),
     nodeBasis: stringOrNull(value.nodeBasis),
     renderReloads: numberOrNull(value.renderReloads),
-    renderReloadFailure: stringOrNull(value.renderReloadFailure)
+    renderReloadFailure: stringOrNull(value.renderReloadFailure),
+    replyMessageIds: stringsOrNull(value.replyMessageIds),
+    replacedReplyReload: stringOrNull(value.replacedReplyReload)
   };
 }
 

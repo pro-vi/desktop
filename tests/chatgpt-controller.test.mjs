@@ -2000,33 +2000,22 @@ test('chatgpt-controller: a previous reply that is never replaced times out inst
   }
 });
 
-// Live 2026-12-13: ChatGPT finished a follow-up ("Worked for 1m 16s") but the
-// tab never rendered the answer; the stop control was gone and the last reply
-// on the page stayed the pre-send one. A fresh load of the conversation showed
-// the answer. The page below renders the new reply only once it has been
-// reloaded, when the reload recovers at all.
-function stalledRenderPage({ recoversOnReload = true, navigationFails = false, unrenderedText = 'The previous answer' } = {}) {
-  const conversationUrl = 'https://chatgpt.com/c/stalled-render';
+// A conversation page for the response-wait tests. It answers the page
+// scripts a follow-up query runs, records navigations, and takes each poll's
+// reply from replyFor({ polls, reloaded }); after a reload, a read of the
+// last reply comes from tailFor(), and code blocks always from codeBlocksFor.
+function scriptedConversationPage({
+  conversationUrl,
+  navigationFails = false,
+  navigationTimeoutMs,
+  replyFor,
+  tailFor = null,
+  codeBlocksFor = () => []
+}) {
   const navigations = [];
   let documentEpoch = 1;
   let polls = 0;
-  const snapshot = (rendered) => ({
-    stop: polls <= 2,
-    stopCount: polls <= 2 ? 1 : 0,
-    sendEnabled: false,
-    sendFound: false,
-    txt: rendered ? 'The new answer' : unrenderedText,
-    count: 2,
-    usedFallback: false,
-    hasError: false,
-    hasContinue: false,
-    hasRegenerate: false,
-    isThinking: false,
-    imageCandidateCount: 0,
-    pageText: rendered ? 'Q1\nThe previous answer\nQ2\nThe new answer' : 'Q1\nThe previous answer\nQ2',
-    providerMessageId: rendered ? 'msg-new' : 'msg-old',
-    currentUrl: conversationUrl
-  });
+  const reloaded = () => documentEpoch > 1;
   const page = {
     async navigate(url) {
       navigations.push(url);
@@ -2039,13 +2028,31 @@ function stalledRenderPage({ recoversOnReload = true, navigationFails = false, u
       if (js.includes('missing_prompt_textarea')) return { ok: true, rect: { x: 10, y: 10, w: 240, h: 48 } };
       if (js.includes('already_generating')) return { ok: true, rect: { x: 320, y: 320, w: 30, h: 30 }, host: 'chatgpt.com', promptLen: 8 };
       if (js.includes('return { count: nodes.length')) {
+        if (reloaded() && tailFor) return tailFor();
         return { count: 2, lastText: 'The previous answer', pageText: 'Q1\nThe previous answer', providerMessageId: 'msg-old' };
       }
       if (js.includes('promptLen')) return { stopVisible: false, sendDisabled: true, promptLen: 0 };
-      if (js.includes('codeBlocks')) return { codeBlocks: [] };
+      if (js.includes('codeBlocks')) return { codeBlocks: codeBlocksFor(reloaded()) };
       if (js.includes('fallbackMainText') && js.includes('imageCandidateCount')) {
         polls += 1;
-        return snapshot(recoversOnReload && navigations.length > 0);
+        const { generating, txt, providerMessageId, pageText } = replyFor({ polls, reloaded: reloaded() });
+        return {
+          stop: generating,
+          stopCount: generating ? 1 : 0,
+          sendEnabled: false,
+          sendFound: false,
+          txt,
+          count: 2,
+          usedFallback: false,
+          hasError: false,
+          hasContinue: false,
+          hasRegenerate: false,
+          isThinking: false,
+          imageCandidateCount: 0,
+          pageText: pageText ?? `Q1\nThe previous answer\nQ2\n${txt}`,
+          providerMessageId,
+          currentUrl: conversationUrl
+        };
       }
       throw new Error(`unexpected_eval:${js.slice(0, 80)}`);
     },
@@ -2057,7 +2064,7 @@ function stalledRenderPage({ recoversOnReload = true, navigationFails = false, u
     async mouseUp() {},
     async setFileInputFiles() {}
   };
-  const controller = new ChatGPTController({ page, selectors: {
+  const controller = new ChatGPTController({ page, navigationTimeoutMs, selectors: {
     promptTextarea: '#prompt-textarea',
     sendButton: 'button[data-testid="send-button"]',
     stopButton: 'button[data-testid="stop-button"]',
@@ -2066,46 +2073,47 @@ function stalledRenderPage({ recoversOnReload = true, navigationFails = false, u
   return { controller, navigations, conversationUrl };
 }
 
+// Live 2026-12-13: ChatGPT finished a follow-up ("Worked for 1m 16s") but the
+// tab never rendered the answer; the stop control was gone and the last reply
+// on the page stayed the pre-send one. A fresh load of the conversation showed
+// the answer. The page below renders the new reply only once it has been
+// reloaded, when the reload recovers at all.
+function stalledRenderPage({
+  recoversOnReload = true,
+  navigationFails = false,
+  unrenderedText = 'The previous answer',
+  unrenderedId = 'msg-old'
+} = {}) {
+  return scriptedConversationPage({
+    conversationUrl: 'https://chatgpt.com/c/stalled-render',
+    navigationFails,
+    replyFor: ({ polls, reloaded }) => {
+      const rendered = recoversOnReload && reloaded;
+      return {
+        generating: polls <= 2,
+        txt: rendered ? 'The new answer' : unrenderedText,
+        providerMessageId: rendered ? 'msg-new' : unrenderedId,
+        pageText: rendered ? 'Q1\nThe previous answer\nQ2\nThe new answer' : 'Q1\nThe previous answer\nQ2'
+      };
+    }
+  });
+}
+
 test('chatgpt-controller: a finished reply that never renders is read after reloading the conversation', async () => {
-  const realNow = Date.now;
-  let fakeNow = 7_000_000;
-  Date.now = () => {
-    fakeNow += 1_000;
-    return fakeNow;
-  };
-  const progress = [];
-  const { controller, navigations, conversationUrl } = stalledRenderPage();
-  try {
-    const result = await controller.query({
-      prompt: 'Follow-up question',
-      timeoutMs: 600_000,
-      onProgress: (patch) => progress.push(patch)
-    });
-    assert.equal(result.text, 'The new answer');
-    assert.equal(result.meta.providerMessageId, 'msg-new');
-    assert.deepEqual(navigations, [conversationUrl]);
-    assert.equal(progress.some((patch) => patch?.responseDebug?.renderReloads === 1), true);
-  } finally {
-    Date.now = realNow;
-  }
+  const page = stalledRenderPage();
+  const { result, progress } = await queryWithFakeClock(page);
+  assert.equal(result.text, 'The new answer');
+  assert.equal(result.meta.providerMessageId, 'msg-new');
+  assert.deepEqual(page.navigations, [page.conversationUrl]);
+  assert.equal(progress.some((patch) => patch?.responseDebug?.renderReloads === 1), true);
 });
 
 test('chatgpt-controller: a durable wait reloads an unrendered reply the same way', async () => {
-  const realNow = Date.now;
-  let fakeNow = 7_200_000;
-  Date.now = () => {
-    fakeNow += 1_000;
-    return fakeNow;
-  };
-  const { controller, navigations, conversationUrl } = stalledRenderPage();
-  try {
-    const result = await controller.query({ prompt: 'Follow-up question', timeoutMs: 600_000, durableObservation: true });
-    assert.equal(result.text, 'The new answer');
-    assert.equal(result.meta.completionEvidence?.source, 'assistant-node');
-    assert.deepEqual(navigations, [conversationUrl]);
-  } finally {
-    Date.now = realNow;
-  }
+  const page = stalledRenderPage();
+  const { result } = await queryWithFakeClock(page, { durableObservation: true });
+  assert.equal(result.text, 'The new answer');
+  assert.equal(result.meta.completionEvidence?.source, 'assistant-node');
+  assert.deepEqual(page.navigations, [page.conversationUrl]);
 });
 
 test('chatgpt-controller: a reply showing only a progress label is not reloaded', async () => {
@@ -2169,6 +2177,115 @@ test('chatgpt-controller: a reply that stays unrendered stops reloading after tw
   } finally {
     Date.now = realNow;
   }
+});
+
+// Live 2026-12-14: the reply's message id changed mid-generation, the tab
+// kept the first message's cut text above the final message, and a fresh load
+// showed only the final message. The page below shows the reply that way, and
+// after a reload its last reply reads reloadedTail.
+function replacedReplyPage({ replaced = true, navigationFails = false, navigationTimeoutMs, reloadedTail = 'The full answer' } = {}) {
+  return scriptedConversationPage({
+    conversationUrl: 'https://chatgpt.com/c/replaced-reply',
+    navigationFails,
+    navigationTimeoutMs,
+    replyFor: ({ polls }) => ({
+      generating: polls <= 4,
+      providerMessageId: polls <= 1 ? null : replaced && polls === 2 ? 'msg-draft' : 'msg-final',
+      txt: !replaced ? 'The full answer' : polls <= 2 ? 'A first answer cut' : 'A first answer cut\n\nThe full answer'
+    }),
+    tailFor: () => ({
+      count: 2,
+      lastText: reloadedTail,
+      pageText: `Q1\nThe previous answer\nQ2\n${reloadedTail}`,
+      providerMessageId: 'msg-final'
+    }),
+    codeBlocksFor: (reloaded) => [{ language: null, text: reloaded ? 'reloaded code' : 'live code' }]
+  });
+}
+
+// Each Date.now() call moves the clock one second, so waits measured in
+// seconds pass in a few polls.
+async function queryWithFakeClock(page, options = {}) {
+  const realNow = Date.now;
+  let fakeNow = 3_000_000;
+  Date.now = () => {
+    fakeNow += 1_000;
+    return fakeNow;
+  };
+  const progress = [];
+  try {
+    const result = await page.controller.query({
+      prompt: 'Follow-up question',
+      timeoutMs: 600_000,
+      onProgress: (patch) => progress.push(patch),
+      ...options
+    });
+    const completing = progress.filter((patch) => patch?.phase === 'response_received').at(-1);
+    return { result, progress, completingDebug: completing?.responseDebug || {} };
+  } finally {
+    Date.now = realNow;
+  }
+}
+
+test('chatgpt-controller: a reply whose message was replaced is read again from a reloaded page', async () => {
+  const page = replacedReplyPage();
+  const { result, completingDebug } = await queryWithFakeClock(page, { durableObservation: true });
+  assert.equal(result.text, 'The full answer');
+  assert.deepEqual(result.codeBlocks.map((block) => block.text), ['reloaded code']);
+  assert.equal(result.meta.providerMessageId, 'msg-final');
+  assert.equal(result.meta.completionEvidence?.source, 'assistant-node');
+  assert.deepEqual(page.navigations, [page.conversationUrl]);
+  assert.deepEqual(completingDebug.replyMessageIds, ['msg-draft', 'msg-final']);
+  assert.equal(completingDebug.replacedReplyReload, 'reloaded');
+});
+
+test('chatgpt-controller: a replaced reply keeps the text it showed when the reloaded page shows another reply', async () => {
+  // The cut first message alone, or nothing: neither is the end of what the
+  // tab showed, so the answer stays as shown, with the live page's code.
+  for (const reloadedTail of ['A first answer cut', '']) {
+    const page = replacedReplyPage({ reloadedTail });
+    const { result, completingDebug } = await queryWithFakeClock(page);
+    assert.equal(result.text, 'A first answer cut\n\nThe full answer', reloadedTail);
+    assert.deepEqual(result.codeBlocks.map((block) => block.text), ['live code']);
+    assert.equal(page.navigations.length, 1);
+    assert.equal(completingDebug.replacedReplyReload, 'reloaded_reply_not_matched', reloadedTail);
+  }
+});
+
+test('chatgpt-controller: a replaced reply whose reload fails is saved as shown, with the failure recorded', async () => {
+  const page = replacedReplyPage({ navigationFails: true });
+  const { result, completingDebug } = await queryWithFakeClock(page);
+  assert.equal(result.text, 'A first answer cut\n\nThe full answer');
+  assert.equal(page.navigations.length, 1);
+  assert.deepEqual(completingDebug.replyMessageIds, ['msg-draft', 'msg-final']);
+  assert.equal(completingDebug.replacedReplyReload, 'navigation_failed_in_test');
+});
+
+test('chatgpt-controller: a replaced reply too close to the deadline for a reload is saved as shown', async () => {
+  // A wait of 5 minutes never has room for a 5-minute navigation plus 5 s.
+  const page = replacedReplyPage({ navigationTimeoutMs: 5 * 60_000 });
+  const { result, completingDebug } = await queryWithFakeClock(page, { timeoutMs: 5 * 60_000 });
+  assert.equal(result.text, 'A first answer cut\n\nThe full answer');
+  assert.deepEqual(page.navigations, []);
+  assert.equal(completingDebug.replacedReplyReload, 'no_time_for_reload');
+});
+
+test('chatgpt-controller: a reply that keeps one message id is not reloaded', async () => {
+  const page = replacedReplyPage({ replaced: false });
+  const { result, progress } = await queryWithFakeClock(page);
+  assert.equal(result.text, 'The full answer');
+  assert.deepEqual(page.navigations, []);
+  assert.equal(progress.some((patch) => 'replyMessageIds' in (patch?.responseDebug || {})), false);
+});
+
+test('chatgpt-controller: message ids seen after a render-stall reload do not count as a replaced reply', async () => {
+  // The stalled tab shows a message id with no text; the reloaded page shows
+  // the reply under another id. The reloaded page is already a fresh load.
+  const page = stalledRenderPage({ unrenderedText: '', unrenderedId: 'msg-empty' });
+  const { result, progress } = await queryWithFakeClock(page);
+  assert.equal(result.text, 'The new answer');
+  assert.deepEqual(page.navigations, [page.conversationUrl]);
+  assert.equal(progress.some((patch) => 'replyMessageIds' in (patch?.responseDebug || {})), false);
 });
 
 test('chatgpt-controller: only transient text through the deadline keeps the existing non-success terminal', async () => {

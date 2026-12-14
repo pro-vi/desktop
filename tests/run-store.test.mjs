@@ -272,6 +272,15 @@ test('run-store: response diagnostics never coerce malformed boundary values', (
   });
   assert.equal(withIds.providerMessageId, 'msg-new');
   assert.equal(withIds.preSendProviderMessageId, 'msg-old');
+  const replaced = parseResponseDebug({
+    version: 1,
+    replyMessageIds: ['msg-draft', 'msg-final'],
+    replacedReplyReload: 'reloaded'
+  });
+  assert.deepEqual(replaced.replyMessageIds, ['msg-draft', 'msg-final']);
+  assert.equal(replaced.replacedReplyReload, 'reloaded');
+  assert.equal(parseResponseDebug({ version: 1, replyMessageIds: ['msg-draft', 7] }).replyMessageIds, null);
+  assert.equal(parseResponseDebug({ version: 1, replyMessageIds: 'msg-draft' }).replyMessageIds, null);
 });
 
 test('run-store: response recovery accepts only content-free closed evidence', () => {
