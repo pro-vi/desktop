@@ -46,6 +46,8 @@ import { EXPORT_GRANT_ID_PATTERN, parseExportGrantId } from './export-import-gra
 import { defaultStateDir } from './state.mjs';
 import { ensureDesktopRunning, normalizeDesktopStatus, requestJson } from './mcp-lib.mjs';
 import { waitForRun } from './run-waiter.mjs';
+import { isFailedRunStatus } from './run-lifecycle.mjs';
+import { runFailureLine } from './run-failure.mjs';
 import { resolveMcpToolProfile } from './mcp-tool-profile.mjs';
 import { isSafeLibraryHttpErrorCode } from './library-http-errors.mjs';
 import { CONTEXT_LIMIT_CAPS } from './context-packer.mjs';
@@ -147,6 +149,10 @@ function runStatusText(run = {}, data = {}) {
   // first lines must not read the run as clean (the label also carries it).
   const deliveryNotice = promptDeliveryNotice(run.promptDelivery);
   if (deliveryNotice) lines.push(deliveryNotice);
+  // Where a failed run failed, and whether its prompt reached the provider,
+  // which decides whether sending again can duplicate it. A run written
+  // before the record existed, or by an older app, says so.
+  if (isFailedRunStatus(run.status)) lines.push(runFailureLine(run.failure));
   if (run.label) lines.push(`label=${run.label}`);
   if (run.detail) lines.push(`detail=${run.detail}`);
   // Diagnostics ride only non-success results; on success they stay in the
@@ -1764,7 +1770,7 @@ registerTool(
 registerTool(
   'agentify_wait_run',
   {
-    description: 'Wait for a durable output-bearing run to truly finish. Success is returned only after Agentify validates and registers the saved response artifacts, with answer-artifact and JSON-transcript paths for selective local reading. Waiting does not mutate the run, and cancelling the call ends only the wait.',
+    description: 'Wait for a durable output-bearing run to truly finish. Success is returned only after Agentify validates and registers the saved response artifacts, with answer-artifact and JSON-transcript paths for selective local reading. Waiting does not mutate the run, and cancelling the call ends only the wait. A failed run shows failure=<step>/<code> submission=<state> above its label: not-submitted means the prompt never reached the provider; unknown or submitted means check the conversation before sending again.',
     inputSchema: {
       runId: z.string().describe('Durable query or research run id. Dispatch-only send runs are unsupported.'),
       timeoutMs: z.number().optional().describe('Caller-only wait deadline. Omit or use 0 to wait until the run ends or the call is cancelled; this never changes run state.'),
@@ -1841,7 +1847,7 @@ registerTool(
 registerTool(
   'agentify_retry_run',
   {
-    description: 'Retry a durable run by replaying its stored packed prompt and resolved attachments, optionally at another mode, for example after the run failed before Send with "ChatGPT mode unavailable".',
+    description: 'Retry a durable run by replaying its stored packed prompt and resolved attachments, optionally at another mode, for example after the run failed before Send with "ChatGPT mode unavailable". Read the original\'s submission first: unknown or submitted means a retry may send the prompt twice.',
     inputSchema: {
       runId: z.string().describe('Durable run id.'),
       timeoutMs: z.number().optional().describe('Maximum time to wait for the retried run.'),

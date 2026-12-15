@@ -1,6 +1,8 @@
 export const LIVE_RUN_STATUSES = Object.freeze(['queued', 'running', 'blocked']);
 export const TERMINAL_RUN_STATUSES = Object.freeze(['success', 'error', 'stopped', 'interrupted', 'unverified']);
 export const RUN_STATUSES = Object.freeze([...LIVE_RUN_STATUSES, ...TERMINAL_RUN_STATUSES]);
+// A run that ends in one of these carries a failure record (run-failure.mjs).
+export const FAILED_RUN_STATUSES = Object.freeze(['error', 'stopped', 'interrupted']);
 
 export const TERMINAL_PHASE_BY_STATUS = Object.freeze({
   success: 'completed',
@@ -18,6 +20,10 @@ const COMPLETION_VERIFICATION_REASONS = Object.freeze([
 
 export function isTerminalRunStatus(status) {
   return TERMINAL_RUN_STATUSES.includes(String(status || '').trim().toLowerCase());
+}
+
+export function isFailedRunStatus(status) {
+  return FAILED_RUN_STATUSES.includes(String(status || '').trim().toLowerCase());
 }
 
 export function normalizeRunStatus(value, { fallback = 'queued' } = {}) {

@@ -34,7 +34,7 @@ test('run-store: Dot identity and delivery survive summary, restart, and interru
   assert.deepEqual(loaded.dotBinding, dotBinding);
   assert.deepEqual(loaded.dotSubmission, { state: 'unknown', userMessageId: null, requestId: 'fixture-request' });
   assert.deepEqual(restarted.list()[0].dotSubmission, loaded.dotSubmission);
-  await restarted.finalize('dot-run', { status: 'interrupted' });
+  await restarted.finalize('dot-run', { status: 'interrupted', failure: { step: 'send', code: 'interrupted_by_restart', submission: 'unknown' } });
   assert.deepEqual(restarted.get('dot-run').dotSubmission, loaded.dotSubmission);
   await assert.rejects(restarted.create({ id: 'missing-dot-proof', kind: 'send', status: 'running', recipient, dotBinding }), /invalid_dot_submission/);
   for (const fields of [
@@ -225,7 +225,7 @@ test('run-store: response diagnostics persist as an exact content-free summary',
       currentUrl: 'https://chatgpt.com/c/private'
     }
   });
-  await store.finalize('run-response-debug', { status: 'error', detail: 'hard deadline' });
+  await store.finalize('run-response-debug', { status: 'error', detail: 'hard deadline', failure: { step: 'wait', code: 'response_reconcile_timeout', submission: 'submitted' } });
 
   const reloaded = createRunStore(stateDir);
   await reloaded.load();
@@ -312,7 +312,7 @@ test('run-store: finalize is exact-once for terminal state', async () => {
     startedAt: Date.now()
   });
 
-  const first = await store.finalize('run-3', { status: 'stopped', detail: 'user_stop' });
+  const first = await store.finalize('run-3', { status: 'stopped', detail: 'user_stop', failure: { step: 'wait', code: 'query_aborted', submission: 'submitted' } });
   const second = await store.finalize('run-3', { status: 'success', detail: 'should_not_replace', completionReceipt: completionReceipt() });
 
   assert.equal(first.status, 'stopped');
@@ -607,7 +607,7 @@ test('run-store: revisions publish only after durable writes and support multipl
   const created = await store.create({ id: 'run-revision', kind: 'query', status: 'running' });
   const patched = await store.patch('run-revision', { phase: 'waiting_for_response' });
   unsubscribeA();
-  await store.finalize('run-revision', { status: 'interrupted' });
+  await store.finalize('run-revision', { status: 'interrupted', failure: { step: 'wait', code: 'interrupted_by_restart', submission: 'unknown' } });
   unsubscribeB();
 
   assert.deepEqual([created.revision, patched.revision], [1, 2]);
@@ -706,4 +706,81 @@ test('run-store: researchMeta persists, merges on patch, and stays out of list s
   assert.equal(summary.researchMeta.activation.activated, true);
   assert.equal(summary.researchMeta.activation.debug, undefined);
   assert.equal(summary.researchMeta.outputManifest.responsePath, '/tmp/research-output/final-response.md');
+});
+
+test('run-store: finishing a run writes its failure exactly when it ends error, stopped or interrupted', async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-run-store-failure-'));
+  t.after(async () => fs.rm(stateDir, { recursive: true, force: true }));
+  const store = createRunStore(stateDir);
+  await store.load();
+  const failure = { step: 'send', code: 'send_not_triggered', submission: 'unknown' };
+  for (const status of ['error', 'stopped', 'interrupted']) {
+    await store.create({ id: `no-failure-${status}`, kind: 'query', status: 'running' });
+    await assert.rejects(store.finalize(`no-failure-${status}`, { status }), /missing_run_failure/);
+    assert.equal(store.get(`no-failure-${status}`).finishedAt, null);
+    const finished = await store.finalize(`no-failure-${status}`, { status, failure });
+    assert.deepEqual(finished.failure, failure);
+  }
+  await store.create({ id: 'success-with-failure', kind: 'query', status: 'running' });
+  await assert.rejects(
+    store.finalize('success-with-failure', { status: 'success', completionReceipt: completionReceipt(), failure }),
+    /run_failure_requires_failed_status/
+  );
+  const persisted = JSON.parse(await fs.readFile(path.join(stateDir, 'runs', 'no-failure-error.json'), 'utf8'));
+  assert.deepEqual(persisted.failure, failure);
+});
+
+test('run-store: an old failed record with no failure loads and reads as not recorded', async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-run-store-old-failure-'));
+  t.after(async () => fs.rm(stateDir, { recursive: true, force: true }));
+  await fs.mkdir(path.join(stateDir, 'runs'), { recursive: true });
+  const old = { id: 'old-error', kind: 'query', status: 'error', phase: 'failed', label: 'Prompt not sent', startedAt: 100, updatedAt: 200, finishedAt: 200 };
+  await fs.writeFile(path.join(stateDir, 'runs', 'old-error.json'), JSON.stringify(old));
+  const store = createRunStore(stateDir);
+  await store.load();
+  assert.equal(store.get('old-error').failure, null);
+  assert.equal('failure' in store.getSummary('old-error'), false);
+  assert.equal(store.get('old-error').label, 'Prompt not sent');
+  // Archiving it is not finishing it, so the missing record does not block it.
+  const archived = await store.archive('old-error');
+  assert.equal(typeof archived.archivedAt, 'number');
+  assert.equal(archived.failure, null);
+  assert.deepEqual(store.countFailures(), { explained: 0, unregistered: 0, notRecorded: 1 });
+});
+
+test('run-store: a record loaded with an unknown step reads as unregistered_failure and still loads', async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-run-store-unknown-step-'));
+  t.after(async () => fs.rm(stateDir, { recursive: true, force: true }));
+  await fs.mkdir(path.join(stateDir, 'runs'), { recursive: true });
+  await fs.writeFile(path.join(stateDir, 'runs', 'newer-app.json'), JSON.stringify({
+    id: 'newer-app', kind: 'query', status: 'error', phase: 'failed', startedAt: 100, updatedAt: 200, finishedAt: 200,
+    failure: { step: 'teleport', code: 'send_not_triggered', submission: 'unknown' }
+  }));
+  const store = createRunStore(stateDir);
+  await store.load();
+  assert.deepEqual(store.get('newer-app').failure, {
+    step: null,
+    code: 'unregistered_failure',
+    submission: 'unknown',
+    detail: 'send_not_triggered step=teleport'
+  });
+  assert.deepEqual(store.countFailures(), { explained: 0, unregistered: 1, notRecorded: 0 });
+});
+
+test('run-store: restart recovery writes the failure from the run\'s last live phase', async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-run-store-restart-failure-'));
+  t.after(async () => fs.rm(stateDir, { recursive: true, force: true }));
+  const store = createRunStore(stateDir);
+  await store.load();
+  // A phase before the send step still records unknown: the saved phase can
+  // lag a send.
+  await store.create({ id: 'live-at-navigate', kind: 'query', status: 'running', phase: 'resuming_conversation' });
+  const reloaded = createRunStore(stateDir);
+  await reloaded.load();
+  const [interrupted] = await reloaded.finalizeStaleRunning({ status: 'interrupted', detail: 'Interrupted by Agentify Desktop restart.' });
+  const failure = { step: 'navigate', code: 'interrupted_by_restart', submission: 'unknown' };
+  assert.equal(interrupted.phase, 'interrupted');
+  assert.deepEqual(interrupted.failure, failure);
+  const persisted = JSON.parse(await fs.readFile(path.join(stateDir, 'runs', 'live-at-navigate.json'), 'utf8'));
+  assert.deepEqual(persisted.failure, failure);
 });

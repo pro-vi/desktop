@@ -9,7 +9,8 @@ the run store provide the data without transcripts.
 
 ```bash
 # Per-route call counts, errors, cumulative response bytes (live counter), plus
-# waitRequestKinds, which starts at its own `since`
+# waitRequestKinds, which starts at its own `since`, and runFailures, failed
+# runs by failure record, computed from every run record when asked
 TOKEN=$(cat ~/.agentify-desktop/token.txt)
 PORT=$(python3 -c "import json;print(json.load(open('$HOME/.agentify-desktop/state.json'))['port'])")
 curl -s "http://127.0.0.1:$PORT/usage" -H "authorization: Bearer $TOKEN" | python3 -m json.tool
@@ -177,7 +178,11 @@ is the tracker; implementation commits reference their L-id.
 
 The usage counter starts from the first instance running `cc9331d` or later;
 it does not backfill. `/usage` also returns `waitRequestKinds`, which starts at
-its own `since`, the first start on a build that has it. After each shipped
+its own `since`, the first start on a build that has it, and
+`runFailures {explained, unregistered, notRecorded}`, which counts every failed
+run record each time it is asked: it is not stored and has no `since`. A
+non-zero `unregistered` means a failure code needs registering in
+`run-failure.mjs`. After each shipped
 L-id, compare `/usage` per-route `responseBytes` trends and the run-store
 output distribution against this baseline before/after the change date.
 

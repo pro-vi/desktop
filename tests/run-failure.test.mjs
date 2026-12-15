@@ -1,0 +1,254 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { DOT_HTTP_ERROR_STATUS } from '../chatgpt-recipient.mjs';
+import { ONESHOT_ERRORS } from '../oneshot-engine.mjs';
+import {
+  RUN_FAILURE_CODES,
+  RUN_STEPS,
+  UNREGISTERED_RUN_FAILURE,
+  countRunFailures,
+  freshRunAttempt,
+  noteRunSubmission,
+  parseRunFailure,
+  restartRunFailure,
+  runFailureFor,
+  runFailureLabel,
+  runFailureLine,
+  runFailureText,
+  stampRunFailure,
+  stepForRunPhase,
+  strongerSubmission
+} from '../run-failure.mjs';
+
+const repoDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const read = (file) => fs.readFile(path.join(repoDir, file), 'utf8');
+const SUBMISSIONS = ['not-submitted', 'unknown', 'submitted'];
+
+// The codes a file can throw as an error's message: every quoted literal in
+// the first argument of a call that builds the error (`new Error(...)`, and
+// the file's own helpers), so `res?.error || 'send_failed'` yields
+// send_failed, and every `error: '<code>'` a page script returns for the
+// caller to throw. A template literal names no fixed code and is skipped.
+function literalThrownCodes(source, builders) {
+  const codes = new Set();
+  const call = new RegExp(`(?:${builders.join('|')})\\(([^,)]*)`, 'g');
+  for (const match of source.matchAll(call)) {
+    for (const literal of match[1].matchAll(/'([^'\\]+)'/g)) codes.add(literal[1]);
+  }
+  for (const returned of source.matchAll(/\berror:\s*'([a-z_]+)'/g)) codes.add(returned[1]);
+  return codes;
+}
+
+// Where codes that can end a created run come from. The one-shot engine's
+// `fail(...)` builds image_download_failed from a reason, so only its
+// `namedError` names codes; chatgpt-dot-ui.mjs's `fail(code)` names one.
+const CODE_SOURCES = [
+  { file: 'chatgpt-controller.mjs', builders: ['new Error'] },
+  { file: 'oneshot-engine.mjs', builders: ['new Error', 'namedError'] },
+  { file: 'chatgpt-dot-ui.mjs', builders: ['new Error', 'fail'] },
+  { file: 'tab-manager.mjs', builders: ['new Error'] }
+];
+
+// Codes those sources hold that never end a created run, so they need no
+// step or label.
+const NOT_RUN_FAILURES = Object.freeze({
+  invalid_recipient: 'a request field, refused before a run exists',
+  invalid_dot_batch: 'a Dot read result; reads make no run',
+  invalid_dot_run: 'the run store\'s own check on a record; a run that hits it cannot be written at all',
+  run_status_unconfirmed: 'names a run whose final write failed; it is never a failure code',
+  missing_key: 'ensureTab without a key, refused before a run exists'
+});
+
+test('run-failure: every code that can end a created run is registered', async () => {
+  const missing = [];
+  const counts = {};
+  for (const { file, builders } of CODE_SOURCES) {
+    const codes = literalThrownCodes(await read(file), builders);
+    counts[file] = codes.size;
+    for (const code of codes) if (!Object.hasOwn(RUN_FAILURE_CODES, code) && !Object.hasOwn(NOT_RUN_FAILURES, code)) missing.push(`${file}: ${code}`);
+  }
+  for (const code of Object.keys(DOT_HTTP_ERROR_STATUS)) {
+    if (!Object.hasOwn(RUN_FAILURE_CODES, code) && !Object.hasOwn(NOT_RUN_FAILURES, code)) missing.push(`DOT_HTTP_ERROR_STATUS: ${code}`);
+  }
+  // The extraction must be reading the producers, not matching nothing.
+  assert.ok(counts['chatgpt-controller.mjs'] >= 40 && counts['oneshot-engine.mjs'] >= 30, JSON.stringify(counts));
+  assert.deepEqual(missing, []);
+  for (const code of Object.keys(NOT_RUN_FAILURES)) assert.equal(Object.hasOwn(RUN_FAILURE_CODES, code), false, code);
+});
+
+test('run-failure: every one-shot error code is registered', () => {
+  assert.deepEqual(Object.keys(ONESHOT_ERRORS).filter((code) => !Object.hasOwn(RUN_FAILURE_CODES, code)), []);
+});
+
+test('run-failure: every registered code maps to exactly one step and has a label', async () => {
+  for (const [code, entry] of Object.entries(RUN_FAILURE_CODES)) {
+    assert.ok(RUN_STEPS.includes(entry.step), `${code} has step ${entry.step}`);
+    assert.equal(typeof entry.label, 'string', code);
+    assert.ok(entry.label.trim(), code);
+  }
+  // A code written twice in the object literal would keep only the later
+  // step, silently.
+  const source = await read('run-failure.mjs');
+  const start = source.indexOf('export const RUN_FAILURE_CODES = Object.freeze({');
+  const block = source.slice(start, source.indexOf('\n});', start));
+  const keys = [...block.matchAll(/^\s+'?([a-z_-]+)'?: code\(/gm)].map((match) => match[1]);
+  assert.equal(keys.length, Object.keys(RUN_FAILURE_CODES).length);
+  assert.equal(new Set(keys).size, keys.length);
+});
+
+test('run-failure: every phase the producers and http-api.mjs write is in a step', async () => {
+  const unmapped = [];
+  for (const file of ['chatgpt-controller.mjs', 'oneshot-engine.mjs', 'http-api.mjs']) {
+    // `phase: 'x'`, and the literals of a conditional phase.
+    for (const statement of (await read(file)).matchAll(/phase: ([^,}\n]+)/g)) {
+      for (const literal of statement[1].matchAll(/'([a-z_]+)'/g)) {
+        if (!stepForRunPhase(literal[1])) unmapped.push(`${file}: ${literal[1]}`);
+      }
+    }
+  }
+  assert.deepEqual(unmapped, []);
+  assert.equal(stepForRunPhase('not_a_phase'), null);
+  assert.equal(stepForRunPhase(null), null);
+});
+
+test('run-failure: a stamped step wins over the code\'s step; an unknown, unstamped code has none', () => {
+  assert.equal(runFailureFor({ code: 'mode_intent_activation_failed', step: 'finalize' }).step, 'finalize');
+  assert.equal(runFailureFor({ code: 'mode_intent_activation_failed' }).step, 'mode');
+  assert.equal(runFailureFor({ code: 'tab_busy', step: 'not_a_step' }).step, 'admission');
+  assert.equal(runFailureFor({ code: 'tab_busy' }).submission, 'not-submitted');
+  assert.deepEqual(runFailureFor({ code: 'brand_new_page_code', step: 'send', submission: 'unknown' }), {
+    step: 'send',
+    code: UNREGISTERED_RUN_FAILURE,
+    submission: 'unknown',
+    detail: 'brand_new_page_code'
+  });
+  assert.equal(runFailureFor({ code: 'brand_new_page_code' }).step, null);
+  assert.equal(runFailureLabel(runFailureFor({ code: 'brand_new_page_code' })), 'Run failed');
+});
+
+test('run-failure: a record loaded with an unknown step or code reads as unregistered_failure without throwing', () => {
+  assert.deepEqual(parseRunFailure({ step: 'teleport', code: 'tab_busy', submission: 'not-submitted' }), {
+    step: null,
+    code: UNREGISTERED_RUN_FAILURE,
+    submission: 'not-submitted',
+    detail: 'tab_busy step=teleport'
+  });
+  assert.deepEqual(parseRunFailure({ step: 'wait', code: 'gone_code', submission: 'sideways' }), {
+    step: 'wait',
+    code: UNREGISTERED_RUN_FAILURE,
+    submission: 'unknown',
+    detail: 'gone_code'
+  });
+  assert.deepEqual(parseRunFailure({ step: 'send', code: UNREGISTERED_RUN_FAILURE, submission: 'unknown', detail: 'kept_code' }), {
+    step: 'send',
+    code: UNREGISTERED_RUN_FAILURE,
+    submission: 'unknown',
+    detail: 'kept_code'
+  });
+  assert.deepEqual(parseRunFailure({ step: 'send', code: 'send_not_triggered', submission: 'unknown' }), {
+    step: 'send',
+    code: 'send_not_triggered',
+    submission: 'unknown'
+  });
+  for (const absent of [undefined, null, 'send_not_triggered', [], 0]) assert.equal(parseRunFailure(absent), null);
+});
+
+// "No prompt was sent.", "Nothing was sent.": what a detail may say only when
+// the attempt submitted nothing.
+const NOTHING_SENT_CLAIM = /\b(?:no prompt|nothing)\b[^.'"`\n]{0,30}\bsent\b/i;
+
+test('run-failure: a label that says nothing was sent goes only with not-submitted', () => {
+  for (const [code, entry] of Object.entries(RUN_FAILURE_CODES)) {
+    assert.equal(!!entry.nothingSent, /\bprompt not sent\b/i.test(entry.label), `${code}: a label that claims nothing was sent carries the flag`);
+    for (const submission of SUBMISSIONS) {
+      const label = runFailureLabel(runFailureFor({ code, submission }));
+      if (submission !== 'not-submitted') assert.doesNotMatch(label, /\bprompt not sent\b/i, `${code} ${submission}`);
+    }
+  }
+  assert.equal(runFailureLabel(runFailureFor({ code: 'send_not_triggered', submission: 'not-submitted' })), 'Prompt not sent');
+  assert.equal(runFailureLabel(runFailureFor({ code: 'send_not_triggered', submission: 'unknown' })), 'Send not confirmed');
+  assert.equal(runFailureLabel(runFailureFor({ code: 'send_not_triggered', submission: 'submitted' })), 'Failed after send');
+});
+
+test('run-failure: no outcome detail can claim nothing was sent unless the attempt submitted nothing', async () => {
+  // Every detail sentence the outcome builders write that makes the claim,
+  // found in their source, comment lines left out.
+  const claims = [];
+  for (const file of ['http-api.mjs', 'oneshot-engine.mjs']) {
+    for (const line of (await read(file)).split('\n')) {
+      if (line.trim().startsWith('//')) continue;
+      const found = line.match(new RegExp(NOTHING_SENT_CLAIM.source + '[^.\'"`]*\\.', 'gi')) || [];
+      claims.push(...found.map((text) => `${file}: ${text}`));
+    }
+  }
+  assert.ok(claims.length >= 10, `found ${claims.length} claims; the scan is not reading the builders`);
+  const failure = { code: 'tab_busy', step: 'admission' };
+  for (const claim of claims) {
+    const sentence = claim.slice(claim.indexOf(': ') + 2);
+    const detail = `The page did something. ${sentence[0].toUpperCase()}${sentence.slice(1)} Then more.`;
+    assert.equal(runFailureText({ ...failure, submission: 'not-submitted' }, { detail }).detail, detail);
+    for (const submission of ['unknown', 'submitted']) {
+      assert.doesNotMatch(runFailureText({ ...failure, submission }, { detail }).detail, NOTHING_SENT_CLAIM, `${claim} (${submission})`);
+    }
+  }
+  // The one-shot details themselves, as they render.
+  for (const [code, entry] of Object.entries(ONESHOT_ERRORS)) {
+    for (const data of [{}, { stage: 'before_send' }, { reason: 'tools_menu_not_opened', pageVisibility: 'hidden' }]) {
+      const detail = entry.detail(data);
+      assert.doesNotMatch(runFailureText({ code, step: 'send', submission: 'unknown' }, { detail }).detail, NOTHING_SENT_CLAIM, code);
+    }
+  }
+});
+
+test('run-failure: submission evidence only moves up', () => {
+  assert.equal(strongerSubmission(), 'not-submitted');
+  assert.equal(strongerSubmission('submitted', 'unknown', 'not-submitted'), 'submitted');
+  assert.equal(strongerSubmission('unknown', undefined, 'bogus'), 'unknown');
+  const attempt = freshRunAttempt();
+  assert.deepEqual(attempt, { step: 'navigate', submission: 'not-submitted' });
+  noteRunSubmission(attempt, 'submitted');
+  noteRunSubmission(attempt, 'unknown');
+  assert.equal(attempt.submission, 'submitted');
+  const error = new Error('query_aborted');
+  stampRunFailure(error, { step: 'send', submission: 'submitted' });
+  stampRunFailure(error, { step: 'wait', submission: 'unknown' });
+  assert.equal(error.failureStep, 'send');
+  assert.equal(error.failureSubmission, 'submitted');
+});
+
+test('run-failure: a restart takes the step from the run\'s last phase and records unknown', () => {
+  for (const [phase, step] of [['resuming_conversation', 'navigate'], ['mode_intent_confirmed', 'mode'], ['typing_prompt', 'send'], ['reconciling_response', 'wait']]) {
+    assert.deepEqual(restartRunFailure({ phase }), { step, code: 'interrupted_by_restart', submission: 'unknown' }, phase);
+  }
+  // A Dot run's checkpoint is saved before its send, so it is evidence.
+  assert.equal(restartRunFailure({ phase: 'resolving_tab', dotSubmission: { state: 'not-submitted' } }).submission, 'not-submitted');
+  assert.equal(restartRunFailure({ phase: 'resolving_tab', dotSubmission: { state: 'submitted' } }).submission, 'submitted');
+  assert.deepEqual(restartRunFailure({ phase: 'phase_from_another_build' }), {
+    step: null,
+    code: UNREGISTERED_RUN_FAILURE,
+    submission: 'unknown',
+    detail: 'interrupted_by_restart phase=phase_from_another_build'
+  });
+});
+
+test('run-failure: the status line names the step, code and submission, or says the reason was not recorded', () => {
+  assert.equal(runFailureLine({ step: 'send', code: 'send_not_triggered', submission: 'unknown' }), 'failure=send/send_not_triggered submission=unknown');
+  assert.equal(runFailureLine({ step: null, code: UNREGISTERED_RUN_FAILURE, submission: 'unknown' }), 'failure=unregistered_failure submission=unknown');
+  assert.equal(runFailureLine(null), 'failure: not recorded (older run; its label may say no prompt was sent when one was)');
+});
+
+test('run-failure: counts keep unregistered failures apart from explained ones', () => {
+  assert.deepEqual(countRunFailures([
+    { status: 'error', failure: { step: 'send', code: 'send_not_triggered', submission: 'unknown' } },
+    { status: 'stopped', failure: { step: 'admission', code: 'query_aborted', submission: 'not-submitted' } },
+    { status: 'error', failure: { step: 'send', code: UNREGISTERED_RUN_FAILURE, submission: 'unknown', detail: 'x' } },
+    { status: 'interrupted', failure: { step: 'teleport', code: 'tab_busy', submission: 'unknown' } },
+    { status: 'error' },
+    { status: 'success' },
+    { status: 'running' }
+  ]), { explained: 2, unregistered: 2, notRecorded: 1 });
+});

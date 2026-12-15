@@ -4,9 +4,11 @@ import path from 'node:path';
 import { atomicWriteFile } from './fs-utils.mjs';
 import { parseChatGptRecipient, parseDotRunFields } from './chatgpt-recipient.mjs';
 import { MODE_READ_LIMIT, modeReadFailureDetail } from './chatgpt-response-mode.mjs';
+import { countRunFailures, parseRunFailure, restartRunFailure } from './run-failure.mjs';
 import {
   LIVE_RUN_STATUSES,
   assertRunLifecycle,
+  isFailedRunStatus,
   isTerminalRunStatus,
   normalizeRunKind,
   normalizeRunStatus,
@@ -198,8 +200,13 @@ function normalizeRun(input = {}) {
     // Where a run failed: before_send, at_send (clicked, not yet acknowledged)
     // or after_send; a one-shot image run also enable or before_typing. A
     // ChatGPT run sets it only when its mode or model could not be selected
-    // (before_send).
+    // (before_send). It is the finer one-shot and mode-pin stage;
+    // `failure.step` is the closed list of steps every failed run names.
     failureStage: normalizeString(input.failureStage),
+    // Why a run that ended error, stopped or interrupted failed: its step,
+    // its code and whether the provider received the prompt (run-failure.mjs).
+    // Null on records written before it existed.
+    failure: parseRunFailure(input.failure),
     revision: Math.max(0, Number(input.revision) || 0)
   };
 }
@@ -289,6 +296,7 @@ export function summarizeRun(run, { includeResearchMeta = false } = {}) {
   delete record.logicalRequest;
   delete record.materializedReplay;
   delete record.researchMeta;
+  if (!record.failure) delete record.failure;
   if (researchMeta) record.researchMeta = researchMeta;
   return record;
 }
@@ -455,6 +463,11 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
         updatedAt: finishedAt,
         durationMs: Math.max(0, finishedAt - current.startedAt)
       });
+      // Finishing is the one write that must carry the failure record:
+      // present exactly when the run ends error, stopped or interrupted.
+      // Records written before it existed are read and archived without it.
+      if (isFailedRunStatus(next.status) && !next.failure) throw new Error('missing_run_failure');
+      if (!isFailedRunStatus(next.status) && next.failure) throw new Error('run_failure_requires_failed_status');
       return await writeRecord(next);
     });
   }
@@ -496,6 +509,11 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
       .map((item) => summarizeRun(item));
   }
 
+  // Every failed run, archived or not, by how well its failure is explained.
+  function countFailures() {
+    return countRunFailures(records.values());
+  }
+
   async function finalizeStaleRunning({ status = 'stopped', detail = 'Interrupted by desktop restart.' } = {}) {
     const recoveryStatus = normalizeRunStatus(status, { fallback: null });
     const stale = Array.from(records.values()).filter((item) =>
@@ -507,6 +525,8 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
       finalized.push(await finalize(item.id, {
         status: recoveryStatus,
         detail,
+        // Read from the live phase before finalize overwrites it.
+        failure: isFailedRunStatus(recoveryStatus) ? restartRunFailure(item) : null,
         blocked: false,
         blockedKind: null,
         blockedTitle: null,
@@ -531,6 +551,7 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
     get,
     getSummary,
     list,
+    countFailures,
     subscribe(listener) {
       if (typeof listener !== 'function') throw new Error('listener_required');
       listeners.add(listener);

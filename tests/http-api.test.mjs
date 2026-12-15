@@ -11084,3 +11084,116 @@ test('http-api: a query that finishes after its tab closed leaves no outcome', a
   assert.deepEqual((await status()).runtime.lastOutcomes, []);
   assert.equal(server.forgetTab(tabId), false);
 });
+
+// A controller whose query throws `code`, stamped the way the real
+// controller stamps an error leaving one of its steps.
+function failingQueryController(code, stamp = null) {
+  return {
+    query: async () => {
+      const error = new Error(code);
+      if (stamp) Object.assign(error, stamp);
+      throw error;
+    },
+    getUrl: async () => 'https://chatgpt.com/'
+  };
+}
+
+async function failedSyncRun(t, controller, body = {}) {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-run-failure-'));
+  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const api = await startWaitKindsServer({ stateDir, controller });
+  t.after(() => api.close());
+  const response = await req({ port: api.port, token: 'secret', method: 'POST', pth: '/query', body: { key: 'wait-kinds', prompt: 'probe', ...body } });
+  const runs = (await req({ port: api.port, token: 'secret', method: 'POST', pth: '/runs/list', body: {} })).data.runs;
+  assert.equal(runs.length, 1);
+  const status = (await req({ port: api.port, token: 'secret', method: 'GET', pth: '/status' })).data;
+  const usage = (await req({ port: api.port, token: 'secret', method: 'GET', pth: '/usage' })).data;
+  const saved = JSON.parse(await fs.readFile(path.join(stateDir, 'runs', `${runs[0].id}.json`), 'utf8'));
+  return { response, run: runs[0], saved, outcome: status.runtime.lastOutcomes[0], usage };
+}
+
+test('http-api: a run that ends on a stamped error records its failure, and its label and detail claim nothing was sent only with not-submitted', async (t) => {
+  const cases = [
+    {
+      name: 'a failure before any send gesture records not-submitted',
+      error: ['mode_intent_activation_failed', { failureStep: 'mode', failureSubmission: 'not-submitted' }],
+      status: 'error',
+      failure: { step: 'mode', code: 'mode_intent_activation_failed', submission: 'not-submitted' },
+      label: 'ChatGPT mode unavailable'
+    },
+    {
+      name: 'controller send_not_triggered after a gesture records unknown',
+      error: ['send_not_triggered', { failureStep: 'send', failureSubmission: 'unknown' }],
+      status: 'error',
+      failure: { step: 'send', code: 'send_not_triggered', submission: 'unknown' },
+      label: 'Send not confirmed',
+      detail: /may have reached the provider/
+    },
+    {
+      // The one-shot engine raises it when it clicked nothing.
+      name: 'send_not_triggered with nothing clicked records not-submitted',
+      error: ['send_not_triggered'],
+      status: 'error',
+      failure: { step: 'send', code: 'send_not_triggered', submission: 'not-submitted' },
+      label: 'Prompt not sent',
+      detail: /No prompt was sent\./
+    },
+    {
+      name: 'a composer failure after Shift+Return keeps no claim that nothing was sent',
+      error: ['prompt_focus_failed', { failureStep: 'send', failureSubmission: 'unknown' }],
+      status: 'error',
+      failure: { step: 'send', code: 'prompt_focus_failed', submission: 'unknown' },
+      label: 'Send not confirmed'
+    },
+    {
+      name: 'a stop between the send gesture and its acknowledgement keeps unknown',
+      error: ['query_aborted', { failureStep: 'send', failureSubmission: 'unknown' }],
+      status: 'stopped',
+      failure: { step: 'send', code: 'query_aborted', submission: 'unknown' },
+      label: 'Stopped'
+    },
+    {
+      name: 'an unregistered code keeps the code and is counted apart',
+      error: ['brand_new_failure', { failureStep: 'wait', failureSubmission: 'submitted' }],
+      status: 'error',
+      failure: { step: 'wait', code: 'unregistered_failure', submission: 'submitted', detail: 'brand_new_failure' },
+      label: 'Run failed',
+      detail: /^brand_new_failure$/,
+      runFailures: { explained: 0, unregistered: 1, notRecorded: 0 }
+    }
+  ];
+  for (const item of cases) {
+    await t.test(item.name, async (t) => {
+      const { run, saved, outcome, usage } = await failedSyncRun(t, failingQueryController(...item.error));
+      assert.equal(run.status, item.status);
+      assert.deepEqual(run.failure, item.failure);
+      assert.deepEqual(saved.failure, item.failure);
+      assert.deepEqual(outcome.failure, item.failure);
+      assert.equal(run.label, item.label);
+      assert.equal(outcome.label, item.label);
+      if (item.detail) assert.match(run.detail, item.detail);
+      if (item.failure.submission !== 'not-submitted') assert.doesNotMatch(run.detail, /No prompt was sent|Nothing was sent/);
+      assert.deepEqual(usage.runFailures, item.runFailures || { explained: 1, unregistered: 0, notRecorded: 0 });
+    });
+  }
+});
+
+test('http-api: a mode downgrade found at finalize records submitted', async (t) => {
+  const controller = {
+    query: async () => ({
+      text: 'The completed answer.',
+      meta: {
+        providerMessageId: 'downgraded-answer',
+        conversationUrl: 'https://chatgpt.com/c/mode-downgraded',
+        responseModeEvidence: { source: 'response_metadata', conversationId: 'mode-downgraded', providerMessageId: 'downgraded-answer', modelSlug: 'gpt-6-thinking', requestedModelSlug: 'gpt-5-6-pro' },
+        completionEvidence: { version: 1, source: 'assistant-node', observedAt: Date.now() }
+      }
+    }),
+    getUrl: async () => 'https://chatgpt.com/c/mode-downgraded'
+  };
+  const { response, run } = await failedSyncRun(t, controller, { modeIntent: 'extended-pro' });
+  assert.equal(response.res.status, 409);
+  assert.equal(response.data.data?.reason, 'mode_intent_downgrade_detected');
+  assert.equal(run.label, 'ChatGPT mode downgraded');
+  assert.deepEqual(run.failure, { step: 'finalize', code: 'mode_intent_activation_failed', submission: 'submitted' });
+});

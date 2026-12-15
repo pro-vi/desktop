@@ -2452,3 +2452,60 @@ test('mcp agentify_wait_run aborts its /runs/wait request when the caller cancel
   await assert.rejects(call);
   await closed;
 });
+
+test('mcp wait_run and get_run show a failed run\'s failure line above its label, and say when none was recorded', async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-run-failure-'));
+  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const token = 'mcp-run-failure-token';
+  const serverId = 'mcp-run-failure-server';
+  const failure = { step: 'send', code: 'send_not_triggered', submission: 'unknown' };
+  const runs = {
+    recorded: { id: 'recorded', kind: 'query', status: 'error', phase: 'failed', revision: 3, label: 'Send not confirmed', detail: 'The send action was issued.', failure },
+    // Written before the failure record existed, or by an older app.
+    old: { id: 'old', kind: 'query', status: 'error', phase: 'failed', revision: 3, label: 'Prompt not sent' },
+    // A newer app's step this MCP server does not know.
+    newer: { id: 'newer', kind: 'query', status: 'interrupted', phase: 'interrupted', revision: 3, label: 'Interrupted', failure: { step: 'teleport', code: 'send_not_triggered', submission: 'unknown' } }
+  };
+  const api = http.createServer(async (req, res) => {
+    if (req.url === '/health') return sendJson(res, { ok: true, serverId });
+    if (req.url === '/status') return sendJson(res, { ok: true, url: 'https://chatgpt.com/' });
+    if (req.url === '/runs/wait' || req.url === '/runs/get') {
+      const body = await readJsonBody(req);
+      return sendJson(res, { ok: true, run: runs[body.runId] });
+    }
+    return sendJsonStatus(res, 404, { error: 'not_found' });
+  });
+  await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    api.closeAllConnections();
+    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
+  });
+  await writeToken(token, stateDir);
+  await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [serverPath, '--tool-profile', 'core'],
+    env: { ...process.env, AGENTIFY_DESKTOP_STATE_DIR: stateDir, AGENTIFY_DESKTOP_TOKEN: token },
+    stderr: 'pipe'
+  });
+  const client = new Client({ name: 'agentify-run-failure-test', version: '1.0.0' }, { capabilities: {} });
+  const results = {};
+  try {
+    await client.connect(transport);
+    for (const runId of Object.keys(runs)) {
+      results[runId] = await client.callTool({ name: 'agentify_wait_run', arguments: { runId, includeOutputText: false } });
+    }
+    results.get = await client.callTool({ name: 'agentify_get_run', arguments: { runId: 'recorded' } });
+  } finally {
+    await client.close();
+  }
+
+  const lines = (result) => result.content[0].text.split('\n');
+  assert.deepEqual(lines(results.recorded).slice(1, 3), ['failure=send/send_not_triggered submission=unknown', 'label=Send not confirmed']);
+  assert.deepEqual(results.recorded.structuredContent.run.failure, failure);
+  assert.equal(results.recorded.isError, true);
+  assert.deepEqual(lines(results.get).slice(1, 3), ['failure=send/send_not_triggered submission=unknown', 'label=Send not confirmed']);
+  assert.deepEqual(lines(results.old).slice(1, 3), ['failure: not recorded (older run; its label may say no prompt was sent when one was)', 'label=Prompt not sent']);
+  assert.equal(Object.hasOwn(results.old.structuredContent, 'failure'), false);
+  assert.equal(lines(results.newer)[1], 'failure=unregistered_failure submission=unknown');
+});

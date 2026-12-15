@@ -392,3 +392,13 @@ test('Dot empty-position cursor refuses missing older-history metadata', async (
   fixture.state.history = () => {};
   await assert.rejects(controller.readDotMessages({ after: encodeDotCursor(binding) }), /dot_cursor_unavailable/);
 });
+
+test('Dot stop during submit is stamped with the send step', async () => {
+  const fixture = createNativeDotPage();
+  const controller = controllerFor(fixture);
+  await assert.rejects(talk(controller, { recordDotSubmission: async () => { await controller.requestStop(); } }), (error) => {
+    assert.equal(error.message, 'query_aborted');
+    assert.equal(error.failureStep, 'send');
+    return true;
+  });
+});

@@ -12867,3 +12867,115 @@ test('controller: transcript cannot report complete when a user message stays co
   assert.equal(capture.status, 'partial');
   assert.equal(capture.reason, 'compatibility_drift');
 });
+
+// The step an error left send() from, and what the attempt knew about its
+// prompt reaching ChatGPT when it failed (run-failure.mjs).
+async function sendFailure(controller, onProgress) {
+  try {
+    await controller.send({ text: 'probe', timeoutMs: 10_000, onProgress });
+  } catch (error) {
+    return error;
+  }
+  assert.fail('send resolved');
+}
+
+test('chatgpt-controller: a failure before any send gesture records not-submitted', async () => {
+  const realNow = Date.now;
+  let fakeNow = 16_000_000;
+  Date.now = () => { fakeNow += 1_000; return fakeNow; };
+  const { controller, events } = proUsageWarningPage();
+  const evaluate = controller.page.evaluate;
+  controller.page.evaluate = async (js) => (js.includes("error:'missing_prompt_textarea'") ? { ok: false, error: 'prompt_focus_failed' } : await evaluate(js));
+  try {
+    const error = await sendFailure(controller);
+    assert.equal(error.message, 'prompt_focus_failed');
+    assert.equal(error.failureStep, 'send');
+    assert.equal(error.failureSubmission, 'not-submitted');
+    assert.deepEqual(events, []);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('chatgpt-controller: send_not_triggered after a send gesture records unknown', async () => {
+  const realNow = Date.now;
+  let fakeNow = 16_100_000;
+  Date.now = () => { fakeNow += 1_000; return fakeNow; };
+  // The notice offers no "Got it", so no route is ever acknowledged.
+  const { controller, events } = proUsageWarningPage({ gotItLabel: 'Continue' });
+  try {
+    const error = await sendFailure(controller);
+    assert.equal(error.message, 'send_not_triggered');
+    assert.equal(error.failureStep, 'send');
+    assert.equal(error.failureSubmission, 'unknown');
+    assert.equal(events[0], 'request_submit');
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('chatgpt-controller: a stop between the send gesture and its acknowledgement keeps unknown', async () => {
+  const realNow = Date.now;
+  let fakeNow = 16_200_000;
+  Date.now = () => { fakeNow += 1_000; return fakeNow; };
+  const { controller, events } = proUsageWarningPage();
+  try {
+    // request_submit is reported after the form was submitted and before the
+    // wait for the page's acknowledgement.
+    const error = await sendFailure(controller, async (patch) => {
+      if (patch.sendDebug?.stage === 'request_submit') await controller.requestStop();
+    });
+    assert.equal(error.message, 'query_aborted');
+    assert.equal(error.failureStep, 'send');
+    assert.equal(error.failureSubmission, 'unknown');
+    assert.deepEqual(events, ['request_submit']);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('chatgpt-controller: a stop after the acknowledgement keeps submitted', async () => {
+  const realNow = Date.now;
+  let fakeNow = 16_300_000;
+  Date.now = () => { fakeNow += 1_000; return fakeNow; };
+  const { controller } = proUsageWarningPage();
+  try {
+    const error = await sendFailure(controller, async (patch) => {
+      if (patch.sendDebug?.stage === 'request_submit_result' && patch.sendDebug.acknowledged) await controller.requestStop();
+    });
+    assert.equal(error.message, 'query_aborted');
+    assert.equal(error.failureSubmission, 'submitted');
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('chatgpt-controller: a prompt typed with Shift+Return records unknown, one typed without it not-submitted', async () => {
+  const realNow = Date.now;
+  let fakeNow = 16_400_000;
+  Date.now = () => { fakeNow += 1_000; return fakeNow; };
+  try {
+    // Short prompts are typed a key at a time, long ones a line at a time;
+    // both press Shift+Return between lines, which a page can send on.
+    for (const [text, submission] of [['probe', 'not-submitted'], ['line one\nline two', 'unknown'], [`${'x'.repeat(600)}\nline two`, 'unknown']]) {
+      const { controller, events } = proUsageWarningPage();
+      const evaluate = controller.page.evaluate;
+      // The composer check after typing finds the text wrong.
+      controller.page.evaluate = async (js) => (js.includes("error:'missing_prompt_textarea'") && !js.includes('const expectedPrompt = null')
+        ? { ok: false, error: 'prompt_staging_failed' }
+        : await evaluate(js));
+      let error;
+      try {
+        await controller.send({ text, timeoutMs: 10_000 });
+      } catch (caught) {
+        error = caught;
+      }
+      assert.equal(error?.message, 'prompt_staging_failed', text.slice(0, 20));
+      assert.equal(error.failureStep, 'send');
+      assert.equal(error.failureSubmission, submission, text.slice(0, 20));
+      assert.deepEqual(events, []);
+    }
+  } finally {
+    Date.now = realNow;
+  }
+});

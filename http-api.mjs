@@ -76,6 +76,13 @@ import { createRunStore, parseModeReadFailures, parseResponseDebug, parseRespons
 import { createProviderSlotLeases } from './provider-slot-leases.mjs';
 import { providerTabOperationEvidence } from './provider-tab-operation-leases.mjs';
 import { isTerminalRunStatus } from './run-lifecycle.mjs';
+import {
+  runFailureFor,
+  runFailureLabel,
+  runFailureText,
+  stampRunFailure,
+  strongerSubmission
+} from './run-failure.mjs';
 import { atomicWriteFile, atomicWriteJson } from './fs-utils.mjs';
 import {
   catalogHttpStatusForErrorCode,
@@ -1860,7 +1867,28 @@ export function startHttpApi({
     return 'Needs attention';
   };
 
+  // The failure record of a run that ends on this error. Its step is the one
+  // stamped where the error was raised (by the controller or engine step that
+  // ran, or `finalize` once the provider answered), else the code's
+  // registered step. Its submission is the strongest evidence the attempt
+  // holds.
+  const runFailureForError = (error, op) => runFailureFor({
+    code: String(error?.message || 'error'),
+    step: error?.failureStep || op?.failureStep || null,
+    submission: strongerSubmission(error?.failureSubmission, op?.failureSubmission)
+  });
+
+  // The provider call returned, so its send was acknowledged; whatever fails
+  // after this fails while this layer finalizes the run.
+  const noteProviderReturned = (op) => stampRunFailure(op, { step: 'finalize', submission: 'submitted' });
+
   const outcomeFromError = (error, op) => {
+    const failure = runFailureForError(error, op);
+    const outcome = errorOutcome(error, op, failure);
+    return { ...outcome, ...runFailureText(failure, outcome) };
+  };
+
+  const errorOutcome = (error, op, failure) => {
     const message = String(error?.message || 'error');
     const detail = error?.data || null;
     const base = {
@@ -1868,13 +1896,15 @@ export function startHttpApi({
       kind: op?.kind || 'query',
       finishedAt: Date.now(),
       durationMs: Math.max(0, Date.now() - Number(op?.startedAt || Date.now())),
+      failure,
+      // The code's registered label; a branch below that names its own wins.
+      label: runFailureLabel(failure),
       ...(error?.attachmentDebug ? { attachmentDebug: error.attachmentDebug } : {})
     };
     if (message === 'query_aborted') {
       return {
         ...base,
         status: 'stopped',
-        label: 'Stopped',
         detail: 'Break-glass stop requested.'
       };
     }
@@ -1882,7 +1912,6 @@ export function startHttpApi({
       return {
         ...base,
         status: 'stopped',
-        label: 'Stopped',
         detail: 'Queued run was stopped before a provider slot opened.'
       };
     }
@@ -1890,7 +1919,6 @@ export function startHttpApi({
       return {
         ...base,
         status: 'error',
-        label: 'Navigation timed out',
         detail: 'The provider tab did not finish navigation before its deadline.'
       };
     }
@@ -1898,7 +1926,6 @@ export function startHttpApi({
       return {
         ...base,
         status: 'error',
-        label: 'Project unavailable',
         detail: `ChatGPT refused the project (HTTP ${detail?.status}) for the signed-in account. No prompt was sent. Pass another projectUrl or change defaultProjectUrl.`
       };
     }
@@ -1906,7 +1933,6 @@ export function startHttpApi({
       return {
         ...base,
         status: 'error',
-        label: 'Tab left its chat location',
         detail: 'The tab was not on the requested project or conversation when the prompt was due. No prompt was sent.'
       };
     }
@@ -1929,7 +1955,6 @@ export function startHttpApi({
       return {
         ...base,
         status: 'error',
-        label: 'Response timed out',
         detail: 'The provider did not finish responding in time.',
         conversationUrl: detail?.conversationUrl || null
       };
@@ -1938,7 +1963,6 @@ export function startHttpApi({
       return {
         ...base,
         status: 'error',
-        label: 'Response reconciliation timed out',
         detail: reconcileTimeoutDetail(parseResponseDebug(detail?.responseDebug)),
         conversationUrl: detail?.conversationUrl || null,
         responseDebug: parseResponseDebug(detail?.responseDebug),
@@ -1960,7 +1984,6 @@ export function startHttpApi({
       return {
         ...base,
         status: 'error',
-        label: 'Attachment stalled',
         detail: detail?.pendingText ? `Attachment never finished uploading: ${detail.pendingText}` : 'Attachment never finished uploading.',
         attachmentDebug: error?.attachmentDebug || detail || null
       };
@@ -1970,7 +1993,6 @@ export function startHttpApi({
       return {
         ...base,
         status: 'error',
-        label: known.label,
         detail: known.detail(detail),
         ...(detail?.stage ? { failureStage: detail.stage } : {}),
         ...(detail?.conversationUrl ? { conversationUrl: detail.conversationUrl } : {}),
@@ -1983,7 +2005,6 @@ export function startHttpApi({
       return {
         ...base,
         status: 'error',
-        label: 'Prompt not staged',
         detail: 'The prompt never appeared in the active composer.'
       };
     }
@@ -1991,7 +2012,6 @@ export function startHttpApi({
       return {
         ...base,
         status: 'error',
-        label: 'Prompt not sent',
         detail: 'The composer could not receive typing input. No prompt was sent.'
       };
     }
@@ -1999,7 +2019,6 @@ export function startHttpApi({
       return {
         ...base,
         status: 'error',
-        label: 'Prompt not sent',
         ...stagingFailureFields(detail)
       };
     }
@@ -2007,8 +2026,11 @@ export function startHttpApi({
       return {
         ...base,
         status: 'error',
-        label: 'Prompt not sent',
-        detail: 'The provider UI never acknowledged the send action.',
+        // The ChatGPT controller raises this after a send gesture, the
+        // one-shot engine when it clicked nothing.
+        detail: failure.submission === 'not-submitted'
+          ? 'The send action was never issued. No prompt was sent.'
+          : 'The send action was issued, and the provider UI never acknowledged it. The prompt may have reached the provider: check the conversation before sending again.',
         sendDebug: detail?.sendDebug || null
       };
     }
@@ -2016,7 +2038,6 @@ export function startHttpApi({
       return {
         ...base,
         status: 'error',
-        label: 'Prompt not sent',
         detail: 'Send stayed disabled, usually because an attachment never finished uploading. No prompt was sent.'
       };
     }
@@ -2024,7 +2045,6 @@ export function startHttpApi({
       return {
         ...base,
         status: 'error',
-        label: 'Rate limited',
         detail: detail?.reason ? `Governor blocked this run (${detail.reason}).` : 'Governor blocked this run.'
       };
     }
@@ -2032,7 +2052,6 @@ export function startHttpApi({
       return {
         ...base,
         status: 'error',
-        label: 'Tab busy',
         detail: 'Another run is already active on this tab.'
       };
     }
@@ -2040,7 +2059,6 @@ export function startHttpApi({
       return {
         ...base,
         status: 'error',
-        label: 'ChatGPT required',
         detail: 'Research runs only support ChatGPT in this build.'
       };
     }
@@ -2058,7 +2076,6 @@ export function startHttpApi({
       return {
         ...base,
         status: 'error',
-        label: 'Deep Research unavailable',
         detail: detail?.reason
           ? `ChatGPT Deep Research could not be activated: ${detail.reason}${debugSuffix ? ` (${debugSuffix})` : ''}`
           : 'ChatGPT Deep Research could not be activated on this tab.'
@@ -2078,7 +2095,6 @@ export function startHttpApi({
       return {
         ...base,
         status: 'error',
-        label: 'Chat mode required',
         detail: `Agentify sends only in Chat. Use a Chat conversation or start a new one. (${why})`
       };
     }
@@ -2115,7 +2131,6 @@ export function startHttpApi({
       return {
         ...base,
         status: 'error',
-        label: 'ChatGPT mode unavailable',
         ...(detail?.stage ? { failureStage: detail.stage } : {}),
         ...(detail?.modeIntentProvenance ? { modeIntentProvenance: detail.modeIntentProvenance } : {}),
         detail: detail?.reason
@@ -2150,7 +2165,6 @@ export function startHttpApi({
       return {
         ...base,
         status: 'error',
-        label: 'ChatGPT model unavailable',
         // The check after an answer arrives (assertConfirmedModelIntent) also
         // throws this, with no stage: its prompt was sent.
         ...(detail?.stage ? { failureStage: detail.stage } : {}),
@@ -2164,7 +2178,6 @@ export function startHttpApi({
       return {
         ...base,
         status: 'error',
-        label: 'Research output incomplete',
         detail: detail?.reason === 'completion_evidence_missing'
           ? 'Deep Research never showed its native completion marker, so the captured surface stayed progress and was not saved as the report.'
           : detail?.preview
@@ -2177,7 +2190,6 @@ export function startHttpApi({
       return {
         ...base,
         status: 'error',
-        label: 'No image saved',
         detail: 'The image answer finished, but no image file was saved, so the run has no output.'
       };
     }
@@ -2185,7 +2197,6 @@ export function startHttpApi({
       return {
         ...base,
         status: 'error',
-        label: 'Response not qualified as final',
         detail: detail?.preview
           ? `The captured surface was never qualified as final output, so nothing was saved: ${detail.preview}`
           : 'The captured surface was never qualified as final output, so nothing was saved.'
@@ -2194,7 +2205,6 @@ export function startHttpApi({
     return {
       ...base,
       status: 'error',
-      label: 'Run failed',
       detail: message
     };
   };
@@ -2469,6 +2479,7 @@ export function startHttpApi({
       ...(outcome.attachmentDebug ? { attachmentDebug: outcome.attachmentDebug } : {}),
       ...(outcome.imageDebug ? { imageDebug: outcome.imageDebug } : {}),
       ...(outcome.failureStage ? { failureStage: outcome.failureStage } : {}),
+      ...(outcome.failure ? { failure: outcome.failure } : {}),
       ...(outcome.modeIntentProvenance ? { modeIntentProvenance: outcome.modeIntentProvenance } : {}),
       ...(outcome.modelIntentProvenance ? { modelIntentProvenance: outcome.modelIntentProvenance } : {}),
       ...(outcome.responseDebug ? { responseDebug: outcome.responseDebug } : {}),
@@ -2903,6 +2914,7 @@ export function startHttpApi({
         outDir,
         onProgress: (patch) => patchActiveQuery(tabId, patch)
       });
+      noteProviderReturned(op);
       conversationUrl = typeof controller.getUrl === 'function'
         ? await controller.getUrl().catch(() => existingConversationUrl || null)
         : existingConversationUrl || null;
@@ -3346,23 +3358,26 @@ export function startHttpApi({
     const active = activeQueryByRunId(id);
     let stoppedActive = active;
     const stoppedAt = Date.now();
+    const failure = runFailureFor({ code: 'provider_slot_cancelled', submission: 'not-submitted' });
     if (active?.tabId) {
       stoppedActive = patchActiveQuery(active.tabId, { stopRequested: true, stopRequestedAt: stoppedAt }) || active;
       setLastOutcome(active.tabId, {
         status: 'stopped',
-        label: 'Stopped',
+        label: runFailureLabel(failure),
         detail: 'Queued run stopped before a provider slot opened.',
         source: active.source || 'http',
         kind: active.kind || 'query',
         finishedAt: stoppedAt,
-        durationMs: Math.max(0, stoppedAt - Number(active.startedAt || stoppedAt))
+        durationMs: Math.max(0, stoppedAt - Number(active.startedAt || stoppedAt)),
+        failure
       });
       clearActiveQuery(active.tabId, id);
     }
     await durableRunFinalizeFromOutcome(id, {
       status: 'stopped',
-      label: 'Stopped',
+      label: runFailureLabel(failure),
       detail: 'Queued run stopped before a provider slot opened.',
+      failure,
       source: active?.source || 'http',
       kind: active?.kind || 'query',
       finishedAt: stoppedAt,
@@ -3384,23 +3399,28 @@ export function startHttpApi({
     preProviderStops.set(id, { reason, stoppedAt });
     const tabId = active?.tabId || durable?.tabId || null;
     let stoppedActive = active;
+    // No provider slot was leased, so no send step has begun; a Dot run's
+    // checkpoint is its own evidence.
+    const failure = runFailureFor({ code: 'query_aborted', submission: durable?.dotSubmission?.state });
     if (tabId) {
       stoppedActive = patchActiveQuery(tabId, { stopRequested: true, stopRequestedAt: stoppedAt }) || active;
       setLastOutcome(tabId, {
         status: 'stopped',
-        label: 'Stopped',
+        label: runFailureLabel(failure),
         detail: 'Run stopped before a provider request was sent.',
         source: active?.source || durable?.source || 'http',
         kind: active?.kind || durable?.kind || 'query',
         finishedAt: stoppedAt,
-        durationMs: Math.max(0, stoppedAt - Number(active?.startedAt || durable?.startedAt || stoppedAt))
+        durationMs: Math.max(0, stoppedAt - Number(active?.startedAt || durable?.startedAt || stoppedAt)),
+        failure
       });
       clearActiveQuery(tabId, id);
     }
     await durableRunFinalizeFromOutcome(id, {
       status: 'stopped',
-      label: 'Stopped',
+      label: runFailureLabel(failure),
       detail: 'Run stopped before a provider request was sent.',
+      failure,
       source: active?.source || durable?.source || 'http',
       kind: active?.kind || durable?.kind || 'query',
       finishedAt: stoppedAt,
@@ -3592,8 +3612,10 @@ export function startHttpApi({
       });
     } catch (error) {
       if (runCreated) {
-        const outcome = outcomeFromError(error, op);
         const submission = getRunRecordOrThrow(op.id).dotSubmission;
+        // The run's durable checkpoint is its submission evidence.
+        stampRunFailure(op, { submission: submission.state });
+        const outcome = outcomeFromError(error, op);
         if (submission.state === 'submitted') {
           outcome.label = 'Dot message delivered';
           outcome.detail = 'The accepted message checkpoint is retained. Local observation ended without resubmission.';
@@ -3633,7 +3655,10 @@ export function startHttpApi({
       assertProviderSendAllowed(op.id);
     };
     const tabMeta = getTabMeta(tabs, tabId);
-    await withProviderSlot({ op, tabId, tabMeta, key, vendorId: 'chatgpt', mode: 'fail-fast' }, async () => await controller.talkDot({ text: body.text, binding, timeoutMs: positiveIntOr(body.timeoutMs, 30_000, 30 * 60_000), recordDotSubmission, recordDotCursor }));
+    await withProviderSlot({ op, tabId, tabMeta, key, vendorId: 'chatgpt', mode: 'fail-fast' }, async () => {
+      await controller.talkDot({ text: body.text, binding, timeoutMs: positiveIntOr(body.timeoutMs, 30_000, 30 * 60_000), recordDotSubmission, recordDotCursor });
+      noteProviderReturned(op);
+    });
     const observed = parseDotBinding(await controller.inspectDotBinding());
     const record = getRunRecordOrThrow(op.id);
     if (!sameDotBinding(observed, binding) || record.dotSubmission.state !== 'submitted' || !record.dotCursor) throw new Error('dot_delivery_unconfirmed');
@@ -4019,6 +4044,7 @@ export function startHttpApi({
             modelIntent: originalModelIntent,
             durableObservation: true
           });
+          noteProviderReturned(op);
           const servedUrl = extractConversationUrl(queryResult?.meta?.conversationUrl) || (typeof controller.getUrl === 'function'
             ? await controller.getUrl().catch(() => originalConversationUrl || null)
             : originalConversationUrl || null);
@@ -4164,11 +4190,15 @@ export function startHttpApi({
         // reporting; counts themselves read from memory, so a pending
         // write never hides a call.
         await toolUsageWriteQueue.catch(() => {});
+        await runsReady.catch(() => {});
         return sendJson(res, 200, {
           ok: true,
           version: toolUsage.version,
           counts: toolUsage.counts,
-          waitRequestKinds: toolUsage.waitRequestKinds
+          waitRequestKinds: toolUsage.waitRequestKinds,
+          // Read from the run records at request time: failed runs whose
+          // failure is explained, unregistered, or not recorded.
+          runFailures: runStore.countFailures()
         });
       }
 
@@ -5112,6 +5142,7 @@ export function startHttpApi({
                   modelIntent,
                   durableObservation: true
                 });
+                noteProviderReturned(op);
                 const servedUrl = extractConversationUrl(queryResult?.meta?.conversationUrl) || (typeof controller.getUrl === 'function'
                   ? await controller.getUrl().catch(() => null)
                   : null);
@@ -5402,6 +5433,7 @@ export function startHttpApi({
               stopAfterSend,
               onProgress: (patch) => patchActiveQuery(tabId, patch)
             });
+            noteProviderReturned(op);
             const servedUrl = sendResult?.conversationUrl ||
               (typeof controller.getUrl === 'function' ? await controller.getUrl().catch(() => null) : null);
             return { result: sendResult, conversationUrl: servedUrl };

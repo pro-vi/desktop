@@ -50,7 +50,7 @@ PORT=$(python3 -c "import json;print(json.load(open('$HOME/.agentify-desktop/sta
 curl -s "http://127.0.0.1:$PORT/usage" -H "authorization: Bearer $TOKEN" | python3 -m json.tool
 ```
 
-Counts start from the instance's first run on a build that has the counter (2026-09-15); they do not backfill history. Query/research output sizes additionally live in each run record under `~/.agentify-desktop/runs/`. `/usage` also returns `waitRequestKinds`, counts of `/runs/wait` requests by kind (`docs/token-cost-paths.md`, "Who polls `/runs/wait`"); it starts at its own `since` and does not sum to the route's count. Pipe to `jq .counts` instead of `python3 -m json.tool` for the per-route table alone.
+Counts start from the instance's first run on a build that has the counter (2026-09-15); they do not backfill history. Query/research output sizes additionally live in each run record under `~/.agentify-desktop/runs/`. `/usage` also returns `waitRequestKinds`, counts of `/runs/wait` requests by kind (`docs/token-cost-paths.md`, "Who polls `/runs/wait`"); it starts at its own `since` and does not sum to the route's count. It also returns `runFailures {explained, unregistered, notRecorded}`: failed runs (error, stopped, interrupted) by their failure record, computed from every run record when asked, so it is not stored and has no `since`. A non-zero `unregistered` means a failure code needs registering in `run-failure.mjs`. Pipe to `jq .counts` instead of `python3 -m json.tool` for the per-route table alone.
 
 ## Canonical gate (2026-09-18)
 

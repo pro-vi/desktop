@@ -1021,3 +1021,83 @@ test('oneshot-engine: a profile with no turn file cards reports attachment deliv
   const result = await controllerFor(page).query({ prompt: 'probe', attachments: [file], timeoutMs: 2_000 });
   assert.deepEqual(result.meta.attachmentDelivery, { checked: false, reason: 'profile_has_no_turn_files' });
 });
+
+// The step an error left query() from, and what the attempt knew about its
+// prompt reaching the provider when it failed (run-failure.mjs).
+async function queryFailure(controller, args) {
+  try {
+    await controller.query({ prompt: 'probe', timeoutMs: 400, ...args });
+  } catch (error) {
+    return error;
+  }
+  assert.fail('query resolved');
+}
+
+test('oneshot-engine: each failure carries the step it ran in and the attempt\'s submission evidence', async () => {
+  const cases = [
+    {
+      name: 'mode not confirmed',
+      site: () => makeSite({ timeline: stableAnswer(answerTree.plain('never')) }),
+      adapter: adapterFor({ modeConfirmed: false }),
+      args: { modeIntent: 'strong' },
+      expect: ['mode_intent_unavailable', 'mode', 'not-submitted']
+    },
+    {
+      // Send never enabled: nothing was clicked.
+      name: 'send not triggered',
+      site: () => makeSite({ sendOff: 1 }),
+      expect: ['send_not_triggered', 'send', 'not-submitted']
+    },
+    {
+      name: 'clicked, never acknowledged',
+      site: () => makeSite({ onSend: (site) => { site.sendClicks += 1; site.composerText = ''; } }),
+      expect: ['send_unconfirmed', 'send', 'unknown']
+    },
+    {
+      name: 'refused at send',
+      site: () => makeSite({ onSend: (site) => { site.sendClicks += 1; site.notice = 'Too many people are chatting right now.'; } }),
+      expect: ['send_refused', 'send', 'unknown']
+    },
+    {
+      name: 'refused after an acknowledged send',
+      site: () => makeSite({ timeline: [{ stop: false, notice: 'Too many people are chatting right now.' }] }),
+      args: { timeoutMs: 5_000 },
+      expect: ['send_refused', 'wait', 'submitted']
+    },
+    {
+      name: 'provider error in the answer',
+      site: () => makeSite({ timeline: stableAnswer(answerTree.plain('Partial text'), { error: true }) }),
+      expect: ['provider_response_error', 'wait', 'submitted']
+    }
+  ];
+  for (const item of cases) {
+    const { page } = item.site();
+    const error = await queryFailure(controllerFor(page, item.adapter), item.args);
+    assert.deepEqual([error.message, error.failureStep, error.failureSubmission], item.expect, item.name);
+  }
+});
+
+test('oneshot-engine: a prompt the page sent while it was typed records submitted', async () => {
+  const { state, page } = makeSite();
+  const sendKey = page.sendKey;
+  page.sendKey = async (key, options) => {
+    if (key === 'Return' && options?.modifiers?.includes('shift')) {
+      state.turns.push({ role: 'user', text: state.composerText });
+      state.composerText = '';
+      return;
+    }
+    await sendKey(key, options);
+  };
+  const error = await queryFailure(controllerFor(page), { prompt: 'line one\nline two' });
+  assert.deepEqual([error.message, error.failureStep, error.failureSubmission], ['prompt_sent_early', 'send', 'submitted']);
+  assert.equal(state.sendClicks, 0);
+});
+
+test('oneshot-engine: a prompt typed with Shift+Return records unknown, one typed without it not-submitted', async () => {
+  for (const [prompt, submission] of [['first line', 'not-submitted'], ['first line\nsecond line', 'unknown']]) {
+    const { state, page } = makeSite({ dropText: (text) => (text === 'first line' ? '' : text) });
+    const error = await queryFailure(controllerFor(page), { prompt });
+    assert.deepEqual([error.message, error.failureStep, error.failureSubmission], ['prompt_staging_failed', 'send', submission], prompt);
+    assert.equal(state.sendClicks, 0);
+  }
+});

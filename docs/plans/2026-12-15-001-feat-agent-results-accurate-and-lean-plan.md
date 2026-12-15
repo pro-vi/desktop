@@ -117,7 +117,7 @@ and defers the rest with the evidence each deferred change still needs
 
 | Role / meaning | Existing repo term | Chosen name | Owner / placement | Status | Second consumer / reason | GR6 sibling disposition |
 |---|---|---|---|---|---|---|
-| Why a run ended without success: step, reason, what the provider received | `failureStage` (free string from `error.data.stage`), `label`, `detail` | `failure` with `step`, `code`, `submission` | written by the run's finalize from the attempt's evidence; parsed by `run-store.mjs`; rendered by `mcp-server.mjs` | new (replaces `failureStage` for new records) | MCP text, Control Center, `run-waiter.mjs` | none |
+| Why a run ended without success: step, reason, what the provider received | `failureStage` (free string from `error.data.stage`), `label`, `detail` | `failure` with `step`, `code`, `submission` | written by the run's finalize from the attempt's evidence; parsed by `run-store.mjs`; rendered by `mcp-server.mjs` | new; `failureStage` stays beside it as the finer one-shot and mode-pin stage | MCP text, Control Center, `run-waiter.mjs` | none |
 | The closed list of steps a run passes through | live `phase` values, `before/at/after_send` stages | `RUN_STEPS`: `admission`, `navigate`, `mode`, `send`, `wait`, `capture`, `finalize` | `run-failure.mjs` | new | controller, one-shot engine, `http-api.mjs` | `phase` keeps its live meaning |
 | Reason code → step and label | `outcomeFromError` if-chain, `mapErrorToHttp`, `ONESHOT_ERRORS`, `DOT_HTTP_ERROR_STATUS` | `RUN_FAILURE_CODES`, `parseRunFailure()` | `run-failure.mjs` | new | `outcomeFromError`, `mapErrorToHttp`, `ONESHOT_ERRORS` derive from it | `DOT_HTTP_ERROR_STATUS` joins it |
 | Whether the provider received the prompt in one attempt | `DOT_SUBMISSION_STATES` `not-submitted` / `unknown` / `submitted` (`chatgpt-recipient.mjs` 5) | `submission` | recorded per attempt at the send gesture, durably, before the gesture | reuse | controller send, one-shot engine send | `promptDelivery.complete` stays separate: it judges a delivered prompt's completeness (ADR 0014) |
@@ -189,8 +189,9 @@ server), as `run-waiter.mjs` imports `run-lifecycle.mjs` today.
 - **Which results carry it.** A terminal run with status `error`, `stopped`
   or `interrupted`. Not a wait timeout, not a running run, and not a request
   refused before a run existed (those keep their HTTP error body).
-- **Mixed versions.** New writers must write `failure` on those runs
-  (`assertRunLifecycle` enforces it for writes). Readers accept its absence
+- **Mixed versions.** New writers must write `failure` on those runs (the run
+  store's `finalize` refuses a failed status without it, and a `failure` on
+  any other status). Readers accept its absence
   (records written before this change; an MCP server newer than the running
   app) and say the reason is not recorded, rather than inventing one.
   Existing error-code text stays in results, because outside scripts match on
@@ -280,6 +281,14 @@ behavior does not change.
 - **Checkpoint:** auto — `npm test`; the registry test fails when a literal
   code thrown by either producer is missing from the registry (it reads both
   files).
+- **Built in stage 1 (2026-12-15).** The submission evidence is kept in
+  memory per attempt by the code that runs the send, and errors carry it out.
+  A run interrupted by a restart records `submission: unknown` whatever its
+  last phase (a Dot run keeps its saved checkpoint), until stage 2 adds the
+  durable pre-gesture write. The registry supplies a code's step and label
+  only; `mapErrorToHttp` and `DOT_HTTP_ERROR_STATUS` are unchanged.
+  `failureStage` is kept beside `failure`. The blocking `/query` error body
+  gets `failure` in the next commit.
 
 ### U2. Conversation reads say why they failed
 

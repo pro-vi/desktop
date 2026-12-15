@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 import { completionEvidenceFor } from './chatgpt-completion-evidence.mjs';
+import { freshRunAttempt, noteRunSubmission, stampRunFailure } from './run-failure.mjs';
 import {
   captureAnswer,
   focusComposer,
@@ -79,49 +80,43 @@ const hiddenWindowNote = (d) => (d?.pageVisibility === 'hidden' ? ' The tab\'s w
 export const adapterGeneratesImages = (adapter) =>
   typeof adapter?.enableImageTool === 'function' && typeof adapter?.readImageTool === 'function';
 
-// The engine's own error codes, with the HTTP status and run outcome each one
-// gets. A code raised after Send, or after the page took part of the prompt,
-// records the chat's URL.
+// The engine's own error codes, with the HTTP status and run outcome detail
+// each one gets; a code's label is its entry in the run failure registry
+// (run-failure.mjs). A code raised after Send, or after the page took part of
+// the prompt, records the chat's URL.
 export const ONESHOT_ERRORS = Object.freeze({
   mode_intent_unsupported: {
     status: 400,
-    label: 'Mode not offered',
     detail: (d) => `${d?.vendorId || 'This site'} has no mode intent "${d?.modeIntent || ''}"${Array.isArray(d?.supported) ? ` (supported: ${d.supported.join(', ')})` : ''}. No prompt was sent.`
   },
   oneshot_location_unsupported: {
     status: 400,
-    label: 'Location not supported',
     detail: (d) => `${d?.vendorId || 'This site'} runs every query in a fresh chat; ${(d?.fields || []).join(', ') || 'a chat location'} cannot be used. No prompt was sent.`
   },
-  image_generation_unsupported: { status: 400, label: 'Image generation unsupported', detail: (d) => `${d?.vendorId || 'This site'} runs text queries only. No prompt was sent.` },
+  image_generation_unsupported: { status: 400, detail: (d) => `${d?.vendorId || 'This site'} runs text queries only. No prompt was sent.` },
   image_download_unsupported: {
     status: 400,
-    label: 'Image download unsupported',
     detail: (d) => (d?.generatesImages
       ? `${d?.vendorId || 'This site'} saves its images during the image run (agentify_image_gen); its tab has no latest-image download.`
       : `${d?.vendorId || 'This site'} does not generate images; its tab has no latest-image download.`)
   },
   image_tool_not_found: {
     status: 409,
-    label: 'Image tool not found',
     detail: (d) => `The page offered no image tool${d?.reason === 'tools_button_missing' ? ' (no tools button)' : ''}. No prompt was sent.`
   },
   image_tool_not_confirmed: {
     status: 409,
-    label: 'Image tool not on',
     detail: (d) => (d?.reason === 'tools_menu_not_opened'
       ? `The tools menu did not open when clicked.${hiddenWindowNote(d)} No prompt was sent.`
       : `The page did not show the image tool as on${d?.stage === 'before_send' ? ' when the prompt was ready to send' : ''}.${hiddenWindowNote(d)} No prompt was sent.`)
   },
   image_not_generated: {
     status: 409,
-    label: 'No image generated',
     imageDebug: true,
     detail: (d) => `The provider answered with text and no image${d?.preview ? `: "${d.preview}"` : ''}. No image was saved.`
   },
   image_download_failed: {
     status: 409,
-    label: 'Image not saved',
     imageDebug: true,
     detail: (d) => {
       const seconds = Math.round((d?.limitMs || 0) / 1000);
@@ -133,31 +128,28 @@ export const ONESHOT_ERRORS = Object.freeze({
       return `${cause} No image was saved as the run's output.`;
     }
   },
-  oneshot_send_unsupported: { status: 400, label: 'Send not supported', detail: (d) => `${d?.vendorId || 'This site'} answers one query per fresh chat; use agentify_query. Nothing was sent.` },
-  attachment_unreadable: { status: 400, attachment: true, label: 'Attachment unreadable', detail: (d) => `An attachment could not be read from disk${d?.file ? `: ${d.file}` : ''}. No prompt was sent.` },
-  attachment_too_large: { status: 400, attachment: true, label: 'Attachment too large', detail: () => 'The attachments exceed the size limit. No prompt was sent.' },
+  oneshot_send_unsupported: { status: 400, detail: (d) => `${d?.vendorId || 'This site'} answers one query per fresh chat; use agentify_query. Nothing was sent.` },
+  attachment_unreadable: { status: 400, attachment: true, detail: (d) => `An attachment could not be read from disk${d?.file ? `: ${d.file}` : ''}. No prompt was sent.` },
+  attachment_too_large: { status: 400, attachment: true, detail: () => 'The attachments exceed the size limit. No prompt was sent.' },
   mode_intent_unavailable: {
     status: 409,
-    label: 'Mode unavailable',
     detail: (d) => `The page did not confirm mode "${d?.modeIntent || ''}" (${d?.reason || 'unconfirmed'}).${hiddenWindowNote(d)} No prompt was sent.`
   },
-  fresh_chat_unavailable: { status: 409, label: 'Fresh chat unavailable', detail: (d) => (d?.reason === 'draft_attachments' ? 'The new chat still held files from an earlier draft, and they could not be removed. No prompt was sent.' : 'The provider did not open an empty chat. No prompt was sent.') },
-  attachment_input_missing: { status: 409, attachment: true, label: 'Attachment not sent', detail: () => 'No file input was found on the page. No prompt was sent.' },
-  attachment_not_shown: { status: 409, attachment: true, label: 'Attachment not shown', detail: (d) => `The page did not show exactly the attached files as uploaded${d?.stage === 'before_send' ? ' when the prompt was ready to send' : ''}. No prompt was sent.` },
-  prompt_sent_early: { status: 409, label: 'Prompt sent while typing', detail: () => 'The page sent part of the prompt before typing finished; the chat holds an incomplete prompt.' },
+  fresh_chat_unavailable: { status: 409, detail: (d) => (d?.reason === 'draft_attachments' ? 'The new chat still held files from an earlier draft, and they could not be removed. No prompt was sent.' : 'The provider did not open an empty chat. No prompt was sent.') },
+  attachment_input_missing: { status: 409, attachment: true, detail: () => 'No file input was found on the page. No prompt was sent.' },
+  attachment_not_shown: { status: 409, attachment: true, detail: (d) => `The page did not show exactly the attached files as uploaded${d?.stage === 'before_send' ? ' when the prompt was ready to send' : ''}. No prompt was sent.` },
+  prompt_sent_early: { status: 409, detail: () => 'The page sent part of the prompt before typing finished; the chat holds an incomplete prompt.' },
   send_refused: {
     status: 409,
-    label: 'Send refused',
     detail: (d) => `${d?.stage === 'after_send' ? 'The provider took the prompt, then refused it' : 'The provider refused the send'}${d?.notice ? `: "${d.notice}"` : ''}. No answer was produced.`
   },
   send_unconfirmed: {
     status: 409,
-    label: 'Send not confirmed',
     detail: () => 'Send was clicked, but the page showed no new user turn or stop control in time. The prompt may have reached the provider.'
   },
-  click_target_missing: { status: 409, label: 'Page control not found', detail: () => 'A control the run needed had no size on the page. No prompt was sent.' },
-  answer_capture_failed: { status: 409, label: 'Answer not captured', detail: () => 'The answer finished but could not be read from the page.' },
-  provider_response_error: { status: 409, label: 'Provider error', detail: () => 'The provider showed an error in place of an answer.' }
+  click_target_missing: { status: 409, detail: () => 'A control the run needed had no size on the page. No prompt was sent.' },
+  answer_capture_failed: { status: 409, detail: () => 'The answer finished but could not be read from the page.' },
+  provider_response_error: { status: 409, detail: () => 'The provider showed an error in place of an answer.' }
 });
 
 function sleep(ms) {
@@ -614,13 +606,15 @@ export class OneShotController {
     }
     // An intent the adapter does not know fails here, before any page work.
     const mode = this.#resolveModeIntent(modeIntent);
-    const run = { kind: 'query', requested: false, requestedAt: null, reason: null, onProgress, sendClicked: false, pageNotices: [] };
+    const run = { kind: 'query', requested: false, requestedAt: null, reason: null, onProgress, sendClicked: false, pageNotices: [], ...freshRunAttempt() };
     this.currentRun = run;
     let sent = false;
     try {
       const freshChat = await this.#openFreshChat({ timeoutMs });
+      run.step = 'mode';
       const modeApplied = mode ? await this.#applyMode(mode) : null;
       const imageTool = imageGeneration ? await this.#enableImageTool() : null;
+      run.step = 'send';
       const attachmentReport = await this.#attachFiles(attachments);
       // Uploading files must not have turned the tool off before typing starts.
       if (imageTool) await this.#confirmImageTool('before_typing');
@@ -628,7 +622,9 @@ export class OneShotController {
       const typing = await this.#typePrompt(prompt, baseline);
       const sendDebug = await this.#clickSend(baseline, { prompt, modeApplied, attachmentReport, imageTool });
       sent = true;
+      run.step = 'wait';
       const waited = await this.#waitForAnswer({ baseline, timeoutMs, image: !!imageTool });
+      run.step = 'capture';
       // An image run saves its images first, while the page still shows them.
       const saved = imageTool ? await this.#downloadImages({ outDir: imageOutDir, maxImages, shown: waited.imageCount }) : null;
       // Opening citation cards only adds sources; a failure there must not
@@ -691,7 +687,7 @@ export class OneShotController {
       if (run.pageNotices.length && error && typeof error === 'object') {
         error.data = { ...(error.data || {}), pageNotices: run.pageNotices };
       }
-      throw error;
+      throw stampRunFailure(error, run);
     } finally {
       if (this.currentRun === run) this.currentRun = null;
     }
@@ -911,12 +907,19 @@ export class OneShotController {
       for (let i = 0; i < lines.length; i += 1) {
         this.#throwIfStopRequested();
         if (lines[i]) await this.page.insertText(lines[i]);
-        if (i < lines.length - 1) await this.page.sendKey('Return', { modifiers: ['shift'] });
+        if (i < lines.length - 1) {
+          // Shift+Return is meant to add a line, but a page can send on it.
+          noteRunSubmission(this.currentRun, 'unknown');
+          await this.page.sendKey('Return', { modifiers: ['shift'] });
+        }
       }
       // Shift+Return must add a line, never send; a user turn that appeared
       // while typing means part of the prompt went out.
       const afterTyping = await this.#eval(readTurns);
       if (afterTyping.userTurns > baseline.userTurns) {
+        // A new user turn is the same proof a send gets: the provider holds
+        // (part of) the prompt.
+        noteRunSubmission(this.currentRun, 'submitted');
         throw namedError('prompt_sent_early', { userTurns: afterTyping.userTurns, conversationUrl: await this.getUrl().catch(() => null) });
       }
       const staged = await this.#eval(readComposer);
@@ -1002,6 +1005,7 @@ export class OneShotController {
       throw namedError('send_not_triggered', { sendDebug: { found: !!send?.found, enabled: !!send?.enabled, clicked: false } });
     }
     this.#throwIfStopRequested();
+    noteRunSubmission(this.currentRun, 'unknown');
     await this.#clickRect(send.rect);
     if (this.currentRun) this.currentRun.sendClicked = true;
     const ackStart = Date.now();
@@ -1010,8 +1014,10 @@ export class OneShotController {
       // Only a new user turn or a stop control proves the send; a composer can
       // empty for a moment and refill when the provider refuses (Kimi did).
       const turns = await this.#eval(readTurns);
-      if (turns.userTurns > baseline.userTurns) return { acknowledgedBy: 'user_turn' };
-      if (turns.stopVisible) return { acknowledgedBy: 'stop_control' };
+      if (turns.userTurns > baseline.userTurns || turns.stopVisible) {
+        noteRunSubmission(this.currentRun, 'submitted');
+        return { acknowledgedBy: turns.userTurns > baseline.userTurns ? 'user_turn' : 'stop_control' };
+      }
       if (this.#isRefusal(turns.notice)) throw namedError('send_refused', { notice: turns.notice, stage: 'at_send' });
     }
     throw namedError('send_unconfirmed', { sendDebug: { found: true, enabled: true, clicked: true }, waitedMs: this.timings.sendAckMs });

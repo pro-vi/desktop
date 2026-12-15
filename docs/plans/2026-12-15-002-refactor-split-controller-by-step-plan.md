@@ -125,7 +125,7 @@ touch one step module plus orchestration; that is a projection, not a test.
 | Role / meaning | Existing repo term | Chosen name | Owner / placement | Status | Second consumer / reason | GR6 sibling disposition |
 |---|---|---|---|---|---|---|
 | The browser page one ChatGPT controller drives: run a script, click, type, wait under a deadline, run a compatibility capability | `this.page`, `#eval`, `#clickAt`, `#sendKey`, `#runResponseObservationWithDeadline`, `runCompatibilityCapability` | `ChatGPTPage` | `chatgpt-page.mjs` | new | every step module below | `OneShotController` keeps its own `this.page` use; not merged (C1) |
-| The run the controller is executing now: progress patches and stop checks | `currentRun`, `#emitProgress`, `#throwIfStopRequested` | `currentRun` (an object with `progress()` and `throwIfStopRequested()`) | owned by `ChatGPTController`, passed to steps | reuse | every step module | none |
+| The run the controller is executing now: progress patches and stop checks | `currentRun`, `#emitProgress`, `#throwIfStopRequested` | `currentRun` (an object with `progress()`, `throwIfStopRequested()`, the `step` it is in, and its `submission` evidence, which only moves up through `noteRunSubmission`) | owned by `ChatGPTController`, passed to steps | reuse | every step module | none |
 | Opening the chat, readiness, challenge detection, blocked state | `#ensureChat`, `ensureReady`, `detectChallenge`, `prepareChatEntry`, `#navigateToNewDocument` | entry step | `chatgpt-entry.mjs` | new | `query`, `research`, `send`, dot, `conversation-catalog-sync.mjs` | none |
 | Operating the page's mode and model picker until it shows the requested intent | `#applyModeIntentImpl`, `#applyModelIntentImpl`, `buildModeIntentProvenance` | mode picker step | `chatgpt-mode-picker.mjs` | new | `query`, `research`, image generation | distinct from `chatgpt-mode-intent.mjs` (the intent vocabulary) and `chatgpt-response-mode.mjs` (reading which model wrote an answer) |
 | Putting the prompt and files in the composer and getting the send acknowledged | `#focusPromptImpl`, `#typePrompt*`, `#attachFilesImpl`, `#openComposerAction`, `#clickSendImpl`, `#waitForSendSignal`, `#readPromptDelivery` | send step | `chatgpt-send.mjs` | new | `query`, `research` (`#openComposerAction`), `send` | none |
@@ -244,8 +244,11 @@ stays as it is (changing it is a behavior change).
   two deadline wrappers and `runCompatibilityCapability` calls behind
   `ChatGPTPage`; the controller holds one instance and its private methods
   delegate. `mouse` state moves into `ChatGPTPage`. `currentRun` stays on the
-  controller; steps receive an object with `progress()` and
-  `throwIfStopRequested()`.
+  controller; steps receive an object with `progress()`,
+  `throwIfStopRequested()`, `step` and `submission`. A step that issues a
+  gesture that can send marks `submission` `unknown` first, and `submitted`
+  on the acknowledgement (`noteRunSubmission` in `run-failure.mjs`); an error
+  leaving the run is stamped with both (`stampRunFailure`).
 - **Test scenarios:** *Integration:* full `npm test` green; traces identical
   to U1's baseline.
 - **Verification:** No step code calls `this.page.evaluate` directly.
@@ -427,8 +430,9 @@ stays as it is (changing it is a behavior change).
   2159–2160, 2902) and the hard-coded supported-model message (518) →
   `chatgpt-mode-intent.mjs`; per-vendor context budgets (732–791) →
   `vendors.json`. Error texts that describe ChatGPT page state (1822,
-  1959–2082) move with the failure registry of plan
-  `2026-12-15-001`, C1.
+  1959–2082): the failure registry of plan `2026-12-15-001`, C1, owns only
+  each code's step and label, so these detail texts stay in `http-api.mjs`
+  until their own move.
 - **Test scenarios:** *Integration:* `npm test` green.
 - **Verification:** `http-api.mjs` and `http/` contain no `chatgpt.com`
   literal and no model slug.
