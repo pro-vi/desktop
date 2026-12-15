@@ -193,13 +193,17 @@ function rethrowQueryTransport(error, { tool, runId, next = 'call agentify_wait_
   ].join('\n'));
 }
 
-// A sync call refused before Send reports where the composer text went wrong,
-// in the same lines a run record's status text uses.
-function rethrowPromptStaging(error) {
+// A sync call whose run failed reports the run and its failure line; one
+// refused before Send also reports where the composer text went wrong, in the
+// same lines a run record's status text uses.
+function rethrowRunError(error) {
   const body = error?.data?.body;
-  if (body?.error !== 'prompt_staging_failed') throw error;
+  if (!body?.failure && body?.error !== 'prompt_staging_failed') throw error;
   throw new Error([
-    body.error,
+    error.message,
+    body.runId ? `runId=${body.runId}` : null,
+    body.retryOf ? `retryOf=${body.retryOf}` : null,
+    body.failure ? runFailureLine(body.failure) : null,
     body.detail ? `detail=${body.detail}` : null,
     body.promptStaging ? `promptStaging=${JSON.stringify(body.promptStaging)}` : null
   ].filter(Boolean).join('\n'));
@@ -1103,7 +1107,7 @@ registerTool(
         timeoutMs: timeoutMs || 10 * 60_000,
         fireAndForget: fireAndForget || undefined
       }
-    }).catch((error) => rethrowQueryTransport(error, { tool: 'agentify_query', runId })).catch(rethrowPromptStaging);
+    }).catch((error) => rethrowQueryTransport(error, { tool: 'agentify_query', runId })).catch(rethrowRunError);
     if (data.async) {
       const structuredContent = asyncQueryStructuredContent(data);
       const content = [{ type: 'text', text: `Query submitted. runId=${structuredContent.runId || ''}. Next: call agentify_wait_run with this runId for proven completion. Use agentify_get_run only for a non-blocking snapshot.` }];
@@ -1870,7 +1874,7 @@ registerTool(
         modeIntent,
         source: 'mcp'
       }
-    }).catch(rethrowPromptStaging);
+    }).catch(rethrowRunError);
     if (data.run?.recipient?.kind === 'dot') {
       return {
         content: [{ type: 'text', text: runStatusText(data.run, data) }],
@@ -1974,7 +1978,7 @@ registerTool(
       tool: 'agentify_image_gen',
       runId,
       next: 'call agentify_wait_run with this runId; on Gemini its outputManifest.images lists the saved images, on ChatGPT then call agentify_download_images on the same tab or key'
-    })).catch(rethrowPromptStaging);
+    })).catch(rethrowRunError);
     // A one-shot site (Gemini) saved its full-size images during the run;
     // its tab has no latest-image download to call afterwards.
     if (q.result?.meta?.oneShot) {

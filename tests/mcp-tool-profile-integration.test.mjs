@@ -2509,3 +2509,47 @@ test('mcp wait_run and get_run show a failed run\'s failure line above its label
   assert.equal(Object.hasOwn(results.old.structuredContent, 'failure'), false);
   assert.equal(lines(results.newer)[1], 'failure=unregistered_failure submission=unknown');
 });
+
+test('mcp agentify_query reports a blocking run failure with its run id and failure line', async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-query-failure-'));
+  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const token = 'mcp-query-failure-token';
+  const serverId = 'mcp-query-failure-server';
+  const api = http.createServer(async (req, res) => {
+    if (req.url === '/health') return sendJson(res, { ok: true, serverId });
+    if (req.url === '/status') return sendJson(res, { ok: true, url: 'https://chatgpt.com/' });
+    if (req.url === '/query') {
+      await readJsonBody(req);
+      return sendJsonStatus(res, 409, {
+        error: 'send_not_triggered',
+        data: null,
+        runId: 'run-query-failure',
+        failure: { step: 'send', code: 'send_not_triggered', submission: 'unknown' }
+      });
+    }
+    return sendJsonStatus(res, 404, { error: 'not_found' });
+  });
+  await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    api.closeAllConnections();
+    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
+  });
+  await writeToken(token, stateDir);
+  await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [serverPath, '--tool-profile', 'core'],
+    env: { ...process.env, AGENTIFY_DESKTOP_STATE_DIR: stateDir, AGENTIFY_DESKTOP_TOKEN: token },
+    stderr: 'pipe'
+  });
+  const client = new Client({ name: 'agentify-query-failure-test', version: '1.0.0' }, { capabilities: {} });
+  await client.connect(transport);
+  t.after(async () => await client.close());
+  const result = await client.callTool({ name: 'agentify_query', arguments: { prompt: 'probe' } });
+  assert.equal(result.isError, true);
+  assert.deepEqual(result.content[0].text.split('\n').slice(0, 3), [
+    'send_not_triggered',
+    'runId=run-query-failure',
+    'failure=send/send_not_triggered submission=unknown'
+  ]);
+});

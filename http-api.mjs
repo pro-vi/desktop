@@ -2447,6 +2447,24 @@ export function startHttpApi({
     return next;
   };
 
+  // A blocking run that failed finishes its record, then throws a fresh error
+  // that carries its run id and failure record, so the caller learns whether
+  // the prompt reached the provider. The error is new per request because a
+  // provider error (a dropped browser connection) can be shared by several.
+  const throwRunFailure = async (error, runId, outcome, extra = {}) => {
+    const runFailure = { runId, ...extra, failure: outcome.failure };
+    let thrown = error;
+    try { await durableRunFinalizeFromOutcome(runId, outcome); }
+    catch (finalizeError) { thrown = finalizeError; }
+    const tagged = new Error(String(thrown?.message || thrown || 'internal_error'), { cause: thrown });
+    if (thrown && typeof thrown === 'object') {
+      tagged.data = thrown.data;
+      tagged.code = thrown.code;
+    }
+    tagged.runFailure = runFailure;
+    throw tagged;
+  };
+
   const durableRunFinalizeFromOutcome = async (runId, outcome) => {
     if (!runId || !outcome) return null;
     const currentProviderSlot = providerSlotForRun(runId);
@@ -4158,7 +4176,7 @@ export function startHttpApi({
       if (tabId) {
         const outcome = outcomeFromError(error, op);
         setLastOutcome(tabId, outcome);
-        if (runCreated) await durableRunFinalizeFromOutcome(op.id, outcome);
+        if (runCreated) await throwRunFailure(error, op.id, outcome, { retryOf: original.id });
       }
       throw error;
     } finally {
@@ -5282,7 +5300,7 @@ export function startHttpApi({
           } catch (error) {
             const outcome = outcomeFromError(error, op);
             setLastOutcome(tabId, outcome);
-            if (runCreated) await durableRunFinalizeFromOutcome(op.id, outcome);
+            if (runCreated) await throwRunFailure(error, op.id, outcome);
             throw error;
           }
         } finally {
@@ -5467,7 +5485,7 @@ export function startHttpApi({
         } catch (error) {
           const outcome = outcomeFromError(error, op);
           if (tabId) setLastOutcome(tabId, outcome);
-          if (runCreated) await durableRunFinalizeFromOutcome(op.id, outcome);
+          if (runCreated) await throwRunFailure(error, op.id, outcome);
           throw error;
         } finally {
           if (tabId) clearActiveQuery(tabId, op.id);
@@ -6117,9 +6135,12 @@ export function startHttpApi({
 
       return sendJson(res, 404, { error: 'not_found' });
     } catch (error) {
+      // A blocking run that failed carries its run id and failure record, so
+      // the caller learns whether the prompt reached the provider.
+      const runFailure = error?.runFailure || {};
       const mapped = mapErrorToHttp(error);
-      if (mapped) return sendJson(res, mapped.code, mapped.body);
-      return sendJson(res, 500, { error: 'internal_error', message: error?.message || String(error), data: error?.data || null });
+      if (mapped) return sendJson(res, mapped.code, { ...mapped.body, ...runFailure });
+      return sendJson(res, 500, { error: 'internal_error', message: error?.message || String(error), data: error?.data || null, ...runFailure });
     }
   });
 

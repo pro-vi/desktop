@@ -1515,7 +1515,9 @@ test('http-api: live continuation rechecks the served route before provider send
   });
 
   assert.equal(response.res.status, 409);
-  assert.deepEqual(response.data, { error: 'conversation-not-live-bound' });
+  assert.deepEqual(response.data, { error: 'conversation-not-live-bound', runId: response.data.runId, failure: { step: 'navigate', code: 'conversation-not-live-bound', submission: 'not-submitted' } });
+  const responseRun = (await req({ port: started.port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId: response.data.runId } })).data.run;
+  assert.deepEqual(responseRun.failure, response.data.failure);
   assert.equal(started.events.some(([kind]) => kind === 'prepare'), true);
   assert.equal(started.events.some(([kind]) => kind === 'query' || kind === 'sync'), false);
 });
@@ -1540,7 +1542,9 @@ test('http-api: live continuation reads the served route after the final source 
   });
 
   assert.equal(response.res.status, 409);
-  assert.deepEqual(response.data, { error: 'conversation-not-live-bound' });
+  assert.deepEqual(response.data, { error: 'conversation-not-live-bound', runId: response.data.runId, failure: { step: 'navigate', code: 'conversation-not-live-bound', submission: 'not-submitted' } });
+  const responseRun = (await req({ port: started.port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId: response.data.runId } })).data.run;
+  assert.deepEqual(responseRun.failure, response.data.failure);
   const secondListIndex = started.events.findLastIndex(([kind]) => kind === 'list');
   const servedReadIndex = started.events.findLastIndex(([kind]) => kind === 'get-url');
   assert.ok(secondListIndex >= 0 && servedReadIndex > secondListIndex);
@@ -1656,7 +1660,10 @@ test('http-api: retry rechecks the served route before provider send', async (t)
   });
 
   assert.equal(retry.res.status, 409);
-  assert.deepEqual(retry.data, { error: 'conversation-not-live-bound' });
+  assert.deepEqual(retry.data, { error: 'conversation-not-live-bound', runId: retry.data.runId, retryOf: query.data.runId, failure: { step: 'navigate', code: 'conversation-not-live-bound', submission: 'not-submitted' } });
+  const retryRun = (await req({ port: started.port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId: retry.data.runId } })).data.run;
+  assert.deepEqual(retryRun.failure, retry.data.failure);
+  assert.notEqual(retry.data.runId, query.data.runId);
   assert.equal(started.events.some(([kind]) => kind === 'navigate'), true);
   assert.equal(started.events.some(([kind]) => kind === 'query' || kind === 'sync'), false);
 });
@@ -1679,7 +1686,9 @@ test('http-api: a live continuation refuses post-send route drift before recordi
   });
 
   assert.equal(response.res.status, 409);
-  assert.deepEqual(response.data, { error: 'conversation-not-live-bound' });
+  assert.deepEqual(response.data, { error: 'conversation-not-live-bound', runId: response.data.runId, failure: { step: 'finalize', code: 'conversation-not-live-bound', submission: 'submitted' } });
+  const responseRun = (await req({ port: started.port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId: response.data.runId } })).data.run;
+  assert.deepEqual(responseRun.failure, response.data.failure);
   assert.equal(started.events.some(([kind]) => kind === 'query'), true);
   assert.equal(started.events.some(([kind]) => kind === 'sync'), false);
   const runs = await req({

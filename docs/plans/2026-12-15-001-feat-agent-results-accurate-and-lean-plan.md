@@ -287,8 +287,9 @@ behavior does not change.
   last phase (a Dot run keeps its saved checkpoint), until stage 2 adds the
   durable pre-gesture write. The registry supplies a code's step and label
   only; `mapErrorToHttp` and `DOT_HTTP_ERROR_STATUS` are unchanged.
-  `failureStage` is kept beside `failure`. The blocking `/query` error body
-  gets `failure` in the next commit.
+  `failureStage` is kept beside `failure`. A blocking `/query`, retry or
+  `/send` error body carries `runId` and `failure` once its run exists, and
+  `agentify_query` prints them under the error code.
 
 ### U2. Conversation reads say why they failed
 
