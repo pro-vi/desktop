@@ -232,6 +232,54 @@ function conversationReadText(data = {}) {
   return lines.join('\n');
 }
 
+// The full /status payload lists every open tab, each tab's last outcome and
+// every compatibility capability, and was the largest result agents read
+// back. The summary keeps what a caller acts on: the tab /status checked (the
+// named tab, or the default tab when none is named) and whether it can take a
+// prompt, how many tabs are open against the limit, the compatibility
+// verdict, and which runs are in flight. `status` has been through
+// normalizeDesktopStatus, so `compatibility` is always a parsed status.
+function desktopStatusSummary(status) {
+  const tabs = Array.isArray(status.tabs) ? status.tabs : [];
+  const activeQueries = Array.isArray(status.runtime?.activeQueries) ? status.runtime.activeQueries : [];
+  const run = status.activeQuery;
+  return {
+    ok: status.ok === true,
+    state: status.blocked ? 'blocked' : status.promptVisible ? 'ready' : 'not_ready',
+    blocked: !!status.blocked,
+    blockedKind: status.blocked ? status.kind || null : null,
+    tab: {
+      tabId: status.tabId || null,
+      key: (status.tabId && tabs.find((row) => row?.id === status.tabId)?.key) || null,
+      url: status.url || null,
+      runId: run?.id || null,
+      phase: run?.phase || null
+    },
+    tabCount: tabs.length,
+    maxTabs: status.maxTabs ?? null,
+    compatibility: status.compatibility.verdict,
+    runningRunIds: activeQueries.map((item) => item?.id).filter(Boolean)
+  };
+}
+
+function desktopStatusSummaryText(summary) {
+  const tabLine = Object.entries(summary.tab)
+    .filter(([, value]) => value)
+    .map(([name, value]) => `${name}=${value}`)
+    .join(' ');
+  return [
+    [
+      `state=${summary.state}`,
+      summary.blockedKind ? `blockedKind=${summary.blockedKind}` : null,
+      `tabs=${summary.tabCount}`,
+      summary.maxTabs != null ? `maxTabs=${summary.maxTabs}` : null,
+      `compatibility=${summary.compatibility}`
+    ].filter(Boolean).join(' '),
+    tabLine,
+    `running=${summary.runningRunIds.join(',') || 'none'}`
+  ].filter(Boolean).join('\n');
+}
+
 function registerTool(name, def, handler) {
   if (!enabledTools.has(name)) return;
   server.registerTool(name, def, handler);
@@ -1587,15 +1635,16 @@ registerTool(
 registerTool(
   'agentify_status',
   {
-    description: 'Get current URL and blocked/ready status for the Agentify Desktop window.',
+    description: 'Get the checked tab\'s state (ready, blocked or not_ready) with its id, key, URL and running run, plus the open tab count and tab limit, the ChatGPT compatibility verdict, and the ids of running runs. The checked tab is the one named by tabId, key, vendorId or model, or the default tab when none is named; state describes that tab, not the whole app. detail: true returns the full status payload instead.',
     inputSchema: {
       model: z.string().optional().describe('Target vendor hint for tab selection (e.g., "chatgpt" or "claude"); does not switch the provider UI model picker.'),
       tabId: z.string().optional().describe('Tab/session id to inspect.'),
       key: z.string().optional().describe('Stable tab key to inspect.'),
-      vendorId: z.string().optional().describe('Target vendor id to inspect.')
+      vendorId: z.string().optional().describe('Target vendor id to inspect.'),
+      detail: z.boolean().optional().describe('Return the full status payload: every open tab, the last outcome of each, active queries, provider slots and compatibility health.')
     }
   },
-  async ({ model, tabId, key, vendorId }) => {
+  async ({ model, tabId, key, vendorId, detail }) => {
     const conn = await getConn();
     const qs = new URLSearchParams();
     if (tabId) qs.set('tabId', tabId);
@@ -1605,7 +1654,9 @@ registerTool(
     const path = qs.size ? `/status?${qs.toString()}` : '/status';
     const data = await requestJson({ ...conn, method: 'GET', path });
     const status = normalizeDesktopStatus(data);
-    return { content: [{ type: 'text', text: JSON.stringify(status, null, 2) }], structuredContent: status };
+    if (detail) return { content: [{ type: 'text', text: JSON.stringify(status, null, 2) }], structuredContent: status };
+    const summary = desktopStatusSummary(status);
+    return { content: [{ type: 'text', text: desktopStatusSummaryText(summary) }], structuredContent: summary };
   }
 );
 

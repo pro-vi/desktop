@@ -3097,6 +3097,9 @@ export function startHttpApi({
 
   const setLastOutcome = (tabId, item) => {
     if (!tabId || !item) return;
+    // A run can finish after its tab closed, and forgetTab has already run
+    // for that tab, so its outcome would stay until the app quits.
+    if (!getTabMeta(tabs, tabId)) return;
     lastOutcomes.set(tabId, { ...item, updatedAt: Date.now() });
     emitRuntimeChanged();
   };
@@ -4089,6 +4092,7 @@ export function startHttpApi({
         }
         return sendJson(res, 200, {
           ...st,
+          maxTabs: tabs.maxTabs ?? null,
           compatibility,
           activeQuery: activeQueries.get(tabId) || null,
           runtime: runtimeSnapshot()
@@ -6003,6 +6007,16 @@ export function startHttpApi({
   });
 
   server.getRuntimeState = () => runtimeSnapshot();
+  // The tab manager calls this once for each tab that closes. Tab ids are
+  // never reused, so what is kept here for a closed tab is never read again,
+  // and its outcome would make /status larger for as long as the app runs.
+  // Returns whether anything was kept for the tab.
+  server.forgetTab = (tabId) => {
+    const hadOutcome = lastOutcomes.delete(tabId);
+    const hadQueryTime = lastQueryAt.delete(tabId);
+    if (hadOutcome) emitRuntimeChanged();
+    return hadOutcome || hadQueryTime;
+  };
   server.listRuns = async ({ includeArchived = false, limit = 100 } = {}) => {
     return await listRunsAction({ includeArchived, limit });
   };

@@ -40,6 +40,7 @@ print('outputs n/median/p90/max:', len(ol), ol[len(ol)//2], ol[int(len(ol)*.9)],
 | P-SYNC-DUP | Sync `agentify_query` ships full text in `content[0].text` and `structuredContent.text`, plus `codeBlocks` repeating code already in the text | 0–1 extra copy per sync query (client-dependent; unverified for Claude Code) |
 | P-READ-PAGE | `agentify_read_page` default `maxChars` 200,000 — full page text inline | up to ~50k per call |
 | P-WAIT-NOISE | `runStatusText` embeds `responseDebug` and `recovery` JSON on every wait result | ~0.1k per call |
+| P-STATUS | `agentify_status` returned the full `/status` payload (every open tab, the last outcome kept for every tab that finished a run since the app started, the compatibility capabilities), once as text and once as `structuredContent` | 26% of tool-result characters across 3430 agent calls (Claude Code transcripts, 2026-05-18 to 2026-12-15); per call median 2,354, p90 31,698, max 48,810 characters |
 
 ## Improvement paths
 
@@ -105,6 +106,22 @@ is the tracker; implementation commits reference their L-id.
   persisted) instead of the wait text.
 - Status: shipped (L5 → `docs/plans/2026-09-15-001` U4, 2026-09-15).
 
+### L6 — Summarize status by default
+
+- Change: `agentify_status` returns a summary: the checked tab's state
+  (`ready`, `blocked`, `not_ready`) with its id, key, URL and running run, the
+  open tab count and limit, the compatibility verdict, and the ids of running
+  runs. `detail: true` returns the full payload. `/status` keeps
+  `runtime.lastOutcomes` only for open tabs: a tab's outcome is removed when
+  the tab closes, and an outcome that finishes after its tab closed is not
+  kept.
+- Addresses: P-STATUS. In the MCP test, with 12 open tabs each running a
+  run, the whole result is 1,625 characters (text 719, `structuredContent`
+  844) where the full payload is over 30,000; not yet measured live.
+- Risk: callers that read other fields (`tabs`, `runtime`, `activeQuery`, the
+  compatibility capabilities) must pass `detail: true`.
+- Status: shipped (L6 → `docs/plans/2026-12-15-001` U3, 2026-12-15).
+
 ## Open questions
 
 - Prompt-side policy (P-PROMPT, the largest per-query cost at p90): agents
@@ -118,3 +135,8 @@ The usage counter starts from the first instance running `cc9331d` or later;
 it does not backfill. After each shipped L-id, compare `/usage` per-route
 `responseBytes` trends and the run-store output distribution against this
 baseline before/after the change date.
+
+L6 shrinks only the MCP result: `/status` over HTTP still returns the full
+payload, so `/usage`'s `/status` bytes fall only from pruning closed tabs'
+outcomes. Measure L6's effect on agents from transcripts, by the size of
+`agentify_status` results before and after the change date.

@@ -148,6 +148,8 @@ async function main() {
     const firstStatus = await callTool(connection.client, 'agentify_status', { tabId });
     assert.equal(firstStatus.ok, true);
     assert.equal(firstStatus.blocked, false);
+    assert.equal(firstStatus.state, 'ready');
+    assert.equal(firstStatus.tab.tabId, tabId);
     const firstPage = await readPage(connection.client, { tabId, maxChars: 20_000 });
     assert.equal(firstPage.length > 0, true);
 
@@ -166,6 +168,8 @@ async function main() {
     const secondStatus = await callTool(connection.client, 'agentify_status', { tabId });
     assert.equal(secondStatus.ok, true);
     assert.equal(secondStatus.blocked, false);
+    assert.equal(secondStatus.state, 'ready');
+    assert.equal(secondStatus.tab.tabId, tabId);
     const secondPage = await readPage(connection.client, { tabId, maxChars: 20_000 });
     assert.equal(secondPage.length > 0, true);
 

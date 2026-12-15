@@ -35,12 +35,13 @@ function tabMatchesVendor(tab, { vendorId = null, url = null } = {}) {
 }
 
 export class TabManager {
-  constructor({ browserBackend, createController, maxTabs = 12, onNeedsAttention, onChanged }) {
+  constructor({ browserBackend, createController, maxTabs = 12, onNeedsAttention, onChanged, onClosed }) {
     this.browserBackend = browserBackend;
     this.createController = createController;
     this.maxTabs = Math.max(1, Math.floor(Number(maxTabs) || 12));
     this.onNeedsAttention = onNeedsAttention;
     this.onChanged = typeof onChanged === 'function' ? onChanged : null;
+    this.onClosed = typeof onClosed === 'function' ? onClosed : null;
 
     this.tabs = new Map(); // tabId -> { id, key, name, vendorId, vendorName, url, session, presenter, controller, createdAt, lastUsedAt }
     this.keyToId = new Map();
@@ -87,12 +88,17 @@ export class TabManager {
 
       const id = crypto.randomUUID();
       let finalized = false;
+      // Every close of this tab ends here, once: closeTab, the tab's window
+      // closing on its own, and a controller that failed to start. The Chrome
+      // backend reports a closed window from session.close itself; Electron
+      // reports it later, from the window's closed event.
       const finalizeClose = () => {
         if (finalized) return;
         finalized = true;
         this.tabs.delete(id);
         if (key) this.keyToId.delete(key);
         this.forcedFocusTabs.delete(id);
+        this.onClosed?.(id);
         this.onChanged?.();
       };
 
@@ -134,6 +140,7 @@ export class TabManager {
         session,
         presenter: session.presenter,
         controller,
+        finalizeClose,
         protectedTab: !!protectedTab,
         projectUrl: projectUrl || null,
         modeIntent: modeIntent || null,
@@ -239,13 +246,10 @@ export class TabManager {
     return await this.mutex.run(async () => {
       const tab = this.tabs.get(id);
       if (!tab) throw new Error('tab_not_found');
-      if (tab.key) this.keyToId.delete(tab.key);
-      this.tabs.delete(id);
-      this.forcedFocusTabs.delete(id);
+      tab.finalizeClose();
       try {
         await tab.session?.close?.();
       } catch {}
-      this.onChanged?.();
       return true;
     });
   }

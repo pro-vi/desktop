@@ -166,3 +166,43 @@ test('tab-manager: idleTabIds lists only unused tabs that nobody is looking at',
   manager.touchTab(idle);
   assert.deepEqual(manager.idleTabIds({ idleMs: 30_000, now: Date.now() + 1_000 }), []);
 });
+
+test('tab-manager: onClosed fires once per tab, whether closeTab or the tab\'s own window closes it', async () => {
+  // The Chrome backend reports a closed window from session.close itself;
+  // Electron reports it later, from the window's closed event.
+  const reportsAtOnce = new Set();
+  const reportClosed = new Map();
+  const closed = [];
+  const manager = new TabManager({
+    browserBackend: {
+      async createSession({ tabId, onClosed }) {
+        reportClosed.set(tabId, onClosed);
+        return {
+          page: {},
+          presenter: {},
+          isClosed: () => false,
+          close: async () => {
+            if (reportsAtOnce.has(tabId)) onClosed();
+          }
+        };
+      }
+    },
+    createController: async () => ({}),
+    onClosed: (tabId) => closed.push(tabId)
+  });
+  const reportedAtOnce = await manager.createTab({ key: 'reported-at-once' });
+  reportsAtOnce.add(reportedAtOnce);
+  const reportedLater = await manager.createTab({ key: 'reported-later' });
+  const closedByWindow = await manager.createTab({ key: 'closed-by-window' });
+
+  await manager.closeTab(reportedAtOnce);
+  await manager.closeTab(reportedLater);
+  assert.deepEqual(closed, [reportedAtOnce, reportedLater]);
+  reportClosed.get(reportedLater)();
+
+  reportClosed.get(closedByWindow)();
+  reportClosed.get(closedByWindow)();
+  await assert.rejects(manager.closeTab(closedByWindow), /tab_not_found/);
+  assert.deepEqual(closed, [reportedAtOnce, reportedLater, closedByWindow]);
+  assert.deepEqual(manager.listTabs(), []);
+});

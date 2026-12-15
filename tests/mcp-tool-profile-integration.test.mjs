@@ -10,6 +10,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
 import { writeState, writeToken } from '../state.mjs';
+import { normalizeDesktopStatus } from '../mcp-lib.mjs';
 import { startHttpApi } from '../http-api.mjs';
 import { TabManager } from '../tab-manager.mjs';
 import { createProviderTabOperationLeases } from '../provider-tab-operation-leases.mjs';
@@ -2130,4 +2131,191 @@ test('mcp query names its run id when the connection ends before the response', 
   assert.match(text, /fetch failed/);
   assert.match(text, new RegExp(`^runId=${queryBody.runId}$`, 'm'));
   assert.match(text, /agentify_wait_run/);
+});
+
+// A /status payload shaped like the app's: the checked tab's page state, every
+// open tab, the tab limit, the compatibility status, the checked tab's active
+// query, and the runtime snapshot whose outcomes carry manifests as finished
+// runs do. All 12 tabs have a run in flight, the most run ids a summary can
+// list.
+function fullStatusPayload({ tabId = 'tab-00', blockedKind = null } = {}) {
+  const runIdFor = (index) => `${String(index).padStart(8, '0')}-0000-4000-8000-000000000000`;
+  const tabRows = Array.from({ length: 12 }, (_, index) => ({
+    id: `tab-${String(index).padStart(2, '0')}`,
+    key: index === 0 ? 'default' : `agent-key-${index}`,
+    name: `Agent tab ${index}`,
+    vendorId: 'chatgpt',
+    vendorName: 'ChatGPT',
+    recipient: { kind: 'chat' },
+    url: `https://chatgpt.com/g/g-p-${'0'.repeat(32)}-project/c/${String(index).padStart(8, '0')}-1111-4222-8333-444444444444`,
+    projectUrl: `https://chatgpt.com/g/g-p-${'0'.repeat(32)}-project/project`,
+    modeIntent: 'pro',
+    modelIntent: null,
+    protectedTab: index === 0,
+    createdAt: 1_765_800_000_000 + index,
+    lastUsedAt: 1_765_800_100_000 + index
+  }));
+  const activeQueries = tabRows.map((row, index) => ({
+    id: runIdFor(index),
+    tabId: row.id,
+    key: row.key,
+    kind: 'query',
+    source: 'mcp',
+    phase: 'waiting_for_response',
+    promptPreview: 'p'.repeat(180),
+    startedAt: 1_765_800_200_000 + index
+  }));
+  const lastOutcomes = tabRows.map((row, index) => ({
+    tabId: row.id,
+    status: 'success',
+    label: 'Response received',
+    detail: 'd'.repeat(180),
+    conversationUrl: row.url,
+    finishedAt: 1_765_800_150_000 + index,
+    outputManifest: { responsePath: `/tmp/agentify/runs/${index}/response.md`, files: Array.from({ length: 6 }, (_, file) => ({ path: `/tmp/agentify/runs/${index}/file-${file}.md`, sha256: 'f'.repeat(64), bytes: 4096 })) },
+    responseDebug: { nodeBasis: 'role-assistant', providerMessageId: `message-${index}`, notes: 'n'.repeat(1500) }
+  }));
+  const target = tabRows.find((row) => row.id === tabId);
+  return {
+    ok: true,
+    tabId,
+    url: target.url,
+    blocked: !!blockedKind,
+    promptVisible: !blockedKind,
+    kind: blockedKind,
+    indicators: { hasTurnstile: false, hasArkose: false, hasAuthInput: blockedKind === 'login', readyState: 'complete' },
+    tabs: tabRows,
+    maxTabs: 12,
+    compatibility: {
+      schemaVersion: 1,
+      contractHash: 'a'.repeat(64),
+      cohort: 'observed',
+      verdict: 'observed-degraded',
+      apparatus: { verdict: 'ok', reasonCode: 'observed-cohort' },
+      coverage: { observed: 2, total: 3 },
+      staleness: { status: 'current', lastObservedAt: 1_765_800_000_000, staleAfterMs: 30 * 24 * 60 * 60 * 1000 },
+      capabilities: [
+        { id: 'response', status: 'ok', reasonCode: 'postcondition-satisfied', lastObservedAt: 1_765_800_000_000 },
+        { id: 'image', status: 'degraded', reasonCode: 'legacy-branch', lastObservedAt: 1_765_800_000_000 },
+        { id: 'research', status: 'skip', reasonCode: 'not-observed', lastObservedAt: null }
+      ]
+    },
+    activeQuery: activeQueries.find((item) => item.tabId === tabId) || null,
+    runtime: {
+      inflightQueries: 3,
+      providerSlots: { max: 3, activeCount: 3, activeLeases: activeQueries.slice(0, 3).map((item) => ({ runId: item.id })), queued: activeQueries.slice(3).map((item) => ({ runId: item.id })) },
+      activeQueries,
+      lastOutcomes
+    }
+  };
+}
+
+// Key `no-tab-fields` answers with a payload that names no tab, no limit and
+// no compatibility status; key `agent-key-5` answers with that tab blocked on
+// sign-in.
+async function callStatusTool(t, calls) {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-status-'));
+  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const token = 'mcp-status-token';
+  const serverId = 'mcp-status-server';
+  const statusPaths = [];
+  const api = http.createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname === '/health') return sendJson(res, { ok: true, serverId });
+    if (url.pathname === '/status') {
+      statusPaths.push(req.url);
+      const key = url.searchParams.get('key');
+      if (key === 'no-tab-fields') return sendJson(res, { ok: true, promptVisible: true });
+      const index = key ? key.replace('agent-key-', '') : '0';
+      return sendJson(res, fullStatusPayload({ tabId: `tab-${index.padStart(2, '0')}`, blockedKind: key === 'agent-key-5' ? 'login' : null }));
+    }
+    return sendJsonStatus(res, 404, { error: 'not_found' });
+  });
+  await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    api.closeAllConnections();
+    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
+  });
+  await writeToken(token, stateDir);
+  await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [serverPath, '--tool-profile', 'core'],
+    env: { ...process.env, AGENTIFY_DESKTOP_STATE_DIR: stateDir, AGENTIFY_DESKTOP_TOKEN: token },
+    stderr: 'pipe'
+  });
+  const client = new Client({ name: 'agentify-status-test', version: '1.0.0' }, { capabilities: {} });
+  const results = [];
+  try {
+    await client.connect(transport);
+    for (const args of calls) results.push(await client.callTool({ name: 'agentify_status', arguments: args }));
+  } finally {
+    await client.close();
+  }
+  return { results, statusPaths };
+}
+
+test('mcp status with no arguments and 12 open tabs returns a summary under 2,000 characters', async (t) => {
+  const { results: [result] } = await callStatusTool(t, [{}]);
+  const payload = fullStatusPayload();
+  const runIds = payload.runtime.activeQueries.map((item) => item.id);
+
+  assert.ok(JSON.stringify(payload).length > 30_000, 'the payload behind the summary is the full one');
+  assert.ok(JSON.stringify(result).length < 2_000, `status result was ${JSON.stringify(result).length} characters`);
+  assert.ok(!result.isError);
+  assert.equal(result.content[0].text, [
+    'state=ready tabs=12 maxTabs=12 compatibility=observed-degraded',
+    `tabId=tab-00 key=default url=${payload.url} runId=${runIds[0]} phase=waiting_for_response`,
+    `running=${runIds.join(',')}`
+  ].join('\n'));
+  assert.deepEqual(result.structuredContent, {
+    ok: true,
+    state: 'ready',
+    blocked: false,
+    blockedKind: null,
+    tab: { tabId: 'tab-00', key: 'default', url: payload.url, runId: runIds[0], phase: 'waiting_for_response' },
+    tabCount: 12,
+    maxTabs: 12,
+    compatibility: 'observed-degraded',
+    runningRunIds: runIds
+  });
+});
+
+test('mcp status with detail: true returns the full status payload unchanged', async (t) => {
+  const { results: [result] } = await callStatusTool(t, [{ detail: true }]);
+  const expected = normalizeDesktopStatus(fullStatusPayload());
+
+  assert.ok(!result.isError);
+  assert.deepEqual(result.structuredContent, expected);
+  assert.deepEqual(JSON.parse(result.content[0].text), expected);
+});
+
+test('mcp status for a named tab describes that tab, and says when it is blocked', async (t) => {
+  const { results: [ready, blocked], statusPaths } = await callStatusTool(t, [{ key: 'agent-key-3' }, { key: 'agent-key-5' }]);
+  const payload = fullStatusPayload({ tabId: 'tab-03' });
+
+  assert.ok(statusPaths.includes('/status?key=agent-key-3'));
+  const readyLines = ready.content[0].text.split('\n');
+  assert.equal(readyLines[0], 'state=ready tabs=12 maxTabs=12 compatibility=observed-degraded');
+  assert.equal(readyLines[1], `tabId=tab-03 key=agent-key-3 url=${payload.url} runId=${payload.activeQuery.id} phase=waiting_for_response`);
+  assert.deepEqual(ready.structuredContent.tab, {
+    tabId: 'tab-03',
+    key: 'agent-key-3',
+    url: payload.url,
+    runId: payload.activeQuery.id,
+    phase: 'waiting_for_response'
+  });
+
+  assert.match(blocked.content[0].text, /^state=blocked blockedKind=login tabs=12 maxTabs=12 compatibility=observed-degraded$/m);
+  assert.equal(blocked.structuredContent.blocked, true);
+  assert.equal(blocked.structuredContent.tab.tabId, 'tab-05');
+});
+
+test('mcp status prints no tab line when the status names no tab', async (t) => {
+  const { results: [result] } = await callStatusTool(t, [{ key: 'no-tab-fields' }]);
+
+  assert.ok(!result.isError);
+  assert.equal(result.content[0].text, 'state=ready tabs=0 compatibility=incompatible\nrunning=none');
+  assert.deepEqual(result.structuredContent.tab, { tabId: null, key: null, url: null, runId: null, phase: null });
+  assert.equal(result.structuredContent.maxTabs, null);
 });

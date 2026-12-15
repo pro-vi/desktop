@@ -10664,3 +10664,109 @@ test('http-api: a Chat surface refusal names its reason and the page it saw', as
   assert.equal(run.label, 'Chat mode required');
   assert.equal(run.detail, 'Agentify sends only in Chat. Use a Chat conversation or start a new one. (chat_surface_unconfirmed; composer=New chat in Agentify)');
 });
+
+// A real TabManager over stub windows, wired to the server as main.mjs wires
+// them. Closing a stub window runs the onClosed callback a provider window
+// runs when it closes on its own.
+async function startServerOverTabManager(t, { query }) {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-tab-close-'));
+  t.after(() => fs.rm(stateDir, { recursive: true, force: true }));
+  const windows = new Map();
+  let server = null;
+  const manager = new TabManager({
+    browserBackend: {
+      async createSession({ tabId, onClosed }) {
+        const session = {
+          page: {},
+          presenter: {},
+          isClosed: () => false,
+          close: async () => onClosed()
+        };
+        windows.set(tabId, session);
+        return session;
+      }
+    },
+    createController: async ({ tabId }) => ({
+      runExclusive: async (fn) => await fn(),
+      query: async (args) => await query({ tabId, ...args })
+    }),
+    onClosed: (tabId) => server.forgetTab(tabId)
+  });
+  const defaultTabId = await manager.createTab({ key: 'default', protectedTab: true });
+  server = await startHttpApi({
+    providerTabOperations: createProviderTabOperationLeases(),
+    port: 0,
+    token: 'secret',
+    tabs: manager,
+    defaultTabId,
+    serverId: 'sid-test',
+    stateDir,
+    getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0 }),
+    getStatus: async ({ tabId }) => ({ ok: true, tabId, tabs: manager.listTabs() })
+  });
+  t.after(() => server.close());
+  const port = server.address().port;
+  const status = async () => (await req({ port, token: 'secret', method: 'GET', pth: '/status' })).data;
+  return { manager, windows, defaultTabId, server, port, status };
+}
+
+const answered = (text) => ({ text, codeBlocks: [], meta: { completionEvidence: { source: 'assistant-node', observedAt: 1 } } });
+
+test('http-api: a tab\'s outcome leaves /status when the tab closes, by request or by its own window', async (t) => {
+  let answers = 0;
+  const { windows, defaultTabId, server, port, status } = await startServerOverTabManager(t, {
+    query: async () => answered(`answer ${++answers}`)
+  });
+  const query = async (body) => {
+    const response = await req({ port, token: 'secret', method: 'POST', pth: '/query', body });
+    assert.equal(response.res.status, 200);
+    return response.data;
+  };
+  const outcomeTabIds = async () => (await status()).runtime.lastOutcomes.map((item) => item.tabId).sort();
+
+  await query({ prompt: 'first on the default tab' });
+  const closedByRequest = (await query({ prompt: 'on a keyed tab', key: 'closed-by-request' })).tabId;
+  const closedByWindow = (await query({ prompt: 'on another keyed tab', key: 'closed-by-window' })).tabId;
+  await query({ prompt: 'second on the default tab' });
+  const before = await status();
+  assert.equal(before.maxTabs, 12);
+  assert.deepEqual(before.runtime.lastOutcomes.map((item) => item.tabId).sort(), [closedByRequest, closedByWindow, defaultTabId].sort());
+  assert.equal(before.runtime.lastOutcomes.find((item) => item.tabId === defaultTabId).detail, 'answer 4');
+
+  const closed = await req({ port, token: 'secret', method: 'POST', pth: '/tabs/close', body: { tabId: closedByRequest } });
+  assert.equal(closed.res.status, 200);
+  assert.deepEqual(await outcomeTabIds(), [closedByWindow, defaultTabId].sort());
+
+  await windows.get(closedByWindow).close();
+  assert.deepEqual(await outcomeTabIds(), [defaultTabId]);
+  // Each closed tab's query time went with its outcome: nothing is left to forget.
+  assert.equal(server.forgetTab(closedByRequest), false);
+  assert.equal(server.forgetTab(closedByWindow), false);
+});
+
+test('http-api: a query that finishes after its tab closed leaves no outcome', async (t) => {
+  let started;
+  const queryStarted = new Promise((resolve) => { started = resolve; });
+  let release;
+  const answerReleased = new Promise((resolve) => { release = resolve; });
+  const { manager, windows, server, port, status } = await startServerOverTabManager(t, {
+    query: async () => {
+      started();
+      await answerReleased;
+      return answered('late answer');
+    }
+  });
+  t.after(() => release());
+
+  const pending = req({ port, token: 'secret', method: 'POST', pth: '/query', body: { prompt: 'slow answer', key: 'closes-mid-run' } });
+  await queryStarted;
+  const tabId = manager.listTabs().find((row) => row.key === 'closes-mid-run').id;
+  await windows.get(tabId).close();
+  release();
+  const response = await pending;
+  assert.equal(response.res.status, 200);
+  assert.equal(response.data.tabId, tabId);
+
+  assert.deepEqual((await status()).runtime.lastOutcomes, []);
+  assert.equal(server.forgetTab(tabId), false);
+});

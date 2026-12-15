@@ -17,7 +17,7 @@ Verdicts: `architect` (needs a plan), `direct` (one commit), `defer` (waiting fo
 - [ ] **untracked-running-run** — A running run drops out of `/status` and its answer is never captured · verdict: pending
 - [ ] **answer-after-hard-deadline** — A Pro answer that arrives after the 60-minute hard deadline is not attached to its run · verdict: pending
 - [ ] **keyup-wait-degradation** — The adapter's keyup wait loses ordering quietly, or costs a second per key · verdict: pending
-- [ ] **status-response-slimming** — `/status` response slimming · verdict: pending
+- [ ] **status-response-slimming** — `/runs/get` summary slimming; the `/status` half shipped (plan 2026-12-15-001 U3) · verdict: pending
 - [ ] **core-tool-profile** — Default MCP tool profile → core · verdict: pending
 - [ ] **answer-mode-read-failures** — Some Pro answers' mode metadata read fails; the read now repeats, and whether that cures it is not yet known · verdict: defer
 - [ ] **answer-mode-from-stream** — Read an answer's mode from its response stream, so no page reload is needed · verdict: defer
@@ -79,5 +79,5 @@ Verdicts: `architect` (needs a plan), `direct` (one commit), `defer` (waiting fo
 
 Sized from the `/usage` counter on 2026-09-18 (window since 2026-09-15). Pickup trigger for both: the next session touching token cost.
 
-- **`/status` response slimming** — `/status` is 72% of tracked response bytes (110 calls, 1.03 MB cumulative, ~9.4 KB per call), and the MCP wrapper doubles it (`JSON.stringify` into the text block plus structuredContent). A lean projection — URL, blocked/ready, the few fields callers read — cuts the dominant route ~10×. Same pass can slim `/runs/get`'s summary (~13 KB/call, second place, 18 calls).
+- **`/runs/get` summary slimming** — `/runs/get`'s summary (~13 KB/call, second place, 18 calls) is still to be cut to a lean projection of the fields callers read. The `/status` half shipped (plan 2026-12-15-001 U3): `agentify_status` returns a short summary unless `detail: true`, and `/status` keeps outcomes only for open tabs. When measured, `/status` was 72% of tracked response bytes (110 calls, 1.03 MB cumulative, ~9.4 KB per call), and the MCP wrapper doubled it (`JSON.stringify` into the text block plus structuredContent).
 - **Default MCP tool profile → core** — both registrations (user-scope and project in `~/.claude.json`) run bare `node mcp-server.mjs`, exposing 47 tool schemas to every session and again after every compaction; core is 11 and covers `/agentify`'s needs. One-line args change (`--tool-profile core`) plus a flip-back note for library tools. Likely the bigger per-session lever, zero code.

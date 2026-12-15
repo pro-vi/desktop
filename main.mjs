@@ -271,6 +271,9 @@ async function main() {
     maxTabs: resolveMaxTabs(settings),
     onNeedsAttention,
     onChanged: emitTabsChanged,
+    // The HTTP server starts after the tab manager; a tab that closes before
+    // it exists has nothing kept there to forget.
+    onClosed: (tabId) => server?.forgetTab(tabId),
     createController: async ({ tabId, page, vendorId, vendorName, recipient }) => {
       const onBlocked = async (st) => {
         await tabs.needsAttention(tabId, st);
