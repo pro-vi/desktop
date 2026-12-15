@@ -175,10 +175,12 @@ server), as `run-waiter.mjs` imports `run-lifecycle.mjs` today.
   `not-submitted`. Stronger evidence is never overwritten by weaker evidence
   through stop, exception or finalize. A run recovered after a restart takes
   the attempt's recorded value, and `unknown` when none was recorded after a
-  send began. Verify at contact: the first durable patch of a `/query` run
-  currently precedes its record's creation and fails silently (`setActiveQuery`
-  before `createRunRecord` in `/query`, the error swallowed in
-  `durableRunPatchFromActive`); fix that order first, in its own commit.
+  send began. Checked at contact (2026-12-15): `/query` and `/send` call
+  `setActiveQuery` before `createRunRecord`, so that first durable patch fails
+  with `run_not_found` and `durableRunPatchFromActive` swallows it. It loses
+  nothing: `createRunRecord` writes every field the patch carried, and no send
+  step starts before it resolves. The pre-gesture write must therefore be an
+  awaited patch in the send step, never one issued through `setActiveQuery`.
 - **Step.** Stamped by the code that runs the step (the controller's and the
   engine's step calls); `http-api.mjs` stamps only the finalize codes it
   throws itself (completion evidence, receipts, a mode downgrade found after
@@ -250,14 +252,18 @@ behavior does not change.
   (`runStatusText`), `chatgpt-recipient.mjs`; Test `tests/http-api.test.mjs`,
   `tests/chatgpt-controller.test.mjs`, `tests/oneshot-engine.test.mjs`,
   `tests/run-store.test.mjs`.
-- **Approach:** First commit: create the run record before the first
-  progress patch, with a test. Then the registry, built from the codes the
-  two producers throw (36 distinct literal codes in the controller, 34 in the
-  engine, plus the finalize and admission codes `http-api.mjs` throws), and
-  `outcomeFromError` as a lookup. Fix the `timeout_waiting_for_prompt` path,
-  which produces `status: 'blocked'` (`outcomeFromError`'s
-  `timeout_waiting_for_prompt` branch) that `finalize` rejects
-  (`run-store.mjs` 446–447); read from source, not run.
+- **Approach:** The record-creation order needs no change (see C1). First
+  commit: a run whose prompt timed out while blocked finishes as `error`
+  with its blocked kind; before, `outcomeFromError` gave it `status:
+  'blocked'`, which `finalize` refuses, so the run stayed live until a
+  restart marked it `interrupted` and a blocking caller got
+  `finalize_requires_terminal_status` in place of the 408 (done 2026-12-15).
+  When the registry replaces `outcomeFromError`'s branches, the tab outcome
+  for this code stays `blocked`; the finalize step maps any non-final status
+  to `error`. Then the registry, built from the codes the two producers
+  throw (36 distinct literal codes in the controller, 34 in the engine, plus
+  the finalize and admission codes `http-api.mjs` throws), and
+  `outcomeFromError` as a lookup.
 - **Test scenarios:** the named tests in C1, plus: *Error path:* a stop
   request arriving between the gesture and the acknowledgement keeps
   `unknown`. *Error path:* the pre-gesture write fails → no gesture is
@@ -265,8 +271,7 @@ behavior does not change.
   path:* an unknown page error code → `unregistered_failure`, original in
   `detail`. *Edge:* a record loaded with an unknown step reads as
   `unregistered_failure`, no throw. *Integration:* an old record with no
-  `failure` renders "reason not recorded". *Error path:* a blocked prompt
-  timeout finalizes a terminal run. *Edge:* the controller's and the engine's
+  `failure` renders "reason not recorded". *Error path (done 2026-12-15):* a blocked prompt timeout finishes an `error` run that keeps `blockedKind`, and a blocking caller gets the 408. *Edge:* the controller's and the engine's
   delivery comparisons agree on letter case (`letterCore` lowercases in the
   engine, 173–175, not in the controller, 95–97).
 - **Verification:** A run written after this change never ends `error`

@@ -1917,10 +1917,10 @@ export function startHttpApi({
         status: 'blocked',
         label: blockedLabelForKind(kind),
         detail: kind === 'login'
-          ? 'Waiting for sign-in in the provider window.'
+          ? 'Timed out waiting for sign-in in the provider window; the run ended. Sign in, then retry.'
           : kind === 'captcha'
-            ? 'Waiting for CAPTCHA or human verification.'
-            : 'Waiting for the page to become ready.',
+            ? 'Timed out waiting for CAPTCHA or human verification; the run ended. Complete it, then retry.'
+            : 'Timed out waiting for the page to become ready; the run ended. Check the provider tab, then retry.',
         blocked: true,
         blockedKind: kind
       };
@@ -2449,7 +2449,9 @@ export function startHttpApi({
       })
       : null;
     return await finalizeRunRecord(runId, {
-      status: outcome.status || 'error',
+      // 'blocked' is a tab state; the run ended, so it finishes as an error
+      // and blockedKind keeps why.
+      status: isTerminalRunStatus(outcome.status) ? outcome.status : 'error',
       label: outcome.label || null,
       detail: outcome.detail || null,
       blocked: !!outcome.blocked,

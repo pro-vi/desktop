@@ -9861,6 +9861,39 @@ test('http-api: ensure-ready timeout maps to 408 with details', async (t) => {
   assert.deepEqual(r.data.data, { kind: 'login' });
 });
 
+test('http-api: a query that times out waiting for a blocked prompt ends as a finished error run', { timeout: 10_000 }, async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-blocked-timeout-'));
+  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const controller = {
+    query: async () => {
+      const err = new Error('timeout_waiting_for_prompt');
+      err.data = { kind: 'login' };
+      throw err;
+    },
+    getUrl: async () => 'https://chatgpt.com/'
+  };
+  const api = await startWaitKindsServer({ stateDir, controller });
+  t.after(() => api.close());
+  const runId = await api.submit();
+  const run = await waitFor(async () => {
+    const current = await api.runOf(runId);
+    return current?.finishedAt ? current : null;
+  }, { timeoutMs: 2_000 });
+  assert.equal(run.status, 'error');
+  assert.equal(run.blockedKind, 'login');
+
+  // A blocking caller gets the timeout itself, and the tab still reads blocked.
+  const blocking = await req({ port: api.port, token: 'secret', method: 'POST', pth: '/query', body: { key: 'wait-kinds', prompt: 'count waits' } });
+  assert.equal(blocking.res.status, 408);
+  assert.equal(blocking.data.error, 'timeout_waiting_for_prompt');
+  assert.equal(blocking.data.data.kind, 'login');
+  const runs = (await req({ port: api.port, token: 'secret', method: 'POST', pth: '/runs/list', body: {} })).data.runs;
+  assert.equal(runs.length, 2);
+  for (const item of runs) assert.equal(item.status, 'error');
+  const status = await req({ port: api.port, token: 'secret', method: 'GET', pth: '/status' });
+  assert.equal(status.data.runtime.lastOutcomes.find((item) => item.tabId === 't0')?.status, 'blocked');
+});
+
 test('http-api: query returns 429 when maxInflightQueries exceeded', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-active-slots-'));
   let started = 0;
