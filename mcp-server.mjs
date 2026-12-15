@@ -199,9 +199,25 @@ function rethrowPromptStaging(error) {
   ].filter(Boolean).join('\n'));
 }
 
+// captureReason keeps the older vocabulary, which callers outside the app
+// still read, and which folds four capture reasons into
+// conversation_capture_invalid; structuredCaptureReason is the one the capture
+// found. Codex shows the model only structuredContent (as of Codex source
+// 26ad281fd1, `as_function_call_output_payload`), so the advice also rides
+// there as `next`.
+const CONVERSATION_READ_ADVICE = new Map([
+  // /read-conversation refuses a tab with an Agentify run in progress, so
+  // this reply is usually not a run on the tab that was read.
+  ['conversation_generation_active', 'ChatGPT was still generating a reply on this conversation when it was read. Wait until it finishes, then read again; if you started an Agentify run on this conversation, agentify_wait_run with that run\'s runId waits for it.'],
+  ['conversation_leading_turn_missing', 'The scroll reached the top and ChatGPT never served the opening turn, so reading again returns the same capture. Recover this conversation with agentify_import_selected_chatgpt_export.']
+]);
+
 function conversationReadText(data = {}) {
   const incomplete = data.complete === false;
+  const structuredReason = data.structuredCaptureReason;
   const lines = [
+    structuredReason ? `structuredCaptureReason=${structuredReason}` : null,
+    CONVERSATION_READ_ADVICE.get(structuredReason),
     data.transcriptPath ? `transcriptPath=${data.transcriptPath}` : null,
     data.servedUrl ? `servedUrl=${data.servedUrl}` : null,
     Number.isFinite(Number(data.totalChars)) ? `totalChars=${Number(data.totalChars)}` : null,
@@ -209,7 +225,6 @@ function conversationReadText(data = {}) {
     data.sha256 ? `sha256=${data.sha256}` : null,
     `complete=${!!data.complete}`,
     data.captureReason ? `captureReason=${data.captureReason}` : null,
-    data.structuredCaptureReason ? `structuredCaptureReason=${data.structuredCaptureReason}` : null,
     data.previewTruncated && !incomplete ? 'previewTruncated=true' : null
   ].filter(Boolean);
   const diag = data.captureDiagnostics;
@@ -1217,7 +1232,7 @@ registerTool(
   'agentify_read_conversation',
   {
     description:
-      'Read a complete ChatGPT conversation into Agentify private storage and return its local transcriptPath, integrity metadata, and a bounded inline preview. Pass chatUrl to read a specific conversation; Agentify navigates there read-only and never sends a prompt, so reading cannot add a turn. Without chatUrl the active tab is read. servedUrl is the page the tab served after the capture. When chatUrl names a conversation (not a shared link), the read fails with read_location_mismatch and saves nothing unless the tab is confirmed to have ended on that conversation. complete describes browser capture completeness; structuredCaptureReason is the specific capture failure, which captureReason may fold into conversation_capture_invalid; where the two disagree, structuredCaptureReason is what the capture found; previewTruncated describes only the inline preview. artifactInventory has its own complete/partial status because file-card coverage is independent from transcript text coverage. captureReason=leading_turn_missing means the scroll reached the top and the provider never served the opening turn, so retrying returns the same capture -- recover that conversation with agentify_import_selected_chatgpt_export instead. An incomplete read (complete=false) is returned as an error with no inline preview: its capture, which can lack turns, is saved at transcriptPath when it holds any text.',
+      'Read a complete ChatGPT conversation into Agentify private storage and return its local transcriptPath, integrity metadata, and a bounded inline preview. Pass chatUrl to read a specific conversation; Agentify navigates there read-only and never sends a prompt, so reading cannot add a turn. Without chatUrl the active tab is read. servedUrl is the page the tab served after the capture. When chatUrl names a conversation (not a shared link), the read fails with read_location_mismatch and saves nothing unless the tab is confirmed to have ended on that conversation. complete describes browser capture completeness; previewTruncated describes only the inline preview. artifactInventory has its own complete/partial status because file-card coverage is independent from transcript text coverage. An incomplete read (complete=false) is returned as an error with no inline preview: its capture, which can lack turns, is saved at transcriptPath when it holds any text.',
     inputSchema: {
       model: z.string().optional().describe('Target vendor hint for tab selection. Use ChatGPT for complete conversation capture.'),
       tabId: z.string().optional().describe('Tab/session id to use.'),
@@ -1235,9 +1250,10 @@ registerTool(
       body: { model, tabId, key, chatUrl, maxChars: maxChars || 20_000 }
     });
     const { text: _text, preview: _preview, ...metadata } = data || {};
+    const next = CONVERSATION_READ_ADVICE.get(metadata.structuredCaptureReason);
     return {
       content: [{ type: 'text', text: conversationReadText(data) }],
-      structuredContent: metadata,
+      structuredContent: next ? { ...metadata, next } : metadata,
       isError: data.complete === false
     };
   }

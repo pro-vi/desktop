@@ -367,6 +367,7 @@ test('transcript contract: legacy projection exhaustively closes structured reas
       projectLegacyConversationWindowText(captureWindow)
     ]) {
       assert.equal(projection.reason, projectedReason, reason);
+      assert.equal(projection.captureReason, projectedReason, reason);
       assert.equal(LEGACY_CONVERSATION_TEXT_REASONS.includes(projection.reason), true, reason);
     }
   }

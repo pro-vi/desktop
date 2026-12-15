@@ -63,13 +63,16 @@ and defers the rest with the evidence each deferred change still needs
   automatic retry is planned: a retry after `send_not_triggered` can send the
   prompt twice.
 - **Reads that fail.** `agentify_read_conversation` failed 96 of 215 times,
-  15 of 20 in December. 72 failures said `conversation_capture_invalid`;
-  between 9 and 15 of them also carried a more specific code (the extraction
-  counted codes per error, and some errors carried two). The specific reason
-  exists before it is lost: `LEGACY_REASON_BY_CAPTURE_REASON` in
+  15 of 20 in December. `LEGACY_REASON_BY_CAPTURE_REASON` in
   `transcript-contract.mjs` (57–69) folds `conversation_generation_active`,
   `conversation_message_text_unavailable`, `ambiguous_message_overlap` and
-  `compatibility_drift` into `conversation_capture_invalid`.
+  `compatibility_drift` into `conversation_capture_invalid`. Correction found
+  while building U2: since commit d44404d (2026-11-18) the result also carries
+  the specific reason as `structuredCaptureReason`; the failures that showed
+  only the folded code date from before it, and all 15 December failures
+  carried both (counted from transcripts while building U2), with the folded
+  one first. U2 therefore puts the specific reason first; it does not
+  recover a lost one.
 - **A wait endpoint called in a loop.** `/runs/wait` was called 3,639,365
   times in 91 days (10.98 GB returned). A call with no `afterRevision`, or a
   stale one, returns at once (`http-api.mjs` 3417), so a polling loop around
@@ -270,17 +273,26 @@ does not change.
 - **Requirements:** R2
 - **Dependencies:** None
 - **Files:** Modify `mcp-server.mjs` (`conversationReadText`, the
-  `agentify_read_conversation` description), the read route in
-  `http-api.mjs`; Test the read tests in `tests/http-api.test.mjs` and
-  `tests/mcp-tool-profile-integration.test.mjs`.
-- **Approach:** The error text leads with `structuredCaptureReason`; for
-  `conversation_generation_active` it says to wait for the run to finish.
-  Stored transcripts keep their folded `captureReason`, so they read as
-  before. The tool description drops the paragraph that explains the fold.
-- **Test scenarios:** *Error path:* capture reason
-  `conversation_generation_active` → error text contains that code.
-  *Error path:* `ambiguous_message_overlap` → contains that code.
-  *Unchanged:* a stored transcript's `captureReason` reads as before.
+  `agentify_read_conversation` handler and description). The read route in
+  `http-api.mjs` already passes `structuredCaptureReason` (since d44404d), so
+  it is not modified. Test the read tests in
+  `tests/mcp-tool-profile-integration.test.mjs` and the exhaustive projection
+  test in `tests/transcript-contract.test.mjs`.
+- **Approach:** The error text leads with `structuredCaptureReason`. One map
+  from that reason to advice feeds both the line after it and a `next` field
+  in `structuredContent` (Codex shows the model only `structuredContent`):
+  `conversation_generation_active` says to wait for the reply to finish and
+  read again, `conversation_leading_turn_missing` says a second read returns
+  the same capture and to recover the conversation from the export. That
+  advice moves out of the tool description, which also drops the paragraph
+  that explains the fold. Stored transcripts keep their folded
+  `captureReason`, so they read as before.
+- **Test scenarios:** *Error path:* `conversation_generation_active` → the
+  first line is that code, the second its advice, and `next` holds it.
+  *Error path:* `conversation_leading_turn_missing` → the same, with the
+  export advice. *Error path:* `ambiguous_message_overlap` → the first line
+  is that code, with no advice line and no `next`. *Unchanged:* a stored
+  transcript's `captureReason` reads as before.
 - **Verification:** A failed read never shows only
   `conversation_capture_invalid`.
 - **Checkpoint:** auto — the new read tests.

@@ -444,15 +444,102 @@ test('mcp incomplete conversation read is an error that names its saved file and
   }
 
   const text = result.content[0].text;
+  const lines = text.split('\n');
   assert.equal(result.isError, true);
+  assert.equal(lines[0], 'structuredCaptureReason=ambiguous_message_overlap');
+  // This reason has no advice: the reason line is followed by the metadata.
+  assert.match(lines[1], /^transcriptPath=/);
+  assert.ok(!('next' in result.structuredContent));
   assert.match(text, /^transcriptPath=\/tmp\/agentify\/conversation-transcript-incomplete\.md$/m);
   assert.match(text, /^complete=false$/m);
-  assert.match(text, /^structuredCaptureReason=ambiguous_message_overlap$/m);
   assert.match(text, /saved at transcriptPath is incomplete/);
   assert.doesNotMatch(text, /preview:/);
   assert.equal(text.includes(capturedText), false);
   assert.equal(result.structuredContent.complete, false);
   assert.equal(result.structuredContent.transcriptPath, '/tmp/agentify/conversation-transcript-incomplete.md');
+});
+
+async function callReadConversationTool(t, payload) {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-read-reason-'));
+  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const token = 'mcp-read-reason-token';
+  const serverId = 'mcp-read-reason-server';
+  const api = http.createServer(async (req, res) => {
+    if (req.url === '/health') return sendJson(res, { ok: true, serverId });
+    if (req.url === '/status') return sendJson(res, { ok: true, url: 'https://chatgpt.com/' });
+    if (req.url === '/read-conversation') {
+      await readJsonBody(req);
+      return sendJson(res, payload);
+    }
+    return sendJsonStatus(res, 404, { error: 'not_found' });
+  });
+  await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    api.closeAllConnections();
+    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
+  });
+  await writeToken(token, stateDir);
+  await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [serverPath, '--tool-profile', 'core'],
+    env: { ...process.env, AGENTIFY_DESKTOP_STATE_DIR: stateDir, AGENTIFY_DESKTOP_TOKEN: token },
+    stderr: 'pipe'
+  });
+  const client = new Client({ name: 'agentify-read-reason-test', version: '1.0.0' }, { capabilities: {} });
+  try {
+    await client.connect(transport);
+    return await client.callTool({ name: 'agentify_read_conversation', arguments: {} });
+  } finally {
+    await client.close();
+  }
+}
+
+function incompleteReadPayload({ structuredCaptureReason, captureReason }) {
+  return {
+    ok: true,
+    tabId: 'tab-read',
+    text: 'User\nPartial',
+    preview: 'User\nPartial',
+    transcriptPath: '/tmp/agentify/conversation-transcript-reason.md',
+    totalChars: 12,
+    complete: false,
+    truncated: true,
+    previewTruncated: false,
+    captureReason,
+    reason: captureReason,
+    structuredCaptureReason
+  };
+}
+
+// Codex shows the model only structuredContent, so the advice is there too.
+test('mcp incomplete read while ChatGPT is generating leads with the reason and says to wait', async (t) => {
+  const result = await callReadConversationTool(t, incompleteReadPayload({
+    structuredCaptureReason: 'conversation_generation_active',
+    captureReason: 'conversation_capture_invalid'
+  }));
+
+  const lines = result.content[0].text.split('\n');
+  assert.equal(result.isError, true);
+  assert.equal(lines[0], 'structuredCaptureReason=conversation_generation_active');
+  assert.match(lines[1], /still generating a reply/);
+  assert.match(lines[1], /then read again/);
+  assert.match(lines[1], /agentify_wait_run/);
+  assert.equal(result.structuredContent.next, lines[1]);
+});
+
+test('mcp incomplete read missing the opening turn leads with the reason and points at the export import', async (t) => {
+  const result = await callReadConversationTool(t, incompleteReadPayload({
+    structuredCaptureReason: 'conversation_leading_turn_missing',
+    captureReason: 'leading_turn_missing'
+  }));
+
+  const lines = result.content[0].text.split('\n');
+  assert.equal(result.isError, true);
+  assert.equal(lines[0], 'structuredCaptureReason=conversation_leading_turn_missing');
+  assert.match(lines[1], /never served the opening turn/);
+  assert.match(lines[1], /agentify_import_selected_chatgpt_export/);
+  assert.equal(result.structuredContent.next, lines[1]);
 });
 
 test('mcp retry passes a replacement mode intent to the app, and omits it when not given', async (t) => {
