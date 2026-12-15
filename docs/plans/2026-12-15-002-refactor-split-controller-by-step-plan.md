@@ -400,10 +400,12 @@ stays as it is (changing it is a behavior change).
   `patchActiveQuery` (2933–2946, 3055–3096) and the stop decision in
   `assertProviderSendAllowed` (3137–3148); nothing else writes them.
   `http/query-run.mjs` holds the run body that `/query` (4971–5079) and
-  `retryRunAction` (3889–3981) now each write out. The two differ in one
-  behavior, retry's detached path not waking failure waiters; plan
-  `2026-12-15-001` U5 fixes that first, so this unit merges two bodies that
-  already behave the same.
+  `retryRunAction` (3889–3981) now each write out. Before plan
+  `2026-12-15-001` U5 the two differed in one behavior, retry's detached
+  path not waking failure waiters; U5 made both call
+  `markRunStatusUnconfirmed`, so this unit merges two bodies that already
+  behave the same, and moves that helper with `unconfirmedRunTerminals` and
+  `terminalFailureWaiters` into `http/active-queries.mjs`.
 - **Test scenarios:** *Integration:* `npm test` green, including plan
   001 U5's retry-waiter test.
 - **Verification:** No other module writes the active-query maps; the run

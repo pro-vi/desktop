@@ -89,10 +89,11 @@ and defers the rest with the evidence each deferred change still needs
   terminal", named `timeoutMs` (the route reads `waitTimeoutMs`) and did not
   mention `afterRevision`; U4 corrected it. The caller is not identified, and
   the route counter cannot identify it.
-- **A retry that never wakes its waiters.** `/query`'s detached path wakes
-  `/runs/wait` callers when its final write fails (the
-  `terminalFailureWaiters` loop in its detached `.catch`); `retryRunAction`'s
-  detached path, a copy of the same body, does not.
+- **A retry that never wakes its waiters.** Before U5, `/query`'s detached
+  path woke `/runs/wait` callers when its final write failed, and
+  `retryRunAction`'s detached path, a copy of the same body, did not; nor did
+  the detached `/research` path. U5 moved the wake into
+  `markRunStatusUnconfirmed`, which all three call.
 
 **Requirements**
 
@@ -350,11 +351,15 @@ behavior does not change.
 - **Goal:** R5.
 - **Requirements:** R5
 - **Dependencies:** None
-- **Files:** Modify `http-api.mjs` (`retryRunAction`'s detached path); Test
-  `tests/http-api.test.mjs`.
-- **Approach:** Do what the `terminalFailureWaiters` loop in `/query`'s
-  detached `.catch` does. This is the behavior change plan `2026-12-15-002`
-  U9 must not make inside a move.
+- **Files:** Modify `http-api.mjs` (a new `markRunStatusUnconfirmed`, called
+  after the last failed terminal write by the detached paths of `/query`,
+  `retryRunAction` and `/research`); Test `tests/http-api.test.mjs`.
+- **Approach:** Move `/query`'s wake into one helper and call it from each
+  detached owner, not from the finalize step: only the owner knows its last
+  attempt failed, and the Dot path must still rethrow with its run id. This
+  is the behavior change plan `2026-12-15-002` U9 must not make inside a
+  move. Request-level finalize failures stay as they are (BACKLOG
+  `request-finalize-unconfirmed`).
 - **Test scenarios:** *Error path:* a retried run whose final write fails
   while a `/runs/wait` caller waits → the waiter returns
   `run_status_unconfirmed`, as for a first run.
@@ -435,7 +440,9 @@ reopen it:
 - **API surface parity:** the HTTP sync `/query` error body carries the same
   `failure` as the run record.
 - **Unchanged invariants:** run statuses and exit codes; `/runs/wait`
-  behavior; transcript files; the tool list.
+  behavior, except that retried and research runs whose final write fails
+  now follow a first run's `run_status_unconfirmed` path (U5); transcript
+  files; the tool list.
 
 ## Risks & Dependencies
 

@@ -7173,6 +7173,16 @@ async function settledRevision(api, runId, phase) {
   }, { timeoutMs: 3_000, intervalMs: 40 });
 }
 
+// Refuse every write of one run's record, so its final status cannot be saved.
+function refuseRunRecordWrites(t, stateDir, runId) {
+  const writeFile = fs.writeFile;
+  const runRecordTemp = path.join(stateDir, 'runs', `.${runId}.json.`);
+  t.mock.method(fs, 'writeFile', async (file, ...args) => {
+    if (typeof file === 'string' && file.startsWith(runRecordTemp)) throw new Error('run record write refused by the test');
+    return await writeFile(file, ...args);
+  });
+}
+
 test('http-api: wait request kinds count each /runs/wait request under what it asked, how it ended and how recently the run changed', { timeout: 20_000 }, async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-wait-kinds-'));
   t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
@@ -7291,15 +7301,71 @@ test('http-api: a wait woken because the run\'s final status could not be saved 
   const waiting = api.wait({ runId, afterRevision: revision, waitTimeoutMs: 10_000 });
   await waitFor(async () => (await api.kinds()).maxWaitersOnOneRun === 1, { timeoutMs: 2_000 });
   // The run's final write fails, so its waiters are woken with run_status_unconfirmed.
-  const writeFile = fs.writeFile;
-  const runRecordTemp = path.join(stateDir, 'runs', `.${runId}.json.`);
-  t.mock.method(fs, 'writeFile', async (file, ...args) => {
-    if (typeof file === 'string' && file.startsWith(runRecordTemp)) throw new Error('run record write refused by the test');
-    return await writeFile(file, ...args);
-  });
+  refuseRunRecordWrites(t, stateDir, runId);
   failQuery();
   await waiting;
   assert.deepEqual((await api.kinds()).requests, { 'current/error/fresh': 1 });
+});
+
+test('http-api: a retried run whose final write fails wakes its waiters with run_status_unconfirmed', { timeout: 10_000 }, async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-retry-unconfirmed-'));
+  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  let failRetry;
+  const retryGate = new Promise((resolve) => { failRetry = resolve; });
+  t.after(() => failRetry());
+  let queries = 0;
+  const controller = {
+    query: async ({ onProgress }) => {
+      queries += 1;
+      if (queries === 1) throw new Error('first_attempt_failure');
+      await onProgress?.({ phase: 'before_failure' });
+      await retryGate;
+      throw new Error('retry_attempt_failure');
+    },
+    getUrl: async () => 'https://chatgpt.com/c/retry-unconfirmed'
+  };
+  const api = await startWaitKindsServer({ stateDir, controller });
+  t.after(() => api.close());
+  const firstRunId = await api.submit();
+  await waitFor(async () => (await api.runOf(firstRunId))?.status === 'error', { timeoutMs: 2_000 });
+  const retried = await req({ port: api.port, token: 'secret', method: 'POST', pth: '/runs/retry', body: { runId: firstRunId, fireAndForget: true } });
+  assert.equal(retried.res.status, 202);
+  const runId = retried.data.runId;
+  const revision = await settledRevision(api, runId, 'before_failure');
+  const waiting = api.wait({ runId, afterRevision: revision, waitTimeoutMs: 2_000 });
+  await waitFor(async () => (await api.kinds()).maxWaitersOnOneRun === 1, { timeoutMs: 2_000 });
+  refuseRunRecordWrites(t, stateDir, runId);
+  failRetry();
+  assert.equal((await waiting).data.error, 'run_status_unconfirmed');
+});
+
+test('http-api: a research run whose final write fails wakes its waiters with run_status_unconfirmed', { timeout: 10_000 }, async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-research-unconfirmed-'));
+  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  let failResearch;
+  const researchGate = new Promise((resolve) => { failResearch = resolve; });
+  t.after(() => failResearch());
+  const controller = {
+    runExclusive: async (fn) => await fn(),
+    ensureReady: async () => ({ ok: true }),
+    research: async ({ onProgress }) => {
+      await onProgress?.({ phase: 'before_failure' });
+      await researchGate;
+      throw new Error('research_attempt_failure');
+    },
+    getUrl: async () => 'https://chatgpt.com/c/research-unconfirmed'
+  };
+  const api = await startWaitKindsServer({ stateDir, controller });
+  t.after(() => api.close());
+  const started = await req({ port: api.port, token: 'secret', method: 'POST', pth: '/research', body: { key: 'wait-kinds', prompt: 'Investigate this.' } });
+  assert.equal(started.res.status, 202);
+  const runId = started.data.runId;
+  const revision = await settledRevision(api, runId, 'before_failure');
+  const waiting = api.wait({ runId, afterRevision: revision, waitTimeoutMs: 2_000 });
+  await waitFor(async () => (await api.kinds()).maxWaitersOnOneRun === 1, { timeoutMs: 2_000 });
+  refuseRunRecordWrites(t, stateDir, runId);
+  failResearch();
+  assert.equal((await waiting).data.error, 'run_status_unconfirmed');
 });
 
 test('http-api: tool usage is rewritten at most once per 10 seconds, and a flush writes at once', { timeout: 10_000 }, async (t) => {

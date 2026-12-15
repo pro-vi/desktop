@@ -1710,6 +1710,22 @@ export function startHttpApi({
   const runStore = createRunStore(stateDir);
   const unconfirmedRunTerminals = new Set();
   const terminalFailureWaiters = new Map();
+  // A run whose last terminal write was rejected cannot publish a durable
+  // transition. Wake its waiters with an explicit error instead of leaving them
+  // watching a record that still looks active after ownership ended. Only the
+  // run's owner knows when its last attempt failed, so each owner calls this.
+  const markRunStatusUnconfirmed = (op, tabId) => {
+    if (runStore.get(op.id)?.finishedAt) return;
+    unconfirmedRunTerminals.add(op.id);
+    for (const listener of terminalFailureWaiters.get(op.id) || []) listener();
+    setLastOutcome(tabId, {
+      status: 'error', kind: op.kind, source: op.source, runId: op.id,
+      label: 'Run status unconfirmed',
+      detail: 'The final run status could not be saved. The recorded status is stale.',
+      finishedAt: Date.now()
+    });
+    emitRunsChanged();
+  };
   const runsSnapshot = ({ includeArchived = false, limit = 100 } = {}) => runStore.list({ includeArchived, limit }).map((run) => (
     unconfirmedRunTerminals.has(run.id)
       ? { ...run, terminalStatusUnconfirmed: true, label: 'Run status unconfirmed' }
@@ -4091,7 +4107,7 @@ export function startHttpApi({
           const outcome = outcomeFromError(error, op);
           setLastOutcome(tabId, outcome);
           return durableRunFinalizeFromOutcome(op.id, outcome);
-        }).finally(() => {
+        }).catch(() => markRunStatusUnconfirmed(op, tabId)).finally(() => {
           clearActiveQuery(tabId, op.id);
           releaseOperationScopes(heldScopes, op.id);
         });
@@ -4785,9 +4801,9 @@ export function startHttpApi({
                 outputDir: current?.researchMeta?.outputManifest?.dir || null
               });
               researchMeta.activation.error = error?.data?.reason ? String(error.data.reason) : String(error?.message || 'research_mode_activation_failed');
-              await patchRunRecord(op.id, { researchMeta });
+              await patchRunRecord(op.id, { researchMeta }).catch(() => markRunStatusUnconfirmed(op, tabId));
             }
-            await durableRunFinalizeFromOutcome(op.id, outcome);
+            await durableRunFinalizeFromOutcome(op.id, outcome).catch(() => markRunStatusUnconfirmed(op, tabId));
           } finally {
             if (tabId) clearActiveQuery(tabId, op.id);
             releaseOperationScopes(heldScopes, op.id);
@@ -5189,22 +5205,7 @@ export function startHttpApi({
                 const outcome = outcomeFromError(error, op);
                 setLastOutcome(tabId, outcome);
                 return durableRunFinalizeFromOutcome(op.id, outcome);
-              }).catch(() => {
-                // A rejected terminal write cannot publish a durable transition.
-                // Wake waiters with an explicit error instead of leaving them
-                // observing an apparently active record after ownership ends.
-                if (!runStore.get(op.id)?.finishedAt) {
-                  unconfirmedRunTerminals.add(op.id);
-                  for (const listener of terminalFailureWaiters.get(op.id) || []) listener();
-                  setLastOutcome(tabId, {
-                    status: 'error', kind: op.kind, source: op.source, runId: op.id,
-                    label: 'Run status unconfirmed',
-                    detail: 'The final run status could not be saved. The recorded status is stale.',
-                    finishedAt: Date.now()
-                  });
-                  emitRunsChanged();
-                }
-              }).finally(() => {
+              }).catch(() => markRunStatusUnconfirmed(op, tabId)).finally(() => {
                 clearActiveQuery(tabId, op.id);
                 releaseOperationScopes(heldScopes, op.id);
               });
