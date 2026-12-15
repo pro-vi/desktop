@@ -205,7 +205,8 @@
     "controller-dom-062",
     "controller-dom-063",
     "controller-dom-064",
-    "controller-dom-065"
+    "controller-dom-065",
+    "controller-dom-066"
   ],
   "resolverFixture": {
     "anchorId": "prompt-textarea",

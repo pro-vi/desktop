@@ -2098,6 +2098,14 @@
     "dependency": "send-failure-notice-text-field",
     "reason": "provider-visible text fields inside a notice: a notice that holds one is left out of the send failure record, so text typed there is never quoted",
     "selector": "textarea, input, [contenteditable=\"true\"], [role=\"textbox\"]"
+  },
+  {
+    "id": "controller-dom-066",
+    "capabilityId": "submit",
+    "kind": "dependency",
+    "dependency": "pro-usage-warning-dialog",
+    "reason": "the provider-visible \"Pro consumes usage faster\" dialog holds a Pro send until it is answered; the send wait presses its \"Got it\" (English UI), which sends at the selected level if nothing changed under the dialog, at most once per send, and never its \"Adjust effort\"",
+    "selector": "[role=\"dialog\"], [role=\"alertdialog\"]"
   }
 ]
 }

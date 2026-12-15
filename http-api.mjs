@@ -2905,7 +2905,8 @@ export function startHttpApi({
       recovery: parseResponseRecovery(result?.recovery),
       outputManifest: outputManifest || null,
       completionReceipt,
-      promptDelivery: meta.promptDelivery && typeof meta.promptDelivery === 'object' ? meta.promptDelivery : null
+      promptDelivery: meta.promptDelivery && typeof meta.promptDelivery === 'object' ? meta.promptDelivery : null,
+      ...(meta.sendDebug?.proUsageWarning ? { sendDebug: { proUsageWarning: meta.sendDebug.proUsageWarning } } : {})
     };
   };
 

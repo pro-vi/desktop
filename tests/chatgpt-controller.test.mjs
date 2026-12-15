@@ -4903,6 +4903,130 @@ test('chatgpt-controller: a send never acknowledged records what the page showed
   }
 });
 
+// Shaped like ChatGPT's ProUsageWarningDialog on 2026-12-14: a dialog whose
+// screen-reader title repeats the visible one, with "Adjust effort" and "Got
+// it". A submit opens it until it is answered; "Got it" sends unless
+// `confirmSends` is false (the page changed under the dialog), and a click
+// outside it closes it and cancels the send.
+function proUsageWarningPage({ gotItLabel = 'Got it', confirmSends = true } = {}) {
+  modePickerNodes = [];
+  const dom = buildModePickerDom({ headerMode: 'ChatGPT', composerLabel: 'New chat in Agentify' });
+  dom.location.pathname = '/g/g-p-x/project';
+  const prompt = modePickerNodes.find((node) => node.tagName === 'textarea');
+  prompt.matches = (selectorList) => String(selectorList).split(',').some((part) => modePickerPartMatches(prompt, part.trim()));
+  const form = makeModePickerNode({ tag: 'form', rect: { x: 390, y: 790, w: 700, h: 70 }, parent: dom.document.body });
+  prompt.parent = form;
+  const send = makeModePickerNode({
+    tag: 'button', text: '', attrs: { 'data-testid': 'send-button', type: 'submit', 'aria-label': 'Send' },
+    tokens: ['button[data-testid="send-button"]'],
+    rect: { x: 1000, y: 800, w: 40, h: 40 }, parent: form
+  });
+  let open = false;
+  const shown = (rect) => () => (open ? rect : { x: 0, y: 0, width: 0, height: 0 });
+  const dialog = makeModePickerNode({
+    tag: 'div',
+    text: 'Pro consumes usage faster\nPro consumes usage faster\nPro thinks more to help with challenging tasks, so you may reach your usage limit sooner.\nAdjust effort\nGot it',
+    attrs: { role: 'dialog' }, tokens: ['[role="dialog"]'], parent: dom.document.body
+  });
+  dialog.getBoundingClientRect = shown({ x: 384, y: 300, width: 512, height: 220 });
+  const adjust = makeModePickerNode({ tag: 'button', text: 'Adjust effort', tokens: ['[role="button"]'], parent: dialog });
+  adjust.getBoundingClientRect = shown({ x: 560, y: 460, width: 140, height: 40 });
+  const gotIt = makeModePickerNode({ tag: 'button', text: gotItLabel, tokens: ['[role="button"]'], parent: dialog });
+  gotIt.getBoundingClientRect = shown({ x: 710, y: 460, width: 100, height: 40 });
+  // The stub matches a selector by substring, so a 'button' token would count
+  // these as stop buttons; the page's buttons match no stop selector.
+  modePickerNodes.push(form, send, dialog, adjust, gotIt);
+  const events = [];
+  const submit = (route) => {
+    events.push(route);
+    if (!open) open = true;
+  };
+  form.requestSubmit = () => submit('request_submit');
+  adjust.click = () => { events.push('adjust_effort'); open = false; };
+  gotIt.click = () => {
+    events.push('got_it');
+    open = false;
+    if (confirmSends) prompt.value = prompt.innerText = prompt.textContent = '';
+  };
+  const harness = freshTabPowerPage({ escapeRoute: 'drag' });
+  const originalEvaluate = harness.page.evaluate;
+  const originalMouseUp = harness.page.mouseUp;
+  harness.page.evaluate = async (js) => {
+    if (js.includes('const hasTurnstile') || js.includes('already_generating') || js.includes('form.requestSubmit(submitBtn);') || js.includes('prompt?.focus?.();') || js.includes('freshStopCount')) {
+      return vm.runInNewContext(js, dom);
+    }
+    return await originalEvaluate(js);
+  };
+  harness.page.insertText = async (text) => {
+    prompt.value = `${prompt.value || ''}${text}`;
+    prompt.innerText = prompt.value;
+    prompt.textContent = prompt.value;
+  };
+  harness.page.mouseUp = async (x, y) => {
+    await originalMouseUp(x, y);
+    if (x !== 1020 || y !== 820) return;
+    if (open) {
+      events.push('click_outside');
+      open = false;
+    } else {
+      submit('click');
+    }
+  };
+  harness.page.sendKey = async (key, { modifiers = [] } = {}) => {
+    if (key === 'Enter') events.push(modifiers.length ? `enter+${modifiers.join('+')}` : 'enter');
+  };
+  const controller = new ChatGPTController({ page: harness.page, vendorId: 'chatgpt', selectors: {
+    promptTextarea: '#prompt-textarea', sendButton: 'button[data-testid="send-button"]',
+    stopButton: 'button[data-testid="stop-button"]', assistantMessage: '[data-message-author-role="assistant"]'
+  } });
+  return { controller, events, isOpen: () => open };
+}
+
+test('chatgpt-controller: a Pro send held by ChatGPT\'s usage notice goes through its "Got it", never "Adjust effort"', async () => {
+  const realNow = Date.now;
+  let fakeNow = 14_000_000;
+  Date.now = () => { fakeNow += 1_000; return fakeNow; };
+  const { controller, events, isOpen } = proUsageWarningPage();
+  const results = [];
+  try {
+    await controller.send({ text: 'probe', timeoutMs: 10_000, onProgress: async (patch) => {
+      if (!/_result$/.test(patch.sendDebug?.stage || '')) return;
+      results.push({ stage: patch.sendDebug.stage, acknowledged: patch.sendDebug.acknowledged });
+      // The send is what this test is about; stop before the answer wait.
+      await controller.requestStop();
+    } }).catch(() => {});
+    assert.deepEqual(results, [{ stage: 'request_submit_result', acknowledged: true }]);
+    assert.deepEqual(events, ['request_submit', 'got_it']);
+    assert.equal(isOpen(), false);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+for (const shape of [
+  { name: 'a notice with no "Got it" is left for the record', gotItLabel: 'Continue', confirmSends: true, pressed: false, gotIt: 0 },
+  { name: '"Got it" is pressed once per send, even when the notice comes back', gotItLabel: 'Got it', confirmSends: false, pressed: true, gotIt: 1 }
+]) {
+  test(`chatgpt-controller: Pro usage notice: ${shape.name}`, async () => {
+    const realNow = Date.now;
+    let fakeNow = 15_000_000;
+    Date.now = () => { fakeNow += 1_000; return fakeNow; };
+    const { controller, events } = proUsageWarningPage(shape);
+    try {
+      await assert.rejects(controller.send({ text: 'probe', timeoutMs: 10_000 }), (error) => {
+        assert.equal(error.message, 'send_not_triggered');
+        assert.deepEqual(JSON.parse(JSON.stringify(error.data.sendDebug.proUsageWarning)), { pressed: shape.pressed });
+        assert.ok(error.data.sendDebug.notices.some((text) => text.startsWith('Pro consumes usage faster')));
+        return true;
+      });
+      assert.equal(events.filter((event) => event === 'got_it').length, shape.gotIt);
+      assert.ok(!events.includes('adjust_effort'));
+    } finally {
+      Date.now = realNow;
+    }
+  });
+}
+
 test('chatgpt-controller: readiness identifies a Work homepage and its Chat switch', async () => {
   const snap = await surfaceSnapshot({ composerMode: 'work', surfaceSwitcher: true, slider: true });
   assert.equal(snap.active, false);

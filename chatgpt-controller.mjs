@@ -6189,14 +6189,29 @@ export class ChatGPTController {
   // `observed` keeps what the page showed at the last read and the notices
   // seen during the wait, so a send that is never acknowledged names what the
   // page showed.
+  //
+  // ChatGPT holds a Pro send behind its "Pro consumes usage faster" dialog
+  // until the dialog is answered, in a browser profile that has not stored an
+  // acknowledgement for the account: "Got it" stores it and sends only if the
+  // composer and the selected model are unchanged since the dialog opened, and
+  // otherwise cancels; "Adjust effort" opens the model picker and sends
+  // nothing; closing the dialog any other way cancels the send
+  // (ProUsageWarningDialog and its submit guard in ChatGPT's script chunks
+  // 752642.257b846db3 and 109308.5d46339d39, read 2026-12-14). The wait presses
+  // "Got it" at most once per send, which keeps the selected level, because a
+  // second press would confirm whatever changed under the dialog; it then
+  // waits at least 5 s more for the send. Both labels are matched in English
+  // only; in another UI language nothing is pressed and the send fails as
+  // before.
   async #waitForSendSignal({ timeoutMs = 1800, pollMs = 120, initialPromptLen = 0, preSendStopToken = null, observed } = {}) {
     const stopSel = JSON.stringify(this.selectors.stopButton);
     const sendSel = JSON.stringify(this.selectors.sendButton);
     const promptSel = JSON.stringify(this.selectors.promptTextarea);
     const freshStopCountExpr = freshStopCountScript(preSendStopToken);
-    const start = Date.now();
-    while (Date.now() - start < timeoutMs) {
+    let deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
       this.#throwIfStopRequested();
+      const mayConfirm = observed.proUsageWarning?.pressed !== true;
       const snap = await this.#eval(`(() => {
         const visible = (n) => {
           if (!n) return false;
@@ -6277,6 +6292,15 @@ export class ChatGPTController {
           notices.push(text.slice(0, 160));
           if (notices.length >= 5) break;
         }
+        let proUsageWarning = null;
+        for (const n of document.querySelectorAll('[role="dialog"], [role="alertdialog"]')) {
+          if (!visible(n) || !/pro consumes usage faster/i.test(String(n.innerText || n.textContent || ''))) continue;
+          const gotIt = Array.from(n.querySelectorAll('button, [role="button"]')).find((b) =>
+            visible(b) && /^got it$/i.test(String(b.innerText || b.textContent || '').trim()));
+          if (gotIt && ${mayConfirm}) gotIt.click();
+          proUsageWarning = { pressed: !!gotIt && ${mayConfirm} };
+          break;
+        }
         return {
           freshStopCount,
           sendDisabled,
@@ -6284,10 +6308,15 @@ export class ChatGPTController {
           path: location.pathname,
           send: send ? { label: send.getAttribute('aria-label') || null, disabled: sendDisabled } : null,
           stopCount: stopNodes.length,
-          notices
+          notices,
+          proUsageWarning
         };
       })()`);
 
+      if (snap?.proUsageWarning) {
+        if (snap.proUsageWarning.pressed) deadline = Date.now() + Math.max(timeoutMs, 5000);
+        observed.proUsageWarning = { pressed: !!(observed.proUsageWarning?.pressed || snap.proUsageWarning.pressed) };
+      }
       if (snap && typeof snap === 'object') {
         observed.page = { path: snap.path ?? null, promptLen: snap.promptLen ?? null, send: snap.send ?? null, stopCount: snap.stopCount ?? null };
         // The latest five: a toast after a later route outranks earlier status text.
@@ -6319,7 +6348,7 @@ export class ChatGPTController {
     const sendSel = JSON.stringify(this.selectors.sendButton);
     const stopSel = JSON.stringify(this.selectors.stopButton);
     let lastSendDebug = null;
-    const observed = { page: null, notices: [] };
+    const observed = { page: null, notices: [], proUsageWarning: null };
     const preSendStopToken = crypto.randomUUID();
     const chooseActionJs = `(() => {
       const host = location.hostname || '';
@@ -6867,10 +6896,10 @@ export class ChatGPTController {
 
     if (!sent) {
       const err = new Error('send_not_triggered');
-      err.data = { host: res?.host || null, sendDebug: { ...lastSendDebug, page: observed.page, notices: observed.notices } };
+      err.data = { host: res?.host || null, sendDebug: { ...lastSendDebug, page: observed.page, notices: observed.notices, proUsageWarning: observed.proUsageWarning } };
       throw err;
     }
-    return lastSendDebug;
+    return { ...lastSendDebug, proUsageWarning: observed.proUsageWarning };
   }
 
   async #attachFiles(files) {
@@ -8084,7 +8113,11 @@ export class ChatGPTController {
         structuredAssistantBaseline
       });
       if (result && typeof result === 'object') {
-        result.meta = { ...(result.meta || {}), promptDelivery: await this.#readPromptDelivery(prompt) };
+        result.meta = {
+          ...(result.meta || {}),
+          promptDelivery: await this.#readPromptDelivery(prompt),
+          ...(sendDebug?.proUsageWarning ? { sendDebug: { proUsageWarning: sendDebug.proUsageWarning } } : {})
+        };
       }
       const requestedModeIntent = normalizeChatGptModeIntent(modeIntent, { fallback: null });
       let responseModeEvidence = null;

@@ -9403,6 +9403,47 @@ for (const exceptionSource of ['renderer', 'host']) {
   });
 }
 
+test('http-api: a successful run records whether the send pressed ChatGPT\'s Pro usage "Got it"', async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-pro-usage-warning-'));
+  t.after(() => fs.rm(stateDir, { recursive: true, force: true }));
+  const answers = [
+    { sendDebug: { proUsageWarning: { pressed: true } } },
+    {}
+  ];
+  const controller = {
+    runExclusive: async (fn) => await fn(),
+    query: async () => ({ text: 'answer', codeBlocks: [], meta: { completionEvidence: { source: 'assistant-node', observedAt: 1 }, ...answers.shift() } }),
+    getUrl: async () => 'https://chatgpt.com/'
+  };
+  const tabs = {
+    listTabs: () => [{ id: 't0', key: 'default', vendorId: 'chatgpt' }],
+    ensureTab: async () => 't0',
+    getControllerById: () => controller
+  };
+  const server = await startHttpApi({
+    providerTabOperations: createProviderTabOperationLeases(),
+    port: 0,
+    token: 'test-token',
+    tabs,
+    defaultTabId: 't0',
+    stateDir,
+    getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100 }),
+    getStatus: async () => ({ ok: true })
+  });
+  t.after(() => server.close());
+  const port = server.address().port;
+  await req({ port, token: 'test-token', method: 'POST', pth: '/query', body: { prompt: 'held by the dialog' } });
+  await req({ port, token: 'test-token', method: 'POST', pth: '/query', body: { prompt: 'no dialog' } });
+  const runs = await req({ port, token: 'test-token', method: 'POST', pth: '/runs/list', body: {} });
+  const byPrompt = (text) => runs.data.runs.find((run) => String(run.promptPreview || '').includes(text));
+  const held = byPrompt('held by the dialog');
+  assert.equal(held.status, 'success');
+  assert.deepEqual(held.sendDebug, { proUsageWarning: { pressed: true } });
+  const saved = JSON.parse(await fs.readFile(path.join(stateDir, 'runs', `${held.id}.json`), 'utf8'));
+  assert.deepEqual(saved.sendDebug, { proUsageWarning: { pressed: true } });
+  assert.equal(byPrompt('no dialog').sendDebug ?? null, null);
+});
+
 test('http-api: a send never acknowledged keeps the send debug on the run record', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-send-unacknowledged-'));
   t.after(() => fs.rm(stateDir, { recursive: true, force: true }));
