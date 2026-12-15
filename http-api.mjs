@@ -1289,10 +1289,48 @@ export function startHttpApi({
   // lands in each run's artifacts. Liveness/auth transports (/health, OPTIONS,
   // 401/403) and /usage itself are not tool usage and stay uncounted.
   const toolUsagePath = path.join(stateDir, 'tool-usage.json');
-  const toolUsage = { version: 1, counts: Object.create(null) };
+  // waitRequestKinds.requests counts /runs/wait requests by
+  // "<asked>/<ended>/<runState>", to tell apart the callers behind the route's
+  // volume. asked: afterRevision against the run's revision at entry (missing:
+  // absent or null; zero: any other value read as 0; current: at or above it).
+  // ended: how the request ended (terminal: the run had already ended;
+  // immediate: a live run returned without waiting; error:
+  // run_status_unconfirmed). runState: whether the run last changed within
+  // WAIT_QUIET_MS before entry, or `ended`. maxWaitersOnOneRun is the most
+  // requests seen waiting on one run at once.
+  const WAIT_ASKED = ['missing', 'zero', 'below', 'current'];
+  const WAIT_ENDED = ['terminal', 'immediate', 'change', 'timeout', 'closed', 'error'];
+  const WAIT_RUN_STATES = ['fresh', 'quiet', 'ended'];
+  const WAIT_QUIET_MS = 10 * 60_000;
+  const WAIT_REQUEST_KEYS = new Set(WAIT_ASKED.flatMap((asked) => WAIT_ENDED.flatMap((ended) => WAIT_RUN_STATES
+    .filter((runState) => (ended === 'terminal') === (runState === 'ended'))
+    .map((runState) => `${asked}/${ended}/${runState}`))));
+  const toolUsage = {
+    version: 1,
+    counts: Object.create(null),
+    waitRequestKinds: { since: Date.now(), maxWaitersOnOneRun: 0, requests: {} }
+  };
+  const addWaitRequests = (key, n) => {
+    const requests = toolUsage.waitRequestKinds.requests;
+    requests[key] = (requests[key] || 0) + n;
+  };
+  // Adds stored counts to the ones taken since start, so a request counted
+  // before the file loads is not lost; a key outside WAIT_REQUEST_KEYS is dropped.
+  const restoreWaitRequestKinds = (stored) => {
+    if (!stored || typeof stored !== 'object') return;
+    const kinds = toolUsage.waitRequestKinds;
+    const since = Number(stored.since);
+    if (Number.isFinite(since) && since > 0) kinds.since = Math.min(kinds.since, since);
+    kinds.maxWaitersOnOneRun = Math.max(kinds.maxWaitersOnOneRun, Math.floor(Number(stored.maxWaitersOnOneRun) || 0));
+    for (const [key, value] of Object.entries(stored.requests || {})) {
+      const n = Math.floor(Number(value) || 0);
+      if (WAIT_REQUEST_KEYS.has(key) && n > 0) addWaitRequests(key, n);
+    }
+  };
   let toolUsageWriteQueue = fs.readFile(toolUsagePath, 'utf8')
     .then((raw) => {
       const parsed = JSON.parse(raw);
+      restoreWaitRequestKinds(parsed?.waitRequestKinds);
       const counts = parsed && typeof parsed === 'object' ? parsed.counts : null;
       if (!counts || typeof counts !== 'object') return;
       for (const [route, entry] of Object.entries(counts)) {
@@ -1307,12 +1345,18 @@ export function startHttpApi({
       }
     })
     .catch(() => {});
-  // Debounce bursts; shutdown drains any pending write.
+  // A write gathers a burst for 250 ms and starts at least
+  // TOOL_USAGE_WRITE_GAP_MS after the previous one (on the monotonic clock), so
+  // a steady stream of calls costs one rewrite per gap. flushToolUsage writes a
+  // pending change at once; shutdown drains through it.
+  const TOOL_USAGE_WRITE_GAP_MS = 10_000;
   let toolUsageFlushTimer = null;
+  let toolUsageLastWriteAt = -Infinity;
   const flushToolUsage = async () => {
     if (toolUsageFlushTimer) {
       clearTimeout(toolUsageFlushTimer);
       toolUsageFlushTimer = null;
+      toolUsageLastWriteAt = performance.now();
       toolUsageWriteQueue = toolUsageWriteQueue
         .catch(() => {})
         .then(() => atomicWriteFile(toolUsagePath, `${JSON.stringify(toolUsage, null, 2)}\n`, { mode: 0o600 }))
@@ -1322,7 +1366,8 @@ export function startHttpApi({
   };
   const scheduleToolUsageFlush = () => {
     if (toolUsageFlushTimer) return;
-    toolUsageFlushTimer = setTimeout(() => { void flushToolUsage(); }, 250);
+    const delay = Math.max(250, toolUsageLastWriteAt + TOOL_USAGE_WRITE_GAP_MS - performance.now());
+    toolUsageFlushTimer = setTimeout(() => { void flushToolUsage(); }, delay);
     toolUsageFlushTimer.unref?.();
   };
   const recordToolUsage = (route, statusCode, responseBytes) => {
@@ -1338,6 +1383,25 @@ export function startHttpApi({
     if (statusCode >= 400) entry.errors += 1;
     entry.responseBytes += Math.max(0, Math.floor(Number(responseBytes) || 0));
     entry.lastAt = Date.now();
+    scheduleToolUsageFlush();
+  };
+  const waitAskedKind = (requested, after, revision) => {
+    if (requested === undefined || requested === null) return 'missing';
+    if (after === 0) return 'zero';
+    return after < revision ? 'below' : 'current';
+  };
+  const recordWaitRequest = (asked, ended, runState) => {
+    const key = `${asked}/${ended}/${runState}`;
+    if (!WAIT_REQUEST_KEYS.has(key)) return;
+    addWaitRequests(key, 1);
+    // A request whose client has gone sends no response, so no route count
+    // schedules this write; the write gap makes scheduling again free.
+    scheduleToolUsageFlush();
+  };
+  const noteWaitersOnOneRun = (waiting) => {
+    const kinds = toolUsage.waitRequestKinds;
+    if (waiting <= kinds.maxWaitersOnOneRun) return;
+    kinds.maxWaitersOnOneRun = waiting;
     scheduleToolUsageFlush();
   };
 
@@ -3412,20 +3476,30 @@ export function startHttpApi({
     return payload;
   };
 
-  const waitForRunTransition = async ({ runId, afterRevision = 0, waitTimeoutMs = 25_000, signal } = {}) => {
+  const waitForRunTransition = async ({ runId, afterRevision, waitTimeoutMs = 25_000, signal } = {}) => {
     await runsReady;
     const initial = getRunRecordOrThrow(runId);
     if (initial.kind === 'send') throw new Error('run_wait_unsupported');
     const after = Math.max(0, Number(afterRevision) || 0);
-    if (isTerminalRunStatus(initial.status) || initial.revision > after) return initial;
+    const asked = waitAskedKind(afterRevision, after, initial.revision);
+    if (isTerminalRunStatus(initial.status)) {
+      recordWaitRequest(asked, 'terminal', 'ended');
+      return initial;
+    }
+    const runState = Date.now() - initial.updatedAt >= WAIT_QUIET_MS ? 'quiet' : 'fresh';
+    if (initial.revision > after) {
+      recordWaitRequest(asked, 'immediate', runState);
+      return initial;
+    }
     const timeout = positiveIntOr(waitTimeoutMs, 25_000, 30_000);
     return await new Promise((resolve, reject) => {
       let settled = false;
       let timer = null;
       let unsubscribe = () => {};
-      const finish = (run = null, error = null) => {
+      const finish = (ended, run = null, error = null) => {
         if (settled) return;
         settled = true;
+        recordWaitRequest(asked, ended, runState);
         if (timer) clearTimeout(timer);
         unsubscribe();
         const waiters = terminalFailureWaiters.get(initial.id);
@@ -3435,18 +3509,21 @@ export function startHttpApi({
         if (error) reject(error);
         else resolve(run);
       };
-      const onTerminalFailure = () => finish(null, new Error('run_status_unconfirmed'));
+      const onTerminalFailure = () => finish('error', null, new Error('run_status_unconfirmed'));
       const failureWaiters = terminalFailureWaiters.get(initial.id) || new Set();
       failureWaiters.add(onTerminalFailure);
       terminalFailureWaiters.set(initial.id, failureWaiters);
-      const onAbort = () => finish(null);
+      const onAbort = () => finish('closed');
       unsubscribe = runStore.subscribe((run) => {
-        if (run.id === initial.id && (isTerminalRunStatus(run.status) || run.revision > after)) finish(run);
+        if (run.id === initial.id && (isTerminalRunStatus(run.status) || run.revision > after)) finish('change', run);
       });
       signal?.addEventListener?.('abort', onAbort, { once: true });
       const current = runStore.get(initial.id);
-      if (isTerminalRunStatus(current?.status) || Number(current?.revision) > after) return finish(current);
-      timer = setTimeout(() => finish(runStore.get(initial.id)), timeout);
+      if (isTerminalRunStatus(current?.status) || Number(current?.revision) > after) return finish('immediate', current);
+      // One entry per request blocked on this run, so its size is the number
+      // of waiters on the run right now.
+      noteWaitersOnOneRun(failureWaiters.size);
+      timer = setTimeout(() => finish('timeout', runStore.get(initial.id)), timeout);
     });
   };
 
@@ -4067,9 +4144,14 @@ export function startHttpApi({
       if (url.pathname === '/usage' && req.method === 'GET') {
         // Await the load so a fresh server merges the persisted map before
         // reporting; counts themselves read from memory, so a pending
-        // debounced flush never hides a call.
+        // write never hides a call.
         await toolUsageWriteQueue.catch(() => {});
-        return sendJson(res, 200, { ok: true, version: toolUsage.version, counts: toolUsage.counts });
+        return sendJson(res, 200, {
+          ok: true,
+          version: toolUsage.version,
+          counts: toolUsage.counts,
+          waitRequestKinds: toolUsage.waitRequestKinds
+        });
       }
 
       if (url.pathname === '/status' && req.method === 'GET') {

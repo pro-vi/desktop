@@ -7121,6 +7121,221 @@ test('http-api: usage endpoint counts per-route calls with outcomes and persists
   assert.equal(usage2.data.counts['/read-page']?.errors, 1);
 });
 
+// A server whose one tab runs `controller`, with helpers for counting /runs/wait requests.
+async function startWaitKindsServer({ stateDir, controller }) {
+  const tabs = {
+    listTabs: () => [{ id: 't0', key: 'wait-kinds', vendorId: 'chatgpt', vendorName: 'ChatGPT' }],
+    ensureTab: async () => 't0',
+    createTab: async () => 't0',
+    closeTab: async () => true,
+    getControllerById: () => controller
+  };
+  const server = await startHttpApi({
+    providerTabOperations: createProviderTabOperationLeases(),
+    port: 0,
+    token: 'secret',
+    tabs,
+    defaultTabId: 't0',
+    serverId: 'sid-wait-kinds',
+    stateDir,
+    getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
+    getStatus: async ({ tabId }) => ({ ok: true, tabId, url: 'https://chatgpt.com/', blocked: false, promptVisible: true, tabs: tabs.listTabs() })
+  });
+  const port = server.address().port;
+  const call = (method, pth, body) => req({ port, token: 'secret', method, pth, body });
+  return {
+    server,
+    port,
+    kinds: async () => (await call('GET', '/usage')).data.waitRequestKinds,
+    wait: (body) => call('POST', '/runs/wait', body),
+    submit: async () => (await call('POST', '/query', { key: 'wait-kinds', prompt: 'count waits', fireAndForget: true })).data.runId,
+    runOf: async (runId) => (await call('POST', '/runs/get', { runId })).data.run,
+    close: async () => {
+      if (!server.listening) return;
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  };
+}
+
+// The run's revision once it sits in `phase` and no write is still landing.
+async function settledRevision(api, runId, phase) {
+  let seen = null;
+  return await waitFor(async () => {
+    const run = await api.runOf(runId);
+    if (run?.phase !== phase) {
+      seen = null;
+      return null;
+    }
+    if (seen === run.revision) return seen;
+    seen = run.revision;
+    return null;
+  }, { timeoutMs: 3_000, intervalMs: 40 });
+}
+
+test('http-api: wait request kinds count each /runs/wait request under what it asked, how it ended and how recently the run changed', { timeout: 20_000 }, async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-wait-kinds-'));
+  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  let releaseFirst;
+  let releaseLast;
+  const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
+  const lastGate = new Promise((resolve) => { releaseLast = resolve; });
+  t.after(() => { releaseFirst(); releaseLast(); });
+  const controller = {
+    runExclusive: async (fn) => await fn(),
+    query: async ({ onProgress }) => {
+      await onProgress?.({ phase: 'first_step' });
+      await firstGate;
+      await onProgress?.({ phase: 'second_step' });
+      await lastGate;
+      return { text: 'counted answer', codeBlocks: [], meta: { completionEvidence: { source: 'assistant-node', observedAt: 1 } } };
+    },
+    getUrl: async () => 'https://chatgpt.com/c/wait-kinds-conversation'
+  };
+  const api = await startWaitKindsServer({ stateDir, controller });
+  t.after(() => api.close());
+  const runId = await api.submit();
+
+  const r1 = await settledRevision(api, runId, 'first_step');
+  assert.ok(r1 > 1, 'a revision below the current one must not read as zero');
+  await api.wait({ runId });
+  await api.wait({ runId, afterRevision: 0 });
+  await api.wait({ runId, afterRevision: r1 - 1 });
+  assert.equal((await api.kinds()).maxWaitersOnOneRun, 0, 'a request that returns at once is not a waiter');
+
+  // The client goes away while its request waits.
+  const abortController = new AbortController();
+  const closing = fetch(`http://127.0.0.1:${api.port}/runs/wait`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer secret' },
+    body: JSON.stringify({ runId, afterRevision: r1, waitTimeoutMs: 10_000 }),
+    signal: abortController.signal
+  }).catch((error) => error);
+  await waitFor(async () => (await api.kinds()).maxWaitersOnOneRun === 1, { timeoutMs: 2_000 });
+  abortController.abort();
+  await closing;
+  await waitFor(async () => (await api.kinds()).requests['current/closed/fresh'] === 1, { timeoutMs: 2_000 });
+
+  // Two requests wait on the same run; the next revision ends both.
+  const waiting = [api.wait({ runId, afterRevision: r1, waitTimeoutMs: 10_000 }), api.wait({ runId, afterRevision: r1, waitTimeoutMs: 10_000 })];
+  await waitFor(async () => (await api.kinds()).maxWaitersOnOneRun === 2, { timeoutMs: 2_000 });
+  releaseFirst();
+  await Promise.all(waiting);
+
+  // A value above the run's revision blocks like the current one.
+  const r2 = await settledRevision(api, runId, 'second_step');
+  await api.wait({ runId, afterRevision: r2, waitTimeoutMs: 20 });
+  await api.wait({ runId, afterRevision: r2 + 5, waitTimeoutMs: 20 });
+
+  // Seen 11 minutes on, the live run has not changed for over 10 minutes.
+  const realNow = Date.now;
+  const later = t.mock.method(Date, 'now', () => realNow() + 11 * 60_000);
+  await api.wait({ runId, afterRevision: r2, waitTimeoutMs: 20 });
+  later.mock.restore();
+
+  releaseLast();
+  await waitFor(async () => (await api.runOf(runId))?.status === 'success', { timeoutMs: 3_000, intervalMs: 20 });
+  await api.wait({ runId });
+
+  const kinds = await api.kinds();
+  assert.deepEqual(kinds.requests, {
+    'missing/immediate/fresh': 1,
+    'zero/immediate/fresh': 1,
+    'below/immediate/fresh': 1,
+    'current/closed/fresh': 1,
+    'current/change/fresh': 2,
+    'current/timeout/fresh': 2,
+    'current/timeout/quiet': 1,
+    'missing/terminal/ended': 1
+  });
+  assert.equal(kinds.maxWaitersOnOneRun, 2);
+
+  // What is stored is the three fields, and every request key is one the counter defines.
+  await api.server.flushToolUsage();
+  const usageFile = path.join(stateDir, 'tool-usage.json');
+  const persisted = JSON.parse(await fs.readFile(usageFile, 'utf8')).waitRequestKinds;
+  const definedKey = /^(missing|zero|below|current)\/((immediate|change|timeout|closed|error)\/(fresh|quiet)|terminal\/ended)$/;
+  assert.deepEqual(
+    { fields: Object.keys(persisted).sort(), undefinedKeys: Object.keys(persisted.requests).filter((key) => !definedKey.test(key)) },
+    { fields: ['maxWaitersOnOneRun', 'requests', 'since'], undefinedKeys: [] }
+  );
+
+  // A second server on the same state reads the counts back and adds to them.
+  await api.close();
+  const api2 = await startWaitKindsServer({ stateDir, controller });
+  t.after(() => api2.close());
+  assert.deepEqual(await api2.kinds(), kinds);
+  await api2.wait({ runId });
+  assert.equal((await api2.kinds()).requests['missing/terminal/ended'], 2);
+});
+
+test('http-api: a wait woken because the run\'s final status could not be saved counts as error', { timeout: 10_000 }, async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-wait-kinds-error-'));
+  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  let failQuery;
+  const failGate = new Promise((resolve) => { failQuery = resolve; });
+  t.after(() => failQuery());
+  const controller = {
+    runExclusive: async (fn) => await fn(),
+    query: async ({ onProgress }) => {
+      await onProgress?.({ phase: 'before_failure' });
+      await failGate;
+      throw new Error('wait_kinds_test_failure');
+    },
+    getUrl: async () => 'https://chatgpt.com/c/wait-kinds-error'
+  };
+  const api = await startWaitKindsServer({ stateDir, controller });
+  t.after(() => api.close());
+  const runId = await api.submit();
+  const revision = await settledRevision(api, runId, 'before_failure');
+  const waiting = api.wait({ runId, afterRevision: revision, waitTimeoutMs: 10_000 });
+  await waitFor(async () => (await api.kinds()).maxWaitersOnOneRun === 1, { timeoutMs: 2_000 });
+  // The run's final write fails, so its waiters are woken with run_status_unconfirmed.
+  const writeFile = fs.writeFile;
+  const runRecordTemp = path.join(stateDir, 'runs', `.${runId}.json.`);
+  t.mock.method(fs, 'writeFile', async (file, ...args) => {
+    if (typeof file === 'string' && file.startsWith(runRecordTemp)) throw new Error('run record write refused by the test');
+    return await writeFile(file, ...args);
+  });
+  failQuery();
+  await waiting;
+  assert.deepEqual((await api.kinds()).requests, { 'current/error/fresh': 1 });
+});
+
+test('http-api: tool usage is rewritten at most once per 10 seconds, and a flush writes at once', { timeout: 10_000 }, async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-usage-gap-'));
+  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const writeFile = fs.writeFile;
+  const usageTemp = path.join(stateDir, '.tool-usage.json.');
+  let writes = 0;
+  t.mock.method(fs, 'writeFile', async (file, ...args) => {
+    if (typeof file === 'string' && file.startsWith(usageTemp)) writes += 1;
+    return await writeFile(file, ...args);
+  });
+  const server = await startHttpApi({
+    providerTabOperations: createProviderTabOperationLeases(),
+    port: 0, token: 'fixture', serverId: 'fixture', stateDir,
+    tabs: { listTabs: () => [] }, defaultTabId: 't0',
+    getStatus: async () => ({ ok: true })
+  });
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    await server.flushToolUsage();
+  });
+  const status = () => req({ port: server.address().port, token: 'fixture', method: 'GET', pth: '/status' });
+
+  await status();
+  await waitFor(() => writes === 1, { timeoutMs: 2_000 });
+  await status();
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(writes, 1, 'a request within 10 seconds of the last write waits for the gap');
+  await server.flushToolUsage();
+  assert.equal(writes, 2, 'a flush writes the pending count at once');
+  const persisted = JSON.parse(await fs.readFile(path.join(stateDir, 'tool-usage.json'), 'utf8'));
+  assert.equal(persisted.counts['/status'].count, 2);
+});
+
 test('http-api: an explicit tab cannot bypass ownership of the same logical key', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-key-alias-'));
   t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));

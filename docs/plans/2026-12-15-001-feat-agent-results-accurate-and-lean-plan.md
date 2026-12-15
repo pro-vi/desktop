@@ -37,22 +37,24 @@ and defers the rest with the evidence each deferred change still needs
   9%, `list_runs` 7%. `status` results: median 2,354 characters, 90th
   percentile 31,698, largest 48,810. Over HTTP, `/status` averaged 118 KB per
   call (5132 calls since 2026-09-15). The main cause is `runtime.lastOutcomes`
-  in `http-api.mjs`: keyed by tab id, written only in `setLastOutcome`
-  (3100), never pruned, so it keeps one full outcome (manifest, files, debug
+  in `http-api.mjs`: keyed by tab id, written only in `setLastOutcome`,
+  never pruned, so it keeps one full outcome (manifest, files, debug
   blocks) for every tab that finished a run since the app started. The
   Control Center reads only the newest outcome per tab (`control-center.js`
   891).
 - **Failures without a reason.** Of 116 `wait_run` results the agent saw as
   errors, 69 carried no snake_case reason code: 29 said only "Prompt not
   sent", 25 only `status=error`. `outcomeFromError` writes the label "Prompt
-  not sent" for four different codes (`http-api.mjs` 1914, 1922, 1930, 1939).
+  not sent" for four different codes (`prompt_focus_failed`,
+  `prompt_staging_failed`, `send_not_triggered`, `composer_submit_disabled`).
   In December 24 run records carry only "Run failed".
 - **A label that can cause a duplicate send.** The controller throws
   `send_not_triggered` after it has issued `requestSubmit`, a click or a key
   press (`chatgpt-controller.mjs` 6642–6652, 6679, 6878–6898), so whether
   ChatGPT received the prompt is unknown, yet the run is labelled "Prompt not
-  sent" (`http-api.mjs` 1930). In the one-shot engine the same code means
-  nothing was clicked (`oneshot-engine.mjs` 997, 1002).
+  sent" (`outcomeFromError`'s `send_not_triggered` branch). In the one-shot
+  engine the same code means nothing was clicked (`oneshot-engine.mjs` 997,
+  1002).
 - **What agents do after a failure.** 183 of 238 failed `query`, `wait_run`
   or `image_gen` calls that the sequence analysis could order (250 failed in
   all) were followed by a new `query` or `image_gen` within three calls; that
@@ -73,22 +75,24 @@ and defers the rest with the evidence each deferred change still needs
   carried both (counted from transcripts while building U2), with the folded
   one first. U2 therefore puts the specific reason first; it does not
   recover a lost one.
-- **A wait endpoint called in a loop.** `/runs/wait` was called 3,639,365
-  times in 91 days (10.98 GB returned). A call with no `afterRevision`, or a
-  stale one, returns at once (`http-api.mjs` 3417), so a polling loop around
-  it never pauses. The repo's own client, `run-waiter.mjs`, forwards
-  `afterRevision` (95); with one waiter per run it would make roughly one call
-  per revision or per quiet 25 seconds, and the run records hold 69,366
-  revisions over 1,652 runs. That estimate does not account for several
-  waiters on one run, repeated first calls or reconnects, so it does not
-  prove where the other calls came from. This repo's `CLAUDE.md` tells raw
-  HTTP callers to "poll in a loop until the run is terminal", names
-  `timeoutMs` (the route reads `waitTimeoutMs`) and does not mention
-  `afterRevision`. The caller is not identified, and the route counter cannot
-  identify it.
+- **A wait endpoint called in a loop.** `/runs/wait` was called 3,639,412
+  times in 91 days (11.2 GB returned). A call with no `afterRevision`, or a
+  stale one, returns at once (`waitForRunTransition`'s early return), so a
+  polling loop around it never pauses. The repo's own client,
+  `run-waiter.mjs`, forwards `afterRevision` (95); with one waiter per run it
+  would make roughly one call per revision or per quiet 25 seconds, and the
+  1,519 query and research runs started from 2026-09-15 01:21 on (send runs
+  cannot be waited on) hold 67,826 revisions. That estimate does not account
+  for several waiters on one run, repeated first calls or reconnects, so it
+  does not prove where the other calls came from. Before U4, this repo's
+  `CLAUDE.md` told raw HTTP callers to "poll in a loop until the run is
+  terminal", named `timeoutMs` (the route reads `waitTimeoutMs`) and did not
+  mention `afterRevision`; U4 corrected it. The caller is not identified, and
+  the route counter cannot identify it.
 - **A retry that never wakes its waiters.** `/query`'s detached path wakes
-  `/runs/wait` callers when its final write fails (5106–5120);
-  `retryRunAction`'s copy of the same body does not (around 4010).
+  `/runs/wait` callers when its final write fails (the
+  `terminalFailureWaiters` loop in its detached `.catch`); `retryRunAction`'s
+  detached path, a copy of the same body, does not.
 
 **Requirements**
 
@@ -172,8 +176,8 @@ server), as `run-waiter.mjs` imports `run-lifecycle.mjs` today.
   the attempt's recorded value, and `unknown` when none was recorded after a
   send began. Verify at contact: the first durable patch of a `/query` run
   currently precedes its record's creation and fails silently (`setActiveQuery`
-  4901 before `createRunRecord` 4902, error swallowed at 2333); fix that order
-  first, in its own commit.
+  before `createRunRecord` in `/query`, the error swallowed in
+  `durableRunPatchFromActive`); fix that order first, in its own commit.
 - **Step.** Stamped by the code that runs the step (the controller's and the
   engine's step calls); `http-api.mjs` stamps only the finalize codes it
   throws itself (completion evidence, receipts, a mode downgrade found after
@@ -217,13 +221,16 @@ not inserted.
 
 ### C3. Counting wait requests
 
-The usage counter adds `waitRequestKinds` to `tool-usage.json`: counts of
-`/runs/wait` requests by how `afterRevision` compared with the run's revision
-(missing, zero, below, equal, above), whether the run was terminal, how the
-request ended (at once, on a change, at the timeout, closed by the client),
-and a bucket of elapsed time; plus the largest number of waiters seen on one
-run. No run id, key or request content is stored. The endpoint's behavior
-does not change.
+The usage counter adds `waitRequestKinds` to `tool-usage.json`: one count per
+key `<asked>/<ended>/<runState>`, where asked is how `afterRevision` compared
+with the run's revision (missing, zero, below, current), ended is how the
+request ended (the run was already terminal, at once, on a change, at the
+timeout, closed by the client, or `error` when the run's final status could
+not be saved), and runState is `fresh` or `quiet` (the run last changed under
+or over 10 minutes before the request) or `ended` for a terminal run; plus the
+largest number of waiters seen on one run, and `since`. Keys come from closed
+lists, so no run id, key or request content is stored. The endpoint's
+behavior does not change.
 
 ## Implementation Units
 
@@ -247,7 +254,8 @@ does not change.
   two producers throw (36 distinct literal codes in the controller, 34 in the
   engine, plus the finalize and admission codes `http-api.mjs` throws), and
   `outcomeFromError` as a lookup. Fix the `timeout_waiting_for_prompt` path,
-  which produces `status: 'blocked'` (1837) that `finalize` rejects
+  which produces `status: 'blocked'` (`outcomeFromError`'s
+  `timeout_waiting_for_prompt` branch) that `finalize` rejects
   (`run-store.mjs` 446–447); read from source, not run.
 - **Test scenarios:** the named tests in C1, plus: *Error path:* a stop
   request arriving between the gesture and the acknowledgement keeps
@@ -327,9 +335,12 @@ does not change.
   counters only.
 - **Test scenarios:** *Happy path:* a request with no `afterRevision` on a
   running run → counted as missing, ended at once. *Edge:* a request with the
-  current revision → equal, ended on a change or at the timeout. *Edge:* the
-  client closes the request → counted as closed. *Privacy:* the stored
-  counters contain no run id or key.
+  current revision → current, ended on a change or at the timeout. *Edge:*
+  the client closes the request → counted as closed. *Edge:* a live run
+  unchanged for over 10 minutes → quiet. *Error path:* the run's final write
+  fails while a request waits → error. *Privacy:* every stored key is one the
+  closed lists define. *Edge:* two counted requests within 10 seconds of a
+  write → no second write until the gap ends or a flush.
 - **Verification:** After a day of normal use, the counters show which kind
   of request makes up most calls.
 - **Checkpoint:** auto — those tests.
@@ -341,8 +352,9 @@ does not change.
 - **Dependencies:** None
 - **Files:** Modify `http-api.mjs` (`retryRunAction`'s detached path); Test
   `tests/http-api.test.mjs`.
-- **Approach:** Do what `/query`'s detached path does at 5106–5120. This is
-  the behavior change plan `2026-12-15-002` U9 must not make inside a move.
+- **Approach:** Do what the `terminalFailureWaiters` loop in `/query`'s
+  detached `.catch` does. This is the behavior change plan `2026-12-15-002`
+  U9 must not make inside a move.
 - **Test scenarios:** *Error path:* a retried run whose final write fails
   while a `/runs/wait` caller waits → the waiter returns
   `run_status_unconfirmed`, as for a first run.

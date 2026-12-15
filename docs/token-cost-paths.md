@@ -8,7 +8,8 @@ the run store provide the data without transcripts.
 ## How to re-measure
 
 ```bash
-# Per-route call counts, errors, cumulative response bytes (live counter)
+# Per-route call counts, errors, cumulative response bytes (live counter), plus
+# waitRequestKinds, which starts at its own `since`
 TOKEN=$(cat ~/.agentify-desktop/token.txt)
 PORT=$(python3 -c "import json;print(json.load(open('$HOME/.agentify-desktop/state.json'))['port'])")
 curl -s "http://127.0.0.1:$PORT/usage" -H "authorization: Bearer $TOKEN" | python3 -m json.tool
@@ -122,6 +123,43 @@ is the tracker; implementation commits reference their L-id.
   compatibility capabilities) must pass `detail: true`.
 - Status: shipped (L6 → `docs/plans/2026-12-15-001` U3, 2026-12-15).
 
+## Who polls `/runs/wait`
+
+- Measured: `tool-usage.json` held 3,639,412 `/runs/wait` calls, 1 of them an
+  error, and 11,245,032,138 response bytes (11.2 GB) from this route's first
+  call (2026-09-15 01:21) to its last write read on 2026-12-15 (02:23), 91
+  days. `run-waiter.mjs` passes back `afterRevision`, so one waiter per run
+  makes about one call per revision or per quiet 25 seconds; the 1,519 query
+  and research runs started from 2026-09-15 01:21 on hold 67,826 revisions
+  (send runs cannot be waited on), about one revision per 54 calls. Which
+  caller makes the rest is not known; the route counter cannot name callers.
+- Mechanism: a request without `afterRevision`, or with an older revision,
+  returns at once, so a loop that does not pass back `run.revision` never
+  pauses.
+- Recorded from the first app start on a build with the counter (`since`
+  gives the time): `waitRequestKinds` in `tool-usage.json`, also returned by
+  `/usage`. Each request adds one to the key `<asked>/<ended>/<runState>`,
+  whose parts and values the comment above `WAIT_ASKED` in `http-api.mjs`
+  defines; `maxWaitersOnOneRun` keeps the most requests seen waiting on one
+  run at once. A request the client closes is counted here but not in the
+  route's `count`, which counts responses; a request refused before it waits
+  (an unknown run, a send run) is only in the route's `errors`.
+- Reading it: `run-waiter.mjs` sends `afterRevision: 0` on its first call, so
+  each of its waits adds one `zero` request, then mostly `current` requests
+  that end on a change or at the timeout.
+  - `missing/immediate` or `below/immediate` in bulk: a caller that does not
+    pass back `afterRevision`.
+  - Many `*/terminal/ended`: a loop that does not stop at a terminal status.
+  - `zero` far above the number of waits: callers that restart waits or
+    hard-code 0.
+  - Many `current/timeout/quiet`: waits kept alive on runs that stopped
+    changing. The MCP `agentify_wait_run` handler passes no abort signal, so
+    a cancelled wait keeps polling about every 25 seconds until the run ends.
+- Decision waiting on these counts: whether `/runs/wait` should block when
+  `afterRevision` is missing
+  ([plan, Deferred pending evidence](plans/2026-12-15-001-feat-agent-results-accurate-and-lean-plan.md#deferred-pending-evidence)).
+  It is unchanged until then.
+
 ## Open questions
 
 - Prompt-side policy (P-PROMPT, the largest per-query cost at p90): agents
@@ -132,9 +170,10 @@ is the tracker; implementation commits reference their L-id.
 ## Measurement loop
 
 The usage counter starts from the first instance running `cc9331d` or later;
-it does not backfill. After each shipped L-id, compare `/usage` per-route
-`responseBytes` trends and the run-store output distribution against this
-baseline before/after the change date.
+it does not backfill. `/usage` also returns `waitRequestKinds`, which starts at
+its own `since`, the first start on a build that has it. After each shipped
+L-id, compare `/usage` per-route `responseBytes` trends and the run-store
+output distribution against this baseline before/after the change date.
 
 L6 shrinks only the MCP result: `/status` over HTTP still returns the full
 payload, so `/usage`'s `/status` bytes fall only from pruning closed tabs'

@@ -50,7 +50,7 @@ PORT=$(python3 -c "import json;print(json.load(open('$HOME/.agentify-desktop/sta
 curl -s "http://127.0.0.1:$PORT/usage" -H "authorization: Bearer $TOKEN" | python3 -m json.tool
 ```
 
-Counts start from the instance's first run on a build that has the counter (2026-09-15); they do not backfill history. Query/research output sizes additionally live in each run record under `~/.agentify-desktop/runs/`.
+Counts start from the instance's first run on a build that has the counter (2026-09-15); they do not backfill history. Query/research output sizes additionally live in each run record under `~/.agentify-desktop/runs/`. `/usage` also returns `waitRequestKinds`, counts of `/runs/wait` requests by kind (`docs/token-cost-paths.md`, "Who polls `/runs/wait`"); it starts at its own `since` and does not sum to the route's count. Pipe to `jq .counts` instead of `python3 -m json.tool` for the per-route table alone.
 
 ## Canonical gate (2026-09-18)
 
@@ -72,7 +72,7 @@ Probes against the real ChatGPT surface need explicit scoped consent from the us
 
 ## Ops gotchas
 
-- Raw HTTP `/runs/wait` returns a periodic status snapshot well before its `timeoutMs` — only the MCP wrapper adds real blocking. When driving the HTTP API directly (the curl patterns above), poll in a loop until the run is terminal.
+- Raw HTTP `/runs/wait` waits until the run's revision passes the body's `afterRevision`, the run ends, or `waitTimeoutMs` runs out (not `timeoutMs`; default 25 s, at most 30 s). Pass back the `run.revision` from the last response as `afterRevision`: without it, or with an older one, the call returns at once and a loop around it spins. Loop until the run is terminal, as `run-waiter.mjs` does.
 - An unused non-default tab closes after 15 minutes (`closeIdleTabs()` in `http-api.mjs`): a hidden Electron window renders at the display's refresh rate with or without background throttling, so idle tabs cost GPU until closed. The key's conversation URL is persisted and a later call on that key reopens it; a stale `tabId` returns `tab_not_found`.
 - `gh` in this fork resolves to the upstream `agentify-sh/desktop` by default; a bare `gh run watch <id>` 404s against it. Use `-R pro-vi/desktop` on every command, or `gh repo set-default pro-vi/desktop` once per clone (done on this machine; fresh clones are not).
 
