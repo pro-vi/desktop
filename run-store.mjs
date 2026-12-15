@@ -188,6 +188,9 @@ function normalizeRun(input = {}) {
     completionVerification: validateCompletionVerification(input.completionVerification),
     promptDelivery: normalizeObject(input.promptDelivery),
     promptStaging: normalizeObject(input.promptStaging),
+    // A send never acknowledged: the last send route tried (`stage`), and what
+    // the page showed (composer length, Send and stop controls, notices).
+    sendDebug: normalizeObject(input.sendDebug),
     attachmentDebug: normalizeObject(input.attachmentDebug),
     // What a one-shot image run's page showed when it saved no image: the
     // answer's text, or why the full-size download failed.

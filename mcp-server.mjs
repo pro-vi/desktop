@@ -154,6 +154,7 @@ function runStatusText(run = {}, data = {}) {
   if (run.responseDebug && run.status !== 'success') lines.push(`responseDebug=${JSON.stringify(run.responseDebug)}`);
   if (run.recovery && run.status !== 'success') lines.push(`recovery=${JSON.stringify(run.recovery)}`);
   if (run.promptStaging) lines.push(`promptStaging=${JSON.stringify(run.promptStaging)}`);
+  if (run.sendDebug && run.status !== 'success') lines.push(`sendDebug=${JSON.stringify(run.sendDebug)}`);
   // The durable conversation transcript is a local JSON file; `ready` means
   // it verifiably contains this run's answer turn (turn= names that turn).
   const transcriptBlock = run?.outputManifest?.transcript;

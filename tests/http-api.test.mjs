@@ -9403,6 +9403,51 @@ for (const exceptionSource of ['renderer', 'host']) {
   });
 }
 
+test('http-api: a send never acknowledged keeps the send debug on the run record', async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-send-unacknowledged-'));
+  t.after(() => fs.rm(stateDir, { recursive: true, force: true }));
+  const sendDebug = {
+    stage: 'keypress_result',
+    button: { label: 'send', ariaLabel: 'Send', type: 'submit' },
+    acknowledged: false,
+    page: { path: '/g/g-p-x/project', promptLen: 21, send: { label: 'Send', disabled: false }, stopCount: 0 },
+    notices: ['Something went wrong. Try again.']
+  };
+  const controller = {
+    runExclusive: async (fn) => await fn(),
+    query: async () => {
+      const error = new Error('send_not_triggered');
+      error.data = { host: 'chatgpt.com', sendDebug };
+      throw error;
+    },
+    getUrl: async () => 'https://chatgpt.com/'
+  };
+  const tabs = {
+    listTabs: () => [{ id: 't0', key: 'default', vendorId: 'chatgpt' }],
+    ensureTab: async () => 't0',
+    getControllerById: () => controller
+  };
+  const server = await startHttpApi({
+    providerTabOperations: createProviderTabOperationLeases(),
+    port: 0,
+    token: 'test-token',
+    tabs,
+    defaultTabId: 't0',
+    stateDir,
+    getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100 }),
+    getStatus: async () => ({ ok: true })
+  });
+  t.after(() => server.close());
+  const port = server.address().port;
+  await req({ port, token: 'test-token', method: 'POST', pth: '/query', body: { prompt: 'The intended request' } });
+  const runs = await req({ port, token: 'test-token', method: 'POST', pth: '/runs/list', body: {} });
+  assert.equal(runs.data.runs.length, 1);
+  assert.equal(runs.data.runs[0].label, 'Prompt not sent');
+  assert.deepEqual(runs.data.runs[0].sendDebug, sendDebug);
+  const saved = JSON.parse(await fs.readFile(path.join(stateDir, 'runs', `${runs.data.runs[0].id}.json`), 'utf8'));
+  assert.deepEqual(saved.sendDebug, sendDebug);
+});
+
 test('http-api: composer focus, staging and disabled-send failures return conflicts without success receipts', async (t) => {
   for (const errorCode of ['prompt_focus_failed', 'prompt_staging_failed', 'composer_submit_disabled']) {
     await t.test(errorCode, async (t) => {

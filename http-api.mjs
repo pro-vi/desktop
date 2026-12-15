@@ -2383,6 +2383,7 @@ export function startHttpApi({
       completionReceipt: outcome.completionReceipt || null,
       ...(outcome.promptDelivery ? { promptDelivery: outcome.promptDelivery } : {}),
       ...(outcome.promptStaging ? { promptStaging: outcome.promptStaging } : {}),
+      ...(outcome.sendDebug ? { sendDebug: outcome.sendDebug } : {}),
       ...(outcome.attachmentDebug ? { attachmentDebug: outcome.attachmentDebug } : {}),
       ...(outcome.imageDebug ? { imageDebug: outcome.imageDebug } : {}),
       ...(outcome.failureStage ? { failureStage: outcome.failureStage } : {}),

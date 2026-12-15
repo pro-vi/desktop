@@ -6186,7 +6186,10 @@ export class ChatGPTController {
     await this.#typeHuman(prompt);
   }
 
-  async #waitForSendSignal({ timeoutMs = 1800, pollMs = 120, initialPromptLen = 0, preSendStopToken = null } = {}) {
+  // `observed` keeps what the page showed at the last read and the notices
+  // seen during the wait, so a send that is never acknowledged names what the
+  // page showed.
+  async #waitForSendSignal({ timeoutMs = 1800, pollMs = 120, initialPromptLen = 0, preSendStopToken = null, observed } = {}) {
     const stopSel = JSON.stringify(this.selectors.stopButton);
     const sendSel = JSON.stringify(this.selectors.sendButton);
     const promptSel = JSON.stringify(this.selectors.promptTextarea);
@@ -6257,9 +6260,43 @@ export class ChatGPTController {
         } else if (prompt && (prompt.isContentEditable || prompt.getAttribute('contenteditable') === 'true' || prompt.getAttribute('role') === 'textbox')) {
           promptLen = String(prompt.innerText || prompt.textContent || '').trim().length;
         }
-        return { freshStopCount, sendDisabled, promptLen };
+        // Alerts, dialogs and toasts the page shows; a toast can be gone by the
+        // time the run fails, so every read collects them. Screen-reader-only
+        // text is a pixel wide and is skipped, a node inside one already kept
+        // is part of its text, and a node holding a text field would quote
+        // what was typed there.
+        const notices = [];
+        const kept = [];
+        for (const n of document.querySelectorAll('[role="alert"], [role="alertdialog"], [role="dialog"], [role="status"], [data-sonner-toast], [data-testid*="toast" i]')) {
+          const r = n.getBoundingClientRect();
+          if (r.width < 8 || r.height < 8 || !visible(n) || kept.some((k) => k.contains(n))) continue;
+          if (n.querySelectorAll('textarea, input, [contenteditable="true"], [role="textbox"]').length > 0) continue;
+          const text = String(n.innerText || n.textContent || '').replace(/\\s+/g, ' ').trim();
+          if (!text) continue;
+          kept.push(n);
+          notices.push(text.slice(0, 160));
+          if (notices.length >= 5) break;
+        }
+        return {
+          freshStopCount,
+          sendDisabled,
+          promptLen,
+          path: location.pathname,
+          send: send ? { label: send.getAttribute('aria-label') || null, disabled: sendDisabled } : null,
+          stopCount: stopNodes.length,
+          notices
+        };
       })()`);
 
+      if (snap && typeof snap === 'object') {
+        observed.page = { path: snap.path ?? null, promptLen: snap.promptLen ?? null, send: snap.send ?? null, stopCount: snap.stopCount ?? null };
+        // The latest five: a toast after a later route outranks earlier status text.
+        for (const text of Array.isArray(snap.notices) ? snap.notices : []) {
+          if (observed.notices.includes(text)) continue;
+          observed.notices.push(text);
+          if (observed.notices.length > 5) observed.notices.shift();
+        }
+      }
       const promptChanged = Number.isFinite(initialPromptLen) && initialPromptLen > 0 && snap?.promptLen >= 0 && snap.promptLen < initialPromptLen;
       const stopAppeared = Number(snap?.freshStopCount) > 0;
       const disabledWithoutPromptRead = !!snap?.sendDisabled && !(snap?.promptLen >= 0);
@@ -6282,6 +6319,7 @@ export class ChatGPTController {
     const sendSel = JSON.stringify(this.selectors.sendButton);
     const stopSel = JSON.stringify(this.selectors.stopButton);
     let lastSendDebug = null;
+    const observed = { page: null, notices: [] };
     const preSendStopToken = crypto.randomUUID();
     const chooseActionJs = `(() => {
       const host = location.hostname || '';
@@ -6586,7 +6624,8 @@ export class ChatGPTController {
         timeoutMs: 1800,
         pollMs: 120,
         initialPromptLen: res?.promptLen || 0,
-        preSendStopToken
+        preSendStopToken,
+        observed
       });
       lastSendDebug = {
         ...lastSendDebug,
@@ -6613,7 +6652,8 @@ export class ChatGPTController {
           timeoutMs: 2200,
           pollMs: 120,
           initialPromptLen: res?.promptLen || 0,
-          preSendStopToken
+          preSendStopToken,
+          observed
         });
         lastSendDebug = {
           ...lastSendDebug,
@@ -6711,7 +6751,8 @@ export class ChatGPTController {
         timeoutMs: 1400,
         pollMs: 120,
         initialPromptLen: res?.promptLen || 0,
-        preSendStopToken
+        preSendStopToken,
+        observed
       });
       lastSendDebug = {
         ...lastSendDebug,
@@ -6809,7 +6850,8 @@ export class ChatGPTController {
           timeoutMs: 1500,
           pollMs: 120,
           initialPromptLen: res?.promptLen || 0,
-          preSendStopToken
+          preSendStopToken,
+          observed
         });
         lastSendDebug = {
           ...lastSendDebug,
@@ -6825,7 +6867,7 @@ export class ChatGPTController {
 
     if (!sent) {
       const err = new Error('send_not_triggered');
-      err.data = { host: res?.host || null, sendDebug: lastSendDebug || null };
+      err.data = { host: res?.host || null, sendDebug: { ...lastSendDebug, page: observed.page, notices: observed.notices } };
       throw err;
     }
     return lastSendDebug;

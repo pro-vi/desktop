@@ -4816,6 +4816,93 @@ for (const changedAt of ['choose_action', 'click_button', 'click_result', 'keypr
   });
 }
 
+test('chatgpt-controller: a send never acknowledged records what the page showed: the latest notices, a toast gone by the end, no typed text', async () => {
+  const realNow = Date.now;
+  let fakeNow = 13_000_000;
+  Date.now = () => { fakeNow += 1_000; return fakeNow; };
+  modePickerNodes = [];
+  // Shaped like the 2026-12-14 project page: a ChatGPT header and a prompt
+  // labelled "New chat in <project>", with Send enabled beside it.
+  const dom = buildModePickerDom({ headerMode: 'ChatGPT', composerLabel: 'New chat in Agentify' });
+  dom.location.pathname = '/g/g-p-x/project';
+  const prompt = modePickerNodes.find((node) => node.tagName === 'textarea');
+  prompt.matches = (selectorList) => String(selectorList).split(',').some((part) => modePickerPartMatches(prompt, part.trim()));
+  const form = makeModePickerNode({ tag: 'form', rect: { x: 390, y: 790, w: 700, h: 70 }, parent: dom.document.body });
+  prompt.parent = form;
+  const button = makeModePickerNode({
+    tag: 'button', text: '', attrs: { 'data-testid': 'send-button', type: 'submit', 'aria-label': 'Send' },
+    tokens: ['button[data-testid="send-button"]'],
+    rect: { x: 1000, y: 800, w: 40, h: 40 }, parent: form
+  });
+  let toastShown = false;
+  const toast = makeModePickerNode({ tag: 'div', text: 'Something went wrong. Try again.', attrs: { role: 'status' }, tokens: ['[role="status"]'], parent: dom.document.body });
+  toast.getBoundingClientRect = () => (toastShown ? { x: 500, y: 40, width: 300, height: 48 } : { x: 0, y: 0, width: 0, height: 0 });
+  // A status line whose text changes on every read, and an alert that holds a
+  // text field with a draft in it.
+  let progressReads = 0;
+  const progress = makeModePickerNode({ tag: 'div', attrs: { role: 'status' }, rect: { x: 500, y: 100, w: 300, h: 24 }, tokens: ['[role="status"]'], parent: dom.document.body });
+  Object.defineProperty(progress, 'innerText', { get: () => `Working ${++progressReads}` });
+  const fieldAlert = makeModePickerNode({ tag: 'div', text: 'Draft words typed elsewhere', attrs: { role: 'alert' }, rect: { x: 500, y: 200, w: 300, h: 80 }, tokens: ['[role="alert"]'], parent: dom.document.body });
+  const field = makeModePickerNode({ tag: 'textarea', tokens: ['textarea'], parent: fieldAlert });
+  modePickerNodes.push(form, button, toast, progress, fieldAlert, field);
+  // The page answers the first Enter with a toast, which the next key press
+  // clears, and the composer keeps the prompt throughout.
+  const routes = [];
+  form.requestSubmit = () => { routes.push('request_submit'); };
+  const harness = freshTabPowerPage({ escapeRoute: 'drag' });
+  const originalEvaluate = harness.page.evaluate;
+  const originalMouseUp = harness.page.mouseUp;
+  harness.page.evaluate = async (js) => {
+    if (js.includes('const hasTurnstile') || js.includes('already_generating') || js.includes('form.requestSubmit(submitBtn);') || js.includes('prompt?.focus?.();') || js.includes('freshStopCount')) {
+      return vm.runInNewContext(js, dom);
+    }
+    return await originalEvaluate(js);
+  };
+  harness.page.insertText = async (text) => {
+    prompt.value = `${prompt.value || ''}${text}`;
+    prompt.innerText = prompt.value;
+    prompt.textContent = prompt.value;
+  };
+  harness.page.mouseUp = async (x, y) => {
+    await originalMouseUp(x, y);
+    if (x === 1020 && y === 820) routes.push('click');
+  };
+  harness.page.sendKey = async (key, { modifiers = [] } = {}) => {
+    if (key !== 'Enter') return;
+    toastShown = routes.every((route) => route !== 'enter') && modifiers.length === 0;
+    routes.push('enter');
+  };
+  const controller = new ChatGPTController({ page: harness.page, vendorId: 'chatgpt', selectors: {
+    promptTextarea: '#prompt-textarea', sendButton: 'button[data-testid="send-button"]',
+    stopButton: 'button[data-testid="stop-button"]', assistantMessage: '[data-message-author-role="assistant"]'
+  } });
+  try {
+    await assert.rejects(controller.send({ text: 'probe', timeoutMs: 10_000 }), (error) => {
+      assert.equal(error.message, 'send_not_triggered');
+      assert.equal(error.data.sendDebug.stage, 'keypress_result');
+      // The live page returns serialized values; the stub's come from its own realm.
+      assert.deepEqual(JSON.parse(JSON.stringify(error.data.sendDebug.page)), {
+        path: '/g/g-p-x/project',
+        promptLen: 5,
+        send: { label: 'Send', disabled: false },
+        stopCount: 0
+      });
+      const { notices } = error.data.sendDebug;
+      assert.equal(notices.length, 5);
+      assert.ok(notices.includes('Something went wrong. Try again.'));
+      assert.equal(notices.at(-1), `Working ${progressReads}`);
+      assert.ok(!notices.some((text) => text.includes('Draft words')));
+      return true;
+    });
+    assert.deepEqual(routes.slice(0, 2), ['request_submit', 'click']);
+    assert.equal(routes.filter((route) => route === 'enter').length, 3);
+    assert.equal(toastShown, false);
+    assert.ok(progressReads > 5);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
 test('chatgpt-controller: readiness identifies a Work homepage and its Chat switch', async () => {
   const snap = await surfaceSnapshot({ composerMode: 'work', surfaceSwitcher: true, slider: true });
   assert.equal(snap.active, false);

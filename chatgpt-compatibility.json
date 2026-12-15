@@ -2082,6 +2082,22 @@
     "dependency": "mode-power-status",
     "reason": "the provider-visible Power row names its current level in the status line its aria-describedby points to (Pro, 6 of 6.); a level confirms only when that name matches the target and its place and count agree with the slider, read by id, so no static selector reaches it",
     "selector": "[role=\"menuitem\"][aria-label=\"Power\"][aria-describedby]"
+  },
+  {
+    "id": "controller-dom-064",
+    "capabilityId": "submit",
+    "kind": "dependency",
+    "dependency": "send-failure-notices",
+    "reason": "provider-visible alerts, dialogs, status lines and toasts read during the send wait only to record what the page showed when a send is never acknowledged; they never decide acknowledgement",
+    "selector": "[role=\"alert\"], [role=\"alertdialog\"], [role=\"dialog\"], [role=\"status\"], [data-sonner-toast], [data-testid*=\"toast\" i]"
+  },
+  {
+    "id": "controller-dom-065",
+    "capabilityId": "submit",
+    "kind": "dependency",
+    "dependency": "send-failure-notice-text-field",
+    "reason": "provider-visible text fields inside a notice: a notice that holds one is left out of the send failure record, so text typed there is never quoted",
+    "selector": "textarea, input, [contenteditable=\"true\"], [role=\"textbox\"]"
   }
 ]
 }
