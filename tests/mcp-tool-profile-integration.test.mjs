@@ -2406,3 +2406,49 @@ test('mcp status prints no tab line when the status names no tab', async (t) => 
   assert.deepEqual(result.structuredContent.tab, { tabId: null, key: null, url: null, runId: null, phase: null });
   assert.equal(result.structuredContent.maxTabs, null);
 });
+
+test('mcp agentify_wait_run aborts its /runs/wait request when the caller cancels the call', { timeout: 10_000 }, async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-wait-cancel-'));
+  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const token = 'mcp-wait-cancel-token';
+  const serverId = 'mcp-wait-cancel-server';
+  let onRequest;
+  let onClosed;
+  const requested = new Promise((resolve) => { onRequest = resolve; });
+  const closed = new Promise((resolve) => { onClosed = resolve; });
+  // The wait request is held open, as a long-poll on a quiet run is; only a
+  // cancel that reaches the HTTP request closes it.
+  const api = http.createServer(async (req, res) => {
+    if (req.url === '/health') return sendJson(res, { ok: true, serverId });
+    if (req.url === '/status') return sendJson(res, { ok: true, url: 'https://chatgpt.com/' });
+    if (req.url === '/runs/wait') {
+      res.on('close', onClosed);
+      onRequest();
+      return;
+    }
+    return sendJsonStatus(res, 404, { error: 'not_found' });
+  });
+  await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    api.closeAllConnections();
+    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
+  });
+  await writeToken(token, stateDir);
+  await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [serverPath, '--tool-profile', 'core'],
+    env: { ...process.env, AGENTIFY_DESKTOP_STATE_DIR: stateDir, AGENTIFY_DESKTOP_TOKEN: token },
+    stderr: 'pipe'
+  });
+  const client = new Client({ name: 'agentify-wait-cancel-test', version: '1.0.0' }, { capabilities: {} });
+  await client.connect(transport);
+  t.after(async () => await client.close());
+
+  const cancel = new AbortController();
+  const call = client.callTool({ name: 'agentify_wait_run', arguments: { runId: 'run-wait-cancel' } }, undefined, { signal: cancel.signal });
+  await requested;
+  cancel.abort();
+  await assert.rejects(call);
+  await closed;
+});

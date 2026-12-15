@@ -153,8 +153,14 @@ is the tracker; implementation commits reference their L-id.
   - `zero` far above the number of waits: callers that restart waits or
     hard-code 0.
   - Many `current/timeout/quiet`: waits kept alive on runs that stopped
-    changing. The MCP `agentify_wait_run` handler passes no abort signal, so
-    a cancelled wait keeps polling about every 25 seconds until the run ends.
+    changing. Until 2026-12-15 the MCP `agentify_wait_run` handler passed no
+    abort signal, so a wait whose call was cancelled kept polling about every
+    25 seconds until the run ended; it now passes the call's signal and
+    stops. An MCP server started before that change still polls after a
+    cancel until it exits, so these counts fall only as old servers exit, and
+    a fall shows this was one source, not that it was the main one.
+  - `*/closed/*`: a caller closed the request mid-wait; each cancelled MCP
+    wait adds one.
 - Decision waiting on these counts: whether `/runs/wait` should block when
   `afterRevision` is missing
   ([plan, Deferred pending evidence](plans/2026-12-15-001-feat-agent-results-accurate-and-lean-plan.md#deferred-pending-evidence)).

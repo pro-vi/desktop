@@ -1764,24 +1764,26 @@ registerTool(
 registerTool(
   'agentify_wait_run',
   {
-    description: 'Wait for a durable output-bearing run to truly finish. Success is returned only after Agentify validates and registers the saved response artifacts, with answer-artifact and JSON-transcript paths for selective local reading. Waiting does not cancel or mutate the run.',
+    description: 'Wait for a durable output-bearing run to truly finish. Success is returned only after Agentify validates and registers the saved response artifacts, with answer-artifact and JSON-transcript paths for selective local reading. Waiting does not mutate the run, and cancelling the call ends only the wait.',
     inputSchema: {
       runId: z.string().describe('Durable query or research run id. Dispatch-only send runs are unsupported.'),
-      timeoutMs: z.number().optional().describe('Caller-only wait deadline. Omit or use 0 to wait indefinitely; this never changes run state.'),
+      timeoutMs: z.number().optional().describe('Caller-only wait deadline. Omit or use 0 to wait until the run ends or the call is cancelled; this never changes run state.'),
       includeOutputText: z.boolean().optional().describe('Include saved response markdown. Defaults to true.'),
       maxOutputChars: z.number().optional().describe('Maximum response characters to include. Defaults to 2000 (preview with truncation marker); pass a larger value for more, or read outputPath for the saved full response.')
     }
   },
-  async ({ runId, timeoutMs, includeOutputText, maxOutputChars }) => {
+  async ({ runId, timeoutMs, includeOutputText, maxOutputChars }, extra) => {
     const conn = await getConn();
     let data;
     try {
+      // A cancelled call must stop polling; with no deadline it would not.
       data = await waitForRun({
         conn,
         runId,
         timeoutMs: timeoutMs || 0,
         includeOutputText: includeOutputText !== false,
-        maxOutputChars: maxOutputChars || 2_000
+        maxOutputChars: maxOutputChars || 2_000,
+        signal: extra?.signal
       });
     } catch (error) {
       if (error?.message !== 'run_wait_timeout') throw error;
