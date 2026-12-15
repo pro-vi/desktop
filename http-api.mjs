@@ -1985,11 +1985,21 @@ export function startHttpApi({
       };
     }
     if (message === 'chat_surface_activation_failed') {
+      // Name why Chat was not confirmed and what the page showed, so a changed
+      // page can be told apart from a conversation that really is outside Chat.
+      const why = [
+        detail?.reason || 'chat_surface_unconfirmed',
+        detail?.state?.mode ? `mode=${trimPreview(detail.state.mode, 40)}` : null,
+        detail?.state?.composerLabel ? `composer=${trimPreview(detail.state.composerLabel, 80)}` : null,
+        Array.isArray(detail?.attempts) && detail.attempts.length
+          ? `attempts=${trimPreview(detail.attempts.map((item) => `${item.action}:${item.label || ''}`).join(' | '), 200)}`
+          : null
+      ].filter(Boolean).join('; ');
       return {
         ...base,
         status: 'error',
         label: 'Chat mode required',
-        detail: 'Agentify sends only in Chat. Use a Chat conversation or start a new one.'
+        detail: `Agentify sends only in Chat. Use a Chat conversation or start a new one. (${why})`
       };
     }
     if (message === 'mode_intent_activation_failed') {

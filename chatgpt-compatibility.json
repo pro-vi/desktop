@@ -2056,7 +2056,7 @@
     "capabilityId": "submit",
     "kind": "dependency",
     "dependency": "composer-surface-choice",
-    "reason": "provider-visible surface choices confirm Chat when the switcher is present; an existing conversation instead requires its Chat composer label",
+    "reason": "provider-visible surface choices confirm Chat when the switcher is present; without one, a prompt labelled Ask ChatGPT, Message ChatGPT or Ask anything confirms it, and so does New chat in <project> under a ChatGPT header",
     "selector": "button, [role=\"tab\"], [role=\"switch\"]"
   },
   {
@@ -2066,6 +2066,14 @@
     "dependency": "user-message-expansion",
     "reason": "the provider-visible user message expander lets delivery checks and transcript capture expand the recorded user message through its scoped Show more control before reading its full text",
     "selector": "button[aria-expanded=\"false\"]"
+  },
+  {
+    "id": "controller-dom-062",
+    "capabilityId": "submit",
+    "kind": "dependency",
+    "dependency": "composer-surface-mode-switch",
+    "reason": "provider-visible page header names the current mode when the composer has no Chat/Work group; a mode other than ChatGPT is refused, and the ChatGPT mode lets a New chat in <project> prompt count as Chat",
+    "selector": "button[aria-label^=\"Switch mode, current mode:\"]"
   }
 ]
 }

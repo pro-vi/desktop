@@ -10552,3 +10552,29 @@ test('http-api: a mode recheck verifies a finished unverified run from its saved
     assert.deepEqual(api.reads, []);
   });
 });
+
+test('http-api: a Chat surface refusal names its reason and the page it saw', async (t) => {
+  const controller = {
+    runExclusive: async (fn) => await fn(),
+    query: async () => {
+      const err = new Error('chat_surface_activation_failed');
+      err.data = {
+        reason: 'chat_surface_unconfirmed',
+        attempts: [],
+        state: { active: false, action: 'none', reason: 'chat_surface_unconfirmed', mode: null, composerLabel: 'New chat in Agentify' },
+        hint: 'Agentify sends only in Chat. Use a Chat conversation or start a new one.'
+      };
+      throw err;
+    },
+    getUrl: async () => 'https://chatgpt.com/'
+  };
+  const port = await startProjectQueryHttp(t, controller);
+
+  const failed = await req({ port, token: 'secret', method: 'POST', pth: '/query', body: { prompt: 'probe', source: 'mcp', modeIntent: 'none' } });
+  assert.equal(failed.res.status, 409);
+  assert.equal(failed.data.error, 'chat_surface_activation_failed');
+  const runId = (await req({ port, token: 'secret', method: 'POST', pth: '/runs/list', body: {} })).data.runs[0].id;
+  const run = (await req({ port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId } })).data.run;
+  assert.equal(run.label, 'Chat mode required');
+  assert.equal(run.detail, 'Agentify sends only in Chat. Use a Chat conversation or start a new one. (chat_surface_unconfirmed; composer=New chat in Agentify)');
+});

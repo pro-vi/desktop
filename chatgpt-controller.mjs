@@ -194,7 +194,8 @@ function chatSurfaceActivationError(surface, attempts = []) {
 }
 
 function chatgptComposerSurface({ document, prompt, visible, isSelected }) {
-  const group = Array.from(document.querySelectorAll('[aria-label="Composer mode"]')).find(visible);
+  const groups = Array.from(document.querySelectorAll('[aria-label="Composer mode"]'));
+  const group = groups.find(visible);
   const choices = group
     ? Array.from(group.querySelectorAll('button, [role="tab"], [role="switch"]')).filter(visible)
     : [];
@@ -208,7 +209,19 @@ function chatgptComposerSurface({ document, prompt, visible, isSelected }) {
     dataState: node?.getAttribute?.('data-state')
   });
   const labels = ['aria-label', 'placeholder'].map((attribute) => String(prompt?.getAttribute?.(attribute) || '').trim());
-  const workComposer = labels.some((label) => /^work with chatgpt$/i.test(label));
+  const workComposer = labels.some((label) => /^work with chatgpt\b/i.test(label));
+  const chatComposer = labels.some((label) => /^(ask|message) chatgpt$|^ask anything$/i.test(label));
+  // As of ChatGPT web 2026-12-14 the composer has no Chat/Work group. The page
+  // header names the mode instead ("Switch mode, current mode: ChatGPT", a menu
+  // of ChatGPT and Codex), and a new chat in a project labels its prompt
+  // "New chat in <project>". The header chooses between ChatGPT and Codex, not
+  // Chat and Work, so that label counts as Chat only under a ChatGPT header and
+  // when the page has no Chat/Work group at all, visible or not.
+  const modePrefix = 'Switch mode, current mode:';
+  const modeSwitch = Array.from(document.querySelectorAll(`button[aria-label^="${modePrefix}"]`)).find(visible);
+  const mode = (modeSwitch?.getAttribute?.('aria-label') || '').slice(modePrefix.length).trim().toLowerCase() || null;
+  const projectChatComposer = mode === 'chatgpt' && !groups.length && labels.some((label) => /^new chat in \S/i.test(label));
+  const seen = { mode, composerLabel: labels.find(Boolean) || null };
   if (chat && work) {
     const chatSelected = selected(chat);
     const workSelected = selected(work);
@@ -216,18 +229,18 @@ function chatgptComposerSurface({ document, prompt, visible, isSelected }) {
       const r = chat.getBoundingClientRect();
       return {
         active: false, action: 'pointer_chat_surface', reason: 'chat_surface_switch_required',
-        rect: { x: r.x, y: r.y, w: r.width, h: r.height }
+        rect: { x: r.x, y: r.y, w: r.width, h: r.height }, ...seen
       };
     }
     if (chatSelected && !workSelected && !workComposer) {
-      return { active: true, action: 'none', reason: 'chat_surface_confirmed' };
+      return { active: true, action: 'none', reason: 'chat_surface_confirmed', ...seen };
     }
-  } else if (workComposer) {
-    return { active: false, action: 'none', reason: 'chat_surface_required' };
-  } else if (!group && labels.some((label) => /^(ask|message) chatgpt$|^ask anything$/i.test(label))) {
-    return { active: true, action: 'none', reason: 'chat_surface_confirmed' };
+  } else if (workComposer || (!group && mode && mode !== 'chatgpt')) {
+    return { active: false, action: 'none', reason: 'chat_surface_required', ...seen };
+  } else if (!group && (chatComposer || projectChatComposer)) {
+    return { active: true, action: 'none', reason: 'chat_surface_confirmed', ...seen };
   }
-  return { active: false, action: 'none', reason: 'chat_surface_unconfirmed' };
+  return { active: false, action: 'none', reason: 'chat_surface_unconfirmed', ...seen };
 }
 
 // ChatGPT web observed 2026-10-10 clips long user turns until Show more is

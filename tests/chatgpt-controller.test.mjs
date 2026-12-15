@@ -4434,11 +4434,12 @@ function makeModePickerNode({ tag = 'div', text = '', attrs = {}, rect = { x: 0,
   return node;
 }
 
-function buildModePickerDom({ checked = false, slider = false, composerMode = null, surfaceSwitcher = false } = {}) {
+function buildModePickerDom({ checked = false, slider = false, composerMode = null, surfaceSwitcher = false, composerLabel = null, headerMode = null } = {}) {
   const body = makeModePickerNode({ tag: 'body', rect: { x: 0, y: 0, w: 1280, h: 900 } });
   const prompt = makeModePickerNode({
     tag: 'textarea',
-    attrs: composerMode ? { 'aria-label': composerMode === 'work' ? 'Work with ChatGPT' : 'Ask ChatGPT' } : {},
+    attrs: composerLabel ? { 'aria-label': composerLabel }
+      : composerMode ? { 'aria-label': composerMode === 'work' ? 'Work with ChatGPT' : 'Ask ChatGPT' } : {},
     rect: { x: 400, y: 800, w: 600, h: 48 },
     tokens: ['#prompt-textarea', 'textarea'],
     parent: body
@@ -4454,10 +4455,20 @@ function buildModePickerDom({ checked = false, slider = false, composerMode = nu
     parent: body
   });
   modePickerNodes.push(body, prompt, menu);
+  if (headerMode) {
+    // Shaped like the 2026-12-14 page header: a menu button naming the mode.
+    modePickerNodes.push(makeModePickerNode({
+      tag: 'button', text: headerMode,
+      attrs: { 'aria-label': `Switch mode, current mode: ${headerMode}`, 'aria-haspopup': 'menu' },
+      rect: { x: 10, y: 10, w: 112, h: 32 },
+      tokens: ['button[aria-label^="Switch mode, current mode:"]'],
+      parent: body
+    }));
+  }
   if (surfaceSwitcher) {
     const group = makeModePickerNode({
       attrs: { 'aria-label': 'Composer mode' },
-      rect: { x: 200, y: 20, w: 200, h: 40 },
+      rect: surfaceSwitcher === 'hidden' ? { x: 0, y: 0, w: 0, h: 0 } : { x: 200, y: 20, w: 200, h: 40 },
       tokens: ['[aria-label="Composer mode"]'],
       parent: body
     });
@@ -4783,6 +4794,70 @@ test('chatgpt-controller: readiness identifies an existing Work conversation', a
   assert.equal(snap.active, false);
   assert.equal(snap.action, 'none');
   assert.equal(snap.reason, 'chat_surface_required');
+});
+
+test('chatgpt-controller: readiness confirms Chat on a new project chat from the header mode', async () => {
+  const snap = await surfaceSnapshot({ composerLabel: 'New chat in Agentify', headerMode: 'ChatGPT', slider: true });
+  assert.equal(snap.active, true);
+  assert.equal(snap.reason, 'chat_surface_confirmed');
+  assert.equal(snap.mode, 'chatgpt');
+});
+
+test('chatgpt-controller: readiness rejects a header mode other than ChatGPT', async () => {
+  const snap = await surfaceSnapshot({ composerLabel: 'Ask Codex', headerMode: 'Codex', slider: true });
+  assert.equal(snap.active, false);
+  assert.equal(snap.action, 'none');
+  assert.equal(snap.reason, 'chat_surface_required');
+  assert.equal(snap.mode, 'codex');
+});
+
+test('chatgpt-controller: a Work composer is rejected even when the header says ChatGPT', async () => {
+  for (const composerLabel of ['Work with ChatGPT', 'Work with ChatGPT in Agentify']) {
+    const snap = await surfaceSnapshot({ composerLabel, headerMode: 'ChatGPT', slider: true });
+    assert.equal(snap.active, false, composerLabel);
+    assert.equal(snap.reason, 'chat_surface_required', composerLabel);
+  }
+});
+
+// The header chooses between ChatGPT and Codex, not Chat and Work, so it alone
+// does not confirm Chat.
+test('chatgpt-controller: a ChatGPT header does not confirm a prompt label that names no Chat', async () => {
+  for (const composerLabel of ['Describe a task', null]) {
+    const snap = await surfaceSnapshot({ composerLabel, headerMode: 'ChatGPT', slider: true });
+    assert.equal(snap.active, false, String(composerLabel));
+    assert.equal(snap.reason, 'chat_surface_unconfirmed', String(composerLabel));
+  }
+});
+
+test('chatgpt-controller: a project chat label is not confirmed while a hidden Chat/Work group is on the page', async () => {
+  const snap = await surfaceSnapshot({ composerMode: 'work', composerLabel: 'New chat in Agentify', surfaceSwitcher: 'hidden', headerMode: 'ChatGPT', slider: true });
+  assert.equal(snap.active, false);
+  assert.equal(snap.reason, 'chat_surface_unconfirmed');
+});
+
+test('chatgpt-controller: a new project chat with no mode on the page stays unconfirmed and names its prompt', async () => {
+  const snap = await surfaceSnapshot({ composerLabel: 'New chat in Agentify', slider: true });
+  assert.equal(snap.active, false);
+  assert.equal(snap.reason, 'chat_surface_unconfirmed');
+  assert.equal(snap.composerLabel, 'New chat in Agentify');
+  assert.equal(snap.mode, null);
+});
+
+test('chatgpt-controller: a query sends on a new project chat whose header says ChatGPT', async () => {
+  modePickerNodes = [];
+  const dom = buildModePickerDom({ composerLabel: 'New chat in Agentify', headerMode: 'ChatGPT' });
+  const harness = freshTabPowerPage({ escapeRoute: 'drag' });
+  const originalEvaluate = harness.page.evaluate;
+  harness.page.evaluate = async (js) => js.includes('const hasTurnstile')
+    ? vm.runInNewContext(js, dom)
+    : await originalEvaluate(js);
+  const controller = new ChatGPTController({ page: harness.page, selectors: {
+    promptTextarea: '#prompt-textarea', sendButton: 'button[data-testid="send-button"]',
+    stopButton: 'button[data-testid="stop-button"]', assistantMessage: '[data-message-author-role="assistant"]'
+  } });
+  const result = await controller.query({ prompt: 'probe', modeIntent: 'none', timeoutMs: 10_000 });
+  assert.equal(result.text, 'Final answer');
+  assert.ok(harness.pointerEvents.includes('down:335,335'));
 });
 
 test('chatgpt-controller: selected Chat still confirms Pro on its five-position slider', async () => {
