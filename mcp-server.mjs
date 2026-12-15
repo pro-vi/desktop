@@ -949,7 +949,7 @@ registerTool(
       liveSourceId: z.string().regex(LIBRARY_LOCAL_ID_PATTERN).optional()
         .describe('Tracked Transcript Library source id returned with sourceKey and conversationUrl; enables fail-closed live continuation validation.'),
       projectUrl: z.string().optional().describe('ChatGPT Project URL (e.g., https://chatgpt.com/g/g-p-{id}/project). Routes conversations into the project.'),
-      modeIntent: z.string().optional().describe('ChatGPT Chat reasoning intent: extended-pro (Pro Extended), thinking (Medium), instant. none skips reasoning selection. Agentify sends only in Chat; none does not enable Work. Separate from the vendor `model` hint. Gemini takes the intents its account menu offers: fast, thinking, pro (free) or fast, deeper, code (Google AI Pro); Kimi takes instant, k2.8-preview, k3, k3.1-pro.'),
+      modeIntent: z.string().optional().describe('ChatGPT Chat reasoning intent, a level on the model menu Power slider: extended-pro (Pro, its top level), thinking (Medium), instant (Instant, its lowest). none skips reasoning selection. Agentify sends only in Chat; none does not enable Work. Separate from the vendor `model` hint. Gemini takes the intents its account menu offers: fast, thinking, pro (free) or fast, deeper, code (Google AI Pro); Kimi takes instant, k2.8-preview, k3, k3.1-pro.'),
       modelIntent: z.string().optional().describe('Optional explicit ChatGPT generation intent for this query only. Supported intents: gpt-5.5-pro, gpt-5.4-pro. Any other value is rejected before sending rather than ignored, so a successful run always means the requested generation was applied. Omit to leave the picker as-is. The controller also fails closed when the UI cannot confirm the requested generation.'),
       bundleName: z.string().optional().describe('Named context bundle to merge into this query before sending.'),
       prompt: z.string().describe('Prompt to send to ChatGPT.'),
@@ -2242,7 +2242,7 @@ registerTool(
       key: z.string().optional(),
       name: z.string().optional(),
       projectUrl: z.string().optional().describe('ChatGPT Project URL. Routes conversations on this tab into the project.'),
-      modeIntent: z.string().optional().describe('ChatGPT mode intent to associate with this tab. Supported intents: extended-pro (Pro Extended), thinking (Medium), instant.'),
+      modeIntent: z.string().optional().describe('ChatGPT mode intent to associate with this tab. Supported intents, levels on the model menu Power slider: extended-pro (Pro, its top level), thinking (Medium), instant (Instant, its lowest).'),
       show: z.boolean().optional().describe('Show the tab window immediately.')
     }
   },

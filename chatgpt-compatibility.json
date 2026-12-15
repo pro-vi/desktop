@@ -1992,7 +1992,7 @@
     "capabilityId": "mode-model",
     "kind": "dependency",
     "dependency": "mode-power-value-generic",
-    "reason": "the provider-visible mode menu may expose its effort slider under wrappers other than the anchored power control; any in-menu slider carrying the full integer min/max/now triple is located generically and remains gated by the supported power scale",
+    "reason": "the provider-visible mode menu may expose its effort slider under wrappers other than the anchored power control; any in-menu slider carrying the full integer min/max/now triple is located generically, and a level counts only when the slider's status line names it",
     "selector": "[role=\"slider\"][aria-valuenow]"
   },
   {
@@ -2074,6 +2074,14 @@
     "dependency": "composer-surface-mode-switch",
     "reason": "provider-visible page header names the current mode when the composer has no Chat/Work group; a mode other than ChatGPT is refused, and the ChatGPT mode lets a New chat in <project> prompt count as Chat",
     "selector": "button[aria-label^=\"Switch mode, current mode:\"]"
+  },
+  {
+    "id": "controller-dom-063",
+    "capabilityId": "mode-model",
+    "kind": "dependency",
+    "dependency": "mode-power-status",
+    "reason": "the provider-visible Power row names its current level in the status line its aria-describedby points to (Pro, 6 of 6.); a level confirms only when that name matches the target and its place and count agree with the slider, read by id, so no static selector reaches it",
+    "selector": "[role=\"menuitem\"][aria-label=\"Power\"][aria-describedby]"
   }
 ]
 }

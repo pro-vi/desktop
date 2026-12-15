@@ -2,19 +2,16 @@ import { normalizeChatGptModelIntent } from './chatgpt-mode-intent.mjs';
 
 export const CHATGPT_MODE_INTENT_META = Object.freeze({
   'extended-pro': Object.freeze({
-    label: 'Pro Extended',
-    pattern: '\\bextended\\s*pro\\b|\\bpro\\s*extended\\b|^\\d{0,3}\\s*pro\\b(?!\\s+standard\\b)',
-    powerIndex: 4
+    label: 'Pro',
+    pattern: '\\bextended\\s*pro\\b|\\bpro\\s*extended\\b|^\\d{0,3}\\s*pro\\b(?!\\s+standard\\b)'
   }),
   thinking: Object.freeze({
     label: 'Medium',
-    pattern: '\\bthinking\\b|\\breasoning\\b|\\bmedium\\b',
-    powerIndex: 1
+    pattern: '\\bthinking\\b|\\breasoning\\b|\\bmedium\\b'
   }),
   instant: Object.freeze({
     label: 'Instant',
-    pattern: '\\binstant\\b|\\bfast\\b',
-    powerIndex: 0
+    pattern: '\\binstant\\b|\\bfast\\b'
   })
 });
 
@@ -53,7 +50,10 @@ export function isBlockedUiLabel(label) {
   const text = normalizeUiText(label);
   return (
     /\bfeedback\b|click to remove|remove attached|remove file|\battachment\b|\buploaded\b|\btry again\b|\bretry\b|\bregenerate\b/.test(text) ||
-    /project-modal-trigger|open project icon|open conversation options|selected icon|icon color|\blight mode\b|\bdark mode\b/.test(text)
+    /project-modal-trigger|open project icon|open conversation options|selected icon|icon color|\blight mode\b|\bdark mode\b/.test(text) ||
+    // The page header's "Switch mode, current mode: ChatGPT" chooses between
+    // ChatGPT and Codex (live 2026-12-14), never a reasoning level or a model.
+    /\bswitch mode, current mode\b/.test(text)
   );
 }
 
@@ -103,16 +103,42 @@ export function modeOptionLooksSelected({ ariaChecked, ariaSelected, ariaPressed
   );
 }
 
+// A power slider is read only on a zero-based integer scale with room for
+// Instant, Medium and Pro as three different levels.
 export function modePowerScaleLooksSupported({ min, max, current } = {}) {
   return (
     Number.isInteger(min) &&
     min === 0 &&
     Number.isInteger(max) &&
-    max === 4 &&
+    max >= 2 &&
     Number.isInteger(current) &&
     current >= min &&
     current <= max
   );
+}
+
+// The level a mode intent moves the slider to when the selected level does not
+// already carry the intent's name. ChatGPT's slider has run from Instant at its
+// lowest level to Pro at its highest with Medium second: five levels on
+// 2026-12-13, and six on 2026-12-14, when one slider spans two models (6.2 Sol
+// Instant, Medium, High; 6.3 Astra Light, Medium, Pro). A level is confirmed
+// by its name (modePowerLevelFromStatus), not by this position. The scale is
+// one modePowerScaleLooksSupported accepts, so its lowest level is 0.
+export function modePowerTargetIndex({ intent, max } = {}) {
+  const target = normalizeModeIntentToken(intent);
+  if (target === 'instant') return 0;
+  if (target === 'thinking') return 1;
+  if (target === 'extended-pro' && Number.isInteger(max)) return max;
+  return null;
+}
+
+// The slider's status line, "Pro, 6 of 6. Consumes usage faster" (live
+// 2026-12-14): the level's name, its place counted from 1, and the number of
+// levels. Null for any other text.
+export function modePowerLevelFromStatus(text) {
+  const match = /^\s*([^,]{1,40}),\s*(\d{1,2})\s+of\s+(\d{1,2})\b/i.exec(String(text || ''));
+  if (!match) return null;
+  return { label: match[1].trim(), position: Number(match[2]), count: Number(match[3]) };
 }
 
 export function parseModePowerInteger(value) {
@@ -126,18 +152,13 @@ export function parseModePowerInteger(value) {
 // thumb (role=slider, live 2026-12-13) carries data-orientation itself, so a
 // closest() lookup from the thumb returns the 28px thumb, and a click aimed
 // along it lands on the thumb. The Power row holding the thumb spans the rail;
-// its five marks are evenly spaced, inset about half a thumb at each end.
+// its marks, one per level, are evenly spaced, inset about half a thumb at
+// each end.
 // A generic slider with no Power row around it keeps the nearest horizontal
 // element above its thumb.
 export function modePowerTrack(thumb, powerControl) {
   if (powerControl?.contains?.(thumb)) return powerControl;
   return thumb.parentElement?.closest?.('[data-orientation="horizontal"]') || thumb.parentElement || null;
-}
-
-export function modePowerIntentForSupportedScale({ min, max, current, intents } = {}) {
-  if (!modePowerScaleLooksSupported({ min, max, current }) || !Array.isArray(intents)) return null;
-  const intent = String(intents[current] || '').trim();
-  return intent || null;
 }
 
 export function modelIntentPatternMatchesLabel(label, intent) {
@@ -474,7 +495,8 @@ export const CHATGPT_MODE_PICKER_PRIMITIVES_JS = String.raw`
     ${parseModePowerInteger.toString()}
     ${modePowerScaleLooksSupported.toString()}
     ${modePowerTrack.toString()}
-    ${modePowerIntentForSupportedScale.toString()}
+    ${modePowerTargetIndex.toString()}
+    ${modePowerLevelFromStatus.toString()}
     ${modelPickerControlText.toString()}
     ${descriptorText.toString()}
     ${isHighConfidenceModeControlDescriptor.toString()}
@@ -487,7 +509,8 @@ export const CHATGPT_MODE_PICKER_PRIMITIVES_JS = String.raw`
       parseModePowerInteger,
       modePowerScaleLooksSupported,
       modePowerTrack,
-      modePowerIntentForSupportedScale,
+      modePowerTargetIndex,
+      modePowerLevelFromStatus,
       modePickerControlText: modelPickerControlText,
       isHighConfidenceModeControlDescriptor,
       scoreModeTriggerCandidate,

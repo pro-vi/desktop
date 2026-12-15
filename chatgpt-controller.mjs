@@ -4963,7 +4963,6 @@ export class ChatGPTController {
     const promptSel = JSON.stringify(this.selectors.promptTextarea || '');
     const targetIntentSource = JSON.stringify(normalizedIntent);
     const targetPatternSource = JSON.stringify(meta.pattern);
-    const targetPowerIndexSource = JSON.stringify(meta.powerIndex);
     const anyModePatternSource = JSON.stringify(CHATGPT_ANY_MODE_PATTERN);
     const start = Date.now();
     let last = null;
@@ -4983,7 +4982,6 @@ export class ChatGPTController {
       const snap = await this.#eval(`(() => {
         const targetIntent = ${targetIntentSource};
         const targetRe = new RegExp(${targetPatternSource}, 'i');
-        const targetPowerIndex = ${targetPowerIndexSource};
         const anyModeRe = new RegExp(${anyModePatternSource}, 'i');
         const clickedRecently = ${Math.max(0, lastClickAt)} > 0 && (Date.now() - ${Math.max(0, lastClickAt)}) < 2_500;
         // Once the slider has proven unmovable, the power branch yields to the
@@ -5212,8 +5210,7 @@ export class ChatGPTController {
           .find(visible) || null;
         const legacyPowerThumb = powerControl?.querySelector('[data-model-reasoning-effort-slider] [role="slider"][aria-valuenow]') || null;
         // The effort slider has shipped under more than one wrapper; any in-menu
-        // slider carrying the full integer min/max/now triple is located here and
-        // still has to pass modePowerScaleLooksSupported before it is trusted.
+        // slider carrying the full integer min/max/now triple is located here.
         const genericPowerThumb = legacyPowerThumb
           ? null
           : menuRoots
@@ -5233,8 +5230,14 @@ export class ChatGPTController {
         const powerMin = modePickerPrimitives.parseModePowerInteger(powerThumb?.getAttribute?.('aria-valuemin'));
         const powerMax = modePickerPrimitives.parseModePowerInteger(powerThumb?.getAttribute?.('aria-valuemax'));
         const powerIndex = modePickerPrimitives.parseModePowerInteger(powerThumb?.getAttribute?.('aria-valuenow'));
-        const powerLabels = ['Instant', 'Medium', 'High', 'Extra High', 'Pro'];
-        const powerIntents = ['instant', 'thinking', null, null, 'extended-pro'];
+        const targetPowerIndex = modePickerPrimitives.modePowerTargetIndex({ intent: targetIntent, max: powerMax });
+        // The status line the Power row points to with aria-describedby names
+        // the level ("Pro, 6 of 6. Consumes usage faster", live 2026-12-14).
+        const powerStatus = [powerControl, powerThumb]
+          .flatMap((n) => String(n?.getAttribute?.('aria-describedby') || '').split(/\\s+/))
+          .filter(Boolean)
+          .map((id) => modePickerPrimitives.modePowerLevelFromStatus(document.getElementById(id)?.textContent))
+          .find(Boolean) || null;
         if (
           !powerPathDismissed &&
           (powerControl || genericPowerThumb) &&
@@ -5242,24 +5245,46 @@ export class ChatGPTController {
           visible(powerTrack) &&
           modePickerPrimitives.modePowerScaleLooksSupported({ min: powerMin, max: powerMax, current: powerIndex }) &&
           Number.isInteger(targetPowerIndex) &&
-          targetPowerIndex >= 0 &&
-          targetPowerIndex < powerLabels.length
+          // A slider is moved only when its status line names its levels.
+          powerStatus &&
+          powerStatus.count === powerMax + 1
         ) {
-          const currentPowerIntent = modePickerPrimitives.modePowerIntentForSupportedScale({
-            min: powerMin,
-            max: powerMax,
-            current: powerIndex,
-            intents: powerIntents
-          });
-          if (powerIndex === targetPowerIndex && currentPowerIntent === targetIntent) {
+          // The name counts only when its place agrees with the thumb, so a
+          // status that lags a move names no level. The name alone confirms a
+          // level, wherever it sits: the six-level slider has two levels named
+          // Medium, and either is thinking, as the closed model button's label
+          // already reads them.
+          const powerLabel = powerStatus.position === powerIndex + 1 ? powerStatus.label : null;
+          const currentPowerIntent = powerLabel ? modePickerPrimitives.modeIntentForLabel(powerLabel) : null;
+          if (currentPowerIntent === targetIntent) {
             return {
               active: true,
               action: 'none',
               reason: 'mode_power_active',
               targetIntent,
               activeIntent: currentPowerIntent,
-              label: powerLabels[powerIndex],
+              label: powerLabel,
               evidenceKind: 'supported_power_slider',
+              menuOpen: true,
+              powerMin,
+              powerMax,
+              powerIndex,
+              targetPowerIndex
+            };
+          }
+          if (powerIndex === targetPowerIndex) {
+            // The aimed level does not carry the target's name: read again
+            // rather than click, and fail with what the status line showed.
+            // Once the name agrees with the thumb and no click is recent, more
+            // reads cannot change it (settled).
+            return {
+              active: false,
+              action: 'none',
+              reason: 'mode_power_level_unconfirmed',
+              targetIntent,
+              activeIntent: currentPowerIntent,
+              label: powerLabel || powerStatus.label + ', ' + powerStatus.position + ' of ' + powerStatus.count,
+              settled: !!powerLabel && !clickedRecently,
               menuOpen: true,
               powerMin,
               powerMax,
@@ -5270,7 +5295,7 @@ export class ChatGPTController {
 
           const trackRect = rectOf(powerTrack);
           const trackInset = Math.min(14, Math.max(0, trackRect.w / 4));
-          const targetX = trackRect.x + trackInset + (targetPowerIndex / 4) * Math.max(0, trackRect.w - 2 * trackInset);
+          const targetX = trackRect.x + trackInset + (targetPowerIndex / powerMax) * Math.max(0, trackRect.w - 2 * trackInset);
           const targetY = trackRect.y + trackRect.h / 2;
           const thumbRect = rectOf(powerThumb);
           return {
@@ -5278,8 +5303,8 @@ export class ChatGPTController {
             action: 'pointer_power',
             reason: 'clicked_mode_power',
             targetIntent,
-            activeIntent: powerIntents[powerIndex],
-            label: powerLabels[powerIndex],
+            activeIntent: currentPowerIntent,
+            label: powerLabel,
             rect: { x: targetX - 6, y: targetY - 6, w: 12, h: 12 },
             thumbRect: { x: thumbRect.x, y: thumbRect.y, w: thumbRect.w, h: thumbRect.h },
             trackRect: { x: trackRect.x, y: trackRect.y, w: trackRect.w, h: trackRect.h },
@@ -5434,6 +5459,7 @@ export class ChatGPTController {
       if (pendingTriggerSignature && (snap?.menuOpen || snap?.signature !== pendingTriggerSignature || snap?.action !== 'pointer_trigger')) {
         pendingTriggerSignature = null;
       }
+      if (snap?.settled) break;
       if (snap?.active) {
         const activation = { ...snap, clicked: attempts.length > 0, attempts: attempts.map((item) => ({ ...item })) };
         if (modeIntentActivationLooksTrusted(activation)) return activation;

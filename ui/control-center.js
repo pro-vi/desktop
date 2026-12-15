@@ -76,7 +76,7 @@ function fmtRunStatus(status) {
 
 function fmtIntent(intent) {
   const key = String(intent || '').trim().toLowerCase();
-  if (key === 'extended-pro') return 'Pro Extended';
+  if (key === 'extended-pro') return 'Pro';
   if (key === 'thinking') return 'Medium (Thinking)';
   if (key === 'instant') return 'Instant';
   if (key === 'gpt-5.5-pro') return 'GPT-5.5 Pro';

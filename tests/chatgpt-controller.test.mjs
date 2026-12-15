@@ -4298,9 +4298,9 @@ test('chatgpt-controller: a failed mode selection keeps its attempts and the pic
   assert.deepEqual(provenance.lastState, { action: 'none', menuOpen: false, menuText: null, composerHints });
 });
 
-let modePickerEvalJsCache = null;
-async function modePickerEvalJs() {
-  if (modePickerEvalJsCache) return modePickerEvalJsCache;
+const modePickerEvalJsCache = new Map();
+async function modePickerEvalJs(modeIntent = 'extended-pro') {
+  if (modePickerEvalJsCache.has(modeIntent)) return modePickerEvalJsCache.get(modeIntent);
   const realNow = Date.now;
   let fakeNow = 8_900_000;
   Date.now = () => {
@@ -4319,7 +4319,7 @@ async function modePickerEvalJs() {
           active: false,
           action: 'none',
           reason: 'mode_controls_not_found',
-          targetIntent: 'extended-pro',
+          targetIntent: modeIntent,
           menuOpen: false
         };
       }
@@ -4349,13 +4349,13 @@ async function modePickerEvalJs() {
     }
   });
   try {
-    await assert.rejects(controller.query({ prompt: 'agentify', timeoutMs: 20_000, modeIntent: 'extended-pro' }));
+    await assert.rejects(controller.query({ prompt: 'agentify', timeoutMs: 20_000, modeIntent }));
   } finally {
     Date.now = realNow;
   }
   assert.equal(typeof captured, 'string');
-  modePickerEvalJsCache = captured;
-  return modePickerEvalJsCache;
+  modePickerEvalJsCache.set(modeIntent, captured);
+  return captured;
 }
 
 function modePickerPartMatches(node, part) {
@@ -4434,13 +4434,16 @@ function makeModePickerNode({ tag = 'div', text = '', attrs = {}, rect = { x: 0,
   return node;
 }
 
-function buildModePickerDom({ checked = false, slider = false, composerMode = null, surfaceSwitcher = false, composerLabel = null, headerMode = null } = {}) {
+function buildModePickerDom({
+  checked = false, slider = false, composerMode = null, surfaceSwitcher = false, composerLabel = null, headerMode = null,
+  promptRect = { x: 400, y: 800, w: 600, h: 48 }
+} = {}) {
   const body = makeModePickerNode({ tag: 'body', rect: { x: 0, y: 0, w: 1280, h: 900 } });
   const prompt = makeModePickerNode({
     tag: 'textarea',
     attrs: composerLabel ? { 'aria-label': composerLabel }
       : composerMode ? { 'aria-label': composerMode === 'work' ? 'Work with ChatGPT' : 'Ask ChatGPT' } : {},
-    rect: { x: 400, y: 800, w: 600, h: 48 },
+    rect: promptRect,
     tokens: ['#prompt-textarea', 'textarea'],
     parent: body
   });
@@ -4486,7 +4489,34 @@ function buildModePickerDom({ checked = false, slider = false, composerMode = nu
     });
     modePickerNodes.push(group, chat, work);
   }
-  if (slider) {
+  if (slider && typeof slider === 'object') {
+    // Shaped like the 2026-12-14 menu: a Power row around the thumb, pointing
+    // with aria-describedby at a status line that names the level.
+    const row = makeModePickerNode({
+      tag: 'div',
+      attrs: { role: 'menuitem', 'aria-label': 'Power', 'aria-describedby': 'power-status power-help' },
+      rect: { x: 676, y: 458, w: 256, h: 24 },
+      tokens: ['[role="menuitem"][aria-label="Power"]'],
+      parent: menu
+    });
+    // The live row holds no data-model-reasoning-effort-slider wrapper.
+    row.querySelector = () => null;
+    const thumb = makeModePickerNode({
+      tag: 'span',
+      attrs: {
+        role: 'slider', 'aria-hidden': 'true', 'data-orientation': 'horizontal',
+        'aria-valuemin': '0', 'aria-valuemax': String(slider.max), 'aria-valuenow': String(slider.now)
+      },
+      rect: { x: 690 + (slider.now / slider.max) * 228 - 14, y: 456, w: 28, h: 28 },
+      tokens: ['[role="slider"]', '[aria-valuenow]'],
+      parent: row
+    });
+    const help = makeModePickerNode({ tag: 'span', text: 'Use Left and Right arrow keys to adjust power', attrs: { id: 'power-help' }, rect: { x: 667, y: 470, w: 1, h: 1 }, parent: menu });
+    modePickerNodes.push(row, thumb, help);
+    if (slider.status !== null) {
+      modePickerNodes.push(makeModePickerNode({ tag: 'span', text: slider.status, attrs: { id: 'power-status', role: 'status' }, rect: { x: 667, y: 470, w: 1, h: 1 }, parent: menu }));
+    }
+  } else if (slider) {
     const track = makeModePickerNode({
       tag: 'div',
       attrs: { 'data-orientation': 'horizontal' },
@@ -4501,13 +4531,15 @@ function buildModePickerDom({ checked = false, slider = false, composerMode = nu
         'aria-label': 'Power',
         'aria-valuemin': '0',
         'aria-valuemax': '4',
-        'aria-valuenow': '4'
+        'aria-valuenow': '4',
+        'aria-describedby': 'power-status'
       },
       rect: { x: 600, y: 706, w: 12, h: 24 },
       tokens: ['[role="slider"]', '[aria-valuenow]'],
       parent: track
     });
-    modePickerNodes.push(track, thumb);
+    const status = makeModePickerNode({ tag: 'span', text: 'Pro, 5 of 5.', attrs: { id: 'power-status' }, rect: { x: 390, y: 700, w: 1, h: 1 }, parent: menu });
+    modePickerNodes.push(track, thumb, status);
   } else {
     const row = makeModePickerNode({
       tag: 'div',
@@ -4536,6 +4568,9 @@ function buildModePickerDom({ checked = false, slider = false, composerMode = nu
     },
     querySelector(selectorList) {
       return this.querySelectorAll(selectorList)[0] || null;
+    },
+    getElementById(id) {
+      return modePickerNodes.find((node) => node.attrs.id === id) || null;
     }
   };
   return {
@@ -4956,6 +4991,134 @@ test('chatgpt-controller: mode picker eval confirms the effort slider found with
   assert.equal(snap.powerIndex, 4);
   assert.equal(snap.targetPowerIndex, 4);
   assert.equal(snap.menuOpen, true);
+});
+
+test('chatgpt-controller: mode picker eval confirms Pro at the top of the six-level slider', async () => {
+  const js = await modePickerEvalJs();
+  modePickerNodes = [];
+  const snap = vm.runInNewContext(js, buildModePickerDom({ slider: { max: 5, now: 5, status: 'Pro, 6 of 6. Consumes usage faster' } }));
+  assert.equal(snap.active, true);
+  assert.equal(snap.reason, 'mode_power_active');
+  assert.equal(snap.activeIntent, 'extended-pro');
+  assert.equal(snap.label, 'Pro');
+  assert.equal(snap.powerMax, 5);
+  assert.equal(snap.targetPowerIndex, 5);
+});
+
+test('chatgpt-controller: mode picker eval aims Pro at the top mark of the six-level slider', async () => {
+  const js = await modePickerEvalJs();
+  modePickerNodes = [];
+  const snap = vm.runInNewContext(js, buildModePickerDom({ slider: { max: 5, now: 1, status: 'Medium, 2 of 6.' } }));
+  assert.equal(snap.action, 'pointer_power');
+  assert.equal(snap.activeIntent, 'thinking');
+  assert.equal(snap.label, 'Medium');
+  assert.equal(snap.powerIndex, 1);
+  assert.equal(snap.targetPowerIndex, 5);
+  // The live Pro mark sits at x 919; the click lands within a pixel of it.
+  assert.ok(Math.abs(snap.rect.x + snap.rect.w / 2 - 919) <= 1, String(snap.rect.x));
+});
+
+test('chatgpt-controller: the top level is not Pro unless its status names Pro', async () => {
+  const js = await modePickerEvalJs();
+  for (const [status, settled] of [['Extra High, 6 of 6.', true], ['Medium, 2 of 6.', false]]) {
+    modePickerNodes = [];
+    const snap = vm.runInNewContext(js, buildModePickerDom({ slider: { max: 5, now: 5, status } }));
+    assert.equal(snap.active, false, status);
+    assert.equal(snap.action, 'none', status);
+    assert.equal(snap.reason, 'mode_power_level_unconfirmed', status);
+    assert.equal(snap.settled, settled, status);
+  }
+});
+
+test('chatgpt-controller: either level named Medium on the six-level slider is thinking, as on the closed button', async () => {
+  const js = await modePickerEvalJs('thinking');
+  modePickerNodes = [];
+  const snap = vm.runInNewContext(js, buildModePickerDom({ slider: { max: 5, now: 4, status: 'Medium, 5 of 6.' } }));
+  assert.equal(snap.active, true);
+  assert.equal(snap.reason, 'mode_power_active');
+  assert.equal(snap.activeIntent, 'thinking');
+  assert.equal(snap.powerIndex, 4);
+});
+
+test('chatgpt-controller: a slider whose status line names no level is not moved', async () => {
+  const js = await modePickerEvalJs();
+  for (const status of [null, 'Medium, 2 of 5.']) {
+    modePickerNodes = [];
+    const snap = vm.runInNewContext(js, buildModePickerDom({ slider: { max: 5, now: 1, status } }));
+    assert.notEqual(snap.action, 'pointer_power', String(status));
+    assert.equal(snap.active, false, String(status));
+  }
+});
+
+test('chatgpt-controller: a level that settles on another name fails at once, without a click, and names it', async () => {
+  const realNow = Date.now;
+  let fakeNow = 7_100_000;
+  Date.now = () => { fakeNow += 1_000; return fakeNow; };
+  const pointerEvents = [];
+  let modeReads = 0;
+  const page = {
+    async navigate() {},
+    async evaluate(js) {
+      if (js.includes('const hasTurnstile')) return readyState();
+      if (js.includes('missing_prompt_textarea')) return { ok: true, rect: { x: 10, y: 10, w: 240, h: 48 } };
+      if (js.includes('mode_controls_not_found') && js.includes('clicked_mode_trigger') && js.includes('clicked_mode_option')) {
+        modeReads += 1;
+        return {
+          active: false, action: 'none', reason: 'mode_power_level_unconfirmed', targetIntent: 'extended-pro',
+          activeIntent: null, label: 'Extra High', settled: true, menuOpen: true, powerMin: 0, powerMax: 5, powerIndex: 5, targetPowerIndex: 5
+        };
+      }
+      throw new Error(`unexpected_eval:${js.slice(0, 80)}`);
+    },
+    async getUrl() { return 'https://chatgpt.com/c/level-unconfirmed'; },
+    async sendKey(key) { pointerEvents.push(`key:${key}`); },
+    async insertText() { throw new Error('insert_not_expected'); },
+    async moveMouse() {},
+    async mouseDown(x, y) { pointerEvents.push(`down:${x},${y}`); },
+    async mouseUp() {},
+    async setFileInputFiles() {}
+  };
+  const controller = new ChatGPTController({ page, selectors: {
+    promptTextarea: '#prompt-textarea', sendButton: 'button[data-testid="send-button"]',
+    stopButton: 'button[data-testid="stop-button"]', assistantMessage: '[data-message-author-role="assistant"]'
+  } });
+  try {
+    await assert.rejects(controller.query({ prompt: 'probe', timeoutMs: 20_000, modeIntent: 'extended-pro' }), (error) => {
+      assert.equal(error.message, 'mode_intent_activation_failed');
+      assert.equal(error.data.reason, 'mode_power_level_unconfirmed');
+      assert.equal(error.data.state.label, 'Extra High');
+      assert.deepEqual(error.data.attempts, []);
+      return true;
+    });
+    assert.deepEqual(pointerEvents, []);
+    assert.equal(modeReads, 1);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('chatgpt-controller: mode picker eval opens the model button, not the header switch between ChatGPT and Codex', async () => {
+  const js = await modePickerEvalJs();
+  modePickerNodes = [];
+  const dom = buildModePickerDom({ promptRect: { x: 300, y: 200, w: 600, h: 48 } });
+  // Keep only body and prompt: no menu is open.
+  modePickerNodes.splice(2);
+  const body = modePickerNodes[0];
+  modePickerNodes.push(
+    makeModePickerNode({
+      tag: 'button', text: 'ChatGPT',
+      attrs: { 'aria-label': 'Switch mode, current mode: ChatGPT', 'aria-haspopup': 'menu' },
+      rect: { x: 10, y: 10, w: 112, h: 32 }, tokens: ['button'], parent: body
+    }),
+    makeModePickerNode({
+      tag: 'button', text: '6.2 Sol Medium',
+      attrs: { 'aria-label': 'Select ChatGPT model', 'aria-haspopup': 'menu' },
+      rect: { x: 804, y: 256, w: 140, h: 36 }, tokens: ['button'], parent: body
+    })
+  );
+  const snap = vm.runInNewContext(js, dom);
+  assert.equal(snap.action, 'pointer_trigger');
+  assert.equal(snap.label, 'select chatgpt model 6.2 sol medium');
 });
 
 test('chatgpt-controller: the composer slider label does not read as a downgraded mode', async () => {
