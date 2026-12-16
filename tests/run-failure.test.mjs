@@ -14,11 +14,14 @@ import {
   freshRunAttempt,
   noteRunSubmission,
   parseRunFailure,
+  recordSendAcknowledged,
+  recordSendGesture,
   restartRunFailure,
   runFailureFor,
   runFailureLabel,
   runFailureLine,
   runFailureText,
+  savedRunSubmission,
   stampRunFailure,
   stepForRunPhase,
   strongerSubmission
@@ -220,7 +223,7 @@ test('run-failure: submission evidence only moves up', () => {
   assert.equal(error.failureSubmission, 'submitted');
 });
 
-test('run-failure: a restart takes the step from the run\'s last phase and records unknown', () => {
+test('run-failure: a restart takes the step from the run\'s last phase and records unknown for a record with no saved evidence', () => {
   for (const [phase, step] of [['resuming_conversation', 'navigate'], ['mode_intent_confirmed', 'mode'], ['typing_prompt', 'send'], ['reconciling_response', 'wait']]) {
     assert.deepEqual(restartRunFailure({ phase }), { step, code: 'interrupted_by_restart', submission: 'unknown' }, phase);
   }
@@ -251,4 +254,78 @@ test('run-failure: counts keep unregistered failures apart from explained ones',
     { status: 'success' },
     { status: 'running' }
   ]), { explained: 2, unregistered: 2, notRecorded: 1 });
+});
+
+// An attempt whose caller keeps a run record, and the states it was asked to
+// save, in order.
+function recordedAttempt({ refuse = () => false } = {}) {
+  const writes = [];
+  const attempt = freshRunAttempt('send', async (state) => {
+    if (refuse(state)) throw new Error(`disk refused ${state}`);
+    writes.push(state);
+  });
+  return { attempt, writes };
+}
+
+test('run-failure: an attempt saves unknown once, before its first gesture, and submitted on acknowledgement', async () => {
+  const { attempt, writes } = recordedAttempt();
+  await recordSendGesture(attempt);
+  assert.deepEqual([writes, attempt.submission], [['unknown'], 'unknown']);
+  // A later gesture of the same attempt writes nothing more.
+  await recordSendGesture(attempt);
+  assert.deepEqual(writes, ['unknown']);
+  recordSendAcknowledged(attempt);
+  recordSendAcknowledged(attempt);
+  assert.deepEqual([writes, attempt.submission, attempt.recordedSubmission], [['unknown', 'submitted'], 'submitted', 'submitted']);
+  // A gesture after the acknowledgement neither writes nor lowers the evidence.
+  await recordSendGesture(attempt);
+  assert.deepEqual([writes, attempt.submission], [['unknown', 'submitted'], 'submitted']);
+});
+
+test('run-failure: the pre-gesture write fails, so the attempt fails with submission_not_recorded and stays not-submitted', async () => {
+  const { attempt, writes } = recordedAttempt({ refuse: (state) => state === 'unknown' });
+  const error = await recordSendGesture(attempt).then(() => null, (caught) => caught);
+  assert.equal(error?.message, 'submission_not_recorded');
+  assert.equal(error.failureStep, 'send');
+  assert.equal(error.cause.message, 'disk refused unknown');
+  assert.deepEqual(error.data, { reason: 'disk refused unknown' });
+  assert.deepEqual([writes, attempt.submission, attempt.recordedSubmission], [[], 'not-submitted', 'not-submitted']);
+  assert.deepEqual(runFailureFor({ code: error.message, step: error.failureStep, submission: attempt.submission }), {
+    step: 'send', code: 'submission_not_recorded', submission: 'not-submitted'
+  });
+});
+
+test('run-failure: a failed write of submitted does not fail an acknowledged attempt', async () => {
+  const { attempt, writes } = recordedAttempt({ refuse: (state) => state === 'submitted' });
+  await recordSendGesture(attempt);
+  // Not awaited; its refusal is caught, so it surfaces nowhere.
+  recordSendAcknowledged(attempt);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual([writes, attempt.submission], [['unknown'], 'submitted']);
+});
+
+test('run-failure: an attempt with no run record keeps its evidence in memory only', async () => {
+  const attempt = freshRunAttempt();
+  await recordSendGesture(attempt);
+  assert.equal(attempt.submission, 'unknown');
+  recordSendAcknowledged(attempt);
+  assert.equal(attempt.submission, 'submitted');
+  await recordSendGesture(null);
+  recordSendAcknowledged(null);
+});
+
+test('run-failure: a restart takes the submission the record saved, and unknown from a record without it', () => {
+  for (const submission of SUBMISSIONS) {
+    assert.deepEqual(restartRunFailure({ phase: 'typing_prompt', submission }), { step: 'send', code: 'interrupted_by_restart', submission }, submission);
+  }
+  // A record written before the field existed, or holding a value this build
+  // does not know, makes no claim.
+  for (const submission of [undefined, null, 'sideways']) {
+    assert.equal(restartRunFailure({ phase: 'typing_prompt', submission }).submission, 'unknown', String(submission));
+  }
+  // A Dot run's checkpoint is its evidence.
+  assert.equal(restartRunFailure({ phase: 'sending', dotSubmission: { state: 'submitted' }, submission: null }).submission, 'submitted');
+  assert.equal(savedRunSubmission({ dotSubmission: { state: 'unknown' } }), 'unknown');
+  assert.equal(savedRunSubmission({ submission: 'not-submitted' }), 'not-submitted');
+  for (const record of [null, {}, { submission: 'sideways' }]) assert.equal(savedRunSubmission(record), null);
 });

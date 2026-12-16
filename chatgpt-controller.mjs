@@ -19,7 +19,7 @@ import {
 } from './chatgpt-response-mode.mjs';
 import { evaluateChatGptAnchor } from './chatgpt-compatibility-resolver.mjs';
 import { DEEP_RESEARCH_IFRAME_SELECTOR } from './deep-research-target.mjs';
-import { freshRunAttempt, noteRunSubmission, stampRunFailure } from './run-failure.mjs';
+import { freshRunAttempt, recordSendAcknowledged, recordSendGesture, stampRunFailure } from './run-failure.mjs';
 import {
   TRANSCRIPT_TURN_MAX_TEXT_CHARS,
   parseConversationCapture,
@@ -5897,7 +5897,8 @@ export class ChatGPTController {
         }
         if (i < lines.length - 1) {
           // Shift+Return is meant to add a line, but a page can send on it.
-          noteRunSubmission(this.currentRun, 'unknown');
+          await recordSendGesture(this.currentRun);
+          this.#throwIfStopRequested();
           await this.#sendKey('Return', { modifiers: ['shift'] });
         }
         // Brief pause every 50 lines to let the UI catch up
@@ -5908,7 +5909,8 @@ export class ChatGPTController {
     for (const ch of str) {
       this.#throwIfStopRequested();
       if (ch === '\n') {
-        noteRunSubmission(this.currentRun, 'unknown');
+        await recordSendGesture(this.currentRun);
+        this.#throwIfStopRequested();
         await this.#sendKey('Return', { modifiers: ['shift'] });
       } else {
         await this.page.insertText(ch);
@@ -6338,7 +6340,7 @@ export class ChatGPTController {
       const stopAppeared = Number(snap?.freshStopCount) > 0;
       const disabledWithoutPromptRead = !!snap?.sendDisabled && !(snap?.promptLen >= 0);
       if (stopAppeared || promptChanged || disabledWithoutPromptRead) {
-        noteRunSubmission(this.currentRun, 'submitted');
+        recordSendAcknowledged(this.currentRun);
         return true;
       }
       await sleep(pollMs);
@@ -6584,8 +6586,10 @@ export class ChatGPTController {
     if (res?.requestSubmit) {
       this.#throwIfStopRequested();
       // The script below may submit the form, so from here the prompt may
-      // have reached ChatGPT.
-      noteRunSubmission(this.currentRun, 'unknown');
+      // have reached ChatGPT. A stop that came during the write is honored
+      // before it.
+      await recordSendGesture(this.currentRun);
+      this.#throwIfStopRequested();
       const submitted = await this.#eval(`(() => {
         const visible = (n) => {
           if (!n) return false;
@@ -6692,7 +6696,7 @@ export class ChatGPTController {
         await this.#emitProgress({ sendDebug: lastSendDebug });
         await this.#clickAt(cx, cy, async () => {
           await this.#assertChatBeforeSend();
-          noteRunSubmission(this.currentRun, 'unknown');
+          await recordSendGesture(this.currentRun);
         });
         sent = await this.#waitForSendSignal({
           timeoutMs: 2200,
@@ -6712,7 +6716,8 @@ export class ChatGPTController {
 
     if (!sent && !res?.fallbackEnter) {
       this.#throwIfStopRequested();
-      noteRunSubmission(this.currentRun, 'unknown');
+      await recordSendGesture(this.currentRun);
+      this.#throwIfStopRequested();
       const submitAttempt = await this.#eval(`(() => {
         const visible = (n) => {
           if (!n) return false;
@@ -6892,7 +6897,8 @@ export class ChatGPTController {
         await this.#emitProgress({ sendDebug: lastSendDebug });
         await sleep(jitter(25, 90));
         await this.#assertChatBeforeSend();
-        noteRunSubmission(this.currentRun, 'unknown');
+        await recordSendGesture(this.currentRun);
+        this.#throwIfStopRequested();
         await this.#sendKey(key, { modifiers });
         sent = await this.#waitForSendSignal({
           timeoutMs: 1500,
@@ -8074,6 +8080,7 @@ export class ChatGPTController {
     attachments = [],
     timeoutMs = 10 * 60_000,
     onProgress = null,
+    recordSubmission = null,
     recipient = undefined,
     imageGeneration = false,
     modeIntent = null,
@@ -8088,7 +8095,7 @@ export class ChatGPTController {
     if (requestedRecipient.kind === 'dot') throw new Error('dot_binding_unconfirmed');
     if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('missing_prompt');
     if (prompt.length > 200_000) throw new Error('prompt_too_large');
-    const run = { kind: 'query', requested: false, requestedAt: null, reason: null, onProgress, ...freshRunAttempt() };
+    const run = { kind: 'query', requested: false, requestedAt: null, reason: null, onProgress, ...freshRunAttempt('navigate', recordSubmission) };
     this.currentRun = run;
     try {
       await this.#ensureChat({ timeoutMs });
@@ -8690,7 +8697,7 @@ export class ChatGPTController {
     };
   }
 
-  async research({ prompt, attachments = [], timeoutMs = 45 * 60_000, outDir = path.join(this.stateDir, 'downloads'), onProgress = null } = {}) {
+  async research({ prompt, attachments = [], timeoutMs = 45 * 60_000, outDir = path.join(this.stateDir, 'downloads'), onProgress = null, recordSubmission = null } = {}) {
     if (this.recipient.kind === 'dot') throw new Error('recipient_conflict');
     if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('missing_prompt');
     if (prompt.length > 200_000) throw new Error('prompt_too_large');
@@ -8699,7 +8706,7 @@ export class ChatGPTController {
       ? Math.max(Math.floor(requestedTimeoutMs), 60 * 60_000)
       : 60 * 60_000;
     return await this.mutex.run(async () => {
-      const run = { kind: 'research', requested: false, requestedAt: null, reason: null, onProgress, ...freshRunAttempt() };
+      const run = { kind: 'research', requested: false, requestedAt: null, reason: null, onProgress, ...freshRunAttempt('navigate', recordSubmission) };
       this.currentRun = run;
       let researchMeta = buildResearchMeta();
       try {
@@ -8779,7 +8786,7 @@ export class ChatGPTController {
     });
   }
 
-  async send({ text, timeoutMs = 3 * 60_000, stopAfterSend = false, onProgress = null } = {}) {
+  async send({ text, timeoutMs = 3 * 60_000, stopAfterSend = false, onProgress = null, recordSubmission = null } = {}) {
     if (this.recipient.kind === 'dot') throw new Error('recipient_conflict');
     const prompt = String(text || '');
     if (!prompt.trim()) throw new Error('missing_prompt');
@@ -8787,7 +8794,7 @@ export class ChatGPTController {
 
     // Like query, send runs inside its caller's runExclusive section; taking the
     // mutex here as well would wait on that section forever.
-    const run = { kind: 'send', requested: false, requestedAt: null, reason: null, onProgress, ...freshRunAttempt() };
+    const run = { kind: 'send', requested: false, requestedAt: null, reason: null, onProgress, ...freshRunAttempt('navigate', recordSubmission) };
     this.currentRun = run;
     try {
       const initialUrl = await this.getUrl().catch(() => '');

@@ -2,9 +2,9 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 import { atomicWriteFile } from './fs-utils.mjs';
-import { parseChatGptRecipient, parseDotRunFields } from './chatgpt-recipient.mjs';
+import { DOT_SUBMISSION_STATES, parseChatGptRecipient, parseDotRunFields } from './chatgpt-recipient.mjs';
 import { MODE_READ_LIMIT, modeReadFailureDetail } from './chatgpt-response-mode.mjs';
-import { countRunFailures, parseRunFailure, restartRunFailure } from './run-failure.mjs';
+import { countRunFailures, parseRunFailure, restartRunFailure, strongerSubmission } from './run-failure.mjs';
 import {
   LIVE_RUN_STATUSES,
   assertRunLifecycle,
@@ -207,8 +207,21 @@ function normalizeRun(input = {}) {
     // its code and whether the provider received the prompt (run-failure.mjs).
     // Null on records written before it existed.
     failure: parseRunFailure(input.failure),
+    // Whether the provider received the prompt, as the attempt's producer
+    // saved it: `unknown` before its first gesture that can send, `submitted`
+    // once the page acknowledged one. A run is created at `not-submitted`, so
+    // null means a record written before the field existed. A Dot run's
+    // evidence is its own checkpoint, `dotSubmission`.
+    submission: recipient?.kind !== 'dot' && DOT_SUBMISSION_STATES.includes(input.submission) ? input.submission : null,
     revision: Math.max(0, Number(input.revision) || 0)
   };
+}
+
+// The run's submission evidence after a write: it only rises, so a late or
+// repeated write never lowers it, and a write that does not name it keeps
+// what the record holds.
+function risenSubmission(current, next) {
+  return DOT_SUBMISSION_STATES.includes(next) ? strongerSubmission(current, next) : current;
 }
 
 function normalizeLoadedRun(raw) {
@@ -296,6 +309,9 @@ export function summarizeRun(run, { includeResearchMeta = false } = {}) {
   delete record.logicalRequest;
   delete record.materializedReplay;
   delete record.researchMeta;
+  // Evidence for restart recovery and finalize; a failed run shows it as
+  // `failure.submission`.
+  delete record.submission;
   if (!record.failure) delete record.failure;
   if (researchMeta) record.researchMeta = researchMeta;
   return record;
@@ -368,7 +384,8 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
   }
 
   async function create(record) {
-    const next = normalizeRun(record);
+    // A new run has made no attempt to send yet, whatever the caller passed.
+    const next = normalizeRun({ ...record, submission: 'not-submitted' });
     if (!next.id) throw new Error('missing_run_id');
     return await enqueueRunOp(next.id, async () => {
       if (records.has(next.id)) return safeClone(records.get(next.id));
@@ -386,6 +403,7 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
         ...current,
         ...(patchData || {}),
         researchMeta: mergeResearchMeta(current, patchData),
+        submission: risenSubmission(current.submission, patchData?.submission),
         id,
         startedAt: current.startedAt,
         updatedAt: Date.now()

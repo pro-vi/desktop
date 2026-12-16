@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 import { completionEvidenceFor } from './chatgpt-completion-evidence.mjs';
-import { freshRunAttempt, noteRunSubmission, stampRunFailure } from './run-failure.mjs';
+import { freshRunAttempt, recordSendAcknowledged, recordSendGesture, stampRunFailure } from './run-failure.mjs';
 import {
   captureAnswer,
   focusComposer,
@@ -583,6 +583,7 @@ export class OneShotController {
     attachments = [],
     timeoutMs = 10 * 60_000,
     onProgress = null,
+    recordSubmission = null,
     modeIntent = null,
     modelIntent = null,
     imageGeneration = false,
@@ -606,7 +607,7 @@ export class OneShotController {
     }
     // An intent the adapter does not know fails here, before any page work.
     const mode = this.#resolveModeIntent(modeIntent);
-    const run = { kind: 'query', requested: false, requestedAt: null, reason: null, onProgress, sendClicked: false, pageNotices: [], ...freshRunAttempt() };
+    const run = { kind: 'query', requested: false, requestedAt: null, reason: null, onProgress, sendClicked: false, pageNotices: [], ...freshRunAttempt('navigate', recordSubmission) };
     this.currentRun = run;
     let sent = false;
     try {
@@ -909,7 +910,8 @@ export class OneShotController {
         if (lines[i]) await this.page.insertText(lines[i]);
         if (i < lines.length - 1) {
           // Shift+Return is meant to add a line, but a page can send on it.
-          noteRunSubmission(this.currentRun, 'unknown');
+          await recordSendGesture(this.currentRun);
+          this.#throwIfStopRequested();
           await this.page.sendKey('Return', { modifiers: ['shift'] });
         }
       }
@@ -919,7 +921,7 @@ export class OneShotController {
       if (afterTyping.userTurns > baseline.userTurns) {
         // A new user turn is the same proof a send gets: the provider holds
         // (part of) the prompt.
-        noteRunSubmission(this.currentRun, 'submitted');
+        recordSendAcknowledged(this.currentRun);
         throw namedError('prompt_sent_early', { userTurns: afterTyping.userTurns, conversationUrl: await this.getUrl().catch(() => null) });
       }
       const staged = await this.#eval(readComposer);
@@ -1000,12 +1002,14 @@ export class OneShotController {
       throw namedError('send_not_triggered', { sendDebug: { found: !!send?.found, enabled: !!send?.enabled, clicked: false } });
     }
     await this.#recheckBeforeSend(recheck);
+    this.#throwIfStopRequested();
+    await recordSendGesture(this.currentRun);
+    this.#throwIfStopRequested();
+    // Read after the write, so the click lands where Send is now.
     send = await this.#eval(readSendButton);
     if (!send?.found || !send.enabled) {
       throw namedError('send_not_triggered', { sendDebug: { found: !!send?.found, enabled: !!send?.enabled, clicked: false } });
     }
-    this.#throwIfStopRequested();
-    noteRunSubmission(this.currentRun, 'unknown');
     await this.#clickRect(send.rect);
     if (this.currentRun) this.currentRun.sendClicked = true;
     const ackStart = Date.now();
@@ -1015,7 +1019,7 @@ export class OneShotController {
       // empty for a moment and refill when the provider refuses (Kimi did).
       const turns = await this.#eval(readTurns);
       if (turns.userTurns > baseline.userTurns || turns.stopVisible) {
-        noteRunSubmission(this.currentRun, 'submitted');
+        recordSendAcknowledged(this.currentRun);
         return { acknowledgedBy: turns.userTurns > baseline.userTurns ? 'user_turn' : 'stop_control' };
       }
       if (this.#isRefusal(turns.notice)) throw namedError('send_refused', { notice: turns.notice, stage: 'at_send' });

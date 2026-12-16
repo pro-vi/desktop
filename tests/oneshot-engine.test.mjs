@@ -116,7 +116,7 @@ function renderSite(state) {
   rows.push(el('div', {
     attrs: { id: 'send' },
     matches: hasText && !(state.sendOff > 0) ? ['#send'] : ['#send', '#send.off'],
-    rect: { x: 520, y: 600, w: 30, h: 30 },
+    rect: state.sendRect || { x: 520, y: 600, w: 30, h: 30 },
     onClick: () => state.onSend?.(state)
   }));
   if (state.hiddenStop) rows.push(el('div', { matches: ['#stop-hidden'], hidden: true }));
@@ -1077,8 +1077,9 @@ test('oneshot-engine: each failure carries the step it ran in and the attempt\'s
   }
 });
 
-test('oneshot-engine: a prompt the page sent while it was typed records submitted', async () => {
-  const { state, page } = makeSite();
+// A page that sends what the composer holds on Shift+Return, as a provider
+// can, instead of adding a line.
+function sendOnShiftReturn(page, state) {
   const sendKey = page.sendKey;
   page.sendKey = async (key, options) => {
     if (key === 'Return' && options?.modifiers?.includes('shift')) {
@@ -1088,6 +1089,11 @@ test('oneshot-engine: a prompt the page sent while it was typed records submitte
     }
     await sendKey(key, options);
   };
+}
+
+test('oneshot-engine: a prompt the page sent while it was typed records submitted', async () => {
+  const { state, page } = makeSite();
+  sendOnShiftReturn(page, state);
   const error = await queryFailure(controllerFor(page), { prompt: 'line one\nline two' });
   assert.deepEqual([error.message, error.failureStep, error.failureSubmission], ['prompt_sent_early', 'send', 'submitted']);
   assert.equal(state.sendClicks, 0);
@@ -1100,4 +1106,99 @@ test('oneshot-engine: a prompt typed with Shift+Return records unknown, one type
     assert.deepEqual([error.message, error.failureStep, error.failureSubmission], ['prompt_staging_failed', 'send', submission], prompt);
     assert.equal(state.sendClicks, 0);
   }
+});
+
+// The Send button's center on the fake site, where a click sends.
+const SEND_CLICK = [535, 615];
+const sentGestures = (page) => ({
+  sendClicks: page.clicks.filter(([x, y]) => x === SEND_CLICK[0] && y === SEND_CLICK[1]).length,
+  shiftReturns: page.keys.filter((key) => key === 'shift+Return').length
+});
+
+// A one-line prompt's first send gesture is the Send click; a two-line
+// prompt's is the Shift+Return between its lines.
+const FIRST_GESTURE_PROMPTS = ['probe', 'line one\nline two'];
+
+test('oneshot-engine: the pre-gesture write fails, so no gesture is issued', async () => {
+  for (const prompt of FIRST_GESTURE_PROMPTS) {
+    const { state, page } = makeSite({ timeline: stableAnswer(answerTree.plain('never')) });
+    const error = await queryFailure(controllerFor(page), {
+      prompt,
+      recordSubmission: async () => { throw new Error('run record write refused by the test'); }
+    });
+    assert.equal(error.message, 'submission_not_recorded', prompt);
+    assert.deepEqual(sentGestures(page), { sendClicks: 0, shiftReturns: 0 }, prompt);
+    assert.equal(state.sendClicks, 0);
+  }
+});
+
+test('oneshot-engine: a stop requested while the pre-gesture write is pending issues no gesture and keeps unknown', async () => {
+  for (const prompt of FIRST_GESTURE_PROMPTS) {
+    const { state, page } = makeSite({ timeline: stableAnswer(answerTree.plain('never')) });
+    const controller = controllerFor(page);
+    const error = await queryFailure(controller, {
+      prompt,
+      recordSubmission: async (submission) => {
+        if (submission === 'unknown') await controller.requestStop();
+      }
+    });
+    assert.deepEqual([error.message, error.failureSubmission], ['query_aborted', 'unknown'], prompt);
+    assert.deepEqual(sentGestures(page), { sendClicks: 0, shiftReturns: 0 }, prompt);
+    assert.equal(state.sendClicks, 0);
+  }
+});
+
+test('oneshot-engine: Send is located after the pre-gesture write, so a button that moved during it is still clicked', async () => {
+  const { state, page } = makeSite({ timeline: stableAnswer(answerTree.plain('Answer')) });
+  const result = await controllerFor(page).query({
+    prompt: 'probe',
+    timeoutMs: 2_000,
+    recordSubmission: async (submission) => {
+      if (submission === 'unknown') state.sendRect = { x: 700, y: 640, w: 30, h: 30 };
+    }
+  });
+  assert.equal(result.meta.completionEvidence.source, 'assistant-node');
+  assert.equal(state.sendClicks, 1);
+});
+
+test('oneshot-engine: unknown is saved once before the first send gesture, and submitted on the acknowledgement', async () => {
+  for (const prompt of ['probe', 'line one\nline two']) {
+    const { page } = makeSite({ timeline: stableAnswer(answerTree.plain('Answer')) });
+    const writes = [];
+    const result = await controllerFor(page).query({
+      prompt,
+      timeoutMs: 2_000,
+      recordSubmission: async (submission) => writes.push([submission, sentGestures(page)])
+    });
+    assert.equal(result.meta.completionEvidence.source, 'assistant-node');
+    assert.deepEqual(writes, [
+      ['unknown', { sendClicks: 0, shiftReturns: 0 }],
+      ['submitted', { sendClicks: 1, shiftReturns: prompt.includes('\n') ? 1 : 0 }]
+    ], prompt);
+  }
+});
+
+test('oneshot-engine: a failed write of submitted does not fail an acknowledged query', async () => {
+  const { state, page } = makeSite({ timeline: stableAnswer(answerTree.plain('Answer')) });
+  const writes = [];
+  const result = await controllerFor(page).query({
+    prompt: 'probe',
+    timeoutMs: 2_000,
+    recordSubmission: async (submission) => {
+      if (submission === 'submitted') throw new Error('run record write refused by the test');
+      writes.push(submission);
+    }
+  });
+  assert.equal(result.meta.completionEvidence.source, 'assistant-node');
+  assert.deepEqual(writes, ['unknown']);
+  assert.equal(state.sendClicks, 1);
+});
+
+test('oneshot-engine: a prompt the page sent while it was typed saves submitted', async () => {
+  const { state, page } = makeSite();
+  sendOnShiftReturn(page, state);
+  const writes = [];
+  const error = await queryFailure(controllerFor(page), { prompt: 'line one\nline two', recordSubmission: async (submission) => writes.push(submission) });
+  assert.deepEqual([error.message, error.failureSubmission], ['prompt_sent_early', 'submitted']);
+  assert.deepEqual(writes, ['unknown', 'submitted']);
 });

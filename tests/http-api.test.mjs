@@ -20,6 +20,7 @@ import {
   createTranscriptSyncService
 } from '../transcript-sync.mjs';
 import { createConversationArtifactDescriptor } from '../conversation-artifact-contract.mjs';
+import { freshRunAttempt, recordSendGesture } from '../run-failure.mjs';
 
 async function req({ port, token, method, pth, body, headers = {} }) {
   const res = await fetch(`http://127.0.0.1:${port}${pth}`, {
@@ -11109,9 +11110,8 @@ function failingQueryController(code, stamp = null) {
 
 async function failedSyncRun(t, controller, body = {}) {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-run-failure-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const api = await startWaitKindsServer({ stateDir, controller });
-  t.after(() => api.close());
+  t.after(() => closeAndRemove(api, stateDir));
   const response = await req({ port: api.port, token: 'secret', method: 'POST', pth: '/query', body: { key: 'wait-kinds', prompt: 'probe', ...body } });
   const runs = (await req({ port: api.port, token: 'secret', method: 'POST', pth: '/runs/list', body: {} })).data.runs;
   assert.equal(runs.length, 1);
@@ -11205,4 +11205,168 @@ test('http-api: a mode downgrade found at finalize records submitted', async (t)
   assert.equal(response.data.data?.reason, 'mode_intent_downgrade_detected');
   assert.equal(run.label, 'ChatGPT mode downgraded');
   assert.deepEqual(run.failure, { step: 'finalize', code: 'mode_intent_activation_failed', submission: 'submitted' });
+});
+
+// Stops a test server, waits for the tool-usage write its close starts, then
+// removes its state directory. Hooks run in the order they were added, and a
+// directory removed before that write would be made again by it.
+async function closeAndRemove(api, stateDir) {
+  await api.close();
+  await api.server.flushToolUsage();
+  await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+}
+
+// A fake producer for every entry point that can send. Each method saves what
+// `save` says through the callback it was given, then fails with `code`
+// unstamped, so the run's submission can come only from its record.
+function recordingController({ save = [], code = 'timeout_waiting_for_response' } = {}) {
+  const calls = [];
+  const produce = (method) => async ({ recordSubmission }) => {
+    calls.push(method);
+    const states = typeof save === 'function' ? save(calls.length) : save;
+    for (const state of states) await recordSubmission(state);
+    throw new Error(code);
+  };
+  return {
+    calls,
+    runExclusive: async (fn) => await fn(),
+    ensureReady: async () => ({ ok: true }),
+    query: produce('query'),
+    research: produce('research'),
+    send: produce('send'),
+    getUrl: async () => 'https://chatgpt.com/'
+  };
+}
+
+async function savedRun(stateDir, runId) {
+  return JSON.parse(await fs.readFile(path.join(stateDir, 'runs', `${runId}.json`), 'utf8'));
+}
+
+test('http-api: query, research, send and retry each save their submission evidence in their own run record', { timeout: 20_000 }, async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-submission-producers-'));
+  // Every call saves unknown, then submitted, except the retry (the fourth
+  // call), which fails before any gesture.
+  const controller = recordingController({ save: (call) => (call === 4 ? [] : ['unknown', 'submitted']) });
+  const api = await startWaitKindsServer({ stateDir, controller });
+  t.after(() => closeAndRemove(api, stateDir));
+  const call = (pth, body) => req({ port: api.port, token: 'secret', method: 'POST', pth, body });
+  const queried = await call('/query', { key: 'wait-kinds', prompt: 'probe' });
+  // A research run runs detached; it finishes before the tab takes the next.
+  const researched = await call('/research', { key: 'wait-kinds', prompt: 'Investigate this.' });
+  const researchRunId = researched.data.runId;
+  await waitFor(async () => (await api.runOf(researchRunId))?.finishedAt, { timeoutMs: 2_000 });
+  const sent = await call('/send', { key: 'wait-kinds', text: 'probe' });
+  const retried = await call('/runs/retry', { runId: queried.data.runId });
+  assert.deepEqual(controller.calls, ['query', 'research', 'send', 'query']);
+  assert.deepEqual([queried.res.status, sent.res.status, retried.res.status], [408, 408, 408]);
+  const failure = { step: 'wait', code: 'timeout_waiting_for_response', submission: 'submitted' };
+  for (const runId of [queried.data.runId, researchRunId, sent.data.runId]) {
+    const saved = await savedRun(stateDir, runId);
+    assert.equal(saved.submission, 'submitted', saved.kind);
+    assert.deepEqual(saved.failure, failure, saved.kind);
+  }
+  assert.deepEqual(queried.data.failure, failure);
+  // The retry is a new run: it starts at not-submitted, not at the original's
+  // evidence.
+  const retry = await savedRun(stateDir, retried.data.runId);
+  assert.equal(retry.retryOf, queried.data.runId);
+  assert.equal(retry.submission, 'not-submitted');
+  assert.deepEqual(retry.failure, { ...failure, submission: 'not-submitted' });
+});
+
+test('http-api: controller send_not_triggered after a gesture records unknown from the saved record alone', async (t) => {
+  const { response, run, saved } = await failedSyncRun(t, recordingController({ save: ['unknown'], code: 'send_not_triggered' }));
+  assert.equal(saved.submission, 'unknown');
+  assert.deepEqual(run.failure, { step: 'send', code: 'send_not_triggered', submission: 'unknown' });
+  assert.deepEqual(response.data.failure, run.failure);
+  assert.equal(run.label, 'Send not confirmed');
+  assert.match(run.detail, /may have reached the provider/);
+});
+
+test('http-api: a failure before any send gesture records not-submitted in the run record', async (t) => {
+  const { run, saved } = await failedSyncRun(t, recordingController({ save: [], code: 'mode_intent_activation_failed' }));
+  assert.equal(saved.submission, 'not-submitted');
+  assert.deepEqual(run.failure, { step: 'mode', code: 'mode_intent_activation_failed', submission: 'not-submitted' });
+});
+
+test('http-api: the pre-gesture write fails, so no gesture is issued', async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-submission-refused-'));
+  const writeFile = fs.writeFile;
+  let refuse = false;
+  t.mock.method(fs, 'writeFile', async (file, ...args) => {
+    if (refuse && typeof file === 'string' && file.startsWith(path.join(stateDir, 'runs', '.'))) throw new Error('run record write refused by the test');
+    return await writeFile(file, ...args);
+  });
+  let gestures = 0;
+  // A producer's send step, as the controller and the engine run it.
+  const controller = {
+    query: async ({ recordSubmission }) => {
+      const attempt = freshRunAttempt('send', recordSubmission);
+      refuse = true;
+      try {
+        await recordSendGesture(attempt);
+        gestures += 1;
+      } finally {
+        refuse = false;
+      }
+    },
+    getUrl: async () => 'https://chatgpt.com/'
+  };
+  const api = await startWaitKindsServer({ stateDir, controller });
+  t.after(() => closeAndRemove(api, stateDir));
+  const response = await req({ port: api.port, token: 'secret', method: 'POST', pth: '/query', body: { key: 'wait-kinds', prompt: 'probe' } });
+  assert.equal(gestures, 0);
+  assert.equal(response.data.error, 'submission_not_recorded');
+  assert.equal((await savedRun(stateDir, response.data.runId)).failure.code, 'submission_not_recorded');
+});
+
+// A run cut off by a restart: the first app's producer saves `save`, then
+// never returns, and a second app starts on a copy of the state directory
+// taken at that moment, as a crash would leave it.
+async function runAfterRestart(t, save) {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-restart-before-'));
+  const restartedDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-restart-after-'));
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let cut;
+  const reachedCut = new Promise((resolve) => { cut = resolve; });
+  const controller = {
+    query: async ({ recordSubmission }) => {
+      for (const state of save) await recordSubmission(state);
+      cut();
+      await gate;
+      throw new Error('cut_off_by_test');
+    },
+    getUrl: async () => 'https://chatgpt.com/'
+  };
+  const first = await startWaitKindsServer({ stateDir, controller });
+  const runId = await first.submit();
+  // The first app's run then fails and writes its final record; that write
+  // lands before its directory is removed.
+  t.after(async () => {
+    release();
+    await waitFor(async () => (await first.runOf(runId))?.finishedAt, { timeoutMs: 5_000 });
+    await closeAndRemove(first, stateDir);
+  });
+  await reachedCut;
+  await fs.cp(path.join(stateDir, 'runs'), path.join(restartedDir, 'runs'), { recursive: true });
+  const second = await startWaitKindsServer({ stateDir: restartedDir, controller: { getUrl: async () => 'https://chatgpt.com/' } });
+  t.after(() => closeAndRemove(second, restartedDir));
+  return { run: await second.runOf(runId), saved: await savedRun(restartedDir, runId) };
+}
+
+test('http-api: a run cut off by a restart recovers the submission its record saved', { timeout: 10_000 }, async (t) => {
+  for (const [name, save, submission] of [
+    ['a run cut off before any send gesture recovers not-submitted', [], 'not-submitted'],
+    ['a restart after the pre-gesture write recovers unknown', ['unknown'], 'unknown'],
+    ['an acknowledged send recovers submitted after a restart', ['unknown', 'submitted'], 'submitted']
+  ]) {
+    await t.test(name, async (t) => {
+      const { run, saved } = await runAfterRestart(t, save);
+      assert.equal(run.status, 'interrupted');
+      assert.equal(run.failure.code, 'interrupted_by_restart');
+      assert.equal(run.failure.submission, submission);
+      assert.deepEqual(saved.failure, run.failure);
+    });
+  }
 });

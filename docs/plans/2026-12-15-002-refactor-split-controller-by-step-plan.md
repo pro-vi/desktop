@@ -125,7 +125,7 @@ touch one step module plus orchestration; that is a projection, not a test.
 | Role / meaning | Existing repo term | Chosen name | Owner / placement | Status | Second consumer / reason | GR6 sibling disposition |
 |---|---|---|---|---|---|---|
 | The browser page one ChatGPT controller drives: run a script, click, type, wait under a deadline, run a compatibility capability | `this.page`, `#eval`, `#clickAt`, `#sendKey`, `#runResponseObservationWithDeadline`, `runCompatibilityCapability` | `ChatGPTPage` | `chatgpt-page.mjs` | new | every step module below | `OneShotController` keeps its own `this.page` use; not merged (C1) |
-| The run the controller is executing now: progress patches and stop checks | `currentRun`, `#emitProgress`, `#throwIfStopRequested` | `currentRun` (an object with `progress()`, `throwIfStopRequested()`, the `step` it is in, and its `submission` evidence, which only moves up through `noteRunSubmission`) | owned by `ChatGPTController`, passed to steps | reuse | every step module | none |
+| The run the controller is executing now: progress patches and stop checks | `currentRun`, `#emitProgress`, `#throwIfStopRequested` | `currentRun` (an object with `progress()`, `throwIfStopRequested()`, the `step` it is in, and its `submission` evidence, which only moves up through `recordSendGesture` and `recordSendAcknowledged`; when the caller keeps a run record, also `recordSubmission` and `recordedSubmission` from `freshRunAttempt`) | owned by `ChatGPTController`, passed to steps | reuse | every step module | none |
 | Opening the chat, readiness, challenge detection, blocked state | `#ensureChat`, `ensureReady`, `detectChallenge`, `prepareChatEntry`, `#navigateToNewDocument` | entry step | `chatgpt-entry.mjs` | new | `query`, `research`, `send`, dot, `conversation-catalog-sync.mjs` | none |
 | Operating the page's mode and model picker until it shows the requested intent | `#applyModeIntentImpl`, `#applyModelIntentImpl`, `buildModeIntentProvenance` | mode picker step | `chatgpt-mode-picker.mjs` | new | `query`, `research`, image generation | distinct from `chatgpt-mode-intent.mjs` (the intent vocabulary) and `chatgpt-response-mode.mjs` (reading which model wrote an answer) |
 | Putting the prompt and files in the composer and getting the send acknowledged | `#focusPromptImpl`, `#typePrompt*`, `#attachFilesImpl`, `#openComposerAction`, `#clickSendImpl`, `#waitForSendSignal`, `#readPromptDelivery` | send step | `chatgpt-send.mjs` | new | `query`, `research` (`#openComposerAction`), `send` | none |
@@ -245,10 +245,14 @@ stays as it is (changing it is a behavior change).
   `ChatGPTPage`; the controller holds one instance and its private methods
   delegate. `mouse` state moves into `ChatGPTPage`. `currentRun` stays on the
   controller; steps receive an object with `progress()`,
-  `throwIfStopRequested()`, `step` and `submission`. A step that issues a
-  gesture that can send marks `submission` `unknown` first, and `submitted`
-  on the acknowledgement (`noteRunSubmission` in `run-failure.mjs`); an error
-  leaving the run is stamped with both (`stampRunFailure`).
+  `throwIfStopRequested()`, `step` and `submission`, and, when the caller
+  keeps a run record, the `recordSubmission` callback and
+  `recordedSubmission` that `freshRunAttempt` adds. A step that issues a
+  gesture that can send awaits `recordSendGesture` first, which saves
+  `unknown` in the run record and throws if it cannot, then checks for a
+  stop before the gesture; it calls `recordSendAcknowledged` on the
+  acknowledgement (both in `run-failure.mjs`); an error leaving the run is
+  stamped with both (`stampRunFailure`).
 - **Test scenarios:** *Integration:* full `npm test` green; traces identical
   to U1's baseline.
 - **Verification:** No step code calls `this.page.evaluate` directly.

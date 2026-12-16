@@ -171,11 +171,12 @@ server), as `run-waiter.mjs` imports `run-lifecycle.mjs` today.
   gesture, the attempt's record is written durably with `submission:
   unknown`; if that write fails, no gesture is issued. After the provider's
   acknowledgement (the signals the send step already waits for), the record
-  becomes `submitted`. A failure before the durable write leaves
-  `not-submitted`. Stronger evidence is never overwritten by weaker evidence
-  through stop, exception or finalize. A run recovered after a restart takes
-  the attempt's recorded value, and `unknown` when none was recorded after a
-  send began. Checked at contact (2026-12-15): `/query` and `/send` call
+  becomes `submitted`; that write is not awaited, and if it fails it is
+  ignored, so a restart before finalize then recovers `unknown`. A failure
+  before the durable write leaves `not-submitted`. Stronger evidence is never
+  overwritten by weaker evidence through stop, exception or finalize. A run
+  recovered after a restart takes the attempt's recorded value, and `unknown`
+  from a record written before the field existed. Checked at contact (2026-12-15): `/query` and `/send` call
   `setActiveQuery` before `createRunRecord`, so that first durable patch fails
   with `run_not_found` and `durableRunPatchFromActive` swallows it. It loses
   nothing: `createRunRecord` writes every field the patch carried, and no send
@@ -207,8 +208,8 @@ What the record tells the agent:
 
 | `submission` | Recorded when | Can a resend duplicate the prompt? | Named test |
 |---|---|---|---|
-| `not-submitted` | the attempt failed before its durable pre-gesture write | no | "a failure before any send gesture records not-submitted" |
-| `unknown` | a gesture may have been issued and no acknowledgement was seen, or a restart found a send begun and nothing more | yes | "controller send_not_triggered after a gesture records unknown"; "a restart after the pre-gesture write recovers unknown" |
+| `not-submitted` | the attempt failed before its durable pre-gesture write, or a restart found that write not yet made | no | "a failure before any send gesture records not-submitted"; "a run cut off before any send gesture recovers not-submitted" |
+| `unknown` | a gesture may have been issued and no acknowledgement was seen, or a restart found the pre-gesture write and no saved acknowledgement, or a record written before the field existed | yes | "controller send_not_triggered after a gesture records unknown"; "a restart after the pre-gesture write recovers unknown" |
 | `submitted` | the acknowledgement was seen | yes | "a mode downgrade found at finalize records submitted" |
 
 Invariant for new writes: `failure` is present iff `status` is `error`,
@@ -281,15 +282,30 @@ behavior does not change.
 - **Checkpoint:** auto — `npm test`; the registry test fails when a literal
   code thrown by either producer is missing from the registry (it reads both
   files).
-- **Built in stage 1 (2026-12-15).** The submission evidence is kept in
-  memory per attempt by the code that runs the send, and errors carry it out.
-  A run interrupted by a restart records `submission: unknown` whatever its
-  last phase (a Dot run keeps its saved checkpoint), until stage 2 adds the
-  durable pre-gesture write. The registry supplies a code's step and label
-  only; `mapErrorToHttp` and `DOT_HTTP_ERROR_STATUS` are unchanged.
-  `failureStage` is kept beside `failure`. A blocking `/query`, retry or
-  `/send` error body carries `runId` and `failure` once its run exists, and
-  `agentify_query` prints them under the error code.
+- **Built (2026-12-15).** The run record holds the attempt's evidence as
+  `submission` (the `DOT_SUBMISSION_STATES` names), created at
+  `not-submitted`; the store never lowers it, and a record without it was
+  written before it existed. `query()`, `research()` and `send()` in the
+  controller and the engine's `query()` take a `recordSubmission` callback
+  beside `onProgress`; before each gesture that can send they await
+  `recordSendGesture`, which saves `unknown` once per attempt through it and,
+  if the write fails, throws `submission_not_recorded` (step `send`,
+  submission `not-submitted`) with no gesture made, and a stop requested
+  during the write is honored before the gesture. On the acknowledgement
+  they call `recordSendAcknowledged`, which issues the `submitted` write
+  without awaiting it and ignores its failure: the in-memory `submitted`
+  reaches finalize. `http-api.mjs` passes a `runStore.patch` that refuses a
+  finished run at all four call sites. `runFailureForError` is the one place
+  that takes the stronger of the in-memory and recorded evidence
+  (`savedRunSubmission`, which reads a Dot run's checkpoint too); a restart
+  takes the recorded value, and `unknown` from a record without it. Dot
+  keeps `dotSubmission`, saved by `recordDotSubmission` before its submit,
+  and has no `submission` field. The registry supplies a code's step and
+  label only; `DOT_HTTP_ERROR_STATUS` is unchanged, and `mapErrorToHttp`
+  gains only `submission_not_recorded` (500). `failureStage` is kept beside
+  `failure`. A blocking `/query`, retry or `/send` error body carries `runId`
+  and `failure` once its run exists, and `agentify_query` prints them under
+  the error code.
 
 ### U2. Conversation reads say why they failed
 
@@ -464,7 +480,7 @@ reopen it:
 | Risk | Mitigation |
 |---|---|
 | A thrown code is missing from the registry and shows as `unregistered_failure` | The registry test reads both producers' literal codes; `unregistered_failure` is counted separately |
-| The durable pre-gesture write adds latency to every send | One small patch per attempt; measured in U1's tests against the send step's existing timing |
+| The durable pre-gesture write adds latency to every send | One awaited patch per attempt (`unknown`); the `submitted` patch is not awaited. Measured by a script, not by U1's tests: median 3.7 ms, 90th percentile 60 ms, max 301 ms over 80 run-record patches, at load average about 279 from other work on the machine (2026-12-15) |
 | The step wrappers change error objects that tests match on | Wrappers add fields and keep `.message`; `npm test` is the check |
 | An outside script matches error text | Codes stay in the text (C1, Mixed versions) |
 | Another session repairs ChatGPT page code in the same files meanwhile | Units are small and land one per commit |

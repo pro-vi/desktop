@@ -772,15 +772,76 @@ test('run-store: restart recovery writes the failure from the run\'s last live p
   t.after(async () => fs.rm(stateDir, { recursive: true, force: true }));
   const store = createRunStore(stateDir);
   await store.load();
-  // A phase before the send step still records unknown: the saved phase can
-  // lag a send.
+  // Cut off before any gesture that can send: the record still holds the
+  // `not-submitted` it was created with, since `unknown` is saved before a
+  // gesture.
   await store.create({ id: 'live-at-navigate', kind: 'query', status: 'running', phase: 'resuming_conversation' });
   const reloaded = createRunStore(stateDir);
   await reloaded.load();
   const [interrupted] = await reloaded.finalizeStaleRunning({ status: 'interrupted', detail: 'Interrupted by Agentify Desktop restart.' });
-  const failure = { step: 'navigate', code: 'interrupted_by_restart', submission: 'unknown' };
+  const failure = { step: 'navigate', code: 'interrupted_by_restart', submission: 'not-submitted' };
   assert.equal(interrupted.phase, 'interrupted');
   assert.deepEqual(interrupted.failure, failure);
   const persisted = JSON.parse(await fs.readFile(path.join(stateDir, 'runs', 'live-at-navigate.json'), 'utf8'));
   assert.deepEqual(persisted.failure, failure);
+});
+
+test('run-store: a new run is created at not-submitted whatever the caller passed, and a Dot run keeps its own checkpoint', async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-run-store-submission-'));
+  t.after(async () => fs.rm(stateDir, { recursive: true, force: true }));
+  const store = createRunStore(stateDir);
+  await store.load();
+  const created = await store.create({ id: 'fresh-run', kind: 'query', status: 'running', submission: 'submitted' });
+  assert.equal(created.submission, 'not-submitted');
+  const persisted = JSON.parse(await fs.readFile(path.join(stateDir, 'runs', 'fresh-run.json'), 'utf8'));
+  assert.equal(persisted.submission, 'not-submitted');
+  // The failure line carries it for a failed run; a summary does not.
+  assert.equal('submission' in store.getSummary('fresh-run'), false);
+  const recipient = { kind: 'dot', dotUrl: 'https://chatgpt.com/dots/fixture-conversation' };
+  const dot = await store.create({ id: 'dot-run', kind: 'send', status: 'running', recipient, dotSubmission: initialDotSubmission(), logicalRequest: { recipient, prompt: 'fixture' } });
+  assert.equal(dot.submission, null);
+  assert.equal((await store.patch('dot-run', { submission: 'unknown' })).submission, null);
+});
+
+test('run-store: the recorded submission never decreases', async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-run-store-submission-rises-'));
+  t.after(async () => fs.rm(stateDir, { recursive: true, force: true }));
+  const store = createRunStore(stateDir);
+  await store.load();
+  await store.create({ id: 'rising', kind: 'query', status: 'running' });
+  assert.equal((await store.patch('rising', { submission: 'unknown' })).submission, 'unknown');
+  assert.equal((await store.patch('rising', { submission: 'not-submitted' })).submission, 'unknown');
+  assert.equal((await store.patch('rising', { submission: 'submitted' })).submission, 'submitted');
+  // A late write of a weaker state, or a write that names none, keeps it.
+  assert.equal((await store.patch('rising', { submission: 'not-submitted' })).submission, 'submitted');
+  assert.equal((await store.patch('rising', { submission: 'unknown' })).submission, 'submitted');
+  assert.equal((await store.patch('rising', { phase: 'waiting_for_response', submission: null })).submission, 'submitted');
+  const persisted = JSON.parse(await fs.readFile(path.join(stateDir, 'runs', 'rising.json'), 'utf8'));
+  assert.equal(persisted.submission, 'submitted');
+});
+
+test('run-store: restart recovery takes the submission the record saved, and unknown from an older record without it', async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-run-store-restart-submission-'));
+  t.after(async () => fs.rm(stateDir, { recursive: true, force: true }));
+  const store = createRunStore(stateDir);
+  await store.load();
+  // `unknown` was saved before a gesture; nothing after it.
+  await store.create({ id: 'after-gesture', kind: 'query', status: 'running', phase: 'sending_prompt' });
+  await store.patch('after-gesture', { submission: 'unknown' });
+  // The page acknowledged the send.
+  await store.create({ id: 'acknowledged', kind: 'query', status: 'running', phase: 'sending_prompt' });
+  await store.patch('acknowledged', { submission: 'unknown' });
+  await store.patch('acknowledged', { submission: 'submitted' });
+  // Written by a build before the field: no evidence.
+  await fs.writeFile(path.join(stateDir, 'runs', 'older.json'), JSON.stringify({
+    id: 'older', kind: 'query', status: 'running', phase: 'resuming_conversation', startedAt: 100, updatedAt: 200
+  }));
+  const reloaded = createRunStore(stateDir);
+  await reloaded.load();
+  assert.equal(reloaded.get('older').submission, null);
+  await reloaded.finalizeStaleRunning({ status: 'interrupted', detail: 'Interrupted by Agentify Desktop restart.' });
+  assert.deepEqual(reloaded.get('after-gesture').failure, { step: 'send', code: 'interrupted_by_restart', submission: 'unknown' });
+  assert.deepEqual(reloaded.get('acknowledged').failure, { step: 'send', code: 'interrupted_by_restart', submission: 'submitted' });
+  assert.deepEqual(reloaded.get('older').failure, { step: 'navigate', code: 'interrupted_by_restart', submission: 'unknown' });
+  assert.equal(reloaded.get('older').submission, null);
 });

@@ -80,6 +80,7 @@ import {
   runFailureFor,
   runFailureLabel,
   runFailureText,
+  savedRunSubmission,
   stampRunFailure,
   strongerSubmission
 } from './run-failure.mjs';
@@ -186,6 +187,7 @@ function mapErrorToHttp(error) {
   if (msg === 'prompt_staging_failed') return { code: 409, body: { error: msg, ...stagingFailureFields(error?.data), data: error?.data || null } };
   if (msg === 'send_not_triggered') return { code: 409, body: { error: 'send_not_triggered', data: error?.data || null } };
   if (msg === 'composer_submit_disabled') return { code: 409, body: { error: 'composer_submit_disabled', data: error?.data || null } };
+  if (msg === 'submission_not_recorded') return { code: 500, body: { error: 'submission_not_recorded', data: error?.data || null } };
   if (msg === 'shared_chat_materialization_failed') return { code: 409, body: { error: 'shared_chat_materialization_failed', data: error?.data || null } };
   if (msg === 'conversation-not-live-bound') return { code: 409, body: { error: 'conversation-not-live-bound' } };
   if (msg === 'missing_tabId') return { code: 400, body: { error: 'missing_tabId' } };
@@ -1766,6 +1768,14 @@ export function startHttpApi({
     return patched;
   };
 
+  // A producer's send evidence goes straight to the store: run summaries leave
+  // `submission` out, so a runs-changed event would show nothing new. A
+  // finished run takes no write, and its producer must not send.
+  const runSubmissionRecorder = (runId) => async (state) => {
+    const saved = await runStore.patch(runId, { submission: state });
+    if (saved?.finishedAt) throw new Error('run_finished');
+  };
+
   const finalizeRunRecord = async (runId, patchData) => {
     const finalized = await runStore.finalize(runId, patchData);
     emitRunsChanged();
@@ -1871,11 +1881,11 @@ export function startHttpApi({
   // stamped where the error was raised (by the controller or engine step that
   // ran, or `finalize` once the provider answered), else the code's
   // registered step. Its submission is the strongest evidence the attempt
-  // holds.
+  // holds, in memory or saved in its run record.
   const runFailureForError = (error, op) => runFailureFor({
     code: String(error?.message || 'error'),
     step: error?.failureStep || op?.failureStep || null,
-    submission: strongerSubmission(error?.failureSubmission, op?.failureSubmission)
+    submission: strongerSubmission(error?.failureSubmission, op?.failureSubmission, savedRunSubmission(runRecordForId(op?.id)))
   });
 
   // The provider call returned, so its send was acknowledged; whatever fails
@@ -2039,6 +2049,13 @@ export function startHttpApi({
         ...base,
         status: 'error',
         detail: 'Send stayed disabled, usually because an attachment never finished uploading. No prompt was sent.'
+      };
+    }
+    if (message === 'submission_not_recorded') {
+      return {
+        ...base,
+        status: 'error',
+        detail: `The run record could not be saved before the send${detail?.reason ? ` (${detail.reason})` : ''}, so the send action was not issued. No prompt was sent.`
       };
     }
     if (message === 'rate_limited') {
@@ -2930,7 +2947,8 @@ export function startHttpApi({
         attachments,
         timeoutMs,
         outDir,
-        onProgress: (patch) => patchActiveQuery(tabId, patch)
+        onProgress: (patch) => patchActiveQuery(tabId, patch),
+        recordSubmission: runSubmissionRecorder(op.id)
       });
       noteProviderReturned(op);
       conversationUrl = typeof controller.getUrl === 'function'
@@ -3417,9 +3435,9 @@ export function startHttpApi({
     preProviderStops.set(id, { reason, stoppedAt });
     const tabId = active?.tabId || durable?.tabId || null;
     let stoppedActive = active;
-    // No provider slot was leased, so no send step has begun; a Dot run's
-    // checkpoint is its own evidence.
-    const failure = runFailureFor({ code: 'query_aborted', submission: durable?.dotSubmission?.state });
+    // No provider slot was leased, so no send step has begun; the record's
+    // saved evidence (a Dot run's checkpoint) says how far a send got.
+    const failure = runFailureFor({ code: 'query_aborted', submission: savedRunSubmission(durable) });
     if (tabId) {
       stoppedActive = patchActiveQuery(tabId, { stopRequested: true, stopRequestedAt: stoppedAt }) || active;
       setLastOutcome(tabId, {
@@ -3631,8 +3649,6 @@ export function startHttpApi({
     } catch (error) {
       if (runCreated) {
         const submission = getRunRecordOrThrow(op.id).dotSubmission;
-        // The run's durable checkpoint is its submission evidence.
-        stampRunFailure(op, { submission: submission.state });
         const outcome = outcomeFromError(error, op);
         if (submission.state === 'submitted') {
           outcome.label = 'Dot message delivered';
@@ -4056,6 +4072,7 @@ export function startHttpApi({
             attachments: Array.isArray(replay.attachments) ? replay.attachments.map(String) : [],
             timeoutMs: effectiveTimeoutMs,
             onProgress: (patch) => patchActiveQuery(tabId, patch),
+            recordSubmission: runSubmissionRecorder(op.id),
             imageGeneration,
             ...(await oneShotImageArgs({ runId: op.id, tabMeta, imageGeneration, maxImages: original.logicalRequest?.maxImages })),
             modeIntent: retryModeIntent,
@@ -5154,6 +5171,7 @@ export function startHttpApi({
                   attachments: packed.attachments,
                   timeoutMs,
                   onProgress: (patch) => patchActiveQuery(tabId, patch),
+                  recordSubmission: runSubmissionRecorder(op.id),
                   imageGeneration,
                   ...(await oneShotImageArgs({ runId: op.id, tabMeta, imageGeneration, maxImages: body.maxImages })),
                   modeIntent,
@@ -5449,7 +5467,8 @@ export function startHttpApi({
               text,
               timeoutMs,
               stopAfterSend,
-              onProgress: (patch) => patchActiveQuery(tabId, patch)
+              onProgress: (patch) => patchActiveQuery(tabId, patch),
+              recordSubmission: runSubmissionRecorder(op.id)
             });
             noteProviderReturned(op);
             const servedUrl = sendResult?.conversationUrl ||

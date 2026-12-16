@@ -111,6 +111,9 @@ export const RUN_FAILURE_CODES = Object.freeze({
   send_unconfirmed: code('send', 'Send not confirmed'),
   send_refused: code('send', 'Send refused'),
   shared_chat_materialization_failed: code('send', 'Shared chat not continued'),
+  // The run record could not take `unknown` before a gesture that can send,
+  // so the gesture was not made (recordSendGesture).
+  submission_not_recorded: code('send', 'Run record not saved'),
   dot_draft_conflict: code('send', 'Dot draft in the way'),
   dot_cursor_unavailable: code('send', 'Dot history unreadable'),
   dot_delivery_unconfirmed: code('send', 'Dot delivery unconfirmed'),
@@ -202,16 +205,58 @@ export function strongerSubmission(...states) {
   return DOT_SUBMISSION_STATES[best];
 }
 
-// One attempt's in-memory evidence, kept by the code that runs it: the step it
-// is in, and what it knows about its prompt reaching the provider.
-export function freshRunAttempt(step = 'navigate') {
-  return { step, submission: 'not-submitted' };
+// One attempt's evidence, kept by the code that runs it: the step it is in,
+// and what it knows about its prompt reaching the provider. A caller that
+// keeps a run record passes `recordSubmission`, an async function that saves
+// a submission state in that record, and the evidence is then saved there
+// too (recordSendGesture, recordSendAcknowledged); `recordedSubmission` is
+// the strongest state the attempt has sent to it.
+export function freshRunAttempt(step = 'navigate', recordSubmission = null) {
+  return {
+    step,
+    submission: 'not-submitted',
+    ...(typeof recordSubmission === 'function' ? { recordSubmission, recordedSubmission: 'not-submitted' } : {})
+  };
 }
 
 // `unknown` just before a gesture that can send, `submitted` once the page
 // acknowledged one. It only moves up.
 export function noteRunSubmission(attempt, state) {
   if (attempt) attempt.submission = strongerSubmission(attempt.submission, state);
+}
+
+// Called before every gesture that can send the prompt (a click, a submit, a
+// key press). The run record must hold `unknown` before the first one, so a
+// run cut off by a restart is never read as `not-submitted` after its prompt
+// may have gone out. The write is awaited; if it fails this throws
+// `submission_not_recorded` and the caller must not make the gesture. Once
+// `unknown` is saved, later gestures of the attempt write nothing.
+export async function recordSendGesture(attempt) {
+  if (!attempt) return;
+  if (typeof attempt.recordSubmission === 'function' && attempt.recordedSubmission === 'not-submitted') {
+    try {
+      await attempt.recordSubmission('unknown');
+    } catch (cause) {
+      const error = new Error('submission_not_recorded', { cause });
+      error.data = { reason: originalCode(cause?.message || cause) || 'write_failed' };
+      throw stampRunFailure(error, { step: 'send' });
+    }
+    attempt.recordedSubmission = 'unknown';
+  }
+  noteRunSubmission(attempt, 'unknown');
+}
+
+// Called once the page acknowledged a send. The write is not awaited and its
+// failure is ignored: the prompt has reached the provider, the in-memory
+// `submitted` reaches the run's finalize, and the run's write queue keeps the
+// write ahead of that finalize. If it fails, a restart before that finalize
+// finds the `unknown` saved before the gesture.
+export function recordSendAcknowledged(attempt) {
+  if (!attempt) return;
+  noteRunSubmission(attempt, 'submitted');
+  if (typeof attempt.recordSubmission !== 'function' || attempt.recordedSubmission === 'submitted') return;
+  attempt.recordedSubmission = 'submitted';
+  attempt.recordSubmission('submitted').catch(() => {});
 }
 
 // Marks an error (or http-api.mjs's run) with the step it failed in and the
@@ -246,14 +291,23 @@ export function runFailureFor({ code: value, step = null, submission = null } = 
   };
 }
 
+// The send evidence a run record saved: a Dot run's checkpoint, else the
+// attempt's `submission`. Null when the record holds none.
+export function savedRunSubmission(record) {
+  const saved = record?.dotSubmission ? record.dotSubmission.state : record?.submission;
+  return DOT_SUBMISSION_STATES.includes(saved) ? saved : null;
+}
+
 // The failure of a run that a restart found live. Its step is the one its
-// last phase was in. Its submission is `unknown` whatever that phase: a
-// phase is saved without waiting for the write, so the last saved one can
-// lag a send. A Dot run's submission checkpoint is saved before its send
-// and is its evidence.
-export function restartRunFailure({ phase = null, dotSubmission = null } = {}) {
+// last phase was in. Its submission is what its record saved: `not-submitted`
+// until the first gesture that can send, `unknown` from just before it,
+// `submitted` once the page acknowledged the send. A record with no saved
+// evidence was written before the field existed, and records `unknown`, the
+// state that makes no claim.
+export function restartRunFailure(record = {}) {
+  const phase = record?.phase ?? null;
   const step = stepForRunPhase(phase);
-  const submission = DOT_SUBMISSION_STATES.includes(dotSubmission?.state) ? dotSubmission.state : 'unknown';
+  const submission = savedRunSubmission(record) || 'unknown';
   if (!step) {
     return {
       step: null,

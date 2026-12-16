@@ -12979,3 +12979,105 @@ test('chatgpt-controller: a prompt typed with Shift+Return records unknown, one 
     Date.now = realNow;
   }
 });
+
+// Every gesture on proUsageWarningPage that can send: a form submit, a press
+// on the Send button, Enter, or Shift+Return.
+function sendGestureLog(controller, events) {
+  const presses = [];
+  const keys = [];
+  const mouseDown = controller.page.mouseDown;
+  controller.page.mouseDown = async (x, y, options) => {
+    if (x === 1020 && y === 820) presses.push('send_button');
+    return await mouseDown(x, y, options);
+  };
+  const sendKey = controller.page.sendKey;
+  controller.page.sendKey = async (key, options = {}) => {
+    if (key === 'Enter' || key === 'Return') keys.push([...(options.modifiers || []), key].join('+'));
+    return await sendKey(key, options);
+  };
+  return () => ({ submits: events.filter((event) => event === 'request_submit').length, presses: presses.length, keys: [...keys] });
+}
+
+// A one-line prompt's first send gesture is the form submit; a two-line
+// prompt's is the Shift+Return between its lines.
+const FIRST_GESTURE_TEXTS = ['probe', 'line one\nline two'];
+
+// What send() threw, given a recordSubmission built for its controller.
+async function sendRejection(controller, text, recordSubmission) {
+  return await controller.send({ text, timeoutMs: 10_000, recordSubmission }).then(() => assert.fail('send resolved'), (caught) => caught);
+}
+
+test('chatgpt-controller: the pre-gesture write fails, so no gesture is issued', async () => {
+  const realNow = Date.now;
+  let fakeNow = 16_500_000;
+  Date.now = () => { fakeNow += 1_000; return fakeNow; };
+  try {
+    for (const text of FIRST_GESTURE_TEXTS) {
+      const { controller, events } = proUsageWarningPage();
+      const gestures = sendGestureLog(controller, events);
+      const error = await sendRejection(controller, text, async () => { throw new Error('run record write refused by the test'); });
+      assert.equal(error.message, 'submission_not_recorded', text);
+      assert.deepEqual(gestures(), { submits: 0, presses: 0, keys: [] }, text);
+    }
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('chatgpt-controller: a stop requested while the pre-gesture write is pending issues no gesture and keeps unknown', async () => {
+  const realNow = Date.now;
+  let fakeNow = 16_550_000;
+  Date.now = () => { fakeNow += 1_000; return fakeNow; };
+  try {
+    for (const text of FIRST_GESTURE_TEXTS) {
+      const { controller, events } = proUsageWarningPage();
+      const gestures = sendGestureLog(controller, events);
+      const error = await sendRejection(controller, text, async (submission) => {
+        if (submission === 'unknown') await controller.requestStop();
+      });
+      assert.deepEqual([error.message, error.failureSubmission], ['query_aborted', 'unknown'], text);
+      assert.deepEqual(gestures(), { submits: 0, presses: 0, keys: [] }, text);
+    }
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('chatgpt-controller: unknown is saved once, before the first of several send gestures', async () => {
+  const realNow = Date.now;
+  let fakeNow = 16_600_000;
+  Date.now = () => { fakeNow += 1_000; return fakeNow; };
+  // The notice offers no "Got it", so the controller tries every route.
+  const { controller, events } = proUsageWarningPage({ gotItLabel: 'Continue' });
+  const gestures = sendGestureLog(controller, events);
+  const writes = [];
+  try {
+    const error = await sendRejection(controller, 'probe', async (submission) => writes.push([submission, gestures()]));
+    assert.equal(error.message, 'send_not_triggered');
+    assert.equal(error.failureSubmission, 'unknown');
+    assert.deepEqual(writes, [['unknown', { submits: 0, presses: 0, keys: [] }]]);
+    const after = gestures();
+    assert.ok(after.submits + after.presses + after.keys.length > 1, JSON.stringify(after));
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('chatgpt-controller: an acknowledged send saves submitted', async () => {
+  const realNow = Date.now;
+  let fakeNow = 16_700_000;
+  Date.now = () => { fakeNow += 1_000; return fakeNow; };
+  try {
+    const { controller, events } = proUsageWarningPage();
+    const writes = [];
+    const result = await controller.send({
+      text: 'probe',
+      timeoutMs: 10_000,
+      recordSubmission: async (submission) => writes.push([submission, [...events]])
+    });
+    assert.deepEqual(result, { ok: true });
+    assert.deepEqual(writes, [['unknown', []], ['submitted', ['request_submit', 'got_it']]]);
+  } finally {
+    Date.now = realNow;
+  }
+});
