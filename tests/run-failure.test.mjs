@@ -46,11 +46,29 @@ function literalThrownCodes(source, builders) {
   return codes;
 }
 
+// Controller code is split across chatgpt-controller.mjs and its page/step
+// modules; read every module present on disk as one producer.
+const CHATGPT_CONTROLLER_MODULES = [
+  'chatgpt-controller.mjs',
+  'chatgpt-page.mjs',
+  'chatgpt-mode-picker.mjs'
+];
+
+async function existingControllerModules() {
+  const files = [];
+  for (const file of CHATGPT_CONTROLLER_MODULES) {
+    try {
+      await fs.access(path.join(repoDir, file));
+      files.push(file);
+    } catch {}
+  }
+  return files;
+}
+
 // Where codes that can end a created run come from. The one-shot engine's
 // `fail(...)` builds image_download_failed from a reason, so only its
 // `namedError` names codes; chatgpt-dot-ui.mjs's `fail(code)` names one.
-const CODE_SOURCES = [
-  { file: 'chatgpt-controller.mjs', builders: ['new Error'] },
+const OTHER_CODE_SOURCES = [
   { file: 'oneshot-engine.mjs', builders: ['new Error', 'namedError'] },
   { file: 'chatgpt-dot-ui.mjs', builders: ['new Error', 'fail'] },
   { file: 'tab-manager.mjs', builders: ['new Error'] }
@@ -69,7 +87,16 @@ const NOT_RUN_FAILURES = Object.freeze({
 test('run-failure: every code that can end a created run is registered', async () => {
   const missing = [];
   const counts = {};
-  for (const { file, builders } of CODE_SOURCES) {
+  const controllerCodes = new Set();
+  for (const file of await existingControllerModules()) {
+    const codes = literalThrownCodes(await read(file), ['new Error']);
+    for (const code of codes) {
+      controllerCodes.add(code);
+      if (!Object.hasOwn(RUN_FAILURE_CODES, code) && !Object.hasOwn(NOT_RUN_FAILURES, code)) missing.push(`${file}: ${code}`);
+    }
+  }
+  counts['chatgpt-controller.mjs'] = controllerCodes.size;
+  for (const { file, builders } of OTHER_CODE_SOURCES) {
     const codes = literalThrownCodes(await read(file), builders);
     counts[file] = codes.size;
     for (const code of codes) if (!Object.hasOwn(RUN_FAILURE_CODES, code) && !Object.hasOwn(NOT_RUN_FAILURES, code)) missing.push(`${file}: ${code}`);
@@ -105,7 +132,7 @@ test('run-failure: every registered code maps to exactly one step and has a labe
 
 test('run-failure: every phase the producers and http-api.mjs write is in a step', async () => {
   const unmapped = [];
-  for (const file of ['chatgpt-controller.mjs', 'oneshot-engine.mjs', 'http-api.mjs']) {
+  for (const file of [...(await existingControllerModules()), 'oneshot-engine.mjs', 'http-api.mjs']) {
     // `phase: 'x'`, and the literals of a conditional phase.
     for (const statement of (await read(file)).matchAll(/phase: ([^,}\n]+)/g)) {
       for (const literal of statement[1].matchAll(/'([a-z_]+)'/g)) {
