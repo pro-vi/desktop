@@ -20,6 +20,7 @@
     "orchestrator": "node orchestrator.mjs",
     "wait-run": "node wait-run.mjs",
     "test": "node --test tests/*.test.mjs",
+    "page-trace": "node scripts/page-trace.mjs",
     "dist": "electron-builder"
   },
   "dependencies": {
