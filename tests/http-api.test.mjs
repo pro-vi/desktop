@@ -36,6 +36,16 @@ async function req({ port, token, method, pth, body, headers = {} }) {
   return { res, data };
 }
 
+// Removes a test's state folder only after its server has stopped and written
+// its last usage count. Removed first, the folder can gain that write mid-removal
+// (ENOTEMPTY); node:test then skips the after hooks registered later, the server
+// close among them, and the file never exits (Node 24.14.0).
+async function closeServerAndRemoveState(server, stateDir) {
+  if (server.listening) await new Promise((resolve) => server.close(resolve));
+  await server.flushToolUsage();
+  await fs.rm(stateDir, { recursive: true, force: true });
+}
+
 async function waitFor(check, { timeoutMs = 1_000, intervalMs = 10 } = {}) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
@@ -9658,7 +9668,6 @@ test('http-api: query rejects unknown vendor hint', async (t) => {
 for (const exceptionSource of ['renderer', 'host']) {
   test(`http-api: ${exceptionSource} attachment exception evidence survives finalization and reload`, async (t) => {
     const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-attachment-evidence-'));
-    t.after(() => fs.rm(stateDir, { recursive: true, force: true }));
     const attachmentDebug = {
       stage: 'inject_files',
       inputs: [{ name: 'fixture.txt', bytes: 12, sha256: 'a'.repeat(64) }],
@@ -9683,7 +9692,7 @@ for (const exceptionSource of ['renderer', 'host']) {
       providerTabOperations: createProviderTabOperationLeases(), port: 0, token: 'test-token', tabs,
       defaultTabId: 't0', stateDir, getStatus: async () => ({ ok: true })
     });
-    t.after(() => server.close());
+    t.after(() => closeServerAndRemoveState(server, stateDir));
     const port = server.address().port;
     const response = await req({ port, token: 'test-token', method: 'POST', pth: '/query', body: { prompt: 'fixture' } });
     assert.equal(response.res.status, exceptionSource === 'renderer' ? 409 : 500);
@@ -9700,7 +9709,6 @@ for (const exceptionSource of ['renderer', 'host']) {
 
 test('http-api: a successful run records whether the send pressed ChatGPT\'s Pro usage "Got it"', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-pro-usage-warning-'));
-  t.after(() => fs.rm(stateDir, { recursive: true, force: true }));
   const answers = [
     { sendDebug: { proUsageWarning: { pressed: true } } },
     {}
@@ -9725,7 +9733,7 @@ test('http-api: a successful run records whether the send pressed ChatGPT\'s Pro
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100 }),
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServerAndRemoveState(server, stateDir));
   const port = server.address().port;
   await req({ port, token: 'test-token', method: 'POST', pth: '/query', body: { prompt: 'held by the dialog' } });
   await req({ port, token: 'test-token', method: 'POST', pth: '/query', body: { prompt: 'no dialog' } });
@@ -9741,7 +9749,6 @@ test('http-api: a successful run records whether the send pressed ChatGPT\'s Pro
 
 test('http-api: a send never acknowledged keeps the send debug on the run record', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-send-unacknowledged-'));
-  t.after(() => fs.rm(stateDir, { recursive: true, force: true }));
   const sendDebug = {
     stage: 'keypress_result',
     button: { label: 'send', ariaLabel: 'Send', type: 'submit' },
@@ -9773,7 +9780,7 @@ test('http-api: a send never acknowledged keeps the send debug on the run record
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100 }),
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServerAndRemoveState(server, stateDir));
   const port = server.address().port;
   await req({ port, token: 'test-token', method: 'POST', pth: '/query', body: { prompt: 'The intended request' } });
   const runs = await req({ port, token: 'test-token', method: 'POST', pth: '/runs/list', body: {} });
@@ -9788,7 +9795,6 @@ test('http-api: composer focus, staging and disabled-send failures return confli
   for (const errorCode of ['prompt_focus_failed', 'prompt_staging_failed', 'composer_submit_disabled']) {
     await t.test(errorCode, async (t) => {
       const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-composer-failure-'));
-      t.after(() => fs.rm(stateDir, { recursive: true, force: true }));
       const controller = {
         runExclusive: async (fn) => await fn(),
         query: async () => {
@@ -9813,7 +9819,7 @@ test('http-api: composer focus, staging and disabled-send failures return confli
         getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100 }),
         getStatus: async () => ({ ok: true })
       });
-      t.after(() => server.close());
+      t.after(() => closeServerAndRemoveState(server, stateDir));
       const port = server.address().port;
       const response = await req({ port, token: 'test-token', method: 'POST', pth: '/query', body: { prompt: 'The intended request' } });
       assert.equal(response.res.status, 409);
@@ -10998,7 +11004,6 @@ test('http-api: a Chat surface refusal names its reason and the page it saw', as
 // runs when it closes on its own.
 async function startServerOverTabManager(t, { query }) {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-tab-close-'));
-  t.after(() => fs.rm(stateDir, { recursive: true, force: true }));
   const windows = new Map();
   let server = null;
   const manager = new TabManager({
@@ -11032,7 +11037,7 @@ async function startServerOverTabManager(t, { query }) {
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0 }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, tabs: manager.listTabs() })
   });
-  t.after(() => server.close());
+  t.after(() => closeServerAndRemoveState(server, stateDir));
   const port = server.address().port;
   const status = async () => (await req({ port, token: 'secret', method: 'GET', pth: '/status' })).data;
   return { manager, windows, defaultTabId, server, port, status };
