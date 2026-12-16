@@ -19,9 +19,16 @@ import {
   modeReadFailureDetail,
   responseModeEvidenceForMessage
 } from './chatgpt-response-mode.mjs';
-import { evaluateChatGptAnchor } from './chatgpt-compatibility-resolver.mjs';
+import {
+  ChatGPTPage,
+  EVALUATION_TERMINATION_TIMEOUT_MS,
+  HOST_DOM_COLLECTION_HELPERS_JS,
+  createControllerRun,
+  jitter,
+  sleep
+} from './chatgpt-page.mjs';
 import { DEEP_RESEARCH_IFRAME_SELECTOR } from './deep-research-target.mjs';
-import { freshRunAttempt, recordSendAcknowledged, recordSendGesture, stampRunFailure } from './run-failure.mjs';
+import { recordSendAcknowledged, recordSendGesture, stampRunFailure } from './run-failure.mjs';
 import {
   TRANSCRIPT_TURN_MAX_TEXT_CHARS,
   parseConversationCapture,
@@ -45,11 +52,6 @@ import {
   shouldTrackPendingModelTrigger
 } from './chatgpt-ui-primitives.mjs';
 
-function sleep(ms) {
-  return new Promise((r) => setTimeout(r, ms));
-}
-
-const EVALUATION_TERMINATION_TIMEOUT_MS = 5_000;
 const PROMPT_DELIVERY_READ_TIMEOUT_MS = 2_000;
 const RESPONSE_BACKSTOP_MARGIN_MS = 10_000;
 const DEEP_RESEARCH_OBSERVATION_INTERVAL_MS = 5_000;
@@ -85,12 +87,6 @@ async function removeOwnedDownloadFile(outDir, filePath) {
   if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return false;
   await fs.rm(candidate, { force: true }).catch(() => {});
   return true;
-}
-
-function jitter(minMs, maxMs) {
-  const min = Math.max(0, Number(minMs) || 0);
-  const max = Math.max(min, Number(maxMs) || 0);
-  return Math.floor(min + Math.random() * (max - min + 1));
 }
 
 // Letters and digits only, so markdown rendering, list bullets and line
@@ -593,33 +589,6 @@ function blockedTitle(kind) {
   return 'Needs attention';
 }
 
-const HOST_DOM_COLLECTION_HELPERS_JS = String.raw`
-  const visible = (n) => {
-    if (!n) return false;
-    const r = n.getBoundingClientRect();
-    const style = window.getComputedStyle(n);
-    return r.width > 0 && r.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
-  };
-  const uniq = (nodes) => {
-    const out = [];
-    const seen = new Set();
-    for (const n of nodes) {
-      if (!n || seen.has(n)) continue;
-      seen.add(n);
-      out.push(n);
-    }
-    return out;
-  };
-  const queryAll = (sel) => {
-    if (!sel) return [];
-    try {
-      return Array.from(document.querySelectorAll(sel));
-    } catch {
-      return [];
-    }
-  };
-`;
-
 const NESTED_DOM_COLLECTION_HELPERS_JS = String.raw`
   const visible = (n) => {
     if (!n) return false;
@@ -757,6 +726,8 @@ function wrapPageForTrace(page, traceFile) {
 }
 
 export class ChatGPTController {
+  #chatPage;
+
   constructor({
     page,
     selectors,
@@ -816,174 +787,34 @@ export class ChatGPTController {
     this.blocked = false;
     this.blockedKind = null;
     this.serverId = null;
-    this.mouse = { x: 30, y: 30 };
     this.currentRun = null;
-    this.compatibilityTerminalAttempts = new Map();
+    this.#chatPage = new ChatGPTPage({
+      getPage: () => this.page,
+      selectors: this.selectors,
+      vendorId: this.vendorId,
+      recipient: this.recipient,
+      uiContract: this.uiContract,
+      onCompatibilityObservation: this.onCompatibilityObservation,
+      compatibilityBackend: this.compatibilityBackend,
+      captureHostTimeoutMs: this.captureHostTimeoutMs,
+      navigationTimeoutMs: this.navigationTimeoutMs,
+      responseSettlementTimeoutMs: this.responseSettlementTimeoutMs,
+      quarantineExclusiveUntil: (operation) => this.quarantineExclusiveUntil(operation),
+      throwIfStopRequested: () => this.#throwIfStopRequested()
+    });
+    this.compatibilityTerminalAttempts = this.#chatPage.compatibilityTerminalAttempts;
   }
 
   async recordCompatibilityObservation(observation) {
-    if (this.recipient.kind === 'dot' && !String(observation?.capabilityId || '').startsWith('dot-')) {
-      return { accepted: false, reason: 'dot-capability-required' };
-    }
-    if (
-      this.vendorId !== 'chatgpt' ||
-      this.uiContract?.kind !== 'chatgpt' ||
-      !this.onCompatibilityObservation
-    ) {
-      return { accepted: false, reason: 'not-chatgpt' };
-    }
-    try {
-      const result = await this.onCompatibilityObservation(observation);
-      return { accepted: result?.accepted !== false, result: result || null };
-    } catch {
-      return { accepted: false, reason: 'observation-sink-failed' };
-    }
+    return await this.#chatPage.recordCompatibilityObservation(observation);
   }
 
-  async finalizeCompatibilityTerminal(capabilityId, {
-    attemptId = null,
-    mode = null,
-    status = 'satisfied',
-    artifactCount = 0
-  } = {}) {
-    const pending = this.compatibilityTerminalAttempts.get(capabilityId);
-    if (!pending || (attemptId && pending.attemptId !== attemptId) || (mode && pending.mode !== mode)) {
-      return { accepted: false, reason: 'stale-terminal' };
-    }
-    const result = await this.recordCompatibilityObservation({
-      schemaVersion: 1,
-      observationId: crypto.randomUUID(),
-      attemptId: pending.attemptId,
-      observedAt: Date.now(),
-      contractHash: this.uiContract.profile.contractHash,
-      vendorId: 'chatgpt',
-      backend: this.compatibilityBackend,
-      capabilityId,
-      kind: 'terminal',
-      mode: pending.mode,
-      status,
-      artifactCount
-    });
-    if (result.accepted) this.compatibilityTerminalAttempts.delete(capabilityId);
-    return result;
+  async finalizeCompatibilityTerminal(capabilityId, options) {
+    return await this.#chatPage.finalizeCompatibilityTerminal(capabilityId, options);
   }
 
-  async runCompatibilityCapability(capabilityId, operation, {
-    anchorId = null,
-    postcondition = () => true,
-    authoritativeTerminal = false,
-    mapResult = null,
-    // An anchor that only exists once the operation has produced it (the reply
-    // a response observation waits for) is resolved after the operation.
-    resolveAnchorAfterOperation = false
-  } = {}) {
-    if (typeof operation !== 'function') throw new Error('compatibility_operation_required');
-    const contract = this.uiContract;
-    if (
-      this.vendorId !== 'chatgpt' ||
-      contract?.kind !== 'chatgpt' ||
-      !this.onCompatibilityObservation
-    ) {
-      return await operation();
-    }
-    const capability = contract.profile.capabilities.find(({ id }) => id === capabilityId);
-    if (!capability) throw new Error(`unknown_chatgpt_capability:${capabilityId}`);
-    const selectedAnchorId = anchorId || capability.anchorIds[0];
-    const attemptId = crypto.randomUUID();
-    const common = () => ({
-      schemaVersion: 1,
-      observationId: crypto.randomUUID(),
-      attemptId,
-      observedAt: Date.now(),
-      contractHash: contract.profile.contractHash,
-      vendorId: 'chatgpt',
-      backend: this.compatibilityBackend
-    });
-    const resolveAnchor = async () => await evaluateChatGptAnchor({
-      page: this.page,
-      uiContract: contract,
-      anchorId: selectedAnchorId
-    });
-    let resolution = resolveAnchorAfterOperation ? null : await resolveAnchor();
-    const emitResolution = async () => {
-      if (resolution.kind === 'apparatus') {
-        return await this.recordCompatibilityObservation({
-          ...common(),
-          kind: 'apparatus',
-          stage: resolution.stage,
-          verdict: 'incomplete',
-          reasonCode: resolution.reasonCode
-        });
-      }
-      if (resolution.status === 'resolved') {
-        return await this.recordCompatibilityObservation({
-          ...common(),
-          capabilityId,
-          kind: 'resolution',
-          anchorId: resolution.anchorId,
-          branchId: resolution.branchId,
-          branchKind: resolution.branchKind,
-          branchSource: resolution.branchSource,
-          selectorHash: resolution.selectorHash,
-          rolloutSignature: resolution.rolloutSignature
-        });
-      }
-      return null;
-    };
-    const emitCapability = async (status, reasonCode) =>
-      await this.recordCompatibilityObservation({
-        ...common(),
-        capabilityId,
-        kind: 'capability',
-        postconditionId: capability.postconditionId,
-        status,
-        reasonCode,
-        rolloutSignature: resolution.rolloutSignature || contract.profile.contractHash
-      });
-    const emitTerminal = async (status) =>
-      await this.recordCompatibilityObservation({
-        ...common(),
-        capabilityId,
-        kind: 'terminal',
-        mode: capability.terminalMode,
-        status,
-        artifactCount: 0
-      });
-
-    try {
-      const operationResult = await operation();
-      if (!resolution) resolution = await resolveAnchor();
-      const result = typeof mapResult === 'function'
-        ? await mapResult(operationResult, resolution)
-        : operationResult;
-      const behaviorPassed = !!(await postcondition(result));
-      const resolutionStatus = resolution.kind === 'resolution' ? resolution.healthStatus : null;
-      const status = !behaviorPassed || resolutionStatus === 'fail'
-        ? 'fail'
-        : resolutionStatus === 'degraded' ? 'degraded' : 'ok';
-      const reasonCode = !behaviorPassed
-        ? 'postcondition-failed'
-        : resolutionStatus === 'fail' ? 'anchor-postcondition-failed'
-          : resolutionStatus === 'degraded' ? 'legacy-branch' : 'postcondition-satisfied';
-      if (resolution.kind !== 'apparatus') await emitResolution();
-      await emitCapability(status, reasonCode);
-      if (resolution.kind === 'apparatus') await emitResolution();
-      if (authoritativeTerminal) await emitTerminal(behaviorPassed ? 'satisfied' : 'failed');
-      if (capability.terminalMode === 'receipt-backed' || capability.terminalMode === 'artifact-backed') {
-        this.compatibilityTerminalAttempts.set(capabilityId, { attemptId, mode: capability.terminalMode });
-      }
-      return result;
-    } catch (error) {
-      if (!resolution) resolution = await resolveAnchor();
-      if (resolution.kind !== 'apparatus') await emitResolution();
-      await emitCapability('fail', 'operation-failed');
-      if (resolution.kind === 'apparatus') await emitResolution();
-      if (authoritativeTerminal) await emitTerminal('failed');
-      if (capability.terminalMode === 'receipt-backed' || capability.terminalMode === 'artifact-backed') {
-        this.compatibilityTerminalAttempts.set(capabilityId, { attemptId, mode: capability.terminalMode });
-      }
-      throw error;
-    }
+  async runCompatibilityCapability(capabilityId, operation, options) {
+    return await this.#chatPage.runCompatibilityCapability(capabilityId, operation, options);
   }
 
   async runExclusive(fn) {
@@ -1013,21 +844,7 @@ export class ChatGPTController {
   }
 
   async navigate(url) {
-    const navigation = Promise.resolve().then(async () => await this.page.navigate(url));
-    let timer = null;
-    const timeoutError = new Error('timeout_waiting_for_navigation');
-    timeoutError.data = { timeoutMs: this.navigationTimeoutMs };
-    const deadline = new Promise((_, reject) => {
-      timer = setTimeout(() => reject(timeoutError), this.navigationTimeoutMs);
-    });
-    try {
-      await Promise.race([navigation, deadline]);
-    } catch (error) {
-      if (error === timeoutError) this.quarantineExclusiveUntil(navigation);
-      throw error;
-    } finally {
-      if (timer !== null) clearTimeout(timer);
-    }
+    return await this.#chatPage.navigate(url);
   }
 
   async prepareChatEntry({ chatUrl, timeoutMs = 30_000, forceNavigation = false } = {}) {
@@ -1081,102 +898,20 @@ export class ChatGPTController {
     throw error;
   }
 
-  async #eval(js) {
-    return await this.page.evaluate(js);
+  async #eval(js, options) {
+    return await this.#chatPage.eval(js, options);
   }
 
   async #evalCapture(js) {
-    return await this.page.evaluate(js);
-  }
-
-  async #settleCaptureTermination() {
-    if (typeof this.page?.terminateEvaluation !== 'function') return;
-    let terminationTimeoutId = null;
-    try {
-      await Promise.race([
-        Promise.resolve().then(async () => await this.page.terminateEvaluation()).catch(() => false),
-        new Promise((resolve) => {
-          terminationTimeoutId = setTimeout(resolve, EVALUATION_TERMINATION_TIMEOUT_MS);
-        })
-      ]);
-    } finally {
-      if (terminationTimeoutId !== null) clearTimeout(terminationTimeoutId);
-    }
+    return await this.#chatPage.evalCapture(js);
   }
 
   async #runCaptureWithHostDeadline(operation) {
-    let timeoutId = null;
-    let expired = false;
-    let termination = Promise.resolve();
-    const running = Promise.resolve().then(operation);
-    const deadline = new Promise((_, reject) => {
-      timeoutId = setTimeout(() => {
-        expired = true;
-        this.quarantineExclusiveUntil(running);
-        termination = this.#settleCaptureTermination();
-        const error = new Error('conversation_capture_timeout');
-        error.code = 'conversation_capture_timeout';
-        reject(error);
-      }, this.captureHostTimeoutMs);
-    });
-    try {
-      const value = await Promise.race([running, deadline]);
-      if (expired) {
-        const error = new Error('conversation_capture_timeout');
-        error.code = 'conversation_capture_timeout';
-        throw error;
-      }
-      return value;
-    } catch (error) {
-      if (!expired) throw error;
-      running.catch(() => {});
-      await termination.catch(() => {});
-      const timeout = new Error('conversation_capture_timeout');
-      timeout.code = 'conversation_capture_timeout';
-      throw timeout;
-    } finally {
-      if (timeoutId !== null) clearTimeout(timeoutId);
-    }
+    return await this.#chatPage.runCaptureWithHostDeadline(operation);
   }
 
-  async #runResponseObservationWithDeadline(operation, timeoutMs, { terminateEvaluation = true } = {}) {
-    let timeoutId = null;
-    let expired = false;
-    let termination = Promise.resolve();
-    const running = Promise.resolve().then(operation);
-    const deadlineMs = Math.max(1, Math.floor(Number(timeoutMs) || 1));
-    const deadline = new Promise((_, reject) => {
-      timeoutId = setTimeout(() => {
-        expired = true;
-        this.quarantineExclusiveUntil(running);
-        if (terminateEvaluation) termination = this.#settleCaptureTermination();
-        const error = new Error('response_observation_deadline');
-        error.code = 'response_observation_deadline';
-        reject(error);
-      }, deadlineMs);
-    });
-    try {
-      const value = await Promise.race([running, deadline]);
-      if (expired) {
-        const error = new Error('response_observation_deadline');
-        error.code = 'response_observation_deadline';
-        throw error;
-      }
-      return value;
-    } catch (error) {
-      if (!expired) throw error;
-      running.catch(() => {});
-      await termination.catch(() => {});
-      await Promise.race([
-        running.catch(() => {}),
-        sleep(this.responseSettlementTimeoutMs)
-      ]);
-      const timeout = new Error('response_observation_deadline');
-      timeout.code = 'response_observation_deadline';
-      throw timeout;
-    } finally {
-      if (timeoutId !== null) clearTimeout(timeoutId);
-    }
+  async #runResponseObservationWithDeadline(operation, timeoutMs, options) {
+    return await this.#chatPage.runResponseObservationWithDeadline(operation, timeoutMs, options);
   }
 
   // Reads which model wrote one saved answer by reloading the page, which must
@@ -1220,8 +955,7 @@ export class ChatGPTController {
   }
 
   async #evalDeepResearch(js) {
-    if (typeof this.page?.evaluateDeepResearch !== 'function') return null;
-    return await this.page.evaluateDeepResearch(js);
+    return await this.#chatPage.evalDeepResearch(js);
   }
 
   async #readDeepResearchText({ maxChars = 200_000 } = {}) {
@@ -1240,7 +974,28 @@ export class ChatGPTController {
     return String(text || '');
   }
 
+  #stepRun() {
+    const active = this.currentRun;
+    if (
+      active &&
+      typeof active.progress === 'function' &&
+      typeof active.throwIfStopRequested === 'function'
+    ) {
+      return active;
+    }
+    return {
+      step: active?.step ?? null,
+      submission: active?.submission ?? 'not-submitted',
+      progress: async (patch) => await this.#emitProgress(patch),
+      throwIfStopRequested: () => this.#throwIfStopRequested()
+    };
+  }
+
   async #emitProgress(patch) {
+    if (typeof this.currentRun?.progress === 'function') {
+      await this.currentRun.progress(patch);
+      return;
+    }
     if (!this.currentRun?.onProgress || !patch || typeof patch !== 'object') return;
     try {
       await this.currentRun.onProgress({ ...patch });
@@ -1248,7 +1003,7 @@ export class ChatGPTController {
   }
 
   async getUrl() {
-    return await this.page.getUrl();
+    return await this.#chatPage.getUrl();
   }
 
   async runDotPageOperation(options = {}) {
@@ -1333,7 +1088,7 @@ export class ChatGPTController {
     if (this.recipient.kind !== 'dot') throw new Error('recipient_conflict');
     if (typeof text !== 'string' || !text.trim() || text.length > 200_000) throw new Error('invalid_dot_request');
     if (typeof recordDotSubmission !== 'function' || typeof recordDotCursor !== 'function') throw new Error('invalid_dot_submission');
-    const run = { kind: 'send', requested: false, ...freshRunAttempt('send') };
+    const run = createControllerRun({ kind: 'send', step: 'send' });
     this.currentRun = run;
     try {
       this.#throwIfStopRequested();
@@ -4453,7 +4208,7 @@ export class ChatGPTController {
     await this.#emitProgress({ phase: 'activating_model_intent', modelIntent: normalizedIntent });
     // Project option menus can remain open from previous scans; close them so
     // the composer model/mode picker can receive the next click.
-    await this.page?.sendKey?.('Escape').catch(() => {});
+    await this.#chatPage.trySendKey('Escape');
     await sleep(100);
 
     const buttonSel = JSON.stringify(this.selectors.chatModeButton || '');
@@ -4970,9 +4725,9 @@ export class ChatGPTController {
         if (modelIntentActivationLooksTrusted(activation)) {
           // The Configure/Intelligence surface can remain open after model selection.
           // Close any nested picker/modal before prompt staging begins.
-          await this.page?.sendKey?.('Escape').catch(() => {});
+          await this.#chatPage.trySendKey('Escape');
           await sleep(120);
-          await this.page?.sendKey?.('Escape').catch(() => {});
+          await this.#chatPage.trySendKey('Escape');
           await sleep(120);
           return activation;
         }
@@ -5631,10 +5386,10 @@ export class ChatGPTController {
             const thumbCx = Math.round(snap.thumbRect.x + snap.thumbRect.w / 2);
             const thumbCy = Math.round(snap.thumbRect.y + snap.thumbRect.h / 2);
             await this.#moveMouseTo(thumbCx, thumbCy);
-            await this.page.mouseDown(thumbCx, thumbCy, { button: 'left', clickCount: 1 });
+            await this.#chatPage.mouseDown(thumbCx, thumbCy, { button: 'left', clickCount: 1 });
             await sleep(jitter(40, 90));
             await this.#moveMouseTo(targetCx, targetCy);
-            await this.page.mouseUp(targetCx, targetCy, { button: 'left', clickCount: 1 });
+            await this.#chatPage.mouseUp(targetCx, targetCy, { button: 'left', clickCount: 1 });
           } else {
             const thumbCx = Math.round((snap.thumbRect?.x || snap.rect.x) + ((snap.thumbRect?.w || snap.rect.w) / 2));
             const thumbCy = Math.round((snap.thumbRect?.y || snap.rect.y) + ((snap.thumbRect?.h || snap.rect.h) / 2));
@@ -5936,10 +5691,14 @@ export class ChatGPTController {
   }
 
   async #sendKey(key, { modifiers = [] } = {}) {
-    await this.page.sendKey(key, { modifiers });
+    await this.#chatPage.sendKey(key, { modifiers });
   }
 
   #throwIfStopRequested() {
+    if (typeof this.currentRun?.throwIfStopRequested === 'function') {
+      this.currentRun.throwIfStopRequested();
+      return;
+    }
     if (!this.currentRun?.requested) return;
     const err = new Error('query_aborted');
     err.data = {
@@ -5990,7 +5749,7 @@ export class ChatGPTController {
       for (let i = 0; i < lines.length; i++) {
         this.#throwIfStopRequested();
         if (lines[i].length > 0) {
-          await this.page.insertText(lines[i]);
+          await this.#chatPage.insertText(lines[i]);
         }
         if (i < lines.length - 1) {
           // Shift+Return is meant to add a line, but a page can send on it.
@@ -6010,41 +5769,18 @@ export class ChatGPTController {
         this.#throwIfStopRequested();
         await this.#sendKey('Return', { modifiers: ['shift'] });
       } else {
-        await this.page.insertText(ch);
+        await this.#chatPage.insertText(ch);
       }
       await sleep(jitter(12, 45));
     }
   }
 
   async #moveMouseTo(x, y) {
-    const from = { ...this.mouse };
-    const steps = Math.max(6, Math.min(22, Math.floor(Math.hypot(x - from.x, y - from.y) / 35)));
-    for (let i = 1; i <= steps; i++) {
-      this.#throwIfStopRequested();
-      const t = i / steps;
-      const nx = Math.round(from.x + (x - from.x) * t + jitter(-2, 2));
-      const ny = Math.round(from.y + (y - from.y) * t + jitter(-2, 2));
-      await this.page.moveMouse(nx, ny);
-      await sleep(jitter(6, 18));
-      this.mouse = { x: nx, y: ny };
-    }
+    await this.#chatPage.moveMouseTo(x, y);
   }
 
   async #clickAt(x, y, beforeInput = null) {
-    await this.#moveMouseTo(x, y);
-    if (beforeInput) await beforeInput();
-    await this.page.mouseDown(x, y, { button: 'left', clickCount: 1 });
-    try {
-      await sleep(jitter(20, 60));
-      if (beforeInput) await beforeInput();
-    } catch (error) {
-      // Release outside the viewport to cancel the pressed send button.
-      await this.page.moveMouse(-1, -1);
-      this.mouse = { x: -1, y: -1 };
-      await this.page.mouseUp(-1, -1, { button: 'left', clickCount: 1 });
-      throw error;
-    }
-    await this.page.mouseUp(x, y, { button: 'left', clickCount: 1 });
+    await this.#chatPage.clickAt(x, y, beforeInput);
   }
 
   async #focusPrompt(options = {}) {
@@ -6289,7 +6025,7 @@ export class ChatGPTController {
       error.data = prepared || null;
       throw error;
     }
-    await this.page.insertText(' ');
+    await this.#chatPage.insertText(' ');
     await this.#typeHuman(prompt);
   }
 
@@ -7079,7 +6815,7 @@ export class ChatGPTController {
     diagnostics.stage = 'open_picker';
     const attachOpen = await this.#openComposerAction({
       intent: 'upload_files', timeoutMs: 10_000,
-      evaluate: script => this.page.evaluate(script, { captureExceptions: true })
+      evaluate: script => this.#eval(script, { captureExceptions: true })
     });
     await this.#emitProgress({
       attachmentDebug: {
@@ -7095,7 +6831,7 @@ export class ChatGPTController {
     // React's synthetic event system accepts, unlike CDP setFileInputFiles which
     // creates filesystem-backed Files that ChatGPT's handlers reject.
     diagnostics.stage = 'inject_files';
-    const injected = await this.page.evaluate(`(async () => {
+    const injected = await this.#eval(`(async () => {
       const fileData = ${JSON.stringify(fileData)};
       const dt = new DataTransfer();
       for (const { name, mime, data } of fileData) {
@@ -7211,7 +6947,7 @@ export class ChatGPTController {
         throw err;
       }
       diagnostics.stage = 'cdp_file_input';
-      await this.page.setFileInputFiles(absFiles);
+      await this.#chatPage.setFileInputFiles(absFiles);
       await this.#emitProgress({
         attachmentDebug: {
           stage: 'inject_files',
@@ -7235,7 +6971,7 @@ export class ChatGPTController {
     while (Date.now() < deadline) {
       this.#throwIfStopRequested();
       await sleep(500);
-      const status = await this.page.evaluate(`(() => {
+      const status = await this.#eval(`(() => {
         const visible = (n) => {
           if (!n) return false;
           const r = n.getBoundingClientRect();
@@ -7364,7 +7100,7 @@ export class ChatGPTController {
       }
       if (status?.dismissed) {
         diagnostics.stage = 'dismiss_error';
-        await this.page.evaluate(`(() => {
+        await this.#eval(`(() => {
           const closeBtn = document.querySelector('[aria-label*="Remove" i], [aria-label*="Delete" i], [data-testid*="attachment"] [role="button"], [data-testid*="file"] button');
           if (closeBtn) closeBtn.click();
         })()`, { captureExceptions: true });
@@ -8192,7 +7928,7 @@ export class ChatGPTController {
     if (requestedRecipient.kind === 'dot') throw new Error('dot_binding_unconfirmed');
     if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('missing_prompt');
     if (prompt.length > 200_000) throw new Error('prompt_too_large');
-    const run = { kind: 'query', requested: false, requestedAt: null, reason: null, onProgress, ...freshRunAttempt('navigate', recordSubmission) };
+    const run = createControllerRun({ kind: 'query', step: 'navigate', onProgress, recordSubmission });
     this.currentRun = run;
     try {
       await this.#ensureChat({ timeoutMs });
@@ -8803,7 +8539,7 @@ export class ChatGPTController {
       ? Math.max(Math.floor(requestedTimeoutMs), 60 * 60_000)
       : 60 * 60_000;
     return await this.mutex.run(async () => {
-      const run = { kind: 'research', requested: false, requestedAt: null, reason: null, onProgress, ...freshRunAttempt('navigate', recordSubmission) };
+      const run = createControllerRun({ kind: 'research', step: 'navigate', onProgress, recordSubmission });
       this.currentRun = run;
       let researchMeta = buildResearchMeta();
       try {
@@ -8891,7 +8627,7 @@ export class ChatGPTController {
 
     // Like query, send runs inside its caller's runExclusive section; taking the
     // mutex here as well would wait on that section forever.
-    const run = { kind: 'send', requested: false, requestedAt: null, reason: null, onProgress, ...freshRunAttempt('navigate', recordSubmission) };
+    const run = createControllerRun({ kind: 'send', step: 'navigate', onProgress, recordSubmission });
     this.currentRun = run;
     try {
       const initialUrl = await this.getUrl().catch(() => '');
