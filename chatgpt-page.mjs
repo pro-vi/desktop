@@ -70,10 +70,64 @@ export function createControllerRun({ kind, step = 'navigate', onProgress = null
   return run;
 }
 
+// Live view over a controller's currentRun when it is absent or a plain
+// object without progress/stop methods. Reads and writes step and submission
+// fields directly on the underlying run so send gestures never record onto a
+// copy.
+export function createLiveRunView(getRun, { progress, throwIfStopRequested }) {
+  let fallbackStep = null;
+  let fallbackSubmission = 'not-submitted';
+  let fallbackRecordedSubmission;
+  return {
+    get step() {
+      const current = getRun();
+      return current ? (current.step ?? null) : fallbackStep;
+    },
+    set step(value) {
+      const current = getRun();
+      if (current) current.step = value;
+      else fallbackStep = value;
+    },
+    get submission() {
+      const current = getRun();
+      return current ? (current.submission ?? 'not-submitted') : fallbackSubmission;
+    },
+    set submission(value) {
+      const current = getRun();
+      if (current) current.submission = value;
+      else fallbackSubmission = value;
+    },
+    get recordSubmission() {
+      return getRun()?.recordSubmission;
+    },
+    get recordedSubmission() {
+      const current = getRun();
+      return current ? current.recordedSubmission : fallbackRecordedSubmission;
+    },
+    set recordedSubmission(value) {
+      const current = getRun();
+      if (current) current.recordedSubmission = value;
+      else fallbackRecordedSubmission = value;
+    },
+    progress,
+    throwIfStopRequested
+  };
+}
+
 // Wraps the browser page driven by one ChatGPT controller: script evaluation,
 // pointer and keyboard gestures, deadline guards, and compatibility checks.
 export class ChatGPTPage {
   #getPage;
+  #getSelectors;
+  #getVendorId;
+  #getRecipient;
+  #getUiContract;
+  #getOnCompatibilityObservation;
+  #getObservationReceiver;
+  #getCompatibilityBackend;
+  #getCaptureHostTimeoutMs;
+  #getNavigationTimeoutMs;
+  #getResponseSettlementTimeoutMs;
   #quarantineExclusiveUntil;
   #throwIfStopRequested;
 
@@ -81,32 +135,92 @@ export class ChatGPTPage {
     page,
     getPage = null,
     selectors,
+    getSelectors = null,
     vendorId = null,
+    getVendorId = null,
     recipient,
+    getRecipient = null,
     uiContract = null,
+    getUiContract = null,
     onCompatibilityObservation = null,
+    getOnCompatibilityObservation = null,
+    getObservationReceiver = null,
     compatibilityBackend = 'electron',
+    getCompatibilityBackend = null,
     captureHostTimeoutMs = 330_000,
+    getCaptureHostTimeoutMs = null,
     navigationTimeoutMs = 30_000,
+    getNavigationTimeoutMs = null,
     responseSettlementTimeoutMs = 5_000,
+    getResponseSettlementTimeoutMs = null,
     quarantineExclusiveUntil = () => {},
     throwIfStopRequested = () => {}
   }) {
     this.#getPage = typeof getPage === 'function' ? getPage : () => page;
-    this.selectors = selectors;
-    this.vendorId = vendorId;
-    this.recipient = recipient;
-    this.uiContract = uiContract;
-    this.onCompatibilityObservation =
-      typeof onCompatibilityObservation === 'function' ? onCompatibilityObservation : null;
-    this.compatibilityBackend = compatibilityBackend;
-    this.captureHostTimeoutMs = captureHostTimeoutMs;
-    this.navigationTimeoutMs = navigationTimeoutMs;
-    this.responseSettlementTimeoutMs = responseSettlementTimeoutMs;
+    this.#getSelectors = typeof getSelectors === 'function' ? getSelectors : () => selectors;
+    this.#getVendorId = typeof getVendorId === 'function' ? getVendorId : () => vendorId;
+    this.#getRecipient = typeof getRecipient === 'function' ? getRecipient : () => recipient;
+    this.#getUiContract = typeof getUiContract === 'function' ? getUiContract : () => uiContract;
+    const staticObserver = typeof onCompatibilityObservation === 'function' ? onCompatibilityObservation : null;
+    this.#getOnCompatibilityObservation = typeof getOnCompatibilityObservation === 'function'
+      ? getOnCompatibilityObservation
+      : () => staticObserver;
+    this.#getObservationReceiver = typeof getObservationReceiver === 'function'
+      ? getObservationReceiver
+      : () => this;
+    this.#getCompatibilityBackend = typeof getCompatibilityBackend === 'function'
+      ? getCompatibilityBackend
+      : () => compatibilityBackend;
+    this.#getCaptureHostTimeoutMs = typeof getCaptureHostTimeoutMs === 'function'
+      ? getCaptureHostTimeoutMs
+      : () => captureHostTimeoutMs;
+    this.#getNavigationTimeoutMs = typeof getNavigationTimeoutMs === 'function'
+      ? getNavigationTimeoutMs
+      : () => navigationTimeoutMs;
+    this.#getResponseSettlementTimeoutMs = typeof getResponseSettlementTimeoutMs === 'function'
+      ? getResponseSettlementTimeoutMs
+      : () => responseSettlementTimeoutMs;
     this.#quarantineExclusiveUntil = quarantineExclusiveUntil;
     this.#throwIfStopRequested = throwIfStopRequested;
     this.mouse = { x: 30, y: 30 };
     this.compatibilityTerminalAttempts = new Map();
+  }
+
+  get selectors() {
+    return this.#getSelectors();
+  }
+
+  get vendorId() {
+    return this.#getVendorId();
+  }
+
+  get recipient() {
+    return this.#getRecipient();
+  }
+
+  get uiContract() {
+    return this.#getUiContract();
+  }
+
+  get onCompatibilityObservation() {
+    const fn = this.#getOnCompatibilityObservation();
+    return typeof fn === 'function' ? fn : null;
+  }
+
+  get compatibilityBackend() {
+    return this.#getCompatibilityBackend();
+  }
+
+  get captureHostTimeoutMs() {
+    return this.#getCaptureHostTimeoutMs();
+  }
+
+  get navigationTimeoutMs() {
+    return this.#getNavigationTimeoutMs();
+  }
+
+  get responseSettlementTimeoutMs() {
+    return this.#getResponseSettlementTimeoutMs();
   }
 
   get raw() {
@@ -310,15 +424,16 @@ export class ChatGPTPage {
     if (this.recipient.kind === 'dot' && !String(observation?.capabilityId || '').startsWith('dot-')) {
       return { accepted: false, reason: 'dot-capability-required' };
     }
+    const observer = this.onCompatibilityObservation;
     if (
       this.vendorId !== 'chatgpt' ||
       this.uiContract?.kind !== 'chatgpt' ||
-      !this.onCompatibilityObservation
+      !observer
     ) {
       return { accepted: false, reason: 'not-chatgpt' };
     }
     try {
-      const result = await this.onCompatibilityObservation(observation);
+      const result = await observer.call(this.#getObservationReceiver(), observation);
       return { accepted: result?.accepted !== false, result: result || null };
     } catch {
       return { accepted: false, reason: 'observation-sink-failed' };

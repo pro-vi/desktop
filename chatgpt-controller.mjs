@@ -24,6 +24,7 @@ import {
   EVALUATION_TERMINATION_TIMEOUT_MS,
   HOST_DOM_COLLECTION_HELPERS_JS,
   createControllerRun,
+  createLiveRunView,
   jitter,
   sleep
 } from './chatgpt-page.mjs';
@@ -697,15 +698,16 @@ export class ChatGPTController {
     this.currentRun = null;
     this.#chatPage = new ChatGPTPage({
       getPage: () => this.page,
-      selectors: this.selectors,
-      vendorId: this.vendorId,
-      recipient: this.recipient,
-      uiContract: this.uiContract,
-      onCompatibilityObservation: this.onCompatibilityObservation,
-      compatibilityBackend: this.compatibilityBackend,
-      captureHostTimeoutMs: this.captureHostTimeoutMs,
-      navigationTimeoutMs: this.navigationTimeoutMs,
-      responseSettlementTimeoutMs: this.responseSettlementTimeoutMs,
+      getSelectors: () => this.selectors,
+      getVendorId: () => this.vendorId,
+      getRecipient: () => this.recipient,
+      getUiContract: () => this.uiContract,
+      getOnCompatibilityObservation: () => this.onCompatibilityObservation,
+      getObservationReceiver: () => this,
+      getCompatibilityBackend: () => this.compatibilityBackend,
+      getCaptureHostTimeoutMs: () => this.captureHostTimeoutMs,
+      getNavigationTimeoutMs: () => this.navigationTimeoutMs,
+      getResponseSettlementTimeoutMs: () => this.responseSettlementTimeoutMs,
       quarantineExclusiveUntil: (operation) => this.quarantineExclusiveUntil(operation),
       throwIfStopRequested: () => this.#throwIfStopRequested()
     });
@@ -890,12 +892,10 @@ export class ChatGPTController {
     ) {
       return active;
     }
-    return {
-      step: active?.step ?? null,
-      submission: active?.submission ?? 'not-submitted',
+    return createLiveRunView(() => this.currentRun, {
       progress: async (patch) => await this.#emitProgress(patch),
       throwIfStopRequested: () => this.#throwIfStopRequested()
-    };
+    });
   }
 
   async #emitProgress(patch) {
