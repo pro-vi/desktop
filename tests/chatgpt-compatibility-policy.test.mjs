@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { ChatGPTController } from '../chatgpt-controller.mjs';
+import { CHATGPT_CONTROLLER_MODULES } from '../chatgpt-controller-modules.mjs';
 import {
   createProviderCompatibilityBridge,
   loadChatGptCompatibilityProfile
@@ -14,7 +15,9 @@ import { createCompatibilityStore } from '../compatibility-store.mjs';
 
 const profile = await loadChatGptCompatibilityProfile();
 const selectors = JSON.parse(await readFile(new URL('../selectors.json', import.meta.url), 'utf8'));
-const controllerSource = await readFile(new URL('../chatgpt-controller.mjs', import.meta.url), 'utf8');
+const controllerSource = (await Promise.all(
+  CHATGPT_CONTROLLER_MODULES.map((file) => readFile(new URL(`../${file}`, import.meta.url), 'utf8'))
+)).join('\n');
 const readmeSource = await readFile(new URL('../README.md', import.meta.url), 'utf8');
 const compatibilityAdrSource = await readFile(
   new URL('../docs/adr/0004-use-passive-chatgpt-compatibility-observation.md', import.meta.url),

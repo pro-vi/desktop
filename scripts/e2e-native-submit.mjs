@@ -8,10 +8,21 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { ChatGPTController } from '../chatgpt-controller.mjs';
+import { CHATGPT_CONTROLLER_MODULES } from '../chatgpt-controller-modules.mjs';
 
 const scriptPath = fileURLToPath(import.meta.url);
 const repoRoot = path.dirname(path.dirname(scriptPath));
 const digest = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+
+async function controllerModulesDigest() {
+  const hash = crypto.createHash('sha256');
+  for (const file of CHATGPT_CONTROLLER_MODULES) {
+    hash.update(`${file}\0`);
+    hash.update(await fs.readFile(path.join(repoRoot, file)));
+    hash.update('\0');
+  }
+  return hash.digest('hex');
+}
 
 async function nativeFixture() {
   const { app, session } = await import('electron');
@@ -86,12 +97,12 @@ if (process.versions.electron) {
   const artifacts = path.join(repoRoot, '.inbox/.work');
   await fs.mkdir(artifacts, { recursive: true });
   const output = await fs.mkdtemp(path.join(artifacts, 'native-submit-'));
-  const source = { controllerSha256: digest(await fs.readFile(path.join(repoRoot, 'chatgpt-controller.mjs'))), scriptSha256: digest(await fs.readFile(scriptPath)) };
+  const source = { controllerSha256: await controllerModulesDigest(), scriptSha256: digest(await fs.readFile(scriptPath)) };
   let native;
   try {
     const { stdout } = await run(electron, [scriptPath, profile, output], { cwd: repoRoot, timeout: 120000, maxBuffer: 1024 * 1024 });
     native = JSON.parse(stdout.trim().split('\n').at(-1));
-    assert.equal(digest(await fs.readFile(path.join(repoRoot, 'chatgpt-controller.mjs'))), source.controllerSha256, 'controller changed during fixture execution');
+    assert.equal(await controllerModulesDigest(), source.controllerSha256, 'controller modules changed during fixture execution');
   } finally { await fs.rm(profile, { recursive: true }); }
   assert.equal(await fs.stat(profile).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error; }), false);
   const { stdout: sha } = await run('git', ['rev-parse', 'HEAD'], { cwd: repoRoot });
