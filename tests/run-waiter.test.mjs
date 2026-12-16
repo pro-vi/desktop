@@ -91,9 +91,14 @@ test('run waiter returns explicit legacy unverified terminal history without cla
   assert.equal(exitCodeForRunStatus(result.run.status), 5);
 });
 
-test('run waiter timeout carries the latest non-mutating run snapshot', async () => {
+test('run waiter timeout carries the latest non-mutating run snapshot', async (t) => {
+  // The clock moves only when the test moves it, so the deadline passes while
+  // the second request is open, however slowly the machine runs the first.
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   let requests = 0;
-  await assert.rejects(() => waitForRun({
+  let secondRequestStarted;
+  const secondRequest = new Promise((resolve) => { secondRequestStarted = resolve; });
+  const waiting = waitForRun({
     conn: {},
     runId: 'still-running',
     timeoutMs: 20,
@@ -112,11 +117,16 @@ test('run waiter timeout carries the latest non-mutating run snapshot', async ()
           }
         };
       }
+      secondRequestStarted();
       return await new Promise((_, reject) => {
         signal.addEventListener('abort', () => reject(signal.reason), { once: true });
       });
     }
-  }), (error) => {
+  });
+  // A wait that ends before its second request fails here with its own error.
+  await Promise.race([secondRequest, waiting]);
+  t.mock.timers.tick(20);
+  await assert.rejects(waiting, (error) => {
     assert.equal(error?.message, 'run_wait_timeout');
     assert.equal(error?.data?.run?.phase, 'reconciling_response');
     assert.equal(error?.data?.run?.responseDebug?.count, 0);

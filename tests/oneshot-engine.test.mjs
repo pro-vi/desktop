@@ -831,32 +831,40 @@ function workFor(page, state, workMs, answer) {
   };
 }
 
-// The settle window is wide enough that a slow machine still reads a stable
-// answer inside it; what the tests vary is how long the provider works.
-const SETTLE = { ...FAST, idleSettleMs: 200, hardResponseMs: 5_000 };
+// A hard ceiling far beyond the waits these tests expect: a run that ends at
+// its soft deadline or settle window stays under half of it even when a loaded
+// machine stalls a read, and a run that waits for the ceiling reaches it.
+const FAR_CEILING = { ...FAST, hardResponseMs: 5_000 };
 
 test('oneshot-engine: past the soft deadline the run keeps waiting while the provider is visibly working', async () => {
   const working = makeSite();
   workFor(working.page, working.state, 150, 'Long answer');
-  const result = await controllerFor(working.page, adapterFor(), { timings: SETTLE }).query({ prompt: 'probe', timeoutMs: 50 });
+  // The settle window is far longer than a stalled read, so once the provider
+  // stops working the finished answer is read stable inside it.
+  const result = await controllerFor(working.page, adapterFor(), { timings: { ...FAR_CEILING, idleSettleMs: 2_000 } }).query({ prompt: 'probe', timeoutMs: 50 });
   assert.equal(result.text, 'Long answer');
 
   // Without a stop control there is no sign of work, so the soft deadline ends the wait.
   const idle = makeSite({ timeline: [{ stop: false, idle: false, body: answerTree.plain('Part one.') }] });
-  const started = Date.now();
   await assert.rejects(
-    controllerFor(idle.page).query({ prompt: 'probe', timeoutMs: 50 }),
-    (error) => error.message === 'timeout_waiting_for_response' && error.data.softDeadlineMs === 50
+    controllerFor(idle.page, adapterFor(), { timings: FAR_CEILING }).query({ prompt: 'probe', timeoutMs: 50 }),
+    (error) => {
+      assert.equal(error.message, 'timeout_waiting_for_response');
+      assert.equal(error.data.softDeadlineMs, 50);
+      assert.ok(error.data.waitedMs < FAR_CEILING.hardResponseMs / 2, 'waited toward the hard ceiling');
+      return true;
+    }
   );
-  assert.ok(Date.now() - started < 500);
 });
 
 test('oneshot-engine: a provider that works past the deadline and the settle window, then finishes, is saved as an answer', async () => {
-  // 600 ms of work against a 50 ms deadline and a 200 ms settle window: a
-  // window measured from the deadline closed at 250 ms, before the answer.
+  // 1,500 ms of work against a 50 ms deadline and a 1,000 ms settle window: a
+  // window measured from the deadline closed at 1,050 ms, before the answer.
+  // One measured from the last read that showed work leaves 1,000 ms to read
+  // the finished answer stable.
   const { page, state } = makeSite();
-  workFor(page, state, 600, 'Finished after a long agent run');
-  const result = await controllerFor(page, adapterFor(), { timings: SETTLE }).query({ prompt: 'probe', timeoutMs: 50 });
+  workFor(page, state, 1_500, 'Finished after a long agent run');
+  const result = await controllerFor(page, adapterFor(), { timings: { ...FAR_CEILING, idleSettleMs: 1_000 } }).query({ prompt: 'probe', timeoutMs: 50 });
   assert.equal(result.text, 'Finished after a long agent run');
 });
 
@@ -915,11 +923,15 @@ function delaySend(page, state, reads, during) {
   };
 }
 
+// A wait for Send long enough for those reads on a loaded machine, where
+// FAST's 20 ms is not.
+const LONG_SEND_WAIT = { ...FAST, sendEnableMs: 5_000 };
+
 test('oneshot-engine: a composer that changes while Send is still disabled fails before the click', async () => {
   const { state, page } = makeSite({ timeline: stableAnswer(answerTree.plain('Hello')) });
   delaySend(page, state, 3, (site) => { site.composerText += '.'; });
   await assert.rejects(
-    controllerFor(page).query({ prompt: 'first line\nlast line.', timeoutMs: 2_000 }),
+    controllerFor(page, adapterFor(), { timings: LONG_SEND_WAIT }).query({ prompt: 'first line\nlast line.', timeoutMs: 2_000 }),
     (error) => error.message === 'prompt_staging_failed' && error.data.stage === 'before_send'
   );
   assert.equal(state.sendClicks, 0);
@@ -930,7 +942,7 @@ test('oneshot-engine: a file that fails while Send is still disabled fails the r
   const { state, page } = makeSite({ timeline: stableAnswer(answerTree.plain('Hello')) });
   delaySend(page, state, 3, (site) => { site.chips[0].error = true; });
   await assert.rejects(
-    controllerFor(page).query({ prompt: 'probe', attachments: [file], timeoutMs: 2_000 }),
+    controllerFor(page, adapterFor(), { timings: LONG_SEND_WAIT }).query({ prompt: 'probe', attachments: [file], timeoutMs: 2_000 }),
     (error) => error.message === 'attachment_upload_failed' && error.data.stage === 'before_send'
   );
   assert.equal(state.sendClicks, 0);
@@ -939,12 +951,14 @@ test('oneshot-engine: a file that fails while Send is still disabled fails the r
 test('oneshot-engine: past the soft deadline a finished turn with no answer text ends the run at the deadline, with a progress phase', async () => {
   const { page } = makeSite({ timeline: [{ stop: false, idle: true, body: answerTree.plain('') }] });
   const phases = [];
-  const started = Date.now();
   await assert.rejects(
-    controllerFor(page).query({ prompt: 'probe', timeoutMs: 50, onProgress: (patch) => patch.phase && phases.push(patch.phase) }),
-    (error) => error.message === 'timeout_waiting_for_response'
+    controllerFor(page, adapterFor(), { timings: FAR_CEILING }).query({ prompt: 'probe', timeoutMs: 50, onProgress: (patch) => patch.phase && phases.push(patch.phase) }),
+    (error) => {
+      assert.equal(error.message, 'timeout_waiting_for_response');
+      assert.ok(error.data.waitedMs < FAR_CEILING.hardResponseMs / 2, 'waited toward the hard ceiling');
+      return true;
+    }
   );
-  assert.ok(Date.now() - started < 400, 'waited toward the hard ceiling');
   assert.ok(phases.includes('waiting_past_deadline'));
 });
 
@@ -961,12 +975,14 @@ test('oneshot-engine: past the soft deadline a finished turn whose text keeps ch
     }
     return await evaluate(js);
   };
-  const started = Date.now();
   await assert.rejects(
-    controllerFor(page).query({ prompt: 'probe', timeoutMs: 50 }),
-    (error) => error.message === 'timeout_waiting_for_response'
+    controllerFor(page, adapterFor(), { timings: FAR_CEILING }).query({ prompt: 'probe', timeoutMs: 50 }),
+    (error) => {
+      assert.equal(error.message, 'timeout_waiting_for_response');
+      assert.ok(error.data.waitedMs < FAR_CEILING.hardResponseMs / 2, 'waited toward the hard ceiling');
+      return true;
+    }
   );
-  assert.ok(Date.now() - started < 400, 'waited toward the hard ceiling');
 });
 
 test('oneshot-engine: a refusal notice shown after the soft deadline is recorded as a refusal, not a timeout', async () => {

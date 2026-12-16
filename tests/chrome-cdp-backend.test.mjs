@@ -416,13 +416,15 @@ test('chrome-cdp-backend: a capture\'s time limit starts with its turn, not with
   const { tabA, tabB, download, dir } = await createSharedDownloadBrowser(t);
   const captureA = tabA.beginDownloadCapture({ outDir: dir('a'), timeoutMs: 2_000 });
   assert.equal(await captureA.ready, true);
-  const captureB = tabB.beginDownloadCapture({ outDir: dir('b'), timeoutMs: 500 });
-  await tick(300);
+  const captureB = tabB.beginDownloadCapture({ outDir: dir('b'), timeoutMs: 1_000 });
+  // Each leg (B's wait for its turn, then its capture) takes about 550 ms: a
+  // 400 ms pause, then the 150 ms a capture holds a completed download. Each
+  // fits B's 1,000 ms limit with room for a slow machine; both together,
+  // 1,100 ms after B was asked for, fit only if the limit counts from the turn.
+  await tick(400);
   await download('dl-a', 'image-a.jpeg');
   assert.equal(await captureB.ready, true);
-  // 300 ms into B's turn, 600 ms after B was asked for: within B's 500 ms limit
-  // only if the limit counts from the turn.
-  await tick(300);
+  await tick(400);
   await download('dl-b', 'image-b.jpeg');
   const outcomeB = await captureB.outcome;
   assert.equal(outcomeB.status, 'completed');

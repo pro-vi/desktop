@@ -8824,11 +8824,17 @@ test('chatgpt-controller: a conversation read waits while its mounted messages h
 test('chatgpt-controller: a conversation whose messages never mount still reports not-found after the wait', async () => {
   let probeCalls = 0;
   let diagnosticCalls = 0;
+  // The clock moves one poll interval per probe and not otherwise, so the
+  // wait's window passes in the same number of probes however slowly the
+  // machine runs them.
+  const pollMs = 10;
+  let fakeNow = 3_000_000;
   const page = {
     async navigate() {},
     async evaluate(js) {
       if (js.includes('first-message probe')) {
         probeCalls += 1;
+        fakeNow += pollMs;
         return { count: 0 };
       }
       if (js.includes('capture-read-diagnostics')) {
@@ -8885,10 +8891,19 @@ test('chatgpt-controller: a conversation whose messages never mount still report
     }
   });
 
-  const startedAt = Date.now();
-  const result = await controller.readConversationText({ firstMessageWaitMs: 60, firstMessagePollMs: 10 });
+  const realNow = Date.now;
+  Date.now = () => fakeNow;
+  let result;
+  let waitedMs;
+  try {
+    const startedAt = Date.now();
+    result = await controller.readConversationText({ firstMessageWaitMs: 60, firstMessagePollMs: pollMs });
+    waitedMs = Date.now() - startedAt;
+  } finally {
+    Date.now = realNow;
+  }
   assert.equal(probeCalls >= 2, true);
-  assert.equal(Date.now() - startedAt >= 60, true);
+  assert.equal(waitedMs >= 60, true);
   assert.equal(result.complete, false);
   assert.equal(result.captureReason, 'conversation_messages_not_found');
   // The empty capture says what the page held, so drift and blocked pages are

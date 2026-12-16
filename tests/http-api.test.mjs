@@ -7052,7 +7052,16 @@ test('http-api: shutdown waits for pending usage persistence before state cleanu
 
 test('http-api: usage endpoint counts per-route calls with outcomes and persists across restart', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-tool-usage-'));
+  // Every server this test starts is closed even when an assertion fails, and
+  // its close's usage write lands before the directory is removed, since that
+  // write would make the directory again.
+  const servers = [];
   t.after(async () => {
+    for (const server of servers) {
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(() => resolve()));
+      await server.flushToolUsage();
+    }
     await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
   const controller = {
@@ -7082,6 +7091,7 @@ test('http-api: usage endpoint counts per-route calls with outcomes and persists
       getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
       getStatus: async () => ({ ok: true })
     });
+    servers.push(server);
     return server;
   };
   const server = await startServer();
@@ -7109,22 +7119,16 @@ test('http-api: usage endpoint counts per-route calls with outcomes and persists
   assert.equal('/health' in counts, false);
   assert.equal('/usage' in counts, false);
 
-  // Counts survive a restart on the same state directory. Wait for the
-  // debounced write to land before closing so the restart reads a full file.
-  const usageFile = path.join(stateDir, 'tool-usage.json');
-  await waitFor(async () => {
-    try {
-      const persisted = JSON.parse(await fs.readFile(usageFile, 'utf8'));
-      return persisted?.counts?.['/read-page']?.count === 2;
-    } catch {
-      return false;
-    }
-  }, { timeoutMs: 2_000, intervalMs: 20 });
+  // Counts survive a restart on the same state directory. Write the pending
+  // counts now: a count that came after the first write waits out the write
+  // gap, and the restart must read a full file.
+  await server.flushToolUsage();
+  const persisted = JSON.parse(await fs.readFile(path.join(stateDir, 'tool-usage.json'), 'utf8'));
+  assert.equal(persisted.counts['/read-page']?.count, 2);
   // Drain keep-alive sockets before awaiting close, or close() never fires.
   server.closeAllConnections?.();
   await new Promise((resolve) => server.close(resolve));
   const server2 = await startServer();
-  t.after(() => server2.close());
   const port2 = server2.address().port;
   const usage2 = await req({ port: port2, token: 'secret', method: 'GET', pth: '/usage' });
   assert.equal(usage2.data.counts['/read-page']?.count, 2);
