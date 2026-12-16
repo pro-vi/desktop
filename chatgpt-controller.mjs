@@ -595,8 +595,8 @@ function wrapPageForTrace(page, traceFile) {
   const sha256 = (text) => crypto.createHash('sha256').update(text).digest('hex');
 
   const proxy = new Proxy(page, {
-    get(target, prop, receiver) {
-      const value = Reflect.get(target, prop, receiver);
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
       if (typeof value !== 'function') return value;
       if (PAGE_TRACE_EVAL_METHODS.has(prop)) {
         return function tracedEval(script, ...rest) {
@@ -624,7 +624,9 @@ function wrapPageForTrace(page, traceFile) {
           return Reflect.apply(value, target, args);
         };
       }
-      return value;
+      return function forwardedMethod(...args) {
+        return Reflect.apply(value, target, args);
+      };
     }
   });
   return proxy;
