@@ -4435,7 +4435,7 @@ function makeModePickerNode({ tag = 'div', text = '', attrs = {}, rect = { x: 0,
 }
 
 function buildModePickerDom({
-  checked = false, slider = false, composerMode = null, surfaceSwitcher = false, composerLabel = null, headerMode = null,
+  checked = false, slider = false, composerMode = null, surfaceSwitcher = false, composerLabel = null, headerMode = null, headerHidden = false,
   promptRect = { x: 400, y: 800, w: 600, h: 48 }
 } = {}) {
   const body = makeModePickerNode({ tag: 'body', rect: { x: 0, y: 0, w: 1280, h: 900 } });
@@ -4459,11 +4459,12 @@ function buildModePickerDom({
   });
   modePickerNodes.push(body, prompt, menu);
   if (headerMode) {
-    // Shaped like the 2026-12-14 page header: a menu button naming the mode.
+    // Shaped like the 2026-12-14 -> 2026-12-16 sidebar mode button; when the
+    // sidebar is collapsed it remains attached in the DOM with a 0x0 rect.
     modePickerNodes.push(makeModePickerNode({
       tag: 'button', text: headerMode,
       attrs: { 'aria-label': `Switch mode, current mode: ${headerMode}`, 'aria-haspopup': 'menu' },
-      rect: { x: 10, y: 10, w: 112, h: 32 },
+      rect: headerHidden ? { x: 0, y: 0, w: 0, h: 0 } : { x: 10, y: 10, w: 112, h: 32 },
       tokens: ['button[aria-label^="Switch mode, current mode:"]'],
       parent: body
     }));
@@ -5057,11 +5058,274 @@ test('chatgpt-controller: readiness rejects a header mode other than ChatGPT', a
   assert.equal(snap.mode, 'codex');
 });
 
-test('chatgpt-controller: a Work composer is rejected even when the header says ChatGPT', async () => {
+// Observed live on ChatGPT web 2026-12-16: levels 1-5 on the 6-level Power
+// slider (6.2 Sol Medium/High, 6.3 Astra Light/Medium/Pro) use -wm work models
+// whose existing conversations label their composer "Work with ChatGPT" under
+// "Switch mode, current mode: ChatGPT" with no Composer mode switcher.
+test('chatgpt-controller: unified ChatGPT mode confirms Work threads even with a collapsed sidebar, while refusing Codex and legacy Work surfaces', async () => {
   for (const composerLabel of ['Work with ChatGPT', 'Work with ChatGPT in Agentify']) {
     const snap = await surfaceSnapshot({ composerLabel, headerMode: 'ChatGPT', slider: true });
-    assert.equal(snap.active, false, composerLabel);
-    assert.equal(snap.reason, 'chat_surface_required', composerLabel);
+    assert.equal(snap.active, true, composerLabel);
+    assert.equal(snap.reason, 'chat_surface_confirmed', composerLabel);
+    assert.equal(snap.surface, 'work', composerLabel);
+    assert.equal(snap.mode, 'chatgpt', composerLabel);
+  }
+  for (const [composerLabel, expectedSurface] of [
+    ['Work with ChatGPT', 'work'],
+    ['New chat in Agentify', 'chat']
+  ]) {
+    const collapsed = await surfaceSnapshot({ composerLabel, headerMode: 'ChatGPT', headerHidden: true, slider: true });
+    assert.equal(collapsed.active, true, `collapsed:${composerLabel}`);
+    assert.equal(collapsed.reason, 'chat_surface_confirmed', `collapsed:${composerLabel}`);
+    assert.equal(collapsed.surface, expectedSurface, `collapsed:${composerLabel}`);
+    assert.equal(collapsed.mode, 'chatgpt', `collapsed:${composerLabel}`);
+  }
+  const codexWork = await surfaceSnapshot({ composerLabel: 'Work with ChatGPT', headerMode: 'Codex', slider: true });
+  assert.equal(codexWork.active, false);
+  assert.equal(codexWork.reason, 'chat_surface_required');
+
+  const hiddenSwitcherWork = await surfaceSnapshot({
+    composerLabel: 'Work with ChatGPT',
+    composerMode: 'work',
+    surfaceSwitcher: 'hidden',
+    headerMode: 'ChatGPT',
+    slider: true
+  });
+  assert.equal(hiddenSwitcherWork.active, false);
+  assert.equal(hiddenSwitcherWork.reason, 'chat_surface_required');
+});
+
+test('chatgpt-controller: follow-up query sends on a Work with ChatGPT thread and confirms closed 6.3 Astra Pro without clicking', async () => {
+  modePickerNodes = [];
+  const dom = buildModePickerDom({ composerLabel: 'Work with ChatGPT', headerMode: 'ChatGPT' });
+  // Remove the open menu from buildModePickerDom so the closed composer button
+  // itself must confirm Pro.
+  modePickerNodes = modePickerNodes.filter((n) => n.attrs?.role !== 'menu');
+  const prompt = modePickerNodes.find((n) => n.tagName === 'textarea');
+  const form = makeModePickerNode({ tag: 'form', rect: { x: 360, y: 690, w: 420, h: 52 }, parent: dom.document.body });
+  prompt.parent = form;
+  const modelBtn = makeModePickerNode({
+    tag: 'button',
+    text: '6.3 Astra Pro',
+    attrs: {
+      'aria-label': 'Select ChatGPT model',
+      'data-composer-navigation-target': 'reasoning',
+      'data-selected-reasoning-effort': 'ultra'
+    },
+    rect: { x: 562, y: 700, w: 122, h: 36 },
+    tokens: ['button', 'button[data-composer-navigation-target="reasoning"]'],
+    parent: form
+  });
+  modePickerNodes.push(form, modelBtn);
+
+  const modeJs = await modePickerEvalJs('extended-pro');
+  const modeSnap = vm.runInNewContext(modeJs, dom);
+  assert.equal(modeSnap.active, true);
+  assert.equal(modeSnap.reason, 'mode_visible_trigger_active');
+  assert.equal(modeSnap.activeIntent, 'extended-pro');
+
+  const harness = freshTabPowerPage({ escapeRoute: 'drag' });
+  const originalEvaluate = harness.page.evaluate;
+  harness.page.evaluate = async (js) => {
+    if (js.includes('const hasTurnstile')) return vm.runInNewContext(js, dom);
+    if (js.includes('mode_controls_not_found')) return vm.runInNewContext(js, dom);
+    return await originalEvaluate(js);
+  };
+  const controller = new ChatGPTController({ page: harness.page, selectors: {
+    promptTextarea: '#prompt-textarea',
+    chatModeButton: 'button[data-composer-navigation-target="reasoning"]',
+    sendButton: 'button[data-testid="send-button"]',
+    stopButton: 'button[data-testid="stop-button"]',
+    assistantMessage: '[data-message-author-role="assistant"]'
+  } });
+  const result = await controller.query({ prompt: 'follow up', modeIntent: 'extended-pro', timeoutMs: 10_000 });
+  assert.equal(result.text, 'Final answer');
+  assert.ok(!harness.pointerEvents.includes('down:623,718'));
+});
+
+test('chatgpt-controller: mode picker ignores a prompt holding a draft and selects the model button', async () => {
+  const js = await modePickerEvalJs('extended-pro');
+  modePickerNodes = [];
+  const dom = buildModePickerDom({ composerLabel: 'New chat in Agentify', headerMode: 'ChatGPT' });
+  modePickerNodes = modePickerNodes.filter((n) => n.attrs?.role !== 'menu');
+  const prompt = modePickerNodes.find((n) => n.tagName === 'textarea');
+  const form = makeModePickerNode({ tag: 'form', rect: { x: 400, y: 130, w: 632, h: 52 }, parent: dom.document.body });
+  prompt.parent = form;
+  prompt.attrs.tabindex = '0';
+  prompt.textContent = 'New chat in Agentify ## packed context model thinking pro';
+  prompt.innerText = prompt.textContent;
+  prompt.tokens.push('[tabindex="0"]');
+  const modelBtn = makeModePickerNode({
+    tag: 'button',
+    text: '6.2 Sol Medium',
+    attrs: {
+      'aria-label': 'Select ChatGPT model',
+      'data-composer-navigation-target': 'reasoning',
+      'data-selected-reasoning-effort': 'medium'
+    },
+    rect: { x: 818, y: 140, w: 140, h: 36 },
+    tokens: ['button', 'button[data-composer-navigation-target="reasoning"]'],
+    parent: form
+  });
+  modePickerNodes.push(form, modelBtn);
+  const snap = vm.runInNewContext(js, dom);
+  assert.equal(snap.action, 'pointer_trigger');
+  assert.equal(snap.rect.x, 818);
+  assert.equal(snap.rect.y, 140);
+});
+
+test('chatgpt-controller: 6.3 Astra Fast checkbox never falsely confirms Instant mode', async () => {
+  const js = await modePickerEvalJs('instant');
+  modePickerNodes = [];
+  const dom = buildModePickerDom({ composerLabel: 'New chat in Agentify', headerMode: 'ChatGPT' });
+  const menu = modePickerNodes.find((n) => n.attrs?.role === 'menu');
+  const fastCheckbox = makeModePickerNode({
+    tag: 'div',
+    text: 'Increased usage',
+    attrs: { role: 'menuitemcheckbox', 'aria-label': 'Fast', 'aria-checked': 'true' },
+    rect: { x: 400, y: 560, w: 260, h: 40 },
+    tokens: ['div', '[aria-checked]'],
+    parent: menu
+  });
+  const fastChild = makeModePickerNode({
+    tag: 'span',
+    text: 'Fast',
+    attrs: {},
+    rect: { x: 410, y: 568, w: 60, h: 20 },
+    tokens: ['span'],
+    parent: fastCheckbox
+  });
+  modePickerNodes.push(fastCheckbox, fastChild);
+  const snap = vm.runInNewContext(js, dom);
+  assert.equal(snap.active, false);
+  assert.notEqual(snap.reason, 'mode_option_marked_selected');
+  assert.notEqual(snap.action, 'pointer_option');
+});
+
+test('chatgpt-controller: Deep Research on a Work-model tab switches to Instant so the + menu exposes Deep research', async () => {
+  const realNow = Date.now;
+  let fakeNow = 14_000_000;
+  Date.now = () => { fakeNow += 1_000; return fakeNow; };
+  modePickerNodes = [];
+  const dom = buildModePickerDom({ composerLabel: 'New chat in Agentify', headerMode: 'ChatGPT' });
+  modePickerNodes = modePickerNodes.filter((n) => n.attrs?.role !== 'menu');
+  const prompt = modePickerNodes.find((n) => n.tagName === 'textarea');
+  const form = makeModePickerNode({ tag: 'form', rect: { x: 400, y: 132, w: 632, h: 52 }, parent: dom.document.body });
+  prompt.parent = form;
+  const plusBtn = makeModePickerNode({
+    tag: 'button',
+    text: '',
+    attrs: { 'aria-label': 'Add files and more', 'data-composer-navigation-target': 'add-context' },
+    rect: { x: 412, y: 140, w: 36, h: 36 },
+    tokens: ['button', 'button[data-composer-navigation-target="add-context"]'],
+    parent: form
+  });
+  plusBtn.matches = (selectorList) => String(selectorList).split(',').some((part) => modePickerPartMatches(plusBtn, part.trim()));
+  let plusMenuOpen = false;
+  let isInstant = false;
+  let deepResearchActive = false;
+  const overlay = makeModePickerNode({
+    tag: 'div',
+    text: '',
+    attrs: { 'data-composer-overlay-floating-ui': 'true' },
+    tokens: ['[data-composer-overlay-floating-ui]'],
+    parent: dom.document.body
+  });
+  overlay.getBoundingClientRect = () => (plusMenuOpen ? { x: 413, y: 197, width: 614, height: 340 } : { x: 0, y: 0, width: 0, height: 0 });
+  const addFilesItem = makeModePickerNode({
+    tag: 'button',
+    text: 'Add photos & files Upload from computer',
+    attrs: { 'data-list-navigation-item': 'true' },
+    tokens: ['button', '[data-list-navigation-item]'],
+    parent: overlay
+  });
+  addFilesItem.getBoundingClientRect = () => (plusMenuOpen ? { x: 413, y: 197, width: 614, height: 36 } : { x: 0, y: 0, width: 0, height: 0 });
+  const deepResearchItem = makeModePickerNode({
+    tag: 'button',
+    text: 'Deep research Get a detailed report',
+    attrs: { 'data-list-navigation-item': 'true', 'data-plugin-impression-id': 'connector_openai_deep_research' },
+    tokens: ['button', '[data-list-navigation-item]', 'button[data-plugin-impression-id="connector_openai_deep_research"]'],
+    parent: overlay
+  });
+  deepResearchItem.getBoundingClientRect = () => (plusMenuOpen && isInstant ? { x: 413, y: 340, width: 614, height: 36 } : { x: 0, y: 0, width: 0, height: 0 });
+  modePickerNodes.push(form, plusBtn, overlay, addFilesItem, deepResearchItem);
+
+  const actions = [];
+  const page = {
+    async navigate() {},
+    async getUrl() { return 'https://chatgpt.com/g/g-p-69c9d0b3c3b88191872d6b59cb5adfb8-agentify/project'; },
+    async moveMouse() {},
+    async mouseDown(x, y) {
+      if (x >= 412 && x <= 448 && y >= 140 && y <= 176) {
+        plusMenuOpen = !plusMenuOpen;
+        actions.push(`plus:${isInstant ? 'instant' : 'work'}:${plusMenuOpen ? 'open' : 'close'}`);
+      } else if (x >= 413 && x <= 1027 && y >= 340 && y <= 376 && plusMenuOpen && isInstant) {
+        deepResearchActive = true;
+        plusMenuOpen = false;
+        actions.push('click_deep_research');
+      }
+    },
+    async mouseUp() {},
+    async sendKey(key) {
+      actions.push(`key:${key}`);
+      if (key === 'Escape') plusMenuOpen = false;
+    },
+    async evaluate(js) {
+      if (js.includes('const hasTurnstile')) return vm.runInNewContext(js, dom);
+      if (js.includes('research_option_absent_in_menu')) return vm.runInNewContext(js, dom);
+      if (js.includes('mode_controls_not_found')) {
+        isInstant = true;
+        actions.push('switch_to_instant');
+        return { active: true, action: 'none', reason: 'mode_power_active', targetIntent: 'instant', activeIntent: 'instant', label: 'Instant', menuOpen: true, powerMin: 0, powerMax: 5, powerIndex: 0 };
+      }
+      if (js.includes('research_activation_pending')) {
+        return deepResearchActive
+          ? { active: true, action: 'none', reason: 'active_selector_visible', label: 'deep research', inlinePromptSelection: true }
+          : { active: false, action: 'none', reason: 'research_activation_pending', menuOpen: plusMenuOpen };
+      }
+      return { ok: true };
+    }
+  };
+  const controller = new ChatGPTController({
+    page,
+    vendorId: 'chatgpt',
+    selectors: {
+      promptTextarea: '#prompt-textarea',
+      composerMenuButton: 'button[data-composer-navigation-target="add-context"]',
+      composerMenu: '[data-composer-overlay-floating-ui]',
+      composerMenuItem: '[data-list-navigation-item]',
+      researchModeOption: 'button[data-plugin-impression-id="connector_openai_deep_research"]',
+      chatModeButton: 'button[data-composer-navigation-target="reasoning"]',
+      sendButton: 'button[type="submit"]',
+      stopButton: 'button[data-testid="stop-button"]',
+      assistantMessage: '[data-message-author-role="assistant"]'
+    }
+  });
+  let researchActivated = false;
+  page.insertText = async () => { throw new Error('stop_after_research_activation'); };
+  try {
+    await assert.rejects(
+      controller.research({
+        prompt: 'probe research',
+        timeoutMs: 10_000,
+        outDir: os.tmpdir(),
+        onProgress: async (patch) => {
+          if (patch?.researchMeta?.activation?.activated) researchActivated = true;
+        }
+      }),
+      /stop_after_research_activation/
+    );
+    assert.equal(researchActivated, true);
+    assert.deepEqual(actions, [
+      'plus:work:open',
+      'key:Escape',
+      'switch_to_instant',
+      'key:Escape',
+      'plus:instant:open',
+      'click_deep_research'
+    ]);
+  } finally {
+    Date.now = realNow;
   }
 });
 

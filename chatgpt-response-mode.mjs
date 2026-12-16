@@ -1,18 +1,40 @@
 import { locationFromConversationUrl } from './chatgpt-location.mjs';
 import { providerConversationIdFromOwnedLocation } from './conversation-identity.mjs';
 
-// The mode an answer's model slug names: a `-pro`, `-thinking` or `-instant`
-// suffix after a numbered `gpt-` generation, or that generation alone
-// (`gpt-6-2`), which is how Instant answers read on chatgpt.com as of
-// 2026-12-04. Any other slug, such as a fallback model's `gpt-6-mini`, names
-// no mode. Not checked: High and Extra High answers, which would read as
-// Instant if their slug is the generation alone. Evidence:
-// docs/probes/2026-12-04-instant-answer-model-slug.md.
-export function modeIntentForResponseModelSlug(value) {
-  const match = /^gpt-\d+(?:[.-]\d+)*(?:-(pro|thinking|instant))?$/.exec(String(value || ''));
-  if (!match) return null;
-  const [, suffix = 'instant'] = match;
-  return suffix === 'pro' ? 'extended-pro' : suffix;
+// The mode an answer's model metadata names:
+// - a `-pro`, `-thinking` or `-instant` suffix after a numbered `gpt-`
+//   generation, or that generation alone (`gpt-6-2`, Instant on chatgpt.com as
+//   of 2026-12-04);
+// - a work-mode (`-wm`) slug such as `gpt-6.3-astra-wm` or `gpt-6-2-thinking-wm`
+//   (observed live on ChatGPT web 2026-12-16) ONLY when paired with its
+//   `thinking_effort` metadata, because one `-wm` slug backs multiple slider
+//   levels (`ultra` = Pro, `standard` / `medium` = Medium/Thinking; Light and
+//   High stay unmapped so no unverified level claims a mode).
+// Any other slug, such as a fallback model's `gpt-6-mini`, names no mode.
+// Evidence: docs/probes/2026-12-04-instant-answer-model-slug.md and
+// docs/probes/2026-12-16-chatgpt-work-chat-and-anchors.md.
+export function modeIntentForResponseModelSlug(value, { thinkingEffort = null } = {}) {
+  const slug = String(value || '');
+  const match = /^gpt-\d+(?:[.-]\d+)*(?:-(pro|thinking|instant))?$/.exec(slug);
+  if (match) {
+    const [, suffix = 'instant'] = match;
+    return suffix === 'pro' ? 'extended-pro' : suffix;
+  }
+  if (/^gpt-\d+(?:[.-]\d+)*(?:-[a-z0-9]+)*-wm$/i.test(slug)) {
+    const effort = String(thinkingEffort || '').trim().toLowerCase();
+    if (effort === 'ultra') return 'extended-pro';
+    if (effort === 'standard' || effort === 'medium') return 'thinking';
+    return null;
+  }
+  return null;
+}
+
+export function modeIntentForResponseModeEvidence(evidence) {
+  if (!evidence || typeof evidence !== 'object') return null;
+  return modeIntentForResponseModelSlug(
+    evidence.resolvedModelSlug || evidence.modelSlug,
+    { thinkingEffort: evidence.thinkingEffort ?? null }
+  );
 }
 
 // An answer's mode is read at most this many times before a run reports that
@@ -52,13 +74,17 @@ export function responseModeEvidenceForMessage(value, { conversationUrl, provide
   let conversationId;
   try { conversationId = providerConversationIdFromOwnedLocation(locationFromConversationUrl(conversationUrl)); } catch { return null; }
   if (value.conversationId !== conversationId || typeof value.modelSlug !== 'string' || !/^[a-z0-9._-]{1,160}$/i.test(value.modelSlug)) return null;
+  const thinkingEffort = typeof value.thinkingEffort === 'string' && /^[a-z0-9_-]{1,40}$/i.test(value.thinkingEffort)
+    ? value.thinkingEffort.toLowerCase()
+    : null;
   return {
     source: 'response_metadata',
     conversationId,
     providerMessageId,
     modelSlug: value.modelSlug,
     resolvedModelSlug: typeof value.resolvedModelSlug === 'string' && /^[a-z0-9._-]{1,160}$/i.test(value.resolvedModelSlug) ? value.resolvedModelSlug : null,
-    requestedModelSlug: typeof value.requestedModelSlug === 'string' && /^[a-z0-9._-]{1,160}$/i.test(value.requestedModelSlug) ? value.requestedModelSlug : null
+    requestedModelSlug: typeof value.requestedModelSlug === 'string' && /^[a-z0-9._-]{1,160}$/i.test(value.requestedModelSlug) ? value.requestedModelSlug : null,
+    ...(thinkingEffort ? { thinkingEffort } : {})
   };
 }
 
@@ -78,7 +104,8 @@ export function responseModeFromConversation(payload, { conversationUrl, provide
     providerMessageId: message.id,
     modelSlug: message.metadata?.model_slug,
     resolvedModelSlug: message.metadata?.resolved_model_slug,
-    requestedModelSlug: message.metadata?.requested_model_slug
+    requestedModelSlug: message.metadata?.requested_model_slug,
+    thinkingEffort: message.metadata?.thinking_effort
   }, { conversationUrl, providerMessageId }) || { unavailable: 'answer_metadata_invalid' };
 }
 

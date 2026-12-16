@@ -13,7 +13,7 @@ import { providerConversationIdFromOwnedLocation } from './conversation-identity
 import {
   MODE_READ_LIMIT,
   isRetryableModeReadFailure,
-  modeIntentForResponseModelSlug,
+  modeIntentForResponseModeEvidence,
   modeReadFailureDetail,
   responseModeEvidenceForMessage
 } from './chatgpt-response-mode.mjs';
@@ -212,16 +212,24 @@ function chatgptComposerSurface({ document, prompt, visible, isSelected }) {
   const labels = ['aria-label', 'placeholder'].map((attribute) => String(prompt?.getAttribute?.(attribute) || '').trim());
   const workComposer = labels.some((label) => /^work with chatgpt\b/i.test(label));
   const chatComposer = labels.some((label) => /^(ask|message) chatgpt$|^ask anything$/i.test(label));
-  // As of ChatGPT web 2026-12-14 the composer has no Chat/Work group. The page
-  // header names the mode instead ("Switch mode, current mode: ChatGPT", a menu
-  // of ChatGPT and Codex), and a new chat in a project labels its prompt
-  // "New chat in <project>". The header chooses between ChatGPT and Codex, not
-  // Chat and Work, so that label counts as Chat only under a ChatGPT header and
-  // when the page has no Chat/Work group at all, visible or not.
+  // As of ChatGPT web 2026-12-14 -> 2026-12-16 the composer has no Chat/Work
+  // group (`[aria-label="Composer mode"]`). The sidebar header names the mode
+  // instead ("Switch mode, current mode: ChatGPT", a menu of ChatGPT and
+  // Codex), and stays in the DOM even when the sidebar is collapsed. Under
+  // ChatGPT, Chat vs Work is determined by the 6-level Power slider: level 0
+  // (Instant, gpt-6-2) labels existing threads "Ask ChatGPT", levels 1-5
+  // (-wm work models: 6.2 Sol Medium/High, 6.3 Astra Light/Medium/Pro) label
+  // existing threads "Work with ChatGPT", and a new project chat labels its
+  // prompt "New chat in <project>". When the page has no Chat/Work group at
+  // all and its mode is ChatGPT, all three labels are valid ChatGPT surfaces;
+  // Codex or a legacy Work-only page without a ChatGPT header is still refused.
   const modePrefix = 'Switch mode, current mode:';
-  const modeSwitch = Array.from(document.querySelectorAll(`button[aria-label^="${modePrefix}"]`)).find(visible);
+  const modeSwitches = Array.from(document.querySelectorAll(`button[aria-label^="${modePrefix}"]`));
+  const modeSwitch = modeSwitches.find(visible) || modeSwitches[0] || null;
   const mode = (modeSwitch?.getAttribute?.('aria-label') || '').slice(modePrefix.length).trim().toLowerCase() || null;
-  const projectChatComposer = mode === 'chatgpt' && !groups.length && labels.some((label) => /^new chat in \S/i.test(label));
+  const unifiedChatGpt = mode === 'chatgpt' && !groups.length;
+  const projectChatComposer = unifiedChatGpt && labels.some((label) => /^new chat in \S/i.test(label));
+  const unifiedWorkComposer = unifiedChatGpt && workComposer;
   const seen = { mode, composerLabel: labels.find(Boolean) || null };
   if (chat && work) {
     const chatSelected = selected(chat);
@@ -234,12 +242,14 @@ function chatgptComposerSurface({ document, prompt, visible, isSelected }) {
       };
     }
     if (chatSelected && !workSelected && !workComposer) {
-      return { active: true, action: 'none', reason: 'chat_surface_confirmed', ...seen };
+      return { active: true, action: 'none', reason: 'chat_surface_confirmed', surface: 'chat', ...seen };
     }
+  } else if (unifiedWorkComposer) {
+    return { active: true, action: 'none', reason: 'chat_surface_confirmed', surface: 'work', ...seen };
   } else if (workComposer || (!group && mode && mode !== 'chatgpt')) {
     return { active: false, action: 'none', reason: 'chat_surface_required', ...seen };
   } else if (!group && (chatComposer || projectChatComposer)) {
-    return { active: true, action: 'none', reason: 'chat_surface_confirmed', ...seen };
+    return { active: true, action: 'none', reason: 'chat_surface_confirmed', surface: 'chat', ...seen };
   }
   return { active: false, action: 'none', reason: 'chat_surface_unconfirmed', ...seen };
 }
@@ -4078,6 +4088,7 @@ export class ChatGPTController {
       const snap = await evaluate(`(() => {
         const intent = ${JSON.stringify(normalizedIntent)};
         const allowClick = ${allowClick ? 'true' : 'false'};
+        const hasClickedMenuButton = ${lastClickAt > 0 ? 'true' : 'false'};
         ${HOST_DOM_COLLECTION_HELPERS_JS}
         const editable = (n) => {
           if (!n) return false;
@@ -4208,6 +4219,18 @@ export class ChatGPTController {
           };
         }
 
+        if (intent === 'deep_research' && menuRoots.length > 0 && hasClickedMenuButton) {
+          const visibleMenuItems = itemPool.filter((n) => visible(n) && menuRoots.some((root) => root === n || root.contains(n)));
+          if (visibleMenuItems.length > 0) {
+            return {
+              action: 'none',
+              reason: 'research_option_absent_in_menu',
+              menuOpen: true,
+              itemCount: visibleMenuItems.length
+            };
+          }
+        }
+
         const composerButtons = Array.from((composerRoot || document).querySelectorAll('button, [role="button"], [role="tab"]'));
         const globalButtons = Array.from(document.querySelectorAll('button, [role="button"], [role="tab"]'));
         const menuButtonPool = uniq([
@@ -4222,6 +4245,7 @@ export class ChatGPTController {
             let score = -1;
             if (visible(n) && n.matches('button, [role="button"], [role="tab"]')) {
               if (explicitMenuButtons.has(n)) score = 140;
+              else if (String(n.getAttribute('data-composer-navigation-target') || '').trim().toLowerCase() === 'add-context') score = 140;
               else if (n.id === 'composer-plus-btn') score = 135;
               else if (String(n.getAttribute('data-testid') || '').trim().toLowerCase() === 'composer-plus-btn') score = 135;
               else if (/add files and more|files and more/.test(label)) score = 130;
@@ -4279,6 +4303,7 @@ export class ChatGPTController {
         return { action: 'none', reason: 'research_controls_not_found', menuOpen: false };
       })()`);
       last = snap;
+      if (snap?.reason === 'research_option_absent_in_menu') return snap;
       if (snap?.action === 'click_item') return snap;
       if (snap?.action === 'pointer_item' && snap?.rect?.w > 0 && snap?.rect?.h > 0) {
         const cx = Math.round(snap.rect.x + Math.max(6, Math.min(snap.rect.w - 6, snap.rect.w / 2)));
@@ -4495,6 +4520,7 @@ export class ChatGPTController {
           dataTestId: String(node?.getAttribute?.('data-testid') || '').toLowerCase(),
           aria: String(node?.getAttribute?.('aria-label') || '').toLowerCase(),
           title: String(node?.getAttribute?.('title') || '').toLowerCase(),
+          composerNavigationTarget: String(node?.getAttribute?.('data-composer-navigation-target') || '').toLowerCase(),
           isButtonLike: !!node?.matches?.('button, [role="button"], [role="tab"], [aria-haspopup], summary')
         });
         const isHighConfidenceModelControl = (node, label) =>
@@ -4514,11 +4540,12 @@ export class ChatGPTController {
           ...queryAll(${activeSel}),
           ...Array.from(document.querySelectorAll('[aria-pressed="true"], [aria-checked="true"], [aria-selected="true"], [aria-current]:not([aria-current="false"]), [data-state="active"], [data-state="on"]'))
         ]).filter(visible);
+        const isPromptOrWrapper = (node) => !node || editable(node) || (!!prompt && (node === prompt || prompt.contains?.(node) || node.contains?.(prompt)));
         const triggerPool = uniq([
           ...queryAll(${buttonSel}),
           ...Array.from((composerRoot || document).querySelectorAll('button, [role="button"], [role="tab"], [role="switch"], [aria-haspopup], [aria-expanded], [data-testid*="model" i], [data-testid*="mode" i], summary, [tabindex="0"]')),
           ...Array.from(document.querySelectorAll('button, [role="button"], [role="tab"], [role="switch"], [aria-haspopup], [aria-expanded], [data-testid*="model" i], [data-testid*="mode" i], summary, [tabindex="0"]'))
-        ]).filter((n) => visible(n) && !insideMenu(n));
+        ]).filter((n) => visible(n) && !insideMenu(n) && !isPromptOrWrapper(n));
         const activeModel = uniq([...explicitActiveNodes, ...triggerPool])
           .map((n) => ({ node: n, label: labelOf(n), intent: intentForLabel(labelOf(n)), rect: rectOf(n), active: isActive(n) }))
           .find((item) =>
@@ -5099,7 +5126,8 @@ export class ChatGPTController {
           label,
           dataTestId: String(node?.getAttribute?.('data-testid') || '').toLowerCase(),
           aria: String(node?.getAttribute?.('aria-label') || '').toLowerCase(),
-          title: String(node?.getAttribute?.('title') || '').toLowerCase()
+          title: String(node?.getAttribute?.('title') || '').toLowerCase(),
+          composerNavigationTarget: String(node?.getAttribute?.('data-composer-navigation-target') || '').toLowerCase()
         });
         const isHighConfidenceModeControl = (node, label) =>
           modePickerPrimitives.isHighConfidenceModeControlDescriptor(modeControlDescriptor(node, label));
@@ -5125,16 +5153,23 @@ export class ChatGPTController {
             label: explicitActive.label || null
           };
         }
+        const isPromptOrWrapper = (node) => !node || editable(node) || (!!prompt && (node === prompt || prompt.contains?.(node) || node.contains?.(prompt)));
+        const insideMenuCheckbox = (node) => {
+          for (let cur = node; cur; cur = cur.parentElement || cur.parent) {
+            if (String(cur.getAttribute?.('role') || '').trim().toLowerCase() === 'menuitemcheckbox') return true;
+          }
+          return false;
+        };
         const triggerPool = uniq([
           ...queryAll(${buttonSel}),
           ...Array.from((composerRoot || document).querySelectorAll('button, [role="button"], [role="tab"], [role="switch"], [aria-haspopup], [aria-expanded], [data-testid*="model" i], [data-testid*="mode" i], summary, [tabindex="0"]')),
           ...Array.from(document.querySelectorAll('button, [role="button"], [role="tab"], [role="switch"], [aria-haspopup], [aria-expanded], [data-testid*="model" i], [data-testid*="mode" i], summary, [tabindex="0"]'))
-        ]).filter((n) => visible(n) && !insideMenu(n));
+        ]).filter((n) => visible(n) && !insideMenu(n) && !isPromptOrWrapper(n));
         const optionPool = uniq([
           ...queryAll(${optionSel}),
           ...menuRoots.flatMap((root) => Array.from(root.querySelectorAll('button, [role="button"], [role="menuitem"], [role="menuitemradio"], [role="option"], [role="tab"], [role="switch"], [role="radio"], [aria-checked], [data-state], label, li, div, span'))),
           ...Array.from(document.querySelectorAll('button, [role="button"], [role="menuitem"], [role="menuitemradio"], [role="option"], [role="tab"], [role="switch"], [role="radio"], [aria-checked], [data-state]'))
-        ]).filter((n) => visible(n) && !menuRoots.includes(n));
+        ]).filter((n) => visible(n) && !menuRoots.includes(n) && !insideMenuCheckbox(n));
         const menuText = menuRoots
           .map((root) => String(root?.innerText || '').replace(/\\s+/g, ' ').trim())
           .filter(Boolean)
@@ -8162,7 +8197,7 @@ export class ChatGPTController {
           onRepeat: announceRead
         }));
       }
-      const modeUsed = modeIntentForResponseModelSlug(responseModeEvidence?.resolvedModelSlug || responseModeEvidence?.modelSlug);
+      const modeUsed = modeIntentForResponseModeEvidence(responseModeEvidence);
       const degradedFrom = requestedModeIntent && modeUsed && modeUsed !== requestedModeIntent ? { modeIntent: requestedModeIntent } : null;
       const modeVerification = this.vendorId === 'chatgpt' && !imageGeneration ? modeUsed ? 'observed' : 'unverified' : null;
       result.meta = {
@@ -8201,7 +8236,25 @@ export class ChatGPTController {
     const activeSel = JSON.stringify(this.selectors.researchModeActive || '');
     const promptSel = JSON.stringify(this.selectors.promptTextarea || '');
     const start = Date.now();
-    const trigger = await this.#openComposerAction({ intent: 'deep_research', timeoutMs: Math.min(timeoutMs, 10_000) });
+    let trigger = await this.#openComposerAction({ intent: 'deep_research', timeoutMs: Math.min(timeoutMs, 10_000) });
+    if (trigger?.reason === 'research_option_absent_in_menu') {
+      // As of ChatGPT web 2026-12-16, Deep Research is offered in the "+" menu
+      // on the Chat model (Instant / gpt-6-2) and hidden on Work models
+      // (6.2 Sol Medium/High, 6.3 Astra Light/Medium/Pro). Close the menu,
+      // switch the slider to Instant, and retry the "+" menu once.
+      await this.#sendKey('Escape').catch(() => {});
+      await sleep(300);
+      const remainingForMode = Math.max(2_000, Math.min(timeoutMs - (Date.now() - start), 12_000));
+      const switched = await this.#applyModeIntent({ modeIntent: 'instant', timeoutMs: remainingForMode }).catch(() => null);
+      if (switched?.active) {
+        if (switched.menuOpen) {
+          await this.#sendKey('Escape').catch(() => {});
+          await sleep(300);
+        }
+        const remainingForMenu = Math.max(1_000, Math.min(timeoutMs - (Date.now() - start), 10_000));
+        trigger = await this.#openComposerAction({ intent: 'deep_research', timeoutMs: remainingForMenu });
+      }
+    }
     const clickedAt = trigger && ['click_item', 'click_button', 'click_legacy_button'].includes(trigger.action)
       ? Date.now()
       : 0;

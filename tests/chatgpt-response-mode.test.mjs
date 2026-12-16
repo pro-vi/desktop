@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   isRetryableModeReadFailure,
+  modeIntentForResponseModeEvidence,
   modeIntentForResponseModelSlug,
   readChatGptResponseMode,
   responseModeFromConversation
@@ -42,6 +43,44 @@ test('a model slug names the answer mode, and a generation alone is Instant', ()
   ]) {
     assert.equal(modeIntentForResponseModelSlug(slug), mode, slug);
   }
+});
+
+test('work-model (-wm) slugs verify only through their paired thinking_effort metadata', () => {
+  // Observed live on ChatGPT web 2026-12-16: gpt-6.3-astra-wm backs Light,
+  // Medium and Pro; gpt-6-2-thinking-wm backs Medium and High.
+  for (const [slug, thinkingEffort, expected] of [
+    ['gpt-6.3-astra-wm', 'ultra', 'extended-pro'],
+    ['gpt-6.3-astra-wm', 'standard', 'thinking'],
+    ['gpt-6.3-astra-wm', 'medium', 'thinking'],
+    ['gpt-6-2-thinking-wm', 'standard', 'thinking'],
+    ['gpt-6-2-thinking-wm', 'medium', 'thinking'],
+    ['gpt-6.3-astra-wm', 'low', null],
+    ['gpt-6.3-astra-wm', 'light', null],
+    ['gpt-6-2-thinking-wm', 'high', null],
+    ['gpt-6.3-astra-wm', null, null],
+    ['gpt-6-2-thinking-wm', undefined, null]
+  ]) {
+    assert.equal(modeIntentForResponseModelSlug(slug, { thinkingEffort }), expected, `${slug}/${thinkingEffort}`);
+  }
+
+  const astraPro = payload();
+  astraPro.messages[0].metadata = { model_slug: 'gpt-6.3-astra-wm', thinking_effort: 'ultra' };
+  const observedPro = responseModeFromConversation(astraPro, { conversationUrl, providerMessageId });
+  assert.equal(observedPro.modelSlug, 'gpt-6.3-astra-wm');
+  assert.equal(observedPro.thinkingEffort, 'ultra');
+  assert.equal(modeIntentForResponseModeEvidence(observedPro), 'extended-pro');
+
+  const solMedium = payload();
+  solMedium.messages[0].metadata = { model_slug: 'gpt-6-2-thinking-wm', thinking_effort: 'standard' };
+  const observedMedium = responseModeFromConversation(solMedium, { conversationUrl, providerMessageId });
+  assert.equal(observedMedium.thinkingEffort, 'standard');
+  assert.equal(modeIntentForResponseModeEvidence(observedMedium), 'thinking');
+
+  const astraWithoutEffort = payload();
+  astraWithoutEffort.messages[0].metadata = { model_slug: 'gpt-6.3-astra-wm' };
+  const observedNoEffort = responseModeFromConversation(astraWithoutEffort, { conversationUrl, providerMessageId });
+  assert.equal(Object.hasOwn(observedNoEffort, 'thinkingEffort'), false);
+  assert.equal(modeIntentForResponseModeEvidence(observedNoEffort), null);
 });
 
 test('response mode names why it refuses a conversation payload', () => {

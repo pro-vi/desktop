@@ -787,3 +787,51 @@ test('mode primitives: the control name "thinking effort" is not the Thinking mo
   assert.equal(modeIntentForLabel('Thinking'), 'thinking');
   assert.equal(modeIntentForLabel('Medium'), 'thinking');
 });
+
+test('mode primitives: reads 6.3 Astra Pro closed trigger and rejects Fast speed checkbox', () => {
+  // Observed live on ChatGPT web 2026-12-16: closed trigger button reads
+  // aria-label "Select ChatGPT model" + text "6.3 Astra Pro", and the open
+  // 6.3 Astra menu contains a Fast ("Increased usage") speed checkbox.
+  assert.equal(modeIntentForLabel('Select ChatGPT model 6.3 Astra Pro'), 'extended-pro');
+  assert.equal(modeIntentForLabel('6.3 Astra Pro'), 'extended-pro');
+  assert.equal(modeIntentLabelLooksUsable('Select ChatGPT model 6.3 Astra Pro', 'extended-pro'), true);
+  assert.equal(modeIntentForLabel('Select ChatGPT model 6.2 Sol Medium'), 'thinking');
+  assert.equal(modeIntentForLabel('Select ChatGPT model Instant'), 'instant');
+  assert.equal(modeIntentForLabel('Select ChatGPT model 6.3 Astra Light'), null);
+  assert.equal(modeIntentForLabel('Fast Increased usage'), null);
+  assert.equal(modeIntentLabelLooksUsable('Fast Increased usage', 'instant'), false);
+  assert.equal(modeIntentForLabel('Pro consumes usage faster'), null);
+  assert.equal(
+    isHighConfidenceModeControlDescriptor({
+      label: 'Select ChatGPT model 6.3 Astra Pro',
+      aria: 'Select ChatGPT model',
+      composerNavigationTarget: 'reasoning'
+    }),
+    true
+  );
+  assert.equal(
+    modeTriggerConfirmsActive({
+      label: 'Select ChatGPT model 6.3 Astra Pro',
+      targetIntent: 'extended-pro',
+      active: false,
+      highConfidence: true,
+      modeRegion: true,
+      inComposer: true,
+      menuOpen: false
+    }),
+    true
+  );
+  assert.ok(
+    scoreModeTriggerCandidate({
+      label: 'Light',
+      targetIntent: 'extended-pro',
+      modeRegion: true,
+      inComposer: true,
+      promptProximityBoost: 140,
+      area: 2_400,
+      width: 75,
+      height: 32,
+      y: 700
+    }) > 0
+  );
+});

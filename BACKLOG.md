@@ -13,7 +13,7 @@ Verdicts: `architect` (needs a plan), `direct` (one commit), `defer` (waiting fo
 - [ ] **quit-when-idle** — Quit when idle (fallback for idle cost) · verdict: defer
 - [ ] **chatgpt-compatibility-drift** — ChatGPT compatibility drift seen 2026-09-23, not investigated · verdict: defer
 - [ ] **send-time-location-check** — Check the tab's location at Send, not only at page entry · verdict: pending
-- [ ] **mode-picker-draft-click** — Pro-mode picker clicks a composer that holds a draft · verdict: pending
+- [x] **mode-picker-draft-click** — Pro-mode picker clicks a composer that holds a draft · verdict: direct · evidence: [2026-12-16 UI probe and fixes](docs/probes/2026-12-16-chatgpt-work-chat-and-anchors.md).
 - [ ] **untracked-running-run** — A running run drops out of `/status` and its answer is never captured · verdict: pending
 - [ ] **answer-after-hard-deadline** — A Pro answer that arrives after the 60-minute hard deadline is not attached to its run · verdict: pending
 - [ ] **keyup-wait-degradation** — The adapter's keyup wait loses ordering quietly, or costs a second per key · verdict: pending
@@ -22,7 +22,7 @@ Verdicts: `architect` (needs a plan), `direct` (one commit), `defer` (waiting fo
 - [ ] **answer-mode-read-failures** — Some Pro answers' mode metadata read fails; the read now repeats, and whether that cures it is not yet known · verdict: defer
 - [ ] **answer-mode-from-stream** — Read an answer's mode from its response stream, so no page reload is needed · verdict: defer
 - [ ] **mode-field-cleanups** — Mode-field cleanups found while planning the repeat read · verdict: pending
-- [ ] **high-level-slug-unknown** — The model slug of High, Extra High and 6.3 Astra answers is not known · verdict: defer
+- [ ] **high-level-slug-unknown** — The `thinking_effort` values for High (6.2 Sol) and Light (6.3 Astra) answers are not yet observed (`6.3 Astra Pro` = `gpt-6.3-astra-wm` + `ultra` and `6.2 Sol Medium` = `gpt-6-2-thinking-wm` + `standard` are now verified) · verdict: defer
 - [ ] **read-drops-leading-turns** — A conversation read drops its first turns, and none of the reasons it reports is `conversation_leading_turn_missing` · verdict: pending (reopen trigger fired 2026-12-14)
 - [ ] **fresh-top-not-reached-relabel** — A fresh read that misses the top is relabelled `leading_turn_missing` · verdict: pending
 - [ ] **refused-query-prompt-left** — A query refused as `already_generating` leaves its prompt in the composer · verdict: pending

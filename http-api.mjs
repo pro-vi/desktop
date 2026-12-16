@@ -21,7 +21,7 @@ import {
   assertSameDotBinding
 } from './chatgpt-recipient.mjs';
 import { parseCompletionEvidence } from './chatgpt-completion-evidence.mjs';
-import { modeIntentForResponseModelSlug, responseModeEvidenceForMessage } from './chatgpt-response-mode.mjs';
+import { modeIntentForResponseModeEvidence, responseModeEvidenceForMessage } from './chatgpt-response-mode.mjs';
 import { parseChatGptCompatibilityStatus } from './chatgpt-compatibility.mjs';
 import {
   CHATGPT_MODE_INTENTS,
@@ -2326,7 +2326,7 @@ export function startHttpApi({
     const resultMeta = result?.meta && typeof result.meta === 'object' ? result.meta : {};
     const modelProvenance = activeQuery?.modelIntentProvenance || null;
     const responseModeEvidence = responseModeEvidenceForMessage(resultMeta.responseModeEvidence, { conversationUrl, providerMessageId: resultMeta.providerMessageId });
-    const modeUsed = modeIntentForResponseModelSlug(responseModeEvidence?.resolvedModelSlug || responseModeEvidence?.modelSlug);
+    const modeUsed = modeIntentForResponseModeEvidence(responseModeEvidence);
     const modelUsed = normalizeChatGptModelIntent(
       resultMeta.modelUsed ||
         resultMeta.actualModelIntent ||
@@ -2376,7 +2376,7 @@ export function startHttpApi({
     if (!targetIntent) return;
     const meta = result?.meta && typeof result.meta === 'object' ? result.meta : {};
     const evidence = responseModeEvidenceForMessage(meta.responseModeEvidence, { conversationUrl, providerMessageId: meta.providerMessageId });
-    const modeUsed = modeIntentForResponseModelSlug(evidence?.resolvedModelSlug || evidence?.modelSlug);
+    const modeUsed = modeIntentForResponseModeEvidence(evidence);
     if (!modeUsed || modeUsed === targetIntent) return;
     const err = new Error('mode_intent_activation_failed');
     err.data = {
@@ -2390,7 +2390,8 @@ export function startHttpApi({
           intent: modeUsed,
           label: meta.actualModeLabel || null,
           source: 'response_metadata',
-          modelSlug: evidence.resolvedModelSlug || evidence.modelSlug
+          modelSlug: evidence.resolvedModelSlug || evidence.modelSlug,
+          ...(evidence.thinkingEffort ? { thinkingEffort: evidence.thinkingEffort } : {})
         }
       }
     };

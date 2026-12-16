@@ -10971,6 +10971,34 @@ test('http-api: a mode recheck verifies a finished unverified run from its saved
     assert.deepEqual(api.navigations, []);
     assert.deepEqual(api.reads, []);
   });
+
+  await t.test('a recheck verifies gpt-6.3-astra-wm through its thinking_effort metadata', async (t) => {
+    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-mode-recheck-'));
+    const { metadataPath } = await seedRun(stateDir, 'run-astra-wm');
+    const api = await startWith(t, stateDir, async () => ({
+      responseModeEvidence: {
+        source: 'response_metadata',
+        conversationId: 'recheck-conversation',
+        providerMessageId: 'answer-message',
+        modelSlug: 'gpt-6.3-astra-wm',
+        resolvedModelSlug: null,
+        requestedModelSlug: null,
+        thinkingEffort: 'ultra'
+      },
+      unverifiedReason: 'model_slug_unrecognized'
+    }));
+
+    const response = await api.recheck('run-astra-wm');
+    assert.equal(response.res.status, 200);
+    assert.equal(response.data.changed, true);
+    assert.equal(response.data.modeUsed, 'extended-pro');
+    assert.equal(response.data.modeVerification, 'observed');
+    assert.equal(response.data.responseModeEvidence.thinkingEffort, 'ultra');
+    const saved = JSON.parse(await fs.readFile(metadataPath, 'utf8'));
+    assert.equal(saved.modeUsed, 'extended-pro');
+    assert.equal(saved.modeVerification, 'observed');
+    assert.equal(saved.responseModeEvidence.thinkingEffort, 'ultra');
+  });
 });
 
 test('http-api: a Chat surface refusal names its reason and the page it saw', async (t) => {

@@ -248,6 +248,12 @@
           "id": "send-button-canonical",
           "kind": "canonical",
           "source": "contract",
+          "selector": "form[data-composer-placement] button[type=\"submit\"]"
+        },
+        {
+          "id": "send-button-legacy-composer-attr",
+          "kind": "legacy",
+          "source": "contract",
           "selector": "form[data-chatgpt-composer] button[type=\"submit\"]"
         },
         {
@@ -520,6 +526,12 @@
           "id": "composer-menu-button-canonical",
           "kind": "canonical",
           "source": "contract",
+          "selector": "button[data-composer-navigation-target=\"add-context\"]"
+        },
+        {
+          "id": "composer-menu-button-legacy-plus-testid",
+          "kind": "legacy",
+          "source": "contract",
           "selector": "button[data-testid=\"composer-plus-btn\"]"
         },
         {
@@ -696,6 +708,18 @@
         {
           "id": "chat-mode-button-canonical",
           "kind": "canonical",
+          "source": "contract",
+          "selector": "button[data-composer-navigation-target=\"reasoning\"]"
+        },
+        {
+          "id": "chat-mode-button-legacy-select-model",
+          "kind": "legacy",
+          "source": "contract",
+          "selector": "button[aria-label=\"Select ChatGPT model\"]"
+        },
+        {
+          "id": "chat-mode-button-legacy-codex-trigger",
+          "kind": "legacy",
           "source": "contract",
           "selector": "button[data-codex-intelligence-trigger]"
         },
@@ -1278,6 +1302,12 @@
         {
           "id": "research-mode-option-canonical",
           "kind": "canonical",
+          "source": "contract",
+          "selector": "button[data-plugin-impression-id=\"connector_openai_deep_research\"]"
+        },
+        {
+          "id": "research-mode-option-legacy-aria-label",
+          "kind": "legacy",
           "source": "contract",
           "selector": "button[aria-label*=\"deep research\" i]"
         },
@@ -2048,7 +2078,7 @@
     "capabilityId": "submit",
     "kind": "dependency",
     "dependency": "composer-surface-switcher",
-    "reason": "provider-visible surface confirmation precedes every ChatGPT send; existing Work conversations without a switcher must be rejected without replacement",
+    "reason": "provider-visible surface confirmation precedes every ChatGPT send; legacy Work surfaces with an explicit Chat/Work switcher or without a unified ChatGPT header are still guarded",
     "selector": "[aria-label=\"Composer mode\"]"
   },
   {
@@ -2056,7 +2086,7 @@
     "capabilityId": "submit",
     "kind": "dependency",
     "dependency": "composer-surface-choice",
-    "reason": "provider-visible surface choices confirm Chat when the switcher is present; without one, a prompt labelled Ask ChatGPT, Message ChatGPT or Ask anything confirms it, and so does New chat in <project> under a ChatGPT header",
+    "reason": "provider-visible surface choices confirm Chat when the legacy switcher is present; without one, ChatGPT mode accepts Ask/Message ChatGPT, New chat in <project>, and unified Work with ChatGPT threads",
     "selector": "button, [role=\"tab\"], [role=\"switch\"]"
   },
   {
@@ -2072,7 +2102,7 @@
     "capabilityId": "submit",
     "kind": "dependency",
     "dependency": "composer-surface-mode-switch",
-    "reason": "provider-visible page header names the current mode when the composer has no Chat/Work group; a mode other than ChatGPT is refused, and the ChatGPT mode lets a New chat in <project> prompt count as Chat",
+    "reason": "provider-visible sidebar mode button names the current mode (ChatGPT vs Codex) when no legacy Chat/Work group exists, and stays attached when the sidebar is collapsed; modes other than ChatGPT are refused, while ChatGPT accepts both Chat and unified Work threads",
     "selector": "button[aria-label^=\"Switch mode, current mode:\"]"
   },
   {

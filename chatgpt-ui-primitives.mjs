@@ -3,7 +3,7 @@ import { normalizeChatGptModelIntent } from './chatgpt-mode-intent.mjs';
 export const CHATGPT_MODE_INTENT_META = Object.freeze({
   'extended-pro': Object.freeze({
     label: 'Pro',
-    pattern: '\\bextended\\s*pro\\b|\\bpro\\s*extended\\b|^\\d{0,3}\\s*pro\\b(?!\\s+standard\\b)'
+    pattern: '\\bextended\\s*pro\\b|\\bpro\\s*extended\\b|^\\d{0,3}\\s*pro\\b(?!\\s+(?:standard|plan|consumes|thinks)\\b)|^(?:select\\s+chatgpt\\s+model\\s+)?\\d+(?:\\.\\d+)?\\s+(?:astra|sol|terra|luna)\\s+pro\\b(?!\\s+(?:standard|plan|consumes|thinks)\\b)'
   }),
   thinking: Object.freeze({
     label: 'Medium',
@@ -53,7 +53,9 @@ export function isBlockedUiLabel(label) {
     /project-modal-trigger|open project icon|open conversation options|selected icon|icon color|\blight mode\b|\bdark mode\b/.test(text) ||
     // The page header's "Switch mode, current mode: ChatGPT" chooses between
     // ChatGPT and Codex (live 2026-12-14), never a reasoning level or a model.
-    /\bswitch mode, current mode\b/.test(text)
+    // The 6.3 Astra menu's "Fast / Increased usage" checkbox toggles speed, not
+    // the Instant chat model (live 2026-12-16).
+    /\bswitch mode, current mode\b|\bincreased usage\b/.test(text)
   );
 }
 
@@ -66,23 +68,32 @@ export function normalizeModeIntentToken(value) {
   return null;
 }
 
-// "Select ChatGPT model thinking effort" names the mode control itself, and
-// the selected level follows it ("...thinking effortPro"), so the phrase is
-// removed before a label is read as a mode.
+// "Select ChatGPT model" and "Select ChatGPT model thinking effort" name the
+// mode control itself, and the selected model/level follows them
+// ("Select ChatGPT model 6.3 Astra Pro", "...thinking effortPro"), so those
+// control phrases are removed before a label is read as a mode.
 export function modeIntentForLabel(label) {
-  const text = normalizeUiText(label).replace(/\bthinking\s*effort/g, ' ').trim();
+  const text = normalizeUiText(label)
+    .replace(/\bselect\s+chatgpt\s+model\b/g, ' ')
+    .replace(/\bthinking\s*effort/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
   if (!text || text.length > 180 || isBlockedUiLabel(text)) return null;
   if (/\bthinking\b|\breasoning\b|\bmedium\b/.test(text)) return 'thinking';
   if (/\binstant\b|\bfast\b/.test(text)) return 'instant';
-  if (/\bextended\s*pro\b|\bpro\s*extended\b|^\d{0,3}\s*pro\b(?!\s+standard\b)/.test(text)) return 'extended-pro';
+  if (/\bextended\s*pro\b|\bpro\s*extended\b|^\d{0,3}\s*pro\b(?!\s+(?:standard|plan|consumes|thinks)\b)|^\d+(?:\.\d+)?\s+(?:astra|sol|terra|luna)\s+pro\b(?!\s+(?:standard|plan|consumes|thinks)\b)/.test(text)) return 'extended-pro';
   return null;
 }
 
 export function modeIntentLabelLooksUsable(label, targetIntent) {
-  const text = normalizeUiText(label).replace(/\bthinking\s*effort/g, ' ').trim();
+  const text = normalizeUiText(label)
+    .replace(/\bselect\s+chatgpt\s+model\b/g, ' ')
+    .replace(/\bthinking\s*effort/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
   const target = normalizeModeIntentToken(targetIntent);
   if (!text || !target || text.length > 180 || isBlockedUiLabel(text)) return false;
-  if (target === 'extended-pro') return /\bextended\s*pro\b|\bpro\s*extended\b|^\d{0,3}\s*pro\b(?!\s+standard\b)/.test(text);
+  if (target === 'extended-pro') return /\bextended\s*pro\b|\bpro\s*extended\b|^\d{0,3}\s*pro\b(?!\s+(?:standard|plan|consumes|thinks)\b)|^\d+(?:\.\d+)?\s+(?:astra|sol|terra|luna)\s+pro\b(?!\s+(?:standard|plan|consumes|thinks)\b)/.test(text);
   if (target === 'thinking') return /\bthinking\b|\breasoning\b|\bmedium\b/.test(text);
   if (target === 'instant') return /\binstant\b|\bfast\b/.test(text);
   return false;
@@ -226,14 +237,20 @@ export function descriptorText(descriptor = {}) {
 
 export function isHighConfidenceModeControlDescriptor(descriptor = {}) {
   const text = descriptorText(descriptor);
-  return /model-switcher|model selector|model-selector|model_picker|model-picker|mode selector|mode-selector/.test(text);
+  const navTarget = normalizeUiText(descriptor.composerNavigationTarget);
+  return (
+    navTarget === 'reasoning' ||
+    /model-switcher|model selector|model-selector|model_picker|model-picker|mode selector|mode-selector|select chatgpt model/.test(text)
+  );
 }
 
 export function isHighConfidenceModelControlDescriptor(descriptor = {}) {
   const text = descriptorText(descriptor);
+  const navTarget = normalizeUiText(descriptor.composerNavigationTarget);
   const isButtonLike = !!descriptor.isButtonLike;
   return (
-    /model-switcher|model selector|model-selector|model_picker|model-picker|model switch|switch model|choose model|current model/.test(text) ||
+    navTarget === 'reasoning' ||
+    /model-switcher|model selector|model-selector|model_picker|model-picker|model switch|switch model|choose model|current model|select chatgpt model/.test(text) ||
     (isButtonLike && /\bgpt\s*[- ]?5\.[45]\b/.test(text))
   );
 }
@@ -265,13 +282,13 @@ export function scoreModeTriggerCandidate(candidate = {}) {
     !!candidate.targetMatches || (targetIntent ? modeIntentLabelLooksUsable(label, targetIntent) : false);
   const modeKeyword =
     !!candidate.modeKeyword || /\bmode\b|\bmodel\b|\breason\b|\bthink\b/.test(label);
-  const currentIntelligenceTier = /^(?:high|extra high)(?:\s+(?:high|extra high))*$/.test(label);
+  const currentIntelligenceTier = /^(?:light|high|extra high)(?:\s+(?:light|high|extra high))*$/.test(label);
   const boostsFromComposer = !intent || intent === targetIntent;
 
   let score = -1;
   if (intent) {
     score = intent === targetIntent ? 180 : candidate.active ? 70 : 40;
-  } else if (/model selector|model-switcher-dropdown-button/.test(label)) {
+  } else if (/model selector|model-switcher-dropdown-button|select chatgpt model/.test(label)) {
     score = 170;
   } else if (candidate.highConfidence && anyModeMatches) {
     score = targetMatches ? 175 : 145;
