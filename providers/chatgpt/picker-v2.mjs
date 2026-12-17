@@ -381,6 +381,22 @@ function inferSupportsFast(label, explicit = null) {
   return 'unknown';
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForPickerState(read, predicate, { timeoutMs = 1_500, pollMs = 60 } = {}) {
+  let state = await read();
+  if (predicate(state)) return state;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await sleep(Math.min(pollMs, Math.max(10, deadline - Date.now())));
+    state = await read();
+    if (predicate(state)) return state;
+  }
+  return state;
+}
+
 async function clickCenter(page, rect) {
   const x = Math.round(rect.x + rect.w / 2);
   const y = Math.round(rect.y + rect.h / 2);
@@ -389,7 +405,7 @@ async function clickCenter(page, rect) {
   await page.mouseUp(x, y, { button: 'left', clickCount: 1 });
 }
 
-async function clickSliderStep(page, slider, targetIndex) {
+async function moveSliderToStep(page, read, slider, targetIndex) {
   const min = slider.min ?? 0;
   const max = slider.max ?? 5;
   const steps = Math.max(1, max - min);
@@ -399,12 +415,24 @@ async function clickSliderStep(page, slider, targetIndex) {
   await page.moveMouse(x, y);
   await page.mouseDown(x, y, { button: 'left', clickCount: 1 });
   await page.mouseUp(x, y, { button: 'left', clickCount: 1 });
+  let state = await waitForPickerState(read, (s) => s?.slider?.value === targetIndex, { timeoutMs: 350, pollMs: 50 });
+  if (state?.slider?.value === targetIndex || !state?.slider) return state;
+  // Fallback for Radix Power slider rows that ignore track clicks and step on ArrowLeft/ArrowRight.
+  await clickCenter(page, state.slider.rect);
+  for (let i = 0; i < 8 && state?.slider && state.slider.value !== targetIndex; i += 1) {
+    const key = state.slider.value < targetIndex ? 'ArrowRight' : 'ArrowLeft';
+    const before = state.slider.value;
+    await page.sendKey(key);
+    state = await waitForPickerState(read, (s) => s?.slider?.value !== before, { timeoutMs: 300, pollMs: 40 });
+    if (state?.slider?.value === before) break;
+  }
+  return state;
 }
 
 // Read-only conditionally aware discovery of ChatGPT's two-view merged picker
 // (View 1 slider + Fast; View 2 models + Older models). Restores ONLY the
 // overlays opened by this discovery call without mutating active selection.
-export async function discoverChatGptProviderOptions(page, { tabId = null } = {}) {
+export async function discoverChatGptProviderOptions(page, { tabId = null, waitMs = 1_500 } = {}) {
   const read = () => page.evaluate(pageScript(readChatGptTwoViewPickerDom, {}));
   let openedMenu = false;
   let switchedToView2 = false;
@@ -415,7 +443,11 @@ export async function discoverChatGptProviderOptions(page, { tabId = null } = {}
     if (!state?.menuOpen && state?.trigger?.rect) {
       await clickCenter(page, state.trigger.rect);
       openedMenu = true;
-      state = await read();
+      state = await waitForPickerState(
+        read,
+        (s) => Boolean(s?.menuOpen && (s?.slider || s?.viewToggle || (s?.modelItems?.length > 0))),
+        { timeoutMs: waitMs }
+      );
     }
 
     const view1Slider = state?.slider || null;
@@ -438,13 +470,22 @@ export async function discoverChatGptProviderOptions(page, { tabId = null } = {}
     if (state?.viewToggle?.rect) {
       await clickCenter(page, state.viewToggle.rect);
       switchedToView2 = true;
-      state = await read();
+      state = await waitForPickerState(
+        read,
+        (s) => Boolean((s?.modelItems?.length > 0) && !s?.slider),
+        { timeoutMs: waitMs }
+      );
       rawModels = [...(state?.modelItems || [])];
 
       if (state?.olderTrigger?.rect && !state.olderTrigger.expanded) {
+        const beforeCount = rawModels.length;
         await clickCenter(page, state.olderTrigger.rect);
         openedOlderModels = true;
-        const afterOlder = await read();
+        const afterOlder = await waitForPickerState(
+          read,
+          (s) => Boolean(s?.olderTrigger?.expanded || (s?.modelItems?.length || 0) > beforeCount),
+          { timeoutMs: Math.min(waitMs, 1_200) }
+        );
         const existingIds = new Set(rawModels.map((m) => normalizeOptionLabel(m.rawLabel)));
         for (const item of afterOlder?.modelItems || []) {
           const clean = normalizeOptionLabel(item.rawLabel);
@@ -518,6 +559,10 @@ export async function discoverChatGptProviderOptions(page, { tabId = null } = {}
     }
     if (openedMenu) {
       await page.sendKey('Escape').catch(() => {});
+      const afterEsc = await waitForPickerState(read, (s) => !s?.menuOpen, { timeoutMs: 400, pollMs: 50 }).catch(() => null);
+      if (afterEsc?.menuOpen) {
+        await page.sendKey('Escape').catch(() => {});
+      }
     }
   }
 }
@@ -546,18 +591,27 @@ export async function applyChatGptTwoViewPicker(page, {
     if (!state?.menuOpen && state?.trigger?.rect) {
       await clickCenter(page, state.trigger.rect);
       openedMenu = true;
-      state = await read();
+      state = await waitForPickerState(
+        read,
+        (s) => Boolean(s?.menuOpen && (s?.slider || s?.viewToggle || (s?.modelItems?.length > 0))),
+        { timeoutMs: 1_500 }
+      );
     }
 
     // 1. Select model in View 2 (or Older models) if required.
     if (plan.requiresView2 && plan.targetModel) {
       if (state?.viewToggle?.rect) {
         await clickCenter(page, state.viewToggle.rect);
-        state = await read();
+        state = await waitForPickerState(read, (s) => Boolean((s?.modelItems?.length > 0) && !s?.slider), { timeoutMs: 1_500 });
       }
       if (plan.requiresOlderModels && state?.olderTrigger?.rect && !state.olderTrigger.expanded) {
+        const beforeCount = state?.modelItems?.length || 0;
         await clickCenter(page, state.olderTrigger.rect);
-        state = await read();
+        state = await waitForPickerState(
+          read,
+          (s) => Boolean(s?.olderTrigger?.expanded || (s?.modelItems?.length || 0) > beforeCount),
+          { timeoutMs: 1_200 }
+        );
       }
       const match = (state?.modelItems || []).find((item) =>
         modelMatchesQuery(item.rawLabel, plan.targetModel.label)
@@ -570,19 +624,27 @@ export async function applyChatGptTwoViewPicker(page, {
         });
       }
       await clickCenter(page, match.rect);
-      state = await read();
+      state = await waitForPickerState(
+        read,
+        (s) => !s?.menuOpen || Boolean((s?.modelItems || []).find((i) => modelMatchesQuery(i.rawLabel, plan.targetModel.label))?.selected),
+        { timeoutMs: 800 }
+      );
     }
 
     // 2. Select slider step in View 1 if required.
     if (plan.targetStep) {
       if (!state?.slider && state?.viewToggle?.rect) {
         await clickCenter(page, state.viewToggle.rect);
-        state = await read();
+        state = await waitForPickerState(read, (s) => Boolean(s?.slider), { timeoutMs: 1_500 });
       }
       if (!state?.menuOpen && state?.trigger?.rect) {
         await clickCenter(page, state.trigger.rect);
         openedMenu = true;
-        state = await read();
+        state = await waitForPickerState(read, (s) => Boolean(s?.slider || s?.viewToggle), { timeoutMs: 1_500 });
+        if (!state?.slider && state?.viewToggle?.rect) {
+          await clickCenter(page, state.viewToggle.rect);
+          state = await waitForPickerState(read, (s) => Boolean(s?.slider), { timeoutMs: 1_500 });
+        }
       }
       if (!state?.slider) {
         throw pickerError('picker_confirmation_failed', {
@@ -592,8 +654,7 @@ export async function applyChatGptTwoViewPicker(page, {
         });
       }
       if (state.slider.value !== plan.targetStep.sliderIndex) {
-        await clickSliderStep(page, state.slider, plan.targetStep.sliderIndex);
-        state = await read();
+        state = await moveSliderToStep(page, read, state.slider, plan.targetStep.sliderIndex);
       }
     }
 
@@ -602,7 +663,7 @@ export async function applyChatGptTwoViewPicker(page, {
       if (!state?.menuOpen && state?.trigger?.rect) {
         await clickCenter(page, state.trigger.rect);
         openedMenu = true;
-        state = await read();
+        state = await waitForPickerState(read, (s) => Boolean(s?.menuOpen), { timeoutMs: 1_500 });
       }
       if (!state?.fastToggle) {
         if (plan.targetFast === true) {
@@ -614,7 +675,7 @@ export async function applyChatGptTwoViewPicker(page, {
         }
       } else if (state.fastToggle.checked !== plan.targetFast) {
         await clickCenter(page, state.fastToggle.rect);
-        state = await read();
+        state = await waitForPickerState(read, (s) => s?.fastToggle?.checked === plan.targetFast, { timeoutMs: 600 });
       }
     }
 
@@ -662,6 +723,10 @@ export async function applyChatGptTwoViewPicker(page, {
   } finally {
     if (openedMenu) {
       await page.sendKey('Escape').catch(() => {});
+      const afterEsc = await waitForPickerState(read, (s) => !s?.menuOpen, { timeoutMs: 400, pollMs: 50 }).catch(() => null);
+      if (afterEsc?.menuOpen) {
+        await page.sendKey('Escape').catch(() => {});
+      }
     }
   }
 }

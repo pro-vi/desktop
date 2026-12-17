@@ -603,6 +603,9 @@ export class ChatGPTController {
   }
 
   async captureConversation(options = {}) {
+    if (options?.v2 || options?.preferBackend) {
+      return await this.core.captureConversation({ ...options, alreadyExclusive: true });
+    }
     return await captureConversation(this.#chatPage, options);
   }
 
