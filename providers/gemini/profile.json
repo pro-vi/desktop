@@ -1,0 +1,323 @@
+{
+  "schemaVersion": 1,
+  "vendorId": "gemini",
+  "contractVersion": "2026-12-16",
+  "capturedAt": "2026-12-17T07:48:00.000Z",
+  "capabilities": [
+    { "id": "readiness", "anchorIds": ["composer", "signed-out-marker", "terms-gate"] },
+    { "id": "composer", "anchorIds": ["composer"] },
+    { "id": "attachment", "anchorIds": ["tools-menu-button", "tool-menu-item", "file-input", "attachment-item", "attachment-pending", "attachment-error"] },
+    { "id": "submit", "anchorIds": ["send-button", "stop-button"] },
+    { "id": "response", "anchorIds": ["exchange", "user-turn", "assistant-turn", "answer-body", "answer-exclude", "answer-error", "stop-button", "turn-status", "idle-signal"] },
+    { "id": "answer", "anchorIds": ["answer-body", "answer-skip", "icon", "code-language", "citation", "citation-button", "source-card-link", "source-card-file"] },
+    { "id": "transcript", "anchorIds": ["exchange", "latest-exchange", "user-turn", "assistant-turn", "turn-attachment-item", "answer-error", "stop-button", "turn-status", "idle-signal"] },
+    { "id": "picker", "anchorIds": ["mode-trigger", "mode-trigger-label", "menu", "mode-option", "mode-option-label", "mode-option-sublabel", "effort-trigger", "effort-option", "tools-menu-button", "tool-menu-item", "icon"] },
+    { "id": "tool-use", "anchorIds": ["sources-list", "thoughts-panel"] },
+    { "id": "image", "anchorIds": ["tools-menu-button", "tool-menu-item", "image-tool-chip", "composer-placeholder", "image-menu-button", "image-menu-item", "image-output", "image-output-img", "image-download"] }
+  ],
+  "anchors": [
+    {
+      "id": "composer",
+      "branches": [
+        { "id": "prompt-input", "kind": "canonical", "source": "live-page", "selector": "div[role=\"textbox\"][data-test-id=\"prompt-input\"]" },
+        { "id": "composer-quill", "kind": "legacy", "source": "live-page", "selector": "div.ql-editor[contenteditable=\"true\"][role=\"textbox\"]" }
+      ]
+    },
+    {
+      "id": "composer-placeholder",
+      "branches": [
+        { "id": "prompt-input-label", "kind": "canonical", "source": "live-page", "selector": "div[role=\"textbox\"][data-test-id=\"prompt-input\"]" },
+        { "id": "rich-textarea-placeholder", "kind": "legacy", "source": "live-page", "selector": "rich-textarea [data-placeholder]" }
+      ]
+    },
+    {
+      "id": "signed-out-marker",
+      "branches": [
+        { "id": "sign-in-link", "kind": "canonical", "source": "guess", "selector": "a[aria-label=\"Sign in\"]" },
+        { "id": "sign-in-button", "kind": "canonical", "source": "guess", "selector": "button[aria-label=\"Sign in\"]" },
+        { "id": "avatar-sign-in", "kind": "legacy", "source": "live-page", "selector": ".mavatar-sign-in-button" }
+      ]
+    },
+    {
+      "id": "terms-gate",
+      "branches": [
+        { "id": "tos-block", "kind": "legacy", "source": "live-page", "selector": "[data-test-id=\"tos-block\"]" }
+      ]
+    },
+    {
+      "id": "send-button",
+      "branches": [
+        { "id": "send-test-id", "kind": "canonical", "source": "guess", "selector": "button[data-test-id=\"send-button\"]" },
+        { "id": "send-label", "kind": "canonical", "source": "guess", "selector": "button[aria-label=\"Send\"]" },
+        { "id": "send-message", "kind": "legacy", "source": "live-page", "selector": "button[aria-label=\"Send message\"]" }
+      ]
+    },
+    {
+      "id": "stop-button",
+      "branches": [
+        { "id": "stop-test-id", "kind": "canonical", "source": "guess", "selector": "button[data-test-id=\"stop-button\"]" },
+        { "id": "stop-label", "kind": "canonical", "source": "guess", "selector": "button[aria-label=\"Stop\"]" },
+        { "id": "stop-response", "kind": "legacy", "source": "live-page", "selector": "button[aria-label=\"Stop response\"]" }
+      ]
+    },
+    {
+      "id": "tools-menu-button",
+      "branches": [
+        { "id": "input-menu", "kind": "canonical", "source": "live-page", "selector": "button[aria-label=\"Open input menu to select tools and upload types\"]" },
+        { "id": "upload-and-tools", "kind": "legacy", "source": "live-page", "selector": "button[aria-label=\"Upload & tools\"]" }
+      ]
+    },
+    {
+      "id": "tool-menu-item",
+      "branches": [
+        { "id": "portal-menu-item", "kind": "canonical", "source": "live-page", "selector": "[data-base-ui-portal] [role=\"menu\"] [role^=\"menuitem\"]:not([role=\"menuitemradio\"])" },
+        { "id": "overlay-menu-item", "kind": "legacy", "source": "live-page", "selector": ".cdk-overlay-pane gem-menu-item:not([role=\"menuitemradio\"])" }
+      ]
+    },
+    {
+      "id": "file-input",
+      "branches": [
+        { "id": "upload-input", "kind": "canonical", "source": "guess", "selector": "input[type=\"file\"]:not(.hidden-file-input)" },
+        { "id": "documents-input", "kind": "legacy", "source": "live-page", "selector": "images-files-uploader input.hidden-file-input[type=\"file\"]" }
+      ]
+    },
+    {
+      "id": "attachment-item",
+      "branches": [
+        { "id": "file-preview-test-id", "kind": "canonical", "source": "guess", "selector": "[data-test-id*=\"file-preview\"]" },
+        { "id": "file-preview", "kind": "legacy", "source": "live-page", "selector": "uploader-file-preview" }
+      ]
+    },
+    {
+      "id": "attachment-pending",
+      "branches": [
+        { "id": "attachment-progress", "kind": "canonical", "source": "guess", "selector": "[role=\"progressbar\"]" },
+        { "id": "attachment-loading", "kind": "legacy", "source": "live-page", "selector": ".gem-attachment-content.loading" },
+        { "id": "attachment-spinner", "kind": "legacy", "source": "live-page", "selector": "mat-spinner" }
+      ]
+    },
+    {
+      "id": "attachment-error",
+      "branches": [
+        { "id": "file-preview-invalid", "kind": "canonical", "source": "guess", "selector": "[data-test-id*=\"file-preview\"][aria-invalid=\"true\"]" },
+        { "id": "preview-error", "kind": "legacy", "source": "guess", "selector": "uploader-file-preview [class*=\"error\"]" }
+      ]
+    },
+    {
+      "id": "exchange",
+      "branches": [
+        { "id": "server-exchange-id", "kind": "canonical", "source": "live-page", "selector": "div[id]" }
+      ]
+    },
+    {
+      "id": "latest-exchange",
+      "branches": [
+        { "id": "latest-turn-exchange", "kind": "canonical", "source": "live-page", "selector": "[data-testid=\"latest-turn-exchange\"]" }
+      ]
+    },
+    {
+      "id": "user-turn",
+      "branches": [
+        { "id": "user-query-section", "kind": "canonical", "source": "live-page", "selector": "section[data-test-id=\"user-query\"]" },
+        { "id": "user-query", "kind": "legacy", "source": "live-page", "selector": "user-query" }
+      ]
+    },
+    {
+      "id": "assistant-turn",
+      "branches": [
+        { "id": "model-response-section", "kind": "canonical", "source": "live-page", "selector": "section[data-test-id=\"model-response\"]" },
+        { "id": "model-response", "kind": "legacy", "source": "live-page", "selector": "model-response" }
+      ]
+    },
+    {
+      "id": "turn-attachment-item",
+      "branches": [
+        { "id": "sent-file-preview-test-id", "kind": "canonical", "source": "guess", "selector": "[data-test-id*=\"file-preview\"]" },
+        { "id": "sent-file-preview", "kind": "legacy", "source": "guess", "selector": "user-query-file-preview" }
+      ]
+    },
+    {
+      "id": "turn-status",
+      "branches": [
+        { "id": "turn-status-attribute", "kind": "canonical", "source": "live-page", "selector": "[data-turn-status]" }
+      ]
+    },
+    {
+      "id": "idle-signal",
+      "branches": [
+        { "id": "turn-settled", "kind": "canonical", "source": "live-page", "selector": "section[data-test-id=\"model-response\"][data-turn-status=\"settled\"]" },
+        { "id": "message-actions", "kind": "legacy", "source": "live-page", "selector": "message-actions" }
+      ]
+    },
+    {
+      "id": "answer-body",
+      "branches": [
+        { "id": "message-markdown", "kind": "legacy", "source": "live-page", "selector": "message-content .markdown" }
+      ]
+    },
+    {
+      "id": "answer-exclude",
+      "branches": [
+        { "id": "thoughts-test-id", "kind": "canonical", "source": "guess", "selector": "[data-test-id*=\"thoughts\"]" },
+        { "id": "model-thoughts", "kind": "legacy", "source": "guess", "selector": "model-thoughts" }
+      ]
+    },
+    {
+      "id": "answer-skip",
+      "branches": [
+        { "id": "google-hosted-image", "kind": "canonical", "source": "guess", "selector": "img[src*=\"googleusercontent.com\"]" },
+        { "id": "code-block-header", "kind": "legacy", "source": "guess", "selector": ".code-block-decoration" }
+      ]
+    },
+    {
+      "id": "answer-error",
+      "branches": [
+        { "id": "turn-error", "kind": "canonical", "source": "guess", "selector": "section[data-test-id=\"model-response\"][data-turn-status=\"error\"]" },
+        { "id": "response-error", "kind": "legacy", "source": "guess", "selector": "[class*=\"response-error\"]" }
+      ]
+    },
+    {
+      "id": "icon",
+      "branches": [
+        { "id": "material-icon", "kind": "legacy", "source": "guess", "selector": "mat-icon" }
+      ]
+    },
+    {
+      "id": "code-language",
+      "branches": [
+        { "id": "code-block-language", "kind": "legacy", "source": "guess", "selector": ".code-block-decoration > span" }
+      ]
+    },
+    {
+      "id": "citation",
+      "branches": [
+        { "id": "source-chip-test-id", "kind": "canonical", "source": "guess", "selector": "[data-test-id=\"source-inline-chip\"]" },
+        { "id": "source-inline-chip", "kind": "legacy", "source": "live-page", "selector": "source-inline-chip" }
+      ]
+    },
+    {
+      "id": "citation-button",
+      "branches": [
+        { "id": "source-chip-button", "kind": "legacy", "source": "live-page", "selector": "button[aria-haspopup=\"dialog\"]" }
+      ]
+    },
+    {
+      "id": "source-card-link",
+      "branches": [
+        { "id": "portal-dialog-link", "kind": "canonical", "source": "guess", "selector": "[data-base-ui-portal] [role=\"dialog\"] a[href]" },
+        { "id": "hover-card-link", "kind": "legacy", "source": "share-page", "selector": ".luminous-hover-card inline-source-card a[href]" }
+      ]
+    },
+    {
+      "id": "source-card-file",
+      "branches": [
+        { "id": "hover-card-file-title", "kind": "legacy", "source": "live-page", "selector": ".luminous-hover-card inline-source-card .title" }
+      ]
+    },
+    {
+      "id": "sources-list",
+      "branches": [
+        { "id": "sources-list-test-id", "kind": "canonical", "source": "guess", "selector": "[data-test-id=\"sources-list\"]" },
+        { "id": "sources-list", "kind": "legacy", "source": "live-page", "selector": "sources-list" }
+      ]
+    },
+    {
+      "id": "thoughts-panel",
+      "branches": [
+        { "id": "thoughts-test-id", "kind": "canonical", "source": "guess", "selector": "[data-test-id*=\"thoughts\"]" },
+        { "id": "model-thoughts", "kind": "legacy", "source": "guess", "selector": "model-thoughts" }
+      ]
+    },
+    {
+      "id": "mode-trigger",
+      "branches": [
+        { "id": "mode-menu-button", "kind": "canonical", "source": "live-page", "selector": "[data-test-id=\"bard-mode-menu-button\"]" }
+      ]
+    },
+    {
+      "id": "mode-trigger-label",
+      "branches": [
+        { "id": "pill-label", "kind": "legacy", "source": "live-page", "selector": "[data-test-id=\"logo-pill-label-container\"]" }
+      ]
+    },
+    {
+      "id": "menu",
+      "branches": [
+        { "id": "portal-menu", "kind": "canonical", "source": "live-page", "selector": "[data-base-ui-portal] [role=\"menu\"]" },
+        { "id": "overlay-pane", "kind": "legacy", "source": "live-page", "selector": ".cdk-overlay-pane" }
+      ]
+    },
+    {
+      "id": "mode-option",
+      "branches": [
+        { "id": "mode-option-test-id", "kind": "canonical", "source": "live-page", "selector": "[data-base-ui-portal] [data-test-id^=\"bard-mode-option-\"]" },
+        { "id": "mode-option-item", "kind": "legacy", "source": "live-page", "selector": "gem-menu-item[role=\"menuitemradio\"]" }
+      ]
+    },
+    {
+      "id": "mode-option-label",
+      "branches": [
+        { "id": "option-label", "kind": "legacy", "source": "live-page", "selector": ".label" }
+      ]
+    },
+    {
+      "id": "mode-option-sublabel",
+      "branches": [
+        { "id": "option-sublabel", "kind": "legacy", "source": "live-page", "selector": ".sublabel" }
+      ]
+    },
+    {
+      "id": "effort-trigger",
+      "branches": [
+        { "id": "portal-submenu-trigger", "kind": "canonical", "source": "live-page", "selector": "[data-base-ui-portal] [role=\"menuitem\"][aria-haspopup=\"menu\"]" },
+        { "id": "overlay-submenu-trigger", "kind": "legacy", "source": "guess", "selector": ".cdk-overlay-pane gem-menu-item[aria-haspopup=\"menu\"]" }
+      ]
+    },
+    {
+      "id": "effort-option",
+      "branches": [
+        { "id": "portal-submenu-radio", "kind": "canonical", "source": "live-page", "selector": "[data-base-ui-portal] [role=\"menuitemradio\"]:not([data-test-id^=\"bard-mode-option-\"])" },
+        { "id": "overlay-submenu-radio", "kind": "legacy", "source": "guess", "selector": ".cdk-overlay-pane gem-menu-item[role=\"menuitemradio\"]" }
+      ]
+    },
+    {
+      "id": "image-tool-chip",
+      "branches": [
+        { "id": "deselect-images-any", "kind": "canonical", "source": "guess", "selector": "[aria-label=\"Deselect Images\"]" },
+        { "id": "deselect-images", "kind": "legacy", "source": "live-page", "selector": "button[aria-label=\"Deselect Images\"]" },
+        { "id": "close-images", "kind": "legacy", "source": "live-page", "selector": "button[aria-label=\"close Images\"]" }
+      ]
+    },
+    {
+      "id": "image-menu-button",
+      "branches": [
+        { "id": "image-overflow-menu", "kind": "canonical", "source": "live-page", "selector": "button[data-test-id=\"image-overflow-menu-button\"]" }
+      ]
+    },
+    {
+      "id": "image-menu-item",
+      "branches": [
+        { "id": "portal-image-menu-item", "kind": "canonical", "source": "guess", "selector": "[data-base-ui-portal] [role=\"menu\"] [role=\"menuitem\"]" }
+      ]
+    },
+    {
+      "id": "image-output",
+      "branches": [
+        { "id": "single-image", "kind": "legacy", "source": "live-page", "selector": "single-image" }
+      ]
+    },
+    {
+      "id": "image-output-img",
+      "branches": [
+        { "id": "generated-img", "kind": "legacy", "source": "live-page", "selector": "img.image" }
+      ]
+    },
+    {
+      "id": "image-download",
+      "branches": [
+        { "id": "download-full-size", "kind": "legacy", "source": "live-page", "selector": "button[aria-label=\"Download full size image\"]" },
+        { "id": "download-test-id", "kind": "legacy", "source": "live-page", "selector": "[data-test-id=\"download-generated-image-button\"] button" }
+      ]
+    }
+  ]
+}
