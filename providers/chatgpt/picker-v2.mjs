@@ -922,7 +922,18 @@ export async function applyChatGptTwoViewPicker(page, {
     }
 
     // 4. Re-read ALL requested axes after mutations to confirm before Send!
-    const reread = await read();
+    // Clicking a Radix menuitemcheckbox (e.g. Fast) or menuitemradio can close
+    // the popover; reopen once so slider + Fast state are freshly confirmed.
+    let reread = await read();
+    if (!reread?.menuOpen && (plan.targetStep || plan.targetFast !== null) && reread?.trigger?.rect) {
+      await clickCenter(page, reread.trigger.rect);
+      openedMenu = true;
+      reread = await waitForPickerState(
+        read,
+        (s) => Boolean(s?.menuOpen && (s?.slider || s?.fastToggle)),
+        { timeoutMs: 1_500 }
+      );
+    }
     const observedSlider = reread?.slider?.value ?? null;
     const targetIsDefault = !plan.targetModel || normCompact(plan.targetModel.label) === 'default';
     const isDefaultSixStepSlider = Boolean(reread?.slider && (reread.slider.max ?? 5) === 5 && targetIsDefault);
