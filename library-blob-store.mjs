@@ -4,18 +4,25 @@ import path from 'node:path';
 import {
   LIBRARY_LOCAL_ID_PATTERN,
   assertIdentityMatchesLocation,
+  canonicalIdentityKey,
   parseConversationIdentity,
   providerConversationIdFromOwnedLocation
 } from './conversation-identity.mjs';
 import { locationFromConversationUrl, parseEntryTarget } from './provider-location.mjs';
+import { assertNoForbiddenSecrets } from './privacy-projection.mjs';
 import { privateFileSystem } from './private-filesystem.mjs';
 import {
   TRANSCRIPT_NORMALIZATION_VERSION,
+  TRANSCRIPT_NORMALIZATION_VERSION_V2,
+  deriveWindowComplete,
   parseNormalizedTranscript,
-  parseTranscriptProviderMessageId
+  parseNormalizedTranscriptV2,
+  parseTranscriptProviderMessageId,
+  parseTurnFilesState
 } from './transcript-contract.mjs';
 
 export const LIBRARY_BLOB_SCHEMA_VERSION = 1;
+export const LIBRARY_BLOB_SCHEMA_VERSION_V2 = 2;
 export const DEFAULT_LIBRARY_MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024;
 
 const SNAPSHOT_KEYS = Object.freeze([
@@ -29,6 +36,35 @@ const SNAPSHOT_KEYS = Object.freeze([
   'turns',
   'characterCount'
 ]);
+const SNAPSHOT_V2_KEYS = Object.freeze([
+  'schemaVersion',
+  'identity',
+  'snapshotHash',
+  'contentHash',
+  'normalizationVersion',
+  'origin',
+  'observation',
+  'capturedAt',
+  'turns',
+  'characterCount'
+]);
+const OBSERVATION_V2_KEYS = Object.freeze([
+  'captureSource',
+  'completeness',
+  'filesStateByTurn',
+  'sources',
+  'toolUse'
+]);
+const COMPLETENESS_V2_KEYS = Object.freeze([
+  'topBoundaryVerified',
+  'bottomBoundaryVerified',
+  'branchVerified',
+  'continuityVerified',
+  'byteBudgetExceeded',
+  'paginationMetadataValid'
+]);
+const OBSERVATION_CAPTURE_SOURCES = Object.freeze(['backend', 'dom', 'hybrid', 'archive']);
+const OBSERVATION_DETAIL_STATES = Object.freeze(['complete', 'partial', 'unread', 'none']);
 const LIVE_ORIGIN_KEYS = Object.freeze(['kind', 'conversationUrl', 'captureEvidence']);
 const ARCHIVE_ORIGIN_KEYS = Object.freeze(['kind', 'importId', 'rawRecord', 'branchEvidence']);
 const CAPTURE_EVIDENCE_KEYS = Object.freeze([
@@ -219,24 +255,69 @@ function snapshotPayload(value) {
   };
 }
 
-export function parseTranscriptSnapshot(value, { hashBytes = defaultHashBytes } = {}) {
-  if (!isRecord(value)) throw blobError('library_blob_invalid_snapshot');
-  if (value.schemaVersion !== LIBRARY_BLOB_SCHEMA_VERSION) throw blobError('library_blob_schema_unsupported');
-  assertExactKeys(value, SNAPSHOT_KEYS);
-  if (value.normalizationVersion !== TRANSCRIPT_NORMALIZATION_VERSION) {
-    throw blobError('library_blob_schema_unsupported');
-  }
-  const identity = parseConversationIdentity(value.identity);
-  const normalized = parseNormalizedTranscript({
+function snapshotPayloadV2(value) {
+  return {
+    schemaVersion: LIBRARY_BLOB_SCHEMA_VERSION_V2,
+    identity: value.identity,
+    contentHash: value.contentHash,
     normalizationVersion: value.normalizationVersion,
+    origin: value.origin,
+    observation: value.observation,
+    capturedAt: value.capturedAt,
     turns: value.turns,
-    characterCount: value.characterCount,
-    contentHash: value.contentHash
-  });
-  if (normalized.normalizationVersion !== TRANSCRIPT_NORMALIZATION_VERSION) {
-    throw blobError('library_blob_schema_unsupported');
+    characterCount: value.characterCount
+  };
+}
+
+function parseObservationDetail(value) {
+  assertExactKeys(value, ['state', 'reason']);
+  if (!OBSERVATION_DETAIL_STATES.includes(value.state)) throw blobError('library_blob_invalid_snapshot');
+  if (value.reason !== null && (typeof value.reason !== 'string' || !value.reason.trim() || value.reason.length > 160)) {
+    throw blobError('library_blob_invalid_snapshot');
   }
-  const origin = parseOrigin(value.origin);
+  return Object.freeze({ state: value.state, reason: value.reason === null ? null : value.reason.trim() });
+}
+
+function parseCompletenessV2(value, { requireComplete = false } = {}) {
+  assertExactKeys(value, COMPLETENESS_V2_KEYS);
+  for (const key of COMPLETENESS_V2_KEYS) {
+    if (typeof value[key] !== 'boolean') throw blobError('library_blob_invalid_snapshot');
+  }
+  if (requireComplete && !deriveWindowComplete(value)) {
+    throw blobError('library_blob_invalid_snapshot');
+  }
+  return Object.freeze({ ...value });
+}
+
+function parseObservationV2(value, { turns = [], requireComplete = false } = {}) {
+  assertExactKeys(value, OBSERVATION_V2_KEYS);
+  if (!OBSERVATION_CAPTURE_SOURCES.includes(value.captureSource)) {
+    throw blobError('library_blob_invalid_snapshot');
+  }
+  const completeness = parseCompletenessV2(value.completeness, { requireComplete });
+  if (!isRecord(value.filesStateByTurn)) throw blobError('library_blob_invalid_snapshot');
+  const validTurnIds = new Set(turns.map((turn) => turn.turnId));
+  const filesStateByTurn = {};
+  for (const [turnId, state] of Object.entries(value.filesStateByTurn)) {
+    if (!validTurnIds.has(turnId)) throw blobError('library_blob_invalid_snapshot');
+    try {
+      filesStateByTurn[turnId] = parseTurnFilesState(state, `observation.filesStateByTurn.${turnId}`);
+    } catch {
+      throw blobError('library_blob_invalid_snapshot');
+    }
+  }
+  const parsed = Object.freeze({
+    captureSource: value.captureSource,
+    completeness,
+    filesStateByTurn: Object.freeze(filesStateByTurn),
+    sources: parseObservationDetail(value.sources),
+    toolUse: parseObservationDetail(value.toolUse)
+  });
+  assertNoForbiddenSecrets(parsed, { field: 'snapshot.observation', errorCode: 'privacy_projection_forbidden' });
+  return parsed;
+}
+
+function verifyOriginAgainstNormalized(origin, identity, normalized) {
   if (origin.kind === 'live-capture') {
     let originLocation;
     try {
@@ -246,7 +327,7 @@ export function parseTranscriptSnapshot(value, { hashBytes = defaultHashBytes } 
       throw blobError('library_blob_invalid_snapshot');
     }
     const providerConversationId = providerConversationIdFromOwnedLocation(originLocation);
-    const providerIdCount = normalized.turns.filter(({ identity }) => identity.kind === 'provider').length;
+    const providerIdCount = normalized.turns.filter(({ identity: turnIdentity }) => turnIdentity.kind === 'provider').length;
     if (
       providerConversationId !== identity.providerConversationId ||
       !origin.captureEvidence.topBoundary ||
@@ -268,6 +349,65 @@ export function parseTranscriptSnapshot(value, { hashBytes = defaultHashBytes } 
       }
     }
   }
+}
+
+function parseTranscriptSnapshotV2(value, { hashBytes = defaultHashBytes } = {}) {
+  assertExactKeys(value, SNAPSHOT_V2_KEYS);
+  if (value.normalizationVersion !== TRANSCRIPT_NORMALIZATION_VERSION_V2) {
+    throw blobError('library_blob_schema_unsupported');
+  }
+  const identity = parseConversationIdentity(value.identity);
+  const normalized = parseNormalizedTranscriptV2({
+    normalizationVersion: value.normalizationVersion,
+    turns: value.turns,
+    characterCount: value.characterCount,
+    contentHash: value.contentHash
+  }, { identity });
+  const origin = parseOrigin(value.origin);
+  verifyOriginAgainstNormalized(origin, identity, normalized);
+  const observation = parseObservationV2(value.observation, {
+    turns: normalized.turns,
+    requireComplete: origin.kind === 'live-capture'
+  });
+  const parsed = {
+    schemaVersion: LIBRARY_BLOB_SCHEMA_VERSION_V2,
+    identity,
+    contentHash: normalized.contentHash,
+    normalizationVersion: normalized.normalizationVersion,
+    origin,
+    observation,
+    capturedAt: parseIsoDateTime(value.capturedAt),
+    turns: normalized.turns,
+    characterCount: normalized.characterCount
+  };
+  assertNoForbiddenSecrets(parsed, { field: 'snapshot', errorCode: 'privacy_projection_forbidden' });
+  const snapshotHash = checkedHash(hashBytes, Buffer.from(canonicalJson(snapshotPayloadV2(parsed))));
+  if (value.snapshotHash !== snapshotHash) throw blobError('library_blob_snapshot_hash_mismatch');
+  return Object.freeze({ ...parsed, snapshotHash });
+}
+
+export function parseTranscriptSnapshot(value, { hashBytes = defaultHashBytes } = {}) {
+  if (!isRecord(value)) throw blobError('library_blob_invalid_snapshot');
+  if (value.schemaVersion === LIBRARY_BLOB_SCHEMA_VERSION_V2) {
+    return parseTranscriptSnapshotV2(value, { hashBytes });
+  }
+  if (value.schemaVersion !== LIBRARY_BLOB_SCHEMA_VERSION) throw blobError('library_blob_schema_unsupported');
+  assertExactKeys(value, SNAPSHOT_KEYS);
+  if (value.normalizationVersion !== TRANSCRIPT_NORMALIZATION_VERSION) {
+    throw blobError('library_blob_schema_unsupported');
+  }
+  const identity = parseConversationIdentity(value.identity);
+  const normalized = parseNormalizedTranscript({
+    normalizationVersion: value.normalizationVersion,
+    turns: value.turns,
+    characterCount: value.characterCount,
+    contentHash: value.contentHash
+  });
+  if (normalized.normalizationVersion !== TRANSCRIPT_NORMALIZATION_VERSION) {
+    throw blobError('library_blob_schema_unsupported');
+  }
+  const origin = parseOrigin(value.origin);
+  verifyOriginAgainstNormalized(origin, identity, normalized);
   const parsed = {
     schemaVersion: LIBRARY_BLOB_SCHEMA_VERSION,
     identity,
@@ -283,9 +423,59 @@ export function parseTranscriptSnapshot(value, { hashBytes = defaultHashBytes } 
   return Object.freeze({ ...parsed, snapshotHash });
 }
 
-export function makeTranscriptSnapshot({ identity, normalizedTranscript, origin, capturedAt }, {
+export function makeTranscriptSnapshotV2({
+  identity,
+  normalizedTranscript,
+  origin,
+  observation,
+  capturedAt
+}, {
   hashBytes = defaultHashBytes
 } = {}) {
+  const parsedIdentity = parseConversationIdentity(identity);
+  const normalized = parseNormalizedTranscriptV2(normalizedTranscript, { identity: parsedIdentity });
+  const parsedOrigin = parseOrigin(origin);
+  const parsedObservation = parseObservationV2(observation || {
+    captureSource: parsedOrigin.kind === 'live-capture' ? 'dom' : 'archive',
+    completeness: {
+      topBoundaryVerified: true,
+      bottomBoundaryVerified: true,
+      branchVerified: true,
+      continuityVerified: true,
+      byteBudgetExceeded: false,
+      paginationMetadataValid: true
+    },
+    filesStateByTurn: Object.fromEntries(normalized.turns.map((turn) => [
+      turn.turnId,
+      (turn.attachments.length > 0 || turn.artifacts.length > 0) ? 'observed' : 'verified_empty'
+    ])),
+    sources: { state: 'none', reason: null },
+    toolUse: { state: 'none', reason: null }
+  }, {
+    turns: normalized.turns,
+    requireComplete: parsedOrigin.kind === 'live-capture'
+  });
+  const parsed = {
+    schemaVersion: LIBRARY_BLOB_SCHEMA_VERSION_V2,
+    identity: parsedIdentity,
+    contentHash: normalized.contentHash,
+    normalizationVersion: normalized.normalizationVersion,
+    origin: parsedOrigin,
+    observation: parsedObservation,
+    capturedAt: parseIsoDateTime(capturedAt),
+    turns: normalized.turns,
+    characterCount: normalized.characterCount
+  };
+  const snapshotHash = checkedHash(hashBytes, Buffer.from(canonicalJson(snapshotPayloadV2(parsed))));
+  return parseTranscriptSnapshotV2({ ...parsed, snapshotHash }, { hashBytes });
+}
+
+export function makeTranscriptSnapshot({ identity, normalizedTranscript, origin, observation, capturedAt }, {
+  hashBytes = defaultHashBytes
+} = {}) {
+  if (normalizedTranscript?.normalizationVersion === TRANSCRIPT_NORMALIZATION_VERSION_V2) {
+    return makeTranscriptSnapshotV2({ identity, normalizedTranscript, origin, observation, capturedAt }, { hashBytes });
+  }
   const parsedIdentity = parseConversationIdentity(identity);
   const normalized = parseNormalizedTranscript(normalizedTranscript);
   const parsed = {
@@ -300,6 +490,53 @@ export function makeTranscriptSnapshot({ identity, normalizedTranscript, origin,
   };
   const snapshotHash = checkedHash(hashBytes, Buffer.from(canonicalJson(snapshotPayload(parsed))));
   return parseTranscriptSnapshot({ ...parsed, snapshotHash }, { hashBytes });
+}
+
+export function projectSnapshotToQueryModel(snapshot) {
+  if (!isRecord(snapshot) || (snapshot.schemaVersion !== LIBRARY_BLOB_SCHEMA_VERSION && snapshot.schemaVersion !== LIBRARY_BLOB_SCHEMA_VERSION_V2)) {
+    throw blobError('library_blob_invalid_snapshot');
+  }
+  const identityKey = canonicalIdentityKey(snapshot.identity);
+  if (snapshot.schemaVersion === LIBRARY_BLOB_SCHEMA_VERSION_V2) {
+    return Object.freeze({
+      schemaVersion: LIBRARY_BLOB_SCHEMA_VERSION_V2,
+      identity: snapshot.identity,
+      identityKey,
+      sourceKind: 'snapshot',
+      coverage: 'complete',
+      snapshotHash: snapshot.snapshotHash,
+      contentHash: snapshot.contentHash,
+      turns: snapshot.turns,
+      filesStateByTurn: snapshot.observation.filesStateByTurn,
+      observation: snapshot.observation
+    });
+  }
+  const projectedTurns = Object.freeze(snapshot.turns.map((turn) => Object.freeze({
+    turnId: turn.turnId,
+    ordinal: turn.ordinal,
+    identity: turn.identity,
+    exchangeId: null,
+    parentTurnId: null,
+    role: turn.role,
+    rawRole: turn.rawRole,
+    createdAt: null,
+    text: turn.text,
+    modelMeta: null,
+    attachments: Object.freeze([]),
+    artifacts: Object.freeze([])
+  })));
+  return Object.freeze({
+    schemaVersion: LIBRARY_BLOB_SCHEMA_VERSION,
+    identity: snapshot.identity,
+    identityKey,
+    sourceKind: 'snapshot',
+    coverage: 'complete',
+    snapshotHash: snapshot.snapshotHash,
+    contentHash: snapshot.contentHash,
+    turns: projectedTurns,
+    filesStateByTurn: Object.freeze({}),
+    observation: null
+  });
 }
 
 export function transcriptSnapshotByteLength(value) {
@@ -451,7 +688,7 @@ export function createPrivateLibraryBlobStore({
     try {
       snapshot = parseTranscriptSnapshot(value, { hashBytes });
     } catch (error) {
-      if (error?.code === 'library_blob_schema_unsupported') throw error;
+      if (error?.code === 'library_blob_schema_unsupported' || error?.code === 'privacy_projection_forbidden') throw error;
       throw blobError('library_blob_invalid_snapshot');
     }
     const bytes = Buffer.from(canonicalJson(snapshot));
@@ -468,7 +705,7 @@ export function createPrivateLibraryBlobStore({
       try {
         parsed = parseTranscriptSnapshot(JSON.parse(existing.toString('utf8')), { hashBytes });
       } catch (error) {
-        if (error?.code === 'library_blob_schema_unsupported') throw error;
+        if (error?.code === 'library_blob_schema_unsupported' || error?.code === 'privacy_projection_forbidden') throw error;
         throw blobError('library_blob_corrupt');
       }
       if (parsed.snapshotHash !== ref.hash || !Buffer.from(canonicalJson(parsed)).equals(existing)) {
@@ -481,6 +718,7 @@ export function createPrivateLibraryBlobStore({
     putRaw,
     putSnapshot,
     createSnapshot: (input) => makeTranscriptSnapshot(input, { hashBytes }),
+    createSnapshotV2: (input) => makeTranscriptSnapshotV2(input, { hashBytes }),
     async getRaw(value) {
       const ref = parseRawRecordRef(value);
       await ensureLayout();

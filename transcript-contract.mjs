@@ -1,9 +1,18 @@
 import crypto from 'node:crypto';
 
+import {
+  TURN_FILES_STATES,
+  createTurnFileDescriptor,
+  parseTurnFileDescriptor
+} from './conversation-artifact-contract.mjs';
+import { assertNoForbiddenSecrets } from './privacy-projection.mjs';
 import { parseEntryTarget } from './provider-location.mjs';
 
 export const TRANSCRIPT_SCHEMA_VERSION = 1;
+export const TRANSCRIPT_SCHEMA_VERSION_V2 = 2;
 export const TRANSCRIPT_NORMALIZATION_VERSION = 1;
+export const TRANSCRIPT_NORMALIZATION_VERSION_V2 = 2;
+export const TRANSCRIPT_CAPTURE_SOURCES = Object.freeze(['backend-api', 'dom', 'hybrid']);
 export const TRANSCRIPT_PAGE_MAX_TEXT_CHARS = 1_000_000;
 // "Assistant\n" is the longest rendered role label plus separator.
 export const TRANSCRIPT_TURN_MAX_TEXT_CHARS = TRANSCRIPT_PAGE_MAX_TEXT_CHARS - 10;
@@ -552,4 +561,264 @@ export function projectLegacyConversationText(value, { maxChars = 200_000 } = {}
 
 export function projectLegacyConversationWindowText(value, options = {}) {
   return projectParsedLegacyConversationText(parseConversationCaptureWindow(value), options);
+}
+
+// --- Transcript v2 (immutable content separated from mutable downloads & observation metadata) ---
+
+const TURN_V2_KEYS = Object.freeze([
+  'turnId',
+  'ordinal',
+  'identity',
+  'exchangeId',
+  'parentTurnId',
+  'role',
+  'rawRole',
+  'createdAt',
+  'text',
+  'modelMeta',
+  'attachments',
+  'artifacts'
+]);
+
+const MODEL_META_KEYS = Object.freeze(['modelSlug', 'resolvedModelSlug', 'effort', 'surface']);
+
+export function deriveWindowComplete(evidence) {
+  if (!isRecord(evidence)) return false;
+  return (
+    evidence.topBoundaryVerified === true &&
+    evidence.bottomBoundaryVerified === true &&
+    evidence.branchVerified === true &&
+    evidence.continuityVerified === true &&
+    evidence.byteBudgetExceeded === false &&
+    evidence.paginationMetadataValid === true
+  );
+}
+
+function parseOptionalStringId(value, field, maxLen = 512) {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'string' || !value.trim() || value.length > maxLen || /[\u0000-\u001f\u007f]/.test(value)) {
+    throw contractError('invalid_string_id', field);
+  }
+  return value.trim();
+}
+
+function parseOptionalIsoDateTime(value, field) {
+  if (value === null || value === undefined) return null;
+  return parseIsoDateTime(value, field);
+}
+
+function parseOptionalModelMeta(value, field) {
+  if (value === null || value === undefined) return null;
+  if (!isRecord(value)) throw contractError('expected_object', field);
+  for (const key of Object.keys(value)) {
+    if (!MODEL_META_KEYS.includes(key)) throw contractError('unexpected_fields', field);
+  }
+  const out = {
+    modelSlug: parseOptionalStringId(value.modelSlug, `${field}.modelSlug`, 160),
+    resolvedModelSlug: parseOptionalStringId(value.resolvedModelSlug, `${field}.resolvedModelSlug`, 160),
+    effort: parseOptionalStringId(value.effort, `${field}.effort`, 64),
+    surface: parseOptionalStringId(value.surface, `${field}.surface`, 64)
+  };
+  assertNoForbiddenSecrets(out, { field, errorCode: 'privacy_projection_forbidden' });
+  return Object.freeze(out);
+}
+
+function normalizeFileDescriptorList(list, { identity, turnId, expectedOwnership, field }) {
+  if (list === undefined || list === null) return Object.freeze([]);
+  if (!Array.isArray(list) || list.length > 500) throw contractError('invalid_file_list', field);
+  const seen = new Set();
+  const normalized = list.map((item, idx) => {
+    const desc = isRecord(item) && Object.hasOwn(item, 'fileKey')
+      ? parseTurnFileDescriptor(item, { expectedIdentity: identity, expectedTurnId: turnId })
+      : createTurnFileDescriptor({
+          identity,
+          turnId,
+          ownership: expectedOwnership,
+          kind: item?.kind || 'file',
+          name: item?.name,
+          mime: item?.mime ?? null,
+          bytes: item?.bytes ?? null,
+          width: item?.width ?? null,
+          height: item?.height ?? null,
+          providerAssetId: item?.providerAssetId ?? null,
+          occurrenceWithinMessage: item?.occurrenceWithinMessage ?? idx,
+          provenance: item?.provenance || 'backend',
+          downloadStatus: item?.downloadStatus || 'downloadable'
+        });
+    if (desc.ownership !== expectedOwnership) {
+      throw contractError('invalid_file_ownership', `${field}.${idx}`);
+    }
+    if (seen.has(desc.fileKey)) throw contractError('duplicate_file_key', `${field}.${idx}`);
+    seen.add(desc.fileKey);
+    return desc;
+  });
+  return Object.freeze(normalized);
+}
+
+export function normalizeLiveCaptureV2({ identity, rawTurns = [] } = {}) {
+  if (!Array.isArray(rawTurns) || rawTurns.length === 0 || rawTurns.length > MAX_TURNS) {
+    throw contractError('invalid_turn_count', 'rawTurns');
+  }
+  const providerIds = new Set();
+  const turns = Object.freeze(rawTurns.map((raw, ordinal) => {
+    if (!isRecord(raw)) throw contractError('expected_object', `rawTurns.${ordinal}`);
+    const rawRole = raw.role === null
+      ? null
+      : normalizeTranscriptRawRole(raw.role, `rawTurns.${ordinal}.role`);
+    const role = rawRole !== null && TRANSCRIPT_TURN_ROLES.includes(rawRole) && rawRole !== 'unknown'
+      ? rawRole
+      : 'unknown';
+    const text = normalizeTurnText(raw.text, `rawTurns.${ordinal}.text`);
+    assertNoForbiddenSecrets(text, { field: `rawTurns.${ordinal}.text`, errorCode: 'privacy_projection_forbidden' });
+
+    let turnIdentity;
+    let turnId;
+    if (raw.providerMessageId !== null && raw.providerMessageId !== undefined) {
+      const providerMessageId = parseTranscriptProviderMessageId(
+        raw.providerMessageId,
+        `rawTurns.${ordinal}.providerMessageId`
+      );
+      if (providerIds.has(providerMessageId)) {
+        throw contractError('duplicate_provider_message_id', `rawTurns.${ordinal}.providerMessageId`);
+      }
+      providerIds.add(providerMessageId);
+      turnIdentity = Object.freeze({ kind: 'provider', providerMessageId });
+      turnId = `provider:${providerMessageId}`;
+    } else {
+      const turnContentHash = sha256(canonicalJson({ role, rawRole, text }));
+      turnIdentity = Object.freeze({ kind: 'snapshot-local', ordinal, turnContentHash });
+      turnId = `snapshot-local:${ordinal}:${turnContentHash}`;
+    }
+
+    const attachments = normalizeFileDescriptorList(raw.attachments, {
+      identity,
+      turnId,
+      expectedOwnership: 'user-attachment',
+      field: `rawTurns.${ordinal}.attachments`
+    });
+    const artifacts = normalizeFileDescriptorList(raw.artifacts, {
+      identity,
+      turnId,
+      expectedOwnership: 'assistant-artifact',
+      field: `rawTurns.${ordinal}.artifacts`
+    });
+
+    const turn = Object.freeze({
+      turnId,
+      ordinal,
+      identity: turnIdentity,
+      exchangeId: parseOptionalStringId(raw.exchangeId, `rawTurns.${ordinal}.exchangeId`, 256),
+      parentTurnId: parseOptionalStringId(raw.parentTurnId, `rawTurns.${ordinal}.parentTurnId`, 600),
+      role,
+      rawRole,
+      createdAt: parseOptionalIsoDateTime(raw.createdAt, `rawTurns.${ordinal}.createdAt`),
+      text,
+      modelMeta: parseOptionalModelMeta(raw.modelMeta, `rawTurns.${ordinal}.modelMeta`),
+      attachments,
+      artifacts
+    });
+    assertNoForbiddenSecrets(turn, { field: `turns.${ordinal}`, errorCode: 'privacy_projection_forbidden' });
+    return turn;
+  }));
+
+  const characterCount = turns.reduce((sum, t) => sum + t.text.length, 0);
+  const contentHash = sha256(canonicalJson({
+    normalizationVersion: TRANSCRIPT_NORMALIZATION_VERSION_V2,
+    turns
+  }));
+  return Object.freeze({
+    normalizationVersion: TRANSCRIPT_NORMALIZATION_VERSION_V2,
+    turns,
+    characterCount,
+    contentHash
+  });
+}
+
+export function parseTranscriptTurnV2(value, expectedOrdinal, { providerIds = new Set(), identity = null } = {}) {
+  if (!isRecord(value)) throw contractError('expected_object', `turns.${expectedOrdinal}`);
+  assertExactKeys(value, TURN_V2_KEYS, `turns.${expectedOrdinal}`);
+  if (assertInteger(value.ordinal, `turns.${expectedOrdinal}.ordinal`) !== expectedOrdinal) {
+    throw contractError('contradictory_ordinal', `turns.${expectedOrdinal}.ordinal`);
+  }
+  const turnIdentity = parseTurnIdentity(value.identity, expectedOrdinal);
+  const expectedTurnId = turnIdentity.kind === 'provider'
+    ? `provider:${turnIdentity.providerMessageId}`
+    : `snapshot-local:${expectedOrdinal}:${turnIdentity.turnContentHash}`;
+  if (value.turnId !== expectedTurnId) throw contractError('turn_id_mismatch', `turns.${expectedOrdinal}.turnId`);
+  if (!TRANSCRIPT_TURN_ROLES.includes(value.role)) throw contractError('unknown_turn_role', `turns.${expectedOrdinal}.role`);
+  const text = normalizeTurnText(value.text, `turns.${expectedOrdinal}.text`);
+  if (turnIdentity.kind === 'provider') {
+    if (providerIds.has(turnIdentity.providerMessageId)) {
+      throw contractError('duplicate_provider_message_id', `turns.${expectedOrdinal}.identity.providerMessageId`);
+    }
+    providerIds.add(turnIdentity.providerMessageId);
+  } else {
+    const expectedHash = sha256(canonicalJson({ role: value.role, rawRole: value.rawRole, text }));
+    if (turnIdentity.turnContentHash !== expectedHash) {
+      throw contractError('normalized_turn_mismatch', `turns.${expectedOrdinal}.identity.turnContentHash`);
+    }
+  }
+  const attachments = normalizeFileDescriptorList(value.attachments, {
+    identity,
+    turnId: value.turnId,
+    expectedOwnership: 'user-attachment',
+    field: `turns.${expectedOrdinal}.attachments`
+  });
+  const artifacts = normalizeFileDescriptorList(value.artifacts, {
+    identity,
+    turnId: value.turnId,
+    expectedOwnership: 'assistant-artifact',
+    field: `turns.${expectedOrdinal}.artifacts`
+  });
+  const parsed = Object.freeze({
+    turnId: value.turnId,
+    ordinal: expectedOrdinal,
+    identity: Object.freeze(turnIdentity),
+    exchangeId: parseOptionalStringId(value.exchangeId, `turns.${expectedOrdinal}.exchangeId`, 256),
+    parentTurnId: parseOptionalStringId(value.parentTurnId, `turns.${expectedOrdinal}.parentTurnId`, 600),
+    role: value.role,
+    rawRole: value.rawRole === null ? null : normalizeTranscriptRawRole(value.rawRole, `turns.${expectedOrdinal}.rawRole`),
+    createdAt: parseOptionalIsoDateTime(value.createdAt, `turns.${expectedOrdinal}.createdAt`),
+    text,
+    modelMeta: parseOptionalModelMeta(value.modelMeta, `turns.${expectedOrdinal}.modelMeta`),
+    attachments,
+    artifacts
+  });
+  assertNoForbiddenSecrets(parsed, { field: `turns.${expectedOrdinal}`, errorCode: 'privacy_projection_forbidden' });
+  if (canonicalJson(parsed) !== canonicalJson(value)) {
+    throw contractError('normalized_turn_mismatch', `turns.${expectedOrdinal}`);
+  }
+  return parsed;
+}
+
+export function parseNormalizedTranscriptV2(value, { identity = null } = {}) {
+  if (!isRecord(value)) throw contractError('expected_object', 'normalizedTranscript');
+  assertExactKeys(value, NORMALIZED_KEYS, 'normalizedTranscript');
+  if (value.normalizationVersion !== TRANSCRIPT_NORMALIZATION_VERSION_V2) {
+    throw contractError('unsupported_normalization_version', 'normalizationVersion');
+  }
+  if (!Array.isArray(value.turns) || value.turns.length === 0 || value.turns.length > MAX_TURNS) {
+    throw contractError('invalid_turn_count', 'turns');
+  }
+  const providerIds = new Set();
+  const turns = Object.freeze(Array.from(value.turns, (turn, ordinal) =>
+    parseTranscriptTurnV2(turn, ordinal, { providerIds, identity })));
+  const characterCount = turns.reduce((total, turn) => total + turn.text.length, 0);
+  const contentHash = sha256(canonicalJson({
+    normalizationVersion: TRANSCRIPT_NORMALIZATION_VERSION_V2,
+    turns
+  }));
+  if (characterCount !== value.characterCount) throw contractError('character_count_mismatch', 'characterCount');
+  if (contentHash !== assertSha256(value.contentHash, 'contentHash')) throw contractError('content_hash_mismatch', 'contentHash');
+  return Object.freeze({
+    normalizationVersion: TRANSCRIPT_NORMALIZATION_VERSION_V2,
+    turns,
+    characterCount,
+    contentHash
+  });
+}
+
+export function parseTurnFilesState(value, field = 'filesState') {
+  if (!TURN_FILES_STATES.includes(value)) throw contractError('invalid_files_state', field);
+  return value;
 }

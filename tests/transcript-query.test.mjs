@@ -1,0 +1,275 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { identityFromOwnedLocation } from '../conversation-identity.mjs';
+import { locationFromConversationUrl } from '../provider-location.mjs';
+import { normalizeLiveCaptureV2 } from '../transcript-contract.mjs';
+import {
+  TRANSCRIPT_QUERY_DEFAULT_AROUND,
+  parseTranscriptQuery,
+  queryTranscript
+} from '../transcript-query.mjs';
+
+function makeConversation(turnPairs = 6, { textPad = '' } = {}) {
+  const location = locationFromConversationUrl('https://chatgpt.com/c/6941a0b1-cccc-4222-8333-444455556666');
+  const identity = identityFromOwnedLocation('profile-main', location);
+  const rawTurns = [];
+  for (let i = 0; i < turnPairs; i += 1) {
+    rawTurns.push({
+      providerMessageId: `u-${i}`,
+      exchangeId: `ex-${i}`,
+      role: 'user',
+      text: `User prompt ${i}${textPad}`,
+      attachments: i === 2
+        ? [{ kind: 'file', name: 'notes.md', mime: 'text/markdown', bytes: 512, providerAssetId: 'u-file-2', provenance: 'backend', downloadStatus: 'downloadable' }]
+        : []
+    });
+    rawTurns.push({
+      providerMessageId: `a-${i}`,
+      exchangeId: `ex-${i}`,
+      parentTurnId: `provider:u-${i}`,
+      role: 'assistant',
+      text: `Assistant reply ${i}${textPad}`,
+      artifacts: i === 2
+        ? [{ kind: 'image', name: 'diagram.png', mime: 'image/png', bytes: 2048, width: 800, height: 600, providerAssetId: 'a-img-2', provenance: 'backend', downloadStatus: 'downloadable' }]
+        : []
+    });
+  }
+  const normalized = normalizeLiveCaptureV2({ identity, rawTurns });
+  const filesStateByTurn = Object.fromEntries(normalized.turns.map((turn) => [
+    turn.turnId,
+    (turn.attachments.length || turn.artifacts.length) ? 'observed' : 'verified_empty'
+  ]));
+  return {
+    identity,
+    snapshotHash: 'e'.repeat(64),
+    turns: normalized.turns,
+    filesStateByTurn
+  };
+}
+
+test('transcript query supports direct turn lookup with paired reply and per-turn files', () => {
+  const conv = makeConversation(4);
+  const res = queryTranscript({
+    sourceKind: 'snapshot',
+    identity: conv.identity,
+    snapshotHash: conv.snapshotHash,
+    turns: conv.turns,
+    filesStateByTurn: conv.filesStateByTurn,
+    query: { turnId: 'u-2', includeReply: true }
+  });
+  assert.equal(res.turns.length, 2);
+  assert.equal(res.turns[0].turnId, 'provider:u-2');
+  assert.equal(res.turns[0].attachments.length, 1);
+  assert.equal(res.turns[0].filesState, 'observed');
+  assert.equal(res.turns[1].turnId, 'provider:a-2');
+  assert.equal(res.turns[1].artifacts.length, 1);
+
+  const byOrdinal = queryTranscript({
+    sourceKind: 'snapshot',
+    identity: conv.identity,
+    snapshotHash: conv.snapshotHash,
+    turns: conv.turns,
+    query: { turnId: 4, includeReply: false }
+  });
+  assert.equal(byOrdinal.turns[0].turnId, 'provider:u-2');
+});
+
+test('transcript query supports roles outline with previewChars and anchor before/after/around slicing', () => {
+  const conv = makeConversation(5);
+  const usersOnly = queryTranscript({
+    sourceKind: 'snapshot',
+    identity: conv.identity,
+    snapshotHash: conv.snapshotHash,
+    turns: conv.turns,
+    query: { roles: ['user'], previewChars: 16, limit: 3 }
+  });
+  assert.deepEqual(usersOnly.turns.map((t) => t.role), ['user', 'user', 'user']);
+  assert.ok(usersOnly.nextCursor);
+
+  const aroundDefault = queryTranscript({
+    sourceKind: 'snapshot',
+    identity: conv.identity,
+    snapshotHash: conv.snapshotHash,
+    turns: conv.turns,
+    query: { anchorTurnId: 'provider:u-2', relation: 'around' }
+  });
+  assert.equal(TRANSCRIPT_QUERY_DEFAULT_AROUND, 2);
+  assert.equal(aroundDefault.turns.length, 5);
+  assert.equal(aroundDefault.turns[2].turnId, 'provider:u-2');
+
+  const beforeOnlyUsers = queryTranscript({
+    sourceKind: 'snapshot',
+    identity: conv.identity,
+    snapshotHash: conv.snapshotHash,
+    turns: conv.turns,
+    query: { anchorTurnId: 'provider:a-2', relation: 'before', roles: ['user'], limit: 2 }
+  });
+  assert.deepEqual(beforeOnlyUsers.turns.map((t) => t.turnId), ['provider:u-1', 'provider:u-2']);
+
+  assert.throws(() => queryTranscript({
+    sourceKind: 'snapshot',
+    identity: conv.identity,
+    snapshotHash: conv.snapshotHash,
+    turns: conv.turns,
+    query: { anchorTurnId: 'provider:a-2', relation: 'around', roles: ['user'] }
+  }), /transcript_anchor_filtered_out/);
+
+  assert.throws(() => parseTranscriptQuery({ anchorTurnId: 'provider:u-2', relation: 'around', limit: 3 }), /transcript_query_conflict/);
+  assert.throws(() => parseTranscriptQuery({ turnId: 'u-1', anchorTurnId: 'u-2' }), /transcript_query_conflict/);
+  assert.throws(() => parseTranscriptQuery({ tail: 3, direction: 'forward' }), /transcript_query_conflict/);
+  assert.throws(() => parseTranscriptQuery({ snapshot: 'a'.repeat(64), refresh: 'tail' }), /transcript_query_conflict/);
+});
+
+test('cursor_accepts_reordered_identical_roles and rejects mismatched roles or snapshot hashes', () => {
+  const conv = makeConversation(5);
+  const page1 = queryTranscript({
+    sourceKind: 'snapshot',
+    identity: conv.identity,
+    snapshotHash: conv.snapshotHash,
+    turns: conv.turns,
+    query: { roles: ['assistant', 'user'], direction: 'forward', limit: 3 }
+  });
+  assert.ok(page1.nextCursor);
+
+  // Adjacent non-firing case: identical role set in different array order succeeds.
+  const page2 = queryTranscript({
+    sourceKind: 'snapshot',
+    identity: conv.identity,
+    snapshotHash: conv.snapshotHash,
+    turns: conv.turns,
+    query: { roles: ['user', 'assistant'], direction: 'forward', limit: 3, cursor: page1.nextCursor }
+  });
+  assert.equal(page2.turns.length, 3);
+  assert.equal(page2.turns[0].ordinal, 3);
+
+  // Backward prevCursor from page2 steps cleanly back to page1.
+  assert.ok(page2.prevCursor);
+  const backToPage1 = queryTranscript({
+    sourceKind: 'snapshot',
+    identity: conv.identity,
+    snapshotHash: conv.snapshotHash,
+    turns: conv.turns,
+    query: { roles: ['user', 'assistant'], direction: 'backward', limit: 3, cursor: page2.prevCursor }
+  });
+  assert.deepEqual(backToPage1.turns.map((t) => t.ordinal), [0, 1, 2]);
+
+  // Firing cases: different roles or different snapshot hash fail with transcript_cursor_mismatch.
+  assert.throws(() => queryTranscript({
+    sourceKind: 'snapshot',
+    identity: conv.identity,
+    snapshotHash: conv.snapshotHash,
+    turns: conv.turns,
+    query: { roles: ['user'], direction: 'forward', limit: 3, cursor: page1.nextCursor }
+  }), /transcript_cursor_mismatch/);
+
+  assert.throws(() => queryTranscript({
+    sourceKind: 'snapshot',
+    identity: conv.identity,
+    snapshotHash: 'f'.repeat(64),
+    turns: conv.turns,
+    query: { roles: ['user', 'assistant'], direction: 'forward', limit: 3, cursor: page1.nextCursor }
+  }), /transcript_cursor_mismatch/);
+});
+
+test('partial live-window cursor enforces ordinal null and raises transcript_window_exhausted_full_required', () => {
+  const conv = makeConversation(5);
+  const tailTurns = conv.turns.slice(-3).map((turn, idx) => ({ ...turn, ordinal: null, windowOrdinal: idx }));
+
+  // Numeric ordinal lookup rejected on partial tail window.
+  assert.throws(() => queryTranscript({
+    sourceKind: 'live-window',
+    identity: conv.identity,
+    captureGeneration: 2,
+    windowId: 'win_abc',
+    coverage: 'tail-only',
+    hasEarlierInSource: true,
+    turns: tailTurns,
+    query: { turnId: 8 }
+  }), /transcript_ordinal_requires_complete/);
+
+  const page1 = queryTranscript({
+    sourceKind: 'live-window',
+    identity: conv.identity,
+    captureGeneration: 2,
+    windowId: 'win_abc',
+    coverage: 'tail-only',
+    hasEarlierInSource: true,
+    turns: tailTurns,
+    query: { tail: 2 }
+  });
+  assert.equal(page1.coverage, 'tail-only');
+  assert.equal(page1.totalTurns, null);
+  assert.deepEqual(page1.turns.map((t) => t.ordinal), [null, null]);
+  assert.deepEqual(page1.turns.map((t) => t.windowOrdinal), [1, 2]);
+  assert.equal(page1.hasEarlier, true);
+  assert.equal(page1.nextCursor.kind, 'live-window');
+
+  const page2 = queryTranscript({
+    sourceKind: 'live-window',
+    identity: conv.identity,
+    captureGeneration: 2,
+    windowId: 'win_abc',
+    coverage: 'tail-only',
+    hasEarlierInSource: true,
+    turns: tailTurns,
+    query: { direction: 'backward', limit: 2, cursor: page1.nextCursor }
+  });
+  assert.deepEqual(page2.turns.map((t) => t.windowOrdinal), [0]);
+  assert.equal(page2.hasEarlier, true);
+  assert.ok(page2.nextCursor);
+
+  // Paging past the earliest cached turn must NOT falsely report empty turn-0 completion.
+  assert.throws(() => queryTranscript({
+    sourceKind: 'live-window',
+    identity: conv.identity,
+    captureGeneration: 2,
+    windowId: 'win_abc',
+    coverage: 'tail-only',
+    hasEarlierInSource: true,
+    turns: tailTurns,
+    query: { direction: 'backward', limit: 2, cursor: page2.nextCursor }
+  }), /transcript_window_exhausted_full_required/);
+});
+
+test('maxResponseBytes enforces aggregate byte budget while preserving newest turns on tail queries', () => {
+  const conv = makeConversation(5, { textPad: ` ${'x'.repeat(800)}` });
+  const tailBudgeted = queryTranscript({
+    sourceKind: 'snapshot',
+    identity: conv.identity,
+    snapshotHash: conv.snapshotHash,
+    turns: conv.turns,
+    query: { tail: 8, order: 'chronological', maxResponseBytes: 3500 }
+  });
+  assert.equal(tailBudgeted.truncatedByBytes, true);
+  assert.ok(Buffer.byteLength(JSON.stringify(tailBudgeted), 'utf8') <= 3500);
+  // Must keep the newest turn (ordinal 9), NOT drop it in favor of older turns!
+  assert.equal(tailBudgeted.turns.at(-1).ordinal, 9);
+  assert.equal(tailBudgeted.hasEarlier, true);
+  assert.ok(tailBudgeted.nextCursor);
+
+  // Follow cursor backward and confirm zero gaps between pages.
+  const earlierPage = queryTranscript({
+    sourceKind: 'snapshot',
+    identity: conv.identity,
+    snapshotHash: conv.snapshotHash,
+    turns: conv.turns,
+    query: { direction: 'backward', limit: 8, order: 'chronological', maxResponseBytes: 3500, cursor: tailBudgeted.nextCursor }
+  });
+  assert.equal(earlierPage.turns.at(-1).ordinal, tailBudgeted.turns[0].ordinal - 1);
+
+  // Single oversized turn still admits 1 clipped turn within budget.
+  const hugeConv = makeConversation(1, { textPad: ` ${'y'.repeat(10_000)}` });
+  const singleOversized = queryTranscript({
+    sourceKind: 'snapshot',
+    identity: hugeConv.identity,
+    snapshotHash: hugeConv.snapshotHash,
+    turns: hugeConv.turns,
+    query: { tail: 1, maxResponseBytes: 2048 }
+  });
+  assert.equal(singleOversized.turns.length, 1);
+  assert.equal(singleOversized.truncatedByBytes, true);
+  assert.equal(singleOversized.turns[0].textTruncated, true);
+  assert.ok(singleOversized.turns[0].fullTextChars > 10_000);
+  assert.ok(Buffer.byteLength(JSON.stringify(singleOversized), 'utf8') <= 2048);
+});

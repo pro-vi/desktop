@@ -1,13 +1,33 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 
-import { parseChatGptEntryTarget } from './chatgpt-location.mjs';
+import { canonicalIdentityKey, parseConversationIdentity } from './conversation-identity.mjs';
+import { assertNoForbiddenSecrets } from './privacy-projection.mjs';
+import { parseEntryTarget } from './provider-location.mjs';
 import { TRANSCRIPT_PROVIDER_MESSAGE_ID_PATTERN } from './transcript-contract.mjs';
 
 export const CONVERSATION_ARTIFACT_CONTRACT_VERSION = 1;
+export const CONVERSATION_ARTIFACT_CONTRACT_VERSION_V2 = 2;
+
+export const TURN_FILE_OWNERSHIPS = Object.freeze(['user-attachment', 'assistant-artifact']);
+export const TURN_FILE_KINDS = Object.freeze(['file', 'image']);
+export const TURN_FILE_PROVENANCES = Object.freeze(['backend', 'dom', 'run-upload']);
+export const TURN_FILE_DOWNLOAD_STATUSES = Object.freeze([
+  'downloadable',
+  'unavailable_on_provider',
+  'unverified'
+]);
+export const TURN_FILES_STATES = Object.freeze([
+  'verified_empty',
+  'observed',
+  'partial_unavailable',
+  'enumeration_unverified'
+]);
 
 const PROVIDER_CONVERSATION_ID_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9_.:-]{0,511})$/;
-const ARTIFACT_KEY_PATTERN = /^ca1_[a-f0-9]{64}$/;
+const ARTIFACT_KEY_V1_PATTERN = /^ca1_[a-f0-9]{64}$/;
+const ARTIFACT_KEY_ANY_PATTERN = /^ca[12]_[a-f0-9]{64}$/;
+const SHA256_PATTERN = /^[a-f0-9]{64}$/;
 const DOWNLOAD_FAILURE_REASONS = Object.freeze([
   'artifact_invalid',
   'capture_unavailable',
@@ -77,8 +97,9 @@ function parseName(value, field = 'name') {
   return value.trim();
 }
 
-function parseArtifactKey(value, field = 'artifactKey') {
-  if (typeof value !== 'string' || !ARTIFACT_KEY_PATTERN.test(value)) {
+export function parseArtifactKey(value, field = 'artifactKey', { allowV2 = true } = {}) {
+  const pattern = allowV2 ? ARTIFACT_KEY_ANY_PATTERN : ARTIFACT_KEY_V1_PATTERN;
+  if (typeof value !== 'string' || !pattern.test(value)) {
     throw contractError('invalid_artifact_key', field);
   }
   return value;
@@ -87,7 +108,7 @@ function parseArtifactKey(value, field = 'artifactKey') {
 function parseCanonicalConversationUrl(value, field = 'conversationUrl') {
   let target;
   try {
-    target = parseChatGptEntryTarget(value);
+    target = parseEntryTarget(value);
   } catch {
     throw contractError('invalid_conversation_url', field);
   }
@@ -95,6 +116,227 @@ function parseCanonicalConversationUrl(value, field = 'conversationUrl') {
     throw contractError('invalid_conversation_url', field);
   }
   return target.chatUrl;
+}
+
+export function computeAssetFingerprint({
+  providerAssetId = null,
+  name,
+  mime = null,
+  bytes = null,
+  width = null,
+  height = null
+} = {}) {
+  const parsedName = parseName(name, 'name');
+  assertNoForbiddenSecrets(parsedName, { field: 'name', errorCode: 'privacy_projection_forbidden' });
+  const assetId = providerAssetId === null || providerAssetId === undefined
+    ? null
+    : String(providerAssetId).trim() || null;
+  if (assetId !== null) {
+    assertNoForbiddenSecrets(assetId, { field: 'providerAssetId', errorCode: 'privacy_projection_forbidden' });
+  }
+  const normalizedMime = mime === null || mime === undefined
+    ? null
+    : String(mime).trim().toLowerCase() || null;
+  const normalizedBytes = Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : null;
+  const normalizedWidth = Number.isSafeInteger(width) && width > 0 ? width : null;
+  const normalizedHeight = Number.isSafeInteger(height) && height > 0 ? height : null;
+  const payload = JSON.stringify([
+    assetId,
+    parsedName,
+    normalizedMime,
+    normalizedBytes,
+    normalizedWidth,
+    normalizedHeight
+  ]);
+  return crypto.createHash('sha256').update(payload).digest('hex');
+}
+
+export function createConversationFileKeyV2({
+  identity,
+  turnId,
+  ownership,
+  kind,
+  occurrenceWithinMessage = 0,
+  assetFingerprint
+} = {}) {
+  const parsedIdentity = parseConversationIdentity(identity);
+  if (typeof turnId !== 'string' || !turnId.trim() || turnId.length > 600) {
+    throw contractError('invalid_turn_id', 'turnId');
+  }
+  if (!TURN_FILE_OWNERSHIPS.includes(ownership)) {
+    throw contractError('invalid_ownership', 'ownership');
+  }
+  if (!TURN_FILE_KINDS.includes(kind)) {
+    throw contractError('unknown_kind', 'kind');
+  }
+  const occurrence = parseInteger(occurrenceWithinMessage, 'occurrenceWithinMessage');
+  if (typeof assetFingerprint !== 'string' || !SHA256_PATTERN.test(assetFingerprint)) {
+    throw contractError('invalid_asset_fingerprint', 'assetFingerprint');
+  }
+  const keyPayload = JSON.stringify([
+    CONVERSATION_ARTIFACT_CONTRACT_VERSION_V2,
+    parsedIdentity.provider,
+    parsedIdentity.profileScopeId,
+    parsedIdentity.providerConversationId,
+    turnId,
+    ownership,
+    kind,
+    occurrence,
+    assetFingerprint
+  ]);
+  return `ca2_${crypto.createHash('sha256').update(keyPayload).digest('hex')}`;
+}
+
+export const createConversationArtifactKeyV2 = createConversationFileKeyV2;
+
+const TURN_FILE_DESCRIPTOR_KEYS = Object.freeze([
+  'fileKey',
+  'ownership',
+  'kind',
+  'name',
+  'mime',
+  'bytes',
+  'width',
+  'height',
+  'providerAssetId',
+  'occurrenceWithinMessage',
+  'assetFingerprint',
+  'provenance',
+  'downloadStatus'
+]);
+
+export function parseTurnFileDescriptor(value, { expectedIdentity = null, expectedTurnId = null } = {}) {
+  if (!isRecord(value)) throw contractError('expected_object', 'fileDescriptor');
+  assertExactKeys(value, TURN_FILE_DESCRIPTOR_KEYS, 'fileDescriptor');
+  const fileKey = parseArtifactKey(value.fileKey, 'fileDescriptor.fileKey', { allowV2: true });
+  if (!TURN_FILE_OWNERSHIPS.includes(value.ownership)) {
+    throw contractError('invalid_ownership', 'fileDescriptor.ownership');
+  }
+  if (!TURN_FILE_KINDS.includes(value.kind)) {
+    throw contractError('unknown_kind', 'fileDescriptor.kind');
+  }
+  const name = parseName(value.name, 'fileDescriptor.name');
+  const mime = value.mime === null
+    ? null
+    : typeof value.mime === 'string' && value.mime.trim() && value.mime.length <= 256
+      ? value.mime.trim()
+      : (() => { throw contractError('invalid_mime', 'fileDescriptor.mime'); })();
+  const bytes = value.bytes === null
+    ? null
+    : parseInteger(value.bytes, 'fileDescriptor.bytes', 10 * 1024 * 1024 * 1024);
+  const width = value.width === null
+    ? null
+    : (Number.isSafeInteger(value.width) && value.width >= 1 && value.width <= 100_000
+        ? value.width
+        : (() => { throw contractError('invalid_integer', 'fileDescriptor.width'); })());
+  const height = value.height === null
+    ? null
+    : (Number.isSafeInteger(value.height) && value.height >= 1 && value.height <= 100_000
+        ? value.height
+        : (() => { throw contractError('invalid_integer', 'fileDescriptor.height'); })());
+  const providerAssetId = value.providerAssetId === null
+    ? null
+    : typeof value.providerAssetId === 'string' && value.providerAssetId.trim() && value.providerAssetId.length <= 512
+      ? value.providerAssetId.trim()
+      : (() => { throw contractError('invalid_provider_asset_id', 'fileDescriptor.providerAssetId'); })();
+  const occurrenceWithinMessage = parseInteger(value.occurrenceWithinMessage, 'fileDescriptor.occurrenceWithinMessage');
+  if (typeof value.assetFingerprint !== 'string' || !SHA256_PATTERN.test(value.assetFingerprint)) {
+    throw contractError('invalid_asset_fingerprint', 'fileDescriptor.assetFingerprint');
+  }
+  if (!TURN_FILE_PROVENANCES.includes(value.provenance)) {
+    throw contractError('invalid_provenance', 'fileDescriptor.provenance');
+  }
+  if (!TURN_FILE_DOWNLOAD_STATUSES.includes(value.downloadStatus)) {
+    throw contractError('invalid_download_status', 'fileDescriptor.downloadStatus');
+  }
+  // Enforce privacy boundary across every string field (rejecting signed URLs, Bearer tokens, cookies).
+  assertNoForbiddenSecrets(
+    { name, mime, providerAssetId },
+    { field: 'fileDescriptor', errorCode: 'privacy_projection_forbidden' }
+  );
+  const expectedFingerprint = computeAssetFingerprint({ providerAssetId, name, mime, bytes, width, height });
+  if (value.assetFingerprint !== expectedFingerprint) {
+    throw contractError('contradictory_asset_fingerprint', 'fileDescriptor.assetFingerprint');
+  }
+  if (expectedIdentity && expectedTurnId && fileKey.startsWith('ca2_')) {
+    const expectedKey = createConversationFileKeyV2({
+      identity: expectedIdentity,
+      turnId: expectedTurnId,
+      ownership: value.ownership,
+      kind: value.kind,
+      occurrenceWithinMessage,
+      assetFingerprint: expectedFingerprint
+    });
+    if (fileKey !== expectedKey) {
+      throw contractError('contradictory_artifact_key', 'fileDescriptor.fileKey');
+    }
+  }
+  return Object.freeze({
+    fileKey,
+    ownership: value.ownership,
+    kind: value.kind,
+    name,
+    mime,
+    bytes,
+    width,
+    height,
+    providerAssetId,
+    occurrenceWithinMessage,
+    assetFingerprint: expectedFingerprint,
+    provenance: value.provenance,
+    downloadStatus: value.downloadStatus
+  });
+}
+
+export function createTurnFileDescriptor({
+  identity,
+  turnId,
+  ownership,
+  kind = 'file',
+  name,
+  mime = null,
+  bytes = null,
+  width = null,
+  height = null,
+  providerAssetId = null,
+  occurrenceWithinMessage = 0,
+  provenance = 'backend',
+  downloadStatus = 'downloadable'
+} = {}) {
+  const assetFingerprint = computeAssetFingerprint({ providerAssetId, name, mime, bytes, width, height });
+  const fileKey = createConversationFileKeyV2({
+    identity,
+    turnId,
+    ownership,
+    kind,
+    occurrenceWithinMessage,
+    assetFingerprint
+  });
+  return parseTurnFileDescriptor({
+    fileKey,
+    ownership,
+    kind,
+    name,
+    mime,
+    bytes,
+    width,
+    height,
+    providerAssetId,
+    occurrenceWithinMessage,
+    assetFingerprint,
+    provenance,
+    downloadStatus
+  }, { expectedIdentity: identity, expectedTurnId: turnId });
+}
+
+export function revalidationMatchesFileDescriptor(expected, liveDescriptor) {
+  if (!expected || !liveDescriptor) return false;
+  return (
+    expected.fileKey === liveDescriptor.fileKey &&
+    expected.assetFingerprint === liveDescriptor.assetFingerprint &&
+    expected.ownership === liveDescriptor.ownership &&
+    expected.kind === liveDescriptor.kind
+  );
 }
 
 export function createConversationArtifactKey({
@@ -164,7 +406,7 @@ export function parseConversationArtifactDescriptor(value) {
     providerMessageId,
     occurrenceWithinMessage
   });
-  parseArtifactKey(value.artifactKey);
+  parseArtifactKey(value.artifactKey, 'artifactKey', { allowV2: false });
   if (value.artifactKey !== expectedKey) throw contractError('contradictory_artifact_key', 'artifactKey');
   return Object.freeze({
     schemaVersion: CONVERSATION_ARTIFACT_CONTRACT_VERSION,
@@ -242,7 +484,7 @@ export function parseConversationArtifactProvenance(value) {
     providerMessageId,
     occurrenceWithinMessage
   });
-  if (parseArtifactKey(value.artifactKey, 'provenance.artifactKey') !== expectedKey) {
+  if (parseArtifactKey(value.artifactKey, 'provenance.artifactKey', { allowV2: false }) !== expectedKey) {
     throw contractError('contradictory_artifact_key', 'provenance.artifactKey');
   }
   return Object.freeze({
@@ -290,7 +532,7 @@ function parseSavedArtifactProjection(value) {
   if (typeof value.path !== 'string' || !path.isAbsolute(value.path)) {
     throw contractError('invalid_path', 'artifact.path');
   }
-  if (value.kind !== 'file') throw contractError('unknown_kind', 'artifact.kind');
+  if (!TURN_FILE_KINDS.includes(value.kind)) throw contractError('unknown_kind', 'artifact.kind');
   if (value.mime !== null && (typeof value.mime !== 'string' || value.mime.length > 256)) {
     throw contractError('invalid_mime', 'artifact.mime');
   }
@@ -302,7 +544,7 @@ function parseSavedArtifactProjection(value) {
     path: value.path,
     name: parseName(value.name, 'artifact.name'),
     mime: value.mime,
-    kind: 'file',
+    kind: value.kind,
     savedAt: value.savedAt
   });
 }
@@ -330,7 +572,7 @@ export function parseConversationArtifactDownloadOutcome(value) {
   }
   if (status === 'unsupported') {
     assertExactKeys(value, ['status', 'artifactKey', 'kind'], 'downloadOutcome');
-    if (value.kind !== 'file') throw contractError('unknown_kind', 'downloadOutcome.kind');
+    if (!TURN_FILE_KINDS.includes(value.kind)) throw contractError('unknown_kind', 'downloadOutcome.kind');
     return Object.freeze({ status, artifactKey, kind: value.kind });
   }
   if (status === 'download_failed') {

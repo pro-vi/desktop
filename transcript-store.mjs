@@ -4,6 +4,7 @@ import path from 'node:path';
 import {
   LIBRARY_LOCAL_ID_PATTERN,
   assertIdentityMatchesLocation,
+  canonicalIdentityKey,
   formatConversationIdentity,
   parseConversationIdentity,
   sameConversationIdentity
@@ -11,7 +12,7 @@ import {
 import { parseStrictOwnedLocation } from './provider-location.mjs';
 import { parseSnapshotRef } from './library-blob-store.mjs';
 import { privateFileSystem } from './private-filesystem.mjs';
-import { TRANSCRIPT_CAPTURE_REASONS } from './transcript-contract.mjs';
+import { TRANSCRIPT_CAPTURE_REASONS, deriveWindowComplete } from './transcript-contract.mjs';
 import {
   parseTranscriptSourceKey,
   parseTranscriptSourceLabel,
@@ -19,6 +20,8 @@ import {
 } from './transcript-source-contract.mjs';
 
 export const TRANSCRIPT_STORE_SCHEMA_VERSION = 1;
+const GENERATIONS_SCHEMA_VERSION = 1;
+const MUTATION_STATES = Object.freeze(['idle', 'pending_send', 'submission_uncertain']);
 const MAX_STATE_BYTES = 16 * 1024 * 1024;
 // Public source summaries expose only the latest attempt. Retaining 64 terminal
 // attempts per source leaves a useful local diagnostic window while preventing
@@ -486,11 +489,203 @@ export function createTranscriptStore({
   }
   const root = path.join(stateDir, 'transcript-library', 'live');
   const filePath = path.join(root, 'state.json');
+  const generationsPath = path.join(root, 'generations.json');
   let durableState = emptyState();
+  let generationState = { schemaVersion: GENERATIONS_SCHEMA_VERSION, byIdentity: {}, revokedLifetimes: [] };
   let loadPromise = null;
   let reloadPromise = null;
   let queue = Promise.resolve();
   let writeUncertain = false;
+
+  function emptyGenerations() {
+    return { schemaVersion: GENERATIONS_SCHEMA_VERSION, byIdentity: {}, revokedLifetimes: [] };
+  }
+
+  function newLifetimeId() {
+    return `life-${randomId()}`;
+  }
+
+  function resolveIdentityKey(identityOrKey) {
+    if (typeof identityOrKey === 'string') {
+      const source = durableState.sources.find((s) => s.id === identityOrKey);
+      if (source) return canonicalIdentityKey(source.identity);
+      if (identityOrKey.includes('/')) return identityOrKey;
+      throw storeError('transcript_source_not_found');
+    }
+    return canonicalIdentityKey(parseConversationIdentity(identityOrKey));
+  }
+
+  function ensureGenEntry(identityKey, { sourceId = null, latestLiveSnapshot = null, updatedAt = null } = {}) {
+    let entry = generationState.byIdentity[identityKey];
+    if (!entry) {
+      entry = {
+        sourceId,
+        sourceLifetimeId: newLifetimeId(),
+        mutationGeneration: 0,
+        freshnessGeneration: latestLiveSnapshot ? 0 : null,
+        lastFreshAt: latestLiveSnapshot ? updatedAt : null,
+        mutationState: 'idle',
+        expectedDocumentUrl: null
+      };
+      generationState.byIdentity[identityKey] = entry;
+      return entry;
+    }
+    if (sourceId !== null && entry.sourceId !== sourceId) {
+      // Newly tracked or re-tracked source receives a fresh lifetime id so
+      // captures bound to an earlier lifetime can never commit or resurrect it.
+      if (entry.sourceLifetimeId && !generationState.revokedLifetimes.includes(entry.sourceLifetimeId)) {
+        if (entry.sourceId !== null) generationState.revokedLifetimes.push(entry.sourceLifetimeId);
+      }
+      entry.sourceId = sourceId;
+      entry.sourceLifetimeId = newLifetimeId();
+      if (latestLiveSnapshot && entry.freshnessGeneration === null) {
+        entry.freshnessGeneration = entry.mutationGeneration;
+        entry.lastFreshAt = updatedAt;
+      }
+    }
+    return entry;
+  }
+
+  function parseGenerationsPayload(raw) {
+    if (!isRecord(raw) || raw.schemaVersion !== GENERATIONS_SCHEMA_VERSION || !isRecord(raw.byIdentity)) {
+      return emptyGenerations();
+    }
+    const byIdentity = {};
+    for (const [identityKey, item] of Object.entries(raw.byIdentity)) {
+      if (!isRecord(item)) continue;
+      const mutationGeneration = Number.isSafeInteger(item.mutationGeneration) && item.mutationGeneration >= 0
+        ? item.mutationGeneration
+        : 0;
+      const rawMutationState = MUTATION_STATES.includes(item.mutationState) ? item.mutationState : 'idle';
+      // Any send still marked pending across a process restart becomes
+      // submission_uncertain so pre-restart snapshots are never served as fresh.
+      const mutationState = rawMutationState === 'pending_send' ? 'submission_uncertain' : rawMutationState;
+      byIdentity[identityKey] = {
+        sourceId: typeof item.sourceId === 'string' ? item.sourceId : null,
+        sourceLifetimeId: typeof item.sourceLifetimeId === 'string' && item.sourceLifetimeId.trim()
+          ? item.sourceLifetimeId
+          : newLifetimeId(),
+        mutationGeneration,
+        freshnessGeneration: Number.isSafeInteger(item.freshnessGeneration) && item.freshnessGeneration >= 0
+          ? item.freshnessGeneration
+          : null,
+        lastFreshAt: typeof item.lastFreshAt === 'string' ? item.lastFreshAt : null,
+        mutationState,
+        expectedDocumentUrl: typeof item.expectedDocumentUrl === 'string' ? item.expectedDocumentUrl : null
+      };
+    }
+    const revokedLifetimes = Array.isArray(raw.revokedLifetimes)
+      ? [...new Set(raw.revokedLifetimes.filter((v) => typeof v === 'string' && v.trim()))].slice(-1024)
+      : [];
+    return { schemaVersion: GENERATIONS_SCHEMA_VERSION, byIdentity, revokedLifetimes };
+  }
+
+  function reconcileGenerationsWithState(loadedGen, state) {
+    const activeSourceIds = new Map(state.sources.map((s) => [canonicalIdentityKey(s.identity), s]));
+    for (const [identityKey, entry] of Object.entries(loadedGen.byIdentity)) {
+      const liveSource = activeSourceIds.get(identityKey);
+      if (!liveSource) {
+        if (entry.sourceId !== null) {
+          if (entry.sourceLifetimeId && !loadedGen.revokedLifetimes.includes(entry.sourceLifetimeId)) {
+            loadedGen.revokedLifetimes.push(entry.sourceLifetimeId);
+          }
+          entry.sourceId = null;
+          entry.sourceLifetimeId = newLifetimeId();
+        }
+      } else if (entry.sourceId !== liveSource.id) {
+        if (entry.sourceId !== null && entry.sourceLifetimeId && !loadedGen.revokedLifetimes.includes(entry.sourceLifetimeId)) {
+          loadedGen.revokedLifetimes.push(entry.sourceLifetimeId);
+        }
+        entry.sourceId = liveSource.id;
+        entry.sourceLifetimeId = newLifetimeId();
+      }
+    }
+    for (const source of state.sources) {
+      const key = canonicalIdentityKey(source.identity);
+      if (!loadedGen.byIdentity[key]) {
+        loadedGen.byIdentity[key] = {
+          sourceId: source.id,
+          sourceLifetimeId: newLifetimeId(),
+          mutationGeneration: 0,
+          freshnessGeneration: source.latestLiveSnapshot ? 0 : null,
+          lastFreshAt: source.latestLiveSnapshot ? source.updatedAt : null,
+          mutationState: 'idle',
+          expectedDocumentUrl: null
+        };
+      }
+    }
+    if (loadedGen.revokedLifetimes.length > 1024) {
+      loadedGen.revokedLifetimes = loadedGen.revokedLifetimes.slice(-1024);
+    }
+    return loadedGen;
+  }
+
+  async function loadGenerations(state) {
+    let kind = 'missing';
+    try {
+      kind = await fileSystem.pathKind(generationsPath, { boundaryPath: stateDir });
+    } catch {
+      kind = 'missing';
+    }
+    if (kind !== 'file') {
+      generationState = reconcileGenerationsWithState(emptyGenerations(), state);
+      return;
+    }
+    try {
+      const bytes = await fileSystem.readPrivateFile(generationsPath, {
+        maxBytes: maxStateBytes,
+        boundaryPath: stateDir
+      });
+      const raw = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
+      generationState = reconcileGenerationsWithState(parseGenerationsPayload(raw), state);
+    } catch {
+      generationState = reconcileGenerationsWithState(emptyGenerations(), state);
+    }
+  }
+
+  async function persistGenerations() {
+    const bytes = Buffer.from(`${JSON.stringify(generationState, null, 2)}\n`);
+    await fileSystem.replaceFile(generationsPath, bytes, { boundaryPath: stateDir });
+  }
+
+  function publicGenerationState(identityKey, entry) {
+    return Object.freeze({
+      identityKey,
+      sourceId: entry.sourceId,
+      sourceLifetimeId: entry.sourceLifetimeId,
+      mutationGeneration: entry.mutationGeneration,
+      freshnessGeneration: entry.freshnessGeneration,
+      lastFreshAt: entry.lastFreshAt,
+      mutationState: entry.mutationState,
+      expectedDocumentUrl: entry.expectedDocumentUrl
+    });
+  }
+
+  function validateCommitGuard(guard, entry) {
+    if (!guard) return;
+    if (guard.completeness !== undefined && !deriveWindowComplete(guard.completeness)) {
+      throw storeError('transcript_commit_incomplete_capture');
+    }
+    if (guard.expectedDocumentUrl && guard.actualDocumentUrl && guard.expectedDocumentUrl !== guard.actualDocumentUrl) {
+      throw storeError('conversation_navigation_changed');
+    }
+    if (guard.sourceLifetimeId !== undefined && guard.sourceLifetimeId !== null) {
+      if (
+        generationState.revokedLifetimes.includes(guard.sourceLifetimeId) ||
+        entry.sourceLifetimeId !== guard.sourceLifetimeId
+      ) {
+        throw storeError('transcript_source_forgotten');
+      }
+    }
+    if (entry.mutationState === 'pending_send') {
+      throw storeError('transcript_mutation_pending');
+    }
+    if (guard.startGeneration !== undefined && guard.startGeneration !== null) {
+      if (!Number.isSafeInteger(guard.startGeneration) || guard.startGeneration < entry.mutationGeneration) {
+        throw storeError('transcript_commit_stale_generation');
+      }
+    }
+  }
 
   function nowIso() {
     try {
@@ -517,6 +712,7 @@ export function createTranscriptStore({
     }
     if (kind === 'missing') {
       durableState = emptyState();
+      await loadGenerations(durableState);
       return clone(durableState);
     }
     if (kind !== 'file') throw storeError('transcript_store_corrupt_state');
@@ -544,6 +740,7 @@ export function createTranscriptStore({
       if (error?.code === 'transcript_store_schema_unsupported') throw error;
       throw storeError('transcript_store_corrupt_state');
     }
+    await loadGenerations(durableState);
     return clone(durableState);
   }
 
@@ -632,6 +829,12 @@ export function createTranscriptStore({
       }
       if (durableState.sources.some(({ key }) => key === source.key)) throw storeError('transcript_source_key_exists');
       const persisted = await persist({ ...clone(durableState), sources: [...durableState.sources, source] });
+      ensureGenEntry(canonicalIdentityKey(source.identity), {
+        sourceId: source.id,
+        latestLiveSnapshot: null,
+        updatedAt: now
+      });
+      await persistGenerations();
       return publicSource(source, maps(persisted).attempts);
     });
   }
@@ -690,7 +893,13 @@ export function createTranscriptStore({
     });
   }
 
-  async function commitComplete(attemptId, snapshotValue, contentHash) {
+  async function commitComplete(attemptId, snapshotValue, contentHash, guard = null) {
+    if (guard?.completeness !== undefined && !deriveWindowComplete(guard.completeness)) {
+      throw storeError('transcript_commit_incomplete_capture');
+    }
+    if (guard?.expectedDocumentUrl && guard?.actualDocumentUrl && guard.expectedDocumentUrl !== guard.actualDocumentUrl) {
+      throw storeError('conversation_navigation_changed');
+    }
     const snapshotRef = parseSnapshotRef(snapshotValue);
     if (snapshotRef.contentHash !== contentHash) throw storeError('transcript_snapshot_content_hash_mismatch');
     const snapshot = await blobs.getSnapshot(snapshotRef);
@@ -700,18 +909,31 @@ export function createTranscriptStore({
     return await enqueue(async () => {
       const id = parseSafeId(attemptId);
       const attemptIndex = durableState.attempts.findIndex((attempt) => attempt.id === id);
-      if (attemptIndex < 0) throw storeError('transcript_attempt_not_found');
+      if (attemptIndex < 0) {
+        if (guard?.sourceLifetimeId && generationState.revokedLifetimes.includes(guard.sourceLifetimeId)) {
+          throw storeError('transcript_source_forgotten');
+        }
+        throw storeError('transcript_attempt_not_found');
+      }
       const attempt = durableState.attempts[attemptIndex];
       const sourceIndex = durableState.sources.findIndex((source) => source.id === attempt.sourceId);
       if (sourceIndex < 0) throw storeError('transcript_source_not_found');
       const source = durableState.sources[sourceIndex];
+      const identityKey = canonicalIdentityKey(source.identity);
+      const genEntry = ensureGenEntry(identityKey, {
+        sourceId: source.id,
+        latestLiveSnapshot: source.latestLiveSnapshot,
+        updatedAt: source.updatedAt
+      });
+      validateCommitGuard(guard, genEntry);
       if (!sameConversationIdentity(source.identity, snapshot.identity)) throw storeError('transcript_snapshot_identity_mismatch');
       if (snapshot.origin.kind !== 'live-capture') throw storeError('transcript_snapshot_origin_mismatch');
       if (attempt.outcome !== null) {
         if (
           attempt.outcome.kind === 'complete' &&
-          attempt.outcome.snapshot.hash === snapshotRef.hash &&
-          attempt.outcome.snapshot.contentHash === snapshotRef.contentHash
+          attempt.outcome.snapshot.contentHash === snapshotRef.contentHash &&
+          (attempt.outcome.snapshot.hash === snapshotRef.hash ||
+            (guard && guard.preserveExistingSnapshotOnSameContent !== false))
         ) {
           return resultFor(source, attempt, maps().attempts);
         }
@@ -720,14 +942,20 @@ export function createTranscriptStore({
       if (!source.enabled) throw storeError('transcript_source_disabled');
       const now = nowIso();
       const changed = source.latestLiveSnapshot?.contentHash !== contentHash;
+      const preserveExisting =
+        Boolean(guard) &&
+        guard.preserveExistingSnapshotOnSameContent !== false &&
+        !changed &&
+        source.latestLiveSnapshot !== null;
+      const effectiveRef = preserveExisting ? source.latestLiveSnapshot : snapshotRef;
       const completeAttempt = {
         ...attempt,
         finishedAt: now,
-        outcome: { kind: 'complete', snapshot: snapshotRef, changed }
+        outcome: { kind: 'complete', snapshot: effectiveRef, changed }
       };
       const nextSource = {
         ...source,
-        latestLiveSnapshot: snapshotRef,
+        latestLiveSnapshot: effectiveRef,
         lastAttemptId: attempt.id,
         updatedAt: now
       };
@@ -736,8 +964,135 @@ export function createTranscriptStore({
       sources[sourceIndex] = nextSource;
       attempts[attemptIndex] = completeAttempt;
       const persisted = await persist({ ...clone(durableState), sources, attempts });
+      if (guard) {
+        genEntry.freshnessGeneration = genEntry.mutationGeneration;
+        genEntry.lastFreshAt = now;
+        if (genEntry.mutationState === 'submission_uncertain') {
+          genEntry.mutationState = 'idle';
+        }
+        await persistGenerations();
+      }
       const persistedMaps = maps(persisted);
       return resultFor(persistedMaps.sources.get(source.id), persistedMaps.attempts.get(attempt.id), persistedMaps.attempts);
+    });
+  }
+
+  async function commitUnchangedFreshness(attemptId, { contentHash, guard = {} } = {}) {
+    if (guard?.completeness !== undefined && !deriveWindowComplete(guard.completeness)) {
+      throw storeError('transcript_commit_incomplete_capture');
+    }
+    if (guard?.expectedDocumentUrl && guard?.actualDocumentUrl && guard.expectedDocumentUrl !== guard.actualDocumentUrl) {
+      throw storeError('conversation_navigation_changed');
+    }
+    return await enqueue(async () => {
+      const id = parseSafeId(attemptId);
+      const attemptIndex = durableState.attempts.findIndex((attempt) => attempt.id === id);
+      if (attemptIndex < 0) {
+        if (guard?.sourceLifetimeId && generationState.revokedLifetimes.includes(guard.sourceLifetimeId)) {
+          throw storeError('transcript_source_forgotten');
+        }
+        throw storeError('transcript_attempt_not_found');
+      }
+      const attempt = durableState.attempts[attemptIndex];
+      const sourceIndex = durableState.sources.findIndex((source) => source.id === attempt.sourceId);
+      if (sourceIndex < 0) throw storeError('transcript_source_not_found');
+      const source = durableState.sources[sourceIndex];
+      const identityKey = canonicalIdentityKey(source.identity);
+      const genEntry = ensureGenEntry(identityKey, {
+        sourceId: source.id,
+        latestLiveSnapshot: source.latestLiveSnapshot,
+        updatedAt: source.updatedAt
+      });
+      validateCommitGuard(guard, genEntry);
+      if (!source.latestLiveSnapshot || source.latestLiveSnapshot.contentHash !== contentHash) {
+        throw storeError('transcript_snapshot_content_hash_mismatch');
+      }
+      if (attempt.outcome !== null) {
+        if (
+          attempt.outcome.kind === 'complete' &&
+          attempt.outcome.snapshot.contentHash === contentHash &&
+          attempt.outcome.changed === false
+        ) {
+          return resultFor(source, attempt, maps().attempts);
+        }
+        throw storeError('transcript_attempt_already_finished');
+      }
+      if (!source.enabled) throw storeError('transcript_source_disabled');
+      const now = nowIso();
+      const effectiveRef = source.latestLiveSnapshot;
+      const completeAttempt = {
+        ...attempt,
+        finishedAt: now,
+        outcome: { kind: 'complete', snapshot: effectiveRef, changed: false }
+      };
+      const nextSource = {
+        ...source,
+        latestLiveSnapshot: effectiveRef,
+        lastAttemptId: attempt.id,
+        updatedAt: now
+      };
+      const sources = durableState.sources.slice();
+      const attempts = durableState.attempts.slice();
+      sources[sourceIndex] = nextSource;
+      attempts[attemptIndex] = completeAttempt;
+      const persisted = await persist({ ...clone(durableState), sources, attempts });
+      genEntry.freshnessGeneration = genEntry.mutationGeneration;
+      genEntry.lastFreshAt = now;
+      if (genEntry.mutationState === 'submission_uncertain') {
+        genEntry.mutationState = 'idle';
+      }
+      await persistGenerations();
+      const persistedMaps = maps(persisted);
+      return resultFor(persistedMaps.sources.get(source.id), persistedMaps.attempts.get(attempt.id), persistedMaps.attempts);
+    });
+  }
+
+  async function getGenerationState(identityOrSourceId) {
+    await load();
+    const identityKey = resolveIdentityKey(identityOrSourceId);
+    const source = durableState.sources.find((s) => canonicalIdentityKey(s.identity) === identityKey) || null;
+    const entry = ensureGenEntry(identityKey, {
+      sourceId: source?.id || null,
+      latestLiveSnapshot: source?.latestLiveSnapshot || null,
+      updatedAt: source?.updatedAt || null
+    });
+    return publicGenerationState(identityKey, entry);
+  }
+
+  async function recordMutationStart(identityOrSourceId, { expectedDocumentUrl = null } = {}) {
+    return await enqueue(async () => {
+      const identityKey = resolveIdentityKey(identityOrSourceId);
+      const source = durableState.sources.find((s) => canonicalIdentityKey(s.identity) === identityKey) || null;
+      const entry = ensureGenEntry(identityKey, {
+        sourceId: source?.id || null,
+        latestLiveSnapshot: source?.latestLiveSnapshot || null,
+        updatedAt: source?.updatedAt || null
+      });
+      entry.mutationGeneration += 1;
+      entry.mutationState = 'pending_send';
+      entry.expectedDocumentUrl = typeof expectedDocumentUrl === 'string' && expectedDocumentUrl.trim()
+        ? expectedDocumentUrl.trim()
+        : null;
+      await persistGenerations();
+      return publicGenerationState(identityKey, entry);
+    });
+  }
+
+  async function resolveMutationState(identityOrSourceId, nextState = 'idle') {
+    if (!MUTATION_STATES.includes(nextState) || nextState === 'pending_send') {
+      throw storeError('transcript_mutation_state_invalid');
+    }
+    return await enqueue(async () => {
+      const identityKey = resolveIdentityKey(identityOrSourceId);
+      const source = durableState.sources.find((s) => canonicalIdentityKey(s.identity) === identityKey) || null;
+      const entry = ensureGenEntry(identityKey, {
+        sourceId: source?.id || null,
+        latestLiveSnapshot: source?.latestLiveSnapshot || null,
+        updatedAt: source?.updatedAt || null
+      });
+      entry.mutationState = nextState;
+      await persistGenerations();
+      return publicGenerationState(identityKey, entry);
     });
   }
 
@@ -810,18 +1165,23 @@ export function createTranscriptStore({
     });
   }
 
-  async function forget(sourceId) {
+  async function forget(sourceId, { force = false } = {}) {
     return await enqueue(async () => {
       const id = parseSafeId(sourceId);
       const sourceIndex = durableState.sources.findIndex((source) => source.id === id);
       if (sourceIndex < 0) throw storeError('transcript_source_not_found');
-      if (durableState.attempts.some((attempt) => attempt.sourceId === id && attempt.outcome === null)) {
+      const hasOpen = durableState.attempts.some((attempt) => attempt.sourceId === id && attempt.outcome === null);
+      if (hasOpen && !force) {
         throw storeError('transcript_sync_active');
       }
       const source = durableState.sources[sourceIndex];
-      const attemptsForSource = durableState.attempts.filter((attempt) => attempt.sourceId === id);
-      const tombstoneId = `deleted-${randomId()}`;
       const forgottenAt = nowIso();
+      const attemptsForSource = durableState.attempts
+        .filter((attempt) => attempt.sourceId === id)
+        .map((attempt) => attempt.outcome === null
+          ? { ...attempt, finishedAt: forgottenAt, outcome: { kind: 'interrupted' } }
+          : attempt);
+      const tombstoneId = `deleted-${randomId()}`;
       const recoveryLocation = `local-trash/${tombstoneId}`;
       const tombstone = parseTombstone({
         schemaVersion: TRANSCRIPT_STORE_SCHEMA_VERSION,
@@ -837,7 +1197,18 @@ export function createTranscriptStore({
         attempts: durableState.attempts.filter((attempt) => attempt.sourceId !== id),
         deletedSources: [...durableState.deletedSources, tombstone]
       });
-      return { sourceId: id, recoverable: true, recoveryLocation, forgottenAt };
+      const identityKey = canonicalIdentityKey(source.identity);
+      const existingGen = generationState.byIdentity[identityKey];
+      const revokedLifetimeId = existingGen?.sourceLifetimeId || null;
+      if (revokedLifetimeId && !generationState.revokedLifetimes.includes(revokedLifetimeId)) {
+        generationState.revokedLifetimes.push(revokedLifetimeId);
+      }
+      if (existingGen) {
+        existingGen.sourceId = null;
+        existingGen.sourceLifetimeId = newLifetimeId();
+      }
+      await persistGenerations();
+      return { sourceId: id, recoverable: true, recoveryLocation, forgottenAt, revokedLifetimeId };
     });
   }
 
@@ -854,12 +1225,17 @@ export function createTranscriptStore({
     findSource,
     beginAttempt,
     commitComplete,
+    commitUnchangedFreshness,
     finishIncomplete,
     recoverInterrupted,
     setEnabled,
     forget,
     listDeleted,
+    getGenerationState,
+    recordMutationStart,
+    resolveMutationState,
     root,
-    statePath: filePath
+    statePath: filePath,
+    generationsPath
   });
 }
