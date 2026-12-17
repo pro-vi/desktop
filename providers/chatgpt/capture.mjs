@@ -284,10 +284,10 @@ export async function captureChatGptConversationV2(page, {
       fetchOlderPage,
       domFileCardsByMessageId
     });
-    if (backend?.ok) {
+    if (backend?.ok && (mode !== 'full' || backend.complete)) {
       return backend;
     }
-    fallbackReason = backend?.reason || 'backend_capture_failed';
+    fallbackReason = backend?.ok ? 'backend_partial_for_full_mode' : (backend?.reason || 'backend_capture_failed');
   } else {
     fallbackReason = 'backend_capture_unsupported';
   }
@@ -296,12 +296,31 @@ export async function captureChatGptConversationV2(page, {
     firstMessageWaitMs,
     firstMessagePollMs
   });
+  const domComplete = dom?.status === 'complete';
+  const domMessages = Array.isArray(dom?.messages) ? dom.messages : [];
   return {
     ...dom,
+    turns: domMessages.map((msg, index) => ({
+      role: msg.role,
+      text: msg.text,
+      providerMessageId: msg.providerMessageId ?? null,
+      ordinal: index,
+      windowOrdinal: index,
+      attachments: [],
+      artifacts: []
+    })),
+    completeness: {
+      topBoundaryVerified: Boolean(dom?.evidence?.topBoundary ?? domComplete),
+      bottomBoundaryVerified: Boolean(dom?.evidence?.bottomBoundary ?? domComplete),
+      branchVerified: domComplete,
+      continuityVerified: Boolean(dom?.evidence?.orderedWindowStitching ?? domComplete),
+      byteBudgetExceeded: false,
+      paginationMetadataValid: true
+    },
     captureSource: 'dom',
     fallbackReason,
     mode,
-    complete: dom?.status === 'complete'
+    complete: domComplete
   };
 }
 

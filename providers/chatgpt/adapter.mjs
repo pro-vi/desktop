@@ -67,7 +67,10 @@ export function createChatGptAdapter({
     entry: {
       detectPageState: async (ctx) => {
         const cp = getPage(ctx);
-        if (cp) return await detectChallenge(cp);
+        if (cp) {
+          const st = await detectChallenge(cp);
+          return { ...st, composerVisible: Boolean(st?.composerVisible ?? st?.promptVisible) };
+        }
         return {
           url: await ctx.page.getUrl(),
           readyState: 'complete',

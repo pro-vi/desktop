@@ -702,8 +702,8 @@ export async function captureChatGptBackendConversation({
   }
 
   const resolvedIdentity = identity || {
-    vendorId: 'chatgpt',
-    accountScopeId: 'default',
+    provider: 'chatgpt',
+    profileScopeId: 'profile-main',
     providerConversationId: conversationId
   };
 

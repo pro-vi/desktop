@@ -487,7 +487,7 @@ export class ProviderCore {
       readyState: String(state?.readyState || ''),
       visibility: String(state?.visibility || ''),
       blocked: Boolean(kind),
-      promptVisible: Boolean(state?.composerVisible && !kind),
+      promptVisible: Boolean((state?.composerVisible ?? state?.promptVisible) && !kind),
       kind,
       turns: state?.turns || { user: Number(state?.userTurns || 0), assistant: Number(state?.assistantTurns || 0) },
       indicators: state?.indicators || {
