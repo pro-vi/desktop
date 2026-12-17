@@ -110,19 +110,51 @@ function extractSinglePageActiveChain(payload, { expectedConversationId = null }
 
     const byId = new Map();
     const childrenByParent = new Map();
+    let explicitTopLevelParentCount = 0;
     for (const msg of rawItems) {
       if (byId.has(msg.id)) return { ok: false, reason: 'duplicate_message_id_in_page' };
       byId.set(msg.id, msg);
-      const parentId = typeof msg.parent_id === 'string' && msg.parent_id.trim()
+      const topParentId = typeof msg.parent_id === 'string' && msg.parent_id.trim()
         ? msg.parent_id.trim()
-        : typeof msg.metadata?.parent_id === 'string' && msg.metadata.parent_id.trim()
+        : null;
+      if (topParentId) explicitTopLevelParentCount += 1;
+      const parentId = topParentId || (
+        typeof msg.metadata?.parent_id === 'string' && msg.metadata.parent_id.trim()
           ? msg.metadata.parent_id.trim()
-          : null;
+          : null
+      );
       if (parentId) {
         const list = childrenByParent.get(parentId) || [];
         list.push(msg.id);
         childrenByParent.set(parentId, list);
       }
+    }
+
+    const pageInfo = isRecord(payload.page_info) ? payload.page_info : null;
+    // Live `/backend-api/conversations/<id>` returns `messages[]` already
+    // pre-linearized along the active branch (`msg.parent_id` is absent/null
+    // while `page_info.start_cursor` and `page_info.end_cursor` bound the slice,
+    // and only internal thought/tool messages carry `metadata.parent_id`).
+    const cursorBoundedLinearPage = Boolean(
+      explicitTopLevelParentCount === 0 &&
+      pageInfo &&
+      typeof pageInfo.start_cursor === 'string' && pageInfo.start_cursor === rawItems[0].id &&
+      typeof pageInfo.end_cursor === 'string' && pageInfo.end_cursor === rawItems.at(-1).id &&
+      (!payload.current_node || pageInfo.has_next_page === true || payload.current_node === rawItems.at(-1).id)
+    );
+    if (cursorBoundedLinearPage) {
+      return {
+        ok: true,
+        conversationId: conversationId || expectedConversationId,
+        nodes: rawItems.map((msg, idx) => ({
+          id: msg.id,
+          parentId: idx > 0 ? rawItems[idx - 1].id : null,
+          message: msg
+        })),
+        pageInfo,
+        branchVerified: true,
+        isMappingTree: false
+      };
     }
 
     // Identify leaf nodes inside this page (nodes that have no child inside this page).
@@ -155,11 +187,36 @@ function extractSinglePageActiveChain(payload, { expectedConversationId = null }
             parentId: idx > 0 ? rawItems[idx - 1].id : null,
             message: msg
           })),
-          pageInfo: isRecord(payload.page_info) ? payload.page_info : null,
+          pageInfo,
           branchVerified: true,
           isMappingTree: false
         };
       }
+    }
+
+    // Guard against a pre-linearized `messages[]` page that carries `current_node`
+    // without top-level `parent_id` pointers (and no `page_info` cursors): if walking
+    // from `activeHeadId` stops at a single node with no parent while other items exist
+    // and no top-level parent links exist anywhere, preserve the linear active slice up
+    // to `activeHeadId`.
+    const headMsg = byId.get(activeHeadId);
+    const headParent = (typeof headMsg?.parent_id === 'string' && headMsg.parent_id.trim()) ||
+      (typeof headMsg?.metadata?.parent_id === 'string' && headMsg.metadata.parent_id.trim()) || null;
+    if (!headParent && explicitTopLevelParentCount === 0 && rawItems.length > 1) {
+      const headIdx = rawItems.findIndex((m) => m.id === activeHeadId);
+      const slice = headIdx >= 0 ? rawItems.slice(0, headIdx + 1) : rawItems;
+      return {
+        ok: true,
+        conversationId: conversationId || expectedConversationId,
+        nodes: slice.map((msg, idx) => ({
+          id: msg.id,
+          parentId: idx > 0 ? slice[idx - 1].id : null,
+          message: msg
+        })),
+        pageInfo,
+        branchVerified: true,
+        isMappingTree: false
+      };
     }
 
     const chain = [];
@@ -205,7 +262,7 @@ function assemblePages(pages, { expectedConversationId = null, byteBudgetExceede
     const rawPage = pages[i];
     const parsed = extractSinglePageActiveChain(rawPage, { expectedConversationId });
     if (!parsed.ok) return parsed;
-    const cursor = parsed.pageInfo?.previous_cursor ?? parsed.pageInfo?.cursor ?? null;
+    const cursor = parsed.pageInfo?.previous_cursor ?? parsed.pageInfo?.start_cursor ?? parsed.pageInfo?.cursor ?? null;
     if (cursor !== null && cursor !== undefined) {
       const cursorKey = String(cursor);
       if (seenCursors.has(cursorKey)) {
@@ -731,7 +788,7 @@ export async function captureChatGptBackendConversation({
     while (pages.length < Math.max(1, Number(maxPages) || 16)) {
       const pageInfo = isRecord(current?.page_info) ? current.page_info : null;
       const hasMore = pageInfo?.has_previous_page === true || pageInfo?.has_more === true;
-      const rawCursor = pageInfo?.previous_cursor ?? pageInfo?.next_cursor ?? null;
+      const rawCursor = pageInfo?.previous_cursor ?? pageInfo?.start_cursor ?? pageInfo?.next_cursor ?? null;
       const nextCursor = typeof rawCursor === 'string' && rawCursor.trim() ? rawCursor.trim() : null;
       if (!hasMore || !nextCursor) break;
       if (seenCursors.has(nextCursor)) {

@@ -454,3 +454,108 @@ test('captureChatGptBackendConversation paginates via captureNetworkJson and cap
   assert.equal(fallback.captureSource, 'dom');
   assert.equal(fallback.fallbackReason, 'http_error');
 });
+
+test('pre-linearized backend messages[] with null parent_id and cursor bounds keeps every visible turn', () => {
+  const payload = {
+    conversation_id: CONV_ID,
+    current_node: 'asst-2',
+    page_info: {
+      start_cursor: 'user-1',
+      end_cursor: 'asst-2',
+      has_previous_page: false,
+      has_next_page: false
+    },
+    messages: [
+      { id: 'user-1', parent_id: null, author: { role: 'user' }, content: { content_type: 'text', parts: ['First question'] }, metadata: { turn_exchange_id: 'ex-1' } },
+      { id: 'thought-1', parent_id: null, author: { role: 'assistant' }, content: { content_type: 'thoughts', parts: ['hidden'] }, metadata: { turn_exchange_id: 'ex-1' } },
+      { id: 'asst-1', parent_id: null, author: { role: 'assistant' }, content: { content_type: 'text', parts: ['First answer'] }, metadata: { turn_exchange_id: 'ex-1' } },
+      { id: 'user-2', parent_id: null, author: { role: 'user' }, content: { content_type: 'text', parts: ['Follow-up question'] }, metadata: { turn_exchange_id: 'ex-2' } },
+      { id: 'thought-2', parent_id: null, author: { role: 'assistant' }, content: { content_type: 'thoughts', parts: ['hidden 2'] }, metadata: { parent_id: 'user-2', turn_exchange_id: 'ex-2' } },
+      { id: 'asst-2', parent_id: null, author: { role: 'assistant' }, content: { content_type: 'text', parts: ['Second answer'] }, metadata: { turn_exchange_id: 'ex-2' } }
+    ]
+  };
+  const projected = projectChatGptBackendPages({ pages: [payload], identity: IDENTITY, expectedConversationId: CONV_ID });
+  assert.equal(projected.ok, true);
+  assert.equal(projected.complete, true);
+  assert.deepEqual(
+    projected.turns.map((t) => [t.role, t.text]),
+    [
+      ['user', 'First question'],
+      ['assistant', 'First answer'],
+      ['user', 'Follow-up question'],
+      ['assistant', 'Second answer']
+    ]
+  );
+});
+
+test('captureChatGptConversationV2 uses page.raw.captureNetworkJson and reads dom.rawTurns on fallback', async () => {
+  const url = CONV_URL;
+  let rawCaptured = false;
+  const rawBackedChatPage = {
+    raw: {
+      getUrl: async () => url,
+      captureNetworkJson: async () => {
+        rawCaptured = true;
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            conversation_id: CONV_ID,
+            current_node: 'a1',
+            page_info: { start_cursor: 'u1', end_cursor: 'a1', has_previous_page: false, has_next_page: false },
+            messages: [
+              { id: 'u1', parent_id: null, author: { role: 'user' }, content: { content_type: 'text', parts: ['Hi'] }, metadata: {} },
+              { id: 'a1', parent_id: null, author: { role: 'assistant' }, content: { content_type: 'text', parts: ['Hello'] }, metadata: {} }
+            ]
+          }
+        };
+      }
+    },
+    getUrl: async () => url
+  };
+  const live = await captureChatGptConversationV2(rawBackedChatPage, { mode: 'full', identity: IDENTITY });
+  assert.equal(rawCaptured, true);
+  assert.equal(live.captureSource, 'backend');
+  assert.equal(live.turns.length, 2);
+
+  // When backend fails, DOM fallback maps dom.rawTurns and redacts inline signed URLs.
+  const domChatPage = {
+    raw: {
+      getUrl: async () => url,
+      captureNetworkJson: async () => ({ ok: false, reason: 'http_error', status: 503 })
+    },
+    getUrl: async () => url,
+    selectors: {},
+    transcriptDependencySelector: () => '[data-message-author-role]',
+    eval: async () => ({ status: 'served', visibleTurnCount: 2 }),
+    evalCapture: async () => {
+      const rawTurns = [
+        { ordinal: 0, providerMessageId: 'u1', role: 'user', text: 'Check this link' },
+        { ordinal: 1, providerMessageId: 'a1', role: 'assistant', text: 'Done https://files.oaiusercontent.com/file-abc?sig=secret' }
+      ];
+      return {
+        status: 'complete',
+        conversationUrl: url,
+        capturedAt: '2026-12-17T12:00:00.000Z',
+        rawTurns,
+        evidence: {
+          topBoundary: true,
+          bottomBoundary: true,
+          orderedWindowStitching: true,
+          scrollPasses: 1,
+          windowCount: 1,
+          messageCount: rawTurns.length,
+          providerIdCount: rawTurns.length,
+          byteCount: rawTurns.reduce((sum, t) => sum + Buffer.byteLength(t.role) + Buffer.byteLength(t.text) + Buffer.byteLength(t.providerMessageId), 0)
+        }
+      };
+    },
+    runCaptureWithHostDeadline: async (op) => await op(),
+    runCompatibilityCapability: async (_cap, fn) => await fn()
+  };
+  const domFallback = await captureChatGptConversationV2(domChatPage, { mode: 'full', identity: IDENTITY, firstMessageWaitMs: 0 });
+  assert.equal(domFallback.captureSource, 'dom');
+  assert.equal(domFallback.complete, true);
+  assert.equal(domFallback.turns.length, 2);
+  assert.equal(detectForbiddenSecret(domFallback.turns[1].text).forbidden, false);
+});

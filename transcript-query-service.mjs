@@ -7,7 +7,8 @@ import {
 } from './conversation-identity.mjs';
 import {
   conversationUrlForLocation,
-  locationFromConversationUrl
+  locationFromConversationUrl,
+  sameConversationDocumentUrl
 } from './provider-location.mjs';
 import {
   makeTranscriptSnapshotV2,
@@ -93,6 +94,15 @@ function resolveRequestedIdentity(request) {
     return { identity, location };
   }
   throw serviceError('transcript_request_invalid', { reason: 'identity_or_chat_url_required' });
+}
+
+function captureHasTurns(capture) {
+  if (capture?.normalized && Array.isArray(capture.normalized.turns) && capture.normalized.turns.length > 0) {
+    return true;
+  }
+  if (Array.isArray(capture?.turns) && capture.turns.length > 0) return true;
+  if (Array.isArray(capture?.rawTurns) && capture.rawTurns.length > 0) return true;
+  return false;
 }
 
 function extractNormalizedFromCapture(capture, identity) {
@@ -334,10 +344,14 @@ export function createTranscriptQueryService({
       if (postGenState.mutationGeneration !== startGenState.mutationGeneration) {
         throw serviceError('transcript_stale_capture');
       }
-      if (expectedDocumentUrl && actualDocumentUrl && expectedDocumentUrl !== actualDocumentUrl) {
+      if (expectedDocumentUrl && actualDocumentUrl && !sameConversationDocumentUrl(expectedDocumentUrl, actualDocumentUrl)) {
         throw serviceError('conversation_navigation_changed');
       }
 
+      const rawCandidateTurns = captureHasTurns(captured);
+      if (!rawCandidateTurns) {
+        throw serviceError('transcript_capture_incomplete');
+      }
       const normalized = extractNormalizedFromCapture(captured, identity);
       const isComplete = deriveCaptureComplete(captured);
       const capturedAt = typeof captured.capturedAt === 'string' && captured.capturedAt.trim()
@@ -406,22 +420,29 @@ export function createTranscriptQueryService({
             preserveExistingSnapshotOnSameContent: true
           };
           const attempt = await store.beginAttempt(activeSource.id, 'manual');
-          const sameContent = activeSource.latestLiveSnapshot?.contentHash === snapshot.contentHash;
-          if (sameContent && typeof store.commitUnchangedFreshness === 'function') {
-            const unchanged = await store.commitUnchangedFreshness(attempt.id, {
-              contentHash: snapshot.contentHash,
-              guard
-            });
-            committedRef = unchanged.source?.latestLiveSnapshot || activeSource.latestLiveSnapshot;
-            const existingSnap = await blobs.getSnapshot(committedRef);
+          try {
+            const sameContent = activeSource.latestLiveSnapshot?.contentHash === snapshot.contentHash;
+            if (sameContent && typeof store.commitUnchangedFreshness === 'function') {
+              const unchanged = await store.commitUnchangedFreshness(attempt.id, {
+                contentHash: snapshot.contentHash,
+                guard
+              });
+              committedRef = unchanged.source?.latestLiveSnapshot || activeSource.latestLiveSnapshot;
+              const existingSnap = await blobs.getSnapshot(committedRef);
+              tailCache.evict(identityKey);
+              return { kind: 'snapshot', ref: committedRef, snapshot: existingSnap, source: unchanged.source || activeSource };
+            }
+            const putRef = await blobs.putSnapshot(snapshot);
+            const committed = await store.commitComplete(attempt.id, putRef, snapshot.contentHash, guard);
+            committedRef = committed.source?.latestLiveSnapshot || putRef;
             tailCache.evict(identityKey);
-            return { kind: 'snapshot', ref: committedRef, snapshot: existingSnap, source: unchanged.source || activeSource };
+            return { kind: 'snapshot', ref: committedRef, snapshot, source: committed.source || activeSource };
+          } catch (commitError) {
+            if (typeof store.finishIncomplete === 'function') {
+              await store.finishIncomplete(attempt.id, { kind: 'interrupted' }).catch(() => {});
+            }
+            throw commitError;
           }
-          const putRef = await blobs.putSnapshot(snapshot);
-          const committed = await store.commitComplete(attempt.id, putRef, snapshot.contentHash, guard);
-          committedRef = committed.source?.latestLiveSnapshot || putRef;
-          tailCache.evict(identityKey);
-          return { kind: 'snapshot', ref: committedRef, snapshot, source: committed.source || activeSource };
         }
 
         // Complete capture for an ad-hoc untracked conversation (no source registered).

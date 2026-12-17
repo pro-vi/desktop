@@ -13,6 +13,7 @@ import {
   projectLegacyConversationWindowText
 } from '../../transcript-contract.mjs';
 import { captureChatGptBackendConversation } from './backend-parser.mjs';
+import { sanitizeBrowserText } from '../../privacy-projection.mjs';
 
 // The scrollable ancestor holding every served message node; a box inside
 // one message (a wide table, a collapsed long prompt) can scroll too.
@@ -267,7 +268,7 @@ export async function captureChatGptConversationV2(page, {
   fetchOlderPage = null,
   domFileCardsByMessageId = null
 } = {}) {
-  const rawPage = page?.page || page;
+  const rawPage = page?.raw || page?.page || page;
   let fallbackReason = null;
   if (preferBackend && rawPage && typeof rawPage.captureNetworkJson === 'function') {
     const conversationUrl = typeof page?.getUrl === 'function'
@@ -297,26 +298,39 @@ export async function captureChatGptConversationV2(page, {
     firstMessagePollMs
   });
   const domComplete = dom?.status === 'complete';
-  const domMessages = Array.isArray(dom?.messages) ? dom.messages : [];
-  return {
-    ...dom,
-    turns: domMessages.map((msg, index) => ({
+  const domMessages = Array.isArray(dom?.rawTurns)
+    ? dom.rawTurns
+    : (Array.isArray(dom?.messages) ? dom.messages : []);
+  const topBoundaryVerified = Boolean(dom?.evidence?.topBoundary ?? domComplete);
+  const bottomBoundaryVerified = Boolean(dom?.evidence?.bottomBoundary ?? domComplete);
+  const turns = domMessages
+    .map((msg, index) => ({
       role: msg.role,
-      text: msg.text,
+      text: sanitizeBrowserText(String(msg.text || '')).trim(),
       providerMessageId: msg.providerMessageId ?? null,
       ordinal: index,
       windowOrdinal: index,
       attachments: [],
       artifacts: []
-    })),
+    }))
+    .filter((turn) => turn.text.length > 0);
+  return {
+    status: dom?.status || (domComplete ? 'complete' : 'partial'),
+    ...(dom?.reason ? { reason: dom.reason } : {}),
+    conversationUrl: dom?.conversationUrl ?? null,
+    capturedAt: dom?.capturedAt ?? new Date().toISOString(),
+    ...(dom?.evidence ? { evidence: dom.evidence } : {}),
+    turns,
     completeness: {
-      topBoundaryVerified: Boolean(dom?.evidence?.topBoundary ?? domComplete),
-      bottomBoundaryVerified: Boolean(dom?.evidence?.bottomBoundary ?? domComplete),
+      topBoundaryVerified,
+      bottomBoundaryVerified,
       branchVerified: domComplete,
       continuityVerified: Boolean(dom?.evidence?.orderedWindowStitching ?? domComplete),
       byteBudgetExceeded: false,
       paginationMetadataValid: true
     },
+    hasEarlier: !topBoundaryVerified,
+    hasLater: !bottomBoundaryVerified,
     captureSource: 'dom',
     fallbackReason,
     mode,

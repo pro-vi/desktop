@@ -283,22 +283,66 @@ export function readChatGptTwoViewPickerDom(a, h) {
   const menuOpen = trigger?.getAttribute?.('aria-expanded') === 'true' ||
     Boolean(h.firstActionable(['[data-merged-picker="true"]', '[role="menu"]']));
 
-  const slider = h.firstActionable(['[role="slider"]']);
+  // Check ancestor visual hiding (opacity: 0 / display: none / visibility: hidden
+  // / inert). Note that Radix wraps the Power slider thumb `[role="slider"]` inside
+  // an inner `<span aria-hidden="true">` even while the Power row itself is active
+  // in View 1, whereas inactive View 1/2 panels always carry ancestor `opacity: 0`
+  // or `inert`. Check `aria-hidden="true"` on the Power row container, not the thumb!
+  const isViewOccluded = (node, { checkAriaHidden = true } = {}) => {
+    if (!node) return true;
+    for (let cur = node; cur && cur.nodeType === 1; cur = cur.parentElement) {
+      if (cur.hasAttribute?.('inert')) return true;
+      if (checkAriaHidden && cur.getAttribute?.('aria-hidden') === 'true') return true;
+      const style = window.getComputedStyle(cur);
+      if (
+        style.display === 'none' ||
+        style.visibility === 'hidden' ||
+        parseFloat(style.opacity || '1') === 0
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const powerControl = Array.from(document.querySelectorAll('[role="menuitem"][aria-label="Power"]'))
+    .find((node) => h.visible(node) && !isViewOccluded(node, { checkAriaHidden: true })) || null;
+  const sliderCandidates = [
+    ...(powerControl ? Array.from(powerControl.querySelectorAll('[role="slider"]')) : []),
+    ...Array.from(document.querySelectorAll('[role="slider"]'))
+  ];
+  const slider = sliderCandidates.find((node) =>
+    h.visible(node) &&
+    !isViewOccluded(node, { checkAriaHidden: false }) &&
+    Number.isFinite(Number(node.getAttribute('aria-valuenow')))
+  ) || null;
   let sliderInfo = null;
   if (slider) {
     const min = Number(slider.getAttribute('aria-valuemin'));
     const max = Number(slider.getAttribute('aria-valuemax'));
     const now = Number(slider.getAttribute('aria-valuenow'));
-    const descId = slider.getAttribute('aria-describedby');
-    const statusText = descId
-      ? h.textOf(document.getElementById(descId)).replace(/\s+/g, ' ').trim()
-      : String(slider.getAttribute('aria-valuetext') || '').trim();
+    const describedIds = [powerControl, slider]
+      .flatMap((n) => String(n?.getAttribute?.('aria-describedby') || '').split(/\s+/))
+      .filter(Boolean);
+    const statusText = describedIds
+      .map((id) => h.textOf(document.getElementById(id)).replace(/\s+/g, ' ').trim())
+      .find(Boolean) || String(slider.getAttribute('aria-valuetext') || '').trim();
+    const trackNode =
+      powerControl?.querySelector?.('[data-model-reasoning-effort-slider] > [data-orientation="horizontal"]') ||
+      slider.closest?.('[data-orientation="horizontal"]') ||
+      powerControl?.querySelector?.('[data-model-reasoning-effort-slider]') ||
+      powerControl ||
+      slider;
+    const thumbRect = h.rectOf(slider);
+    const trackRect = trackNode && h.visible(trackNode) ? h.rectOf(trackNode) : thumbRect;
+    const effectiveRect = trackRect && trackRect.w >= thumbRect.w ? trackRect : thumbRect;
     sliderInfo = {
       min: Number.isFinite(min) ? min : 0,
       max: Number.isFinite(max) ? max : 5,
       value: Number.isFinite(now) ? now : null,
       statusText,
-      rect: h.rectOf(slider)
+      rect: effectiveRect,
+      thumbRect
     };
   }
 
@@ -316,12 +360,16 @@ export function readChatGptTwoViewPickerDom(a, h) {
     ? { label: h.textOf(viewToggleNode).replace(/\s+/g, ' ').trim(), rect: h.rectOf(viewToggleNode) }
     : null;
 
-  const olderTriggerNode = Array.from(document.querySelectorAll('[role="menuitem"]'))
-    .find((node) => node.getAttribute('aria-haspopup') === 'menu' && h.isActionable(node) && /older\s+models|legacy\s+models/i.test(h.textOf(node)));
+  const olderTriggerNode = Array.from(document.querySelectorAll('[role="menuitem"], [aria-haspopup="menu"]'))
+    .find((node) =>
+      node.getAttribute('aria-haspopup') === 'menu' &&
+      h.isActionable(node) &&
+      /older\s+models|legacy\s+models/i.test(`${h.textOf(node)} ${node.getAttribute('aria-label') || ''}`)
+    ) || null;
   const olderTrigger = olderTriggerNode
     ? {
         label: h.textOf(olderTriggerNode).replace(/\s+/g, ' ').trim(),
-        expanded: olderTriggerNode.getAttribute('aria-expanded') === 'true',
+        expanded: olderTriggerNode.getAttribute('aria-expanded') === 'true' || olderTriggerNode.getAttribute('data-state') === 'open',
         rect: h.rectOf(olderTriggerNode)
       }
     : null;
@@ -333,6 +381,8 @@ export function readChatGptTwoViewPickerDom(a, h) {
       (node.getAttribute('role') === 'menuitem' || node.getAttribute('role') === 'menuitemradio') &&
       h.isActionable(node) &&
       node.getAttribute('data-model-picker-view-toggle') !== 'true' &&
+      node.getAttribute('aria-label') !== 'Power' &&
+      node !== powerControl &&
       node !== olderTriggerNode
     );
   for (const node of menuItems) {
@@ -345,7 +395,7 @@ export function readChatGptTwoViewPickerDom(a, h) {
       optionId: node.getAttribute('data-model-id') || node.getAttribute('data-testid') || raw,
       rawLabel: raw,
       group: isOlderSubmenu ? 'older' : 'primary',
-      selected: node.getAttribute('aria-checked') === 'true' || node.getAttribute('data-selected') === 'true',
+      selected: node.getAttribute('aria-checked') === 'true' || node.getAttribute('data-selected') === 'true' || node.getAttribute('data-state') === 'checked',
       disabled: node.getAttribute('aria-disabled') === 'true' || Boolean(node.disabled),
       impliedSurface: impliedAttr === 'chat' || impliedAttr === 'work' ? impliedAttr : null,
       supportsFast: fastAttr === 'true' ? true : fastAttr === 'false' ? false : null,
@@ -401,8 +451,38 @@ async function clickCenter(page, rect) {
   const x = Math.round(rect.x + rect.w / 2);
   const y = Math.round(rect.y + rect.h / 2);
   await page.moveMouse(x, y);
+  await sleep(10);
   await page.mouseDown(x, y, { button: 'left', clickCount: 1 });
+  await sleep(30);
   await page.mouseUp(x, y, { button: 'left', clickCount: 1 });
+}
+
+async function openOlderModelsSubmenu(page, read, olderTrigger, beforeCount, { timeoutMs = 1_200 } = {}) {
+  const opened = (s) => (s?.modelItems?.length || 0) > beforeCount;
+  // Wait briefly for View 2 slide-in animation to settle, then re-read the exact post-transition rect.
+  await sleep(180);
+  const settled = await read().catch(() => null);
+  const targetRect = settled?.olderTrigger?.rect || olderTrigger.rect;
+  const cx = Math.round(targetRect.x + targetRect.w / 2);
+  const cy = Math.round(targetRect.y + targetRect.h / 2);
+  await page.moveMouse(Math.max(0, cx - 12), cy);
+  await sleep(30);
+  await page.moveMouse(cx, cy);
+  let state = await waitForPickerState(read, opened, { timeoutMs: Math.min(timeoutMs, 800), pollMs: 50 });
+  if (opened(state)) return state;
+  await clickCenter(page, targetRect);
+  state = await waitForPickerState(read, opened, { timeoutMs: Math.min(timeoutMs, 700), pollMs: 50 });
+  if (opened(state)) return state;
+  await page.sendKey('ArrowRight').catch(() => {});
+  return await waitForPickerState(read, opened, { timeoutMs: Math.min(timeoutMs, 500), pollMs: 50 });
+}
+
+async function dismissOpenMenus(page, read, { maxEscapes = 3 } = {}) {
+  for (let i = 0; i < maxEscapes; i += 1) {
+    await page.sendKey('Escape').catch(() => {});
+    const afterEsc = await waitForPickerState(read, (s) => !s?.menuOpen, { timeoutMs: 350, pollMs: 50 }).catch(() => null);
+    if (!afterEsc?.menuOpen) break;
+  }
 }
 
 async function moveSliderToStep(page, read, slider, targetIndex) {
@@ -410,15 +490,19 @@ async function moveSliderToStep(page, read, slider, targetIndex) {
   const max = slider.max ?? 5;
   const steps = Math.max(1, max - min);
   const fraction = (targetIndex - min) / steps;
-  const x = Math.round(slider.rect.x + slider.rect.w * fraction);
+  const trackInset = Math.min(14, Math.max(0, slider.rect.w / 4));
+  const usableW = Math.max(0, slider.rect.w - trackInset * 2);
+  const x = Math.round(slider.rect.x + trackInset + usableW * fraction);
   const y = Math.round(slider.rect.y + slider.rect.h / 2);
   await page.moveMouse(x, y);
+  await sleep(10);
   await page.mouseDown(x, y, { button: 'left', clickCount: 1 });
+  await sleep(30);
   await page.mouseUp(x, y, { button: 'left', clickCount: 1 });
   let state = await waitForPickerState(read, (s) => s?.slider?.value === targetIndex, { timeoutMs: 350, pollMs: 50 });
   if (state?.slider?.value === targetIndex || !state?.slider) return state;
   // Fallback for Radix Power slider rows that ignore track clicks and step on ArrowLeft/ArrowRight.
-  await clickCenter(page, state.slider.rect);
+  await clickCenter(page, state.slider.thumbRect || state.slider.rect);
   for (let i = 0; i < 8 && state?.slider && state.slider.value !== targetIndex; i += 1) {
     const key = state.slider.value < targetIndex ? 'ArrowRight' : 'ArrowLeft';
     const before = state.slider.value;
@@ -448,6 +532,22 @@ export async function discoverChatGptProviderOptions(page, { tabId = null, waitM
         (s) => Boolean(s?.menuOpen && (s?.slider || s?.viewToggle || (s?.modelItems?.length > 0))),
         { timeoutMs: waitMs }
       );
+      // Right after cold start the composer trigger can finish hydrating mid-click;
+      // retry once if the menu did not open on the first click.
+      if (!state?.menuOpen && state?.trigger?.rect) {
+        await sleep(250);
+        const refreshed = await read();
+        if (!refreshed?.menuOpen && refreshed?.trigger?.rect) {
+          await clickCenter(page, refreshed.trigger.rect);
+          state = await waitForPickerState(
+            read,
+            (s) => Boolean(s?.menuOpen && (s?.slider || s?.viewToggle || (s?.modelItems?.length > 0))),
+            { timeoutMs: waitMs }
+          );
+        } else {
+          state = refreshed;
+        }
+      }
     }
 
     const view1Slider = state?.slider || null;
@@ -479,19 +579,16 @@ export async function discoverChatGptProviderOptions(page, { tabId = null, waitM
 
       if (state?.olderTrigger?.rect && !state.olderTrigger.expanded) {
         const beforeCount = rawModels.length;
-        await clickCenter(page, state.olderTrigger.rect);
         openedOlderModels = true;
-        const afterOlder = await waitForPickerState(
-          read,
-          (s) => Boolean(s?.olderTrigger?.expanded || (s?.modelItems?.length || 0) > beforeCount),
-          { timeoutMs: Math.min(waitMs, 1_200) }
-        );
+        const afterOlder = await openOlderModelsSubmenu(page, read, state.olderTrigger, beforeCount, {
+          timeoutMs: Math.min(waitMs, 1_200)
+        });
         const existingIds = new Set(rawModels.map((m) => normalizeOptionLabel(m.rawLabel)));
         for (const item of afterOlder?.modelItems || []) {
           const clean = normalizeOptionLabel(item.rawLabel);
           if (!existingIds.has(clean)) {
             existingIds.add(clean);
-            rawModels.push({ ...item, group: item.group === 'older' ? 'older' : 'older' });
+            rawModels.push({ ...item, group: 'older' });
           }
         }
       }
@@ -558,11 +655,7 @@ export async function discoverChatGptProviderOptions(page, { tabId = null, waitM
       }
     }
     if (openedMenu) {
-      await page.sendKey('Escape').catch(() => {});
-      const afterEsc = await waitForPickerState(read, (s) => !s?.menuOpen, { timeoutMs: 400, pollMs: 50 }).catch(() => null);
-      if (afterEsc?.menuOpen) {
-        await page.sendKey('Escape').catch(() => {});
-      }
+      await dismissOpenMenus(page, read);
     }
   }
 }
@@ -606,12 +699,7 @@ export async function applyChatGptTwoViewPicker(page, {
       }
       if (plan.requiresOlderModels && state?.olderTrigger?.rect && !state.olderTrigger.expanded) {
         const beforeCount = state?.modelItems?.length || 0;
-        await clickCenter(page, state.olderTrigger.rect);
-        state = await waitForPickerState(
-          read,
-          (s) => Boolean(s?.olderTrigger?.expanded || (s?.modelItems?.length || 0) > beforeCount),
-          { timeoutMs: 1_200 }
-        );
+        state = await openOlderModelsSubmenu(page, read, state.olderTrigger, beforeCount, { timeoutMs: 1_200 });
       }
       const match = (state?.modelItems || []).find((item) =>
         modelMatchesQuery(item.rawLabel, plan.targetModel.label)
@@ -722,11 +810,7 @@ export async function applyChatGptTwoViewPicker(page, {
     });
   } finally {
     if (openedMenu) {
-      await page.sendKey('Escape').catch(() => {});
-      const afterEsc = await waitForPickerState(read, (s) => !s?.menuOpen, { timeoutMs: 400, pollMs: 50 }).catch(() => null);
-      if (afterEsc?.menuOpen) {
-        await page.sendKey('Escape').catch(() => {});
-      }
+      await dismissOpenMenus(page, read);
     }
   }
 }

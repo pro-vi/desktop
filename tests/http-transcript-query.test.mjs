@@ -489,3 +489,65 @@ test('http-transcript-query: concurrent full never coalesces onto tail, interact
   assert.equal(afterDownload.status, 200);
   assert.equal(afterDownload.data.snapshot.hash, snapHashBefore);
 });
+
+test('http-transcript-query: untracked auto-registered source commits without lifetime mismatch, project/standalone URLs match, and empty capture returns 409', async (t) => {
+  const projectChatUrl = 'https://chatgpt.com/g/g-p-69e9f9c473408191baa15568fee9af4e-images/c/22222222-3333-4444-8555-666666666666';
+  const standaloneUrl = 'https://chatgpt.com/c/22222222-3333-4444-8555-666666666666';
+  let captureMode = 'normal';
+  const h = await createQueryHarness(t, {
+    captureFullImpl: async () => {
+      if (captureMode === 'empty') {
+        return {
+          captureSource: 'dom',
+          conversationUrl: standaloneUrl,
+          complete: false,
+          turns: []
+        };
+      }
+      return {
+        captureSource: 'backend',
+        conversationUrl: standaloneUrl,
+        completeness: {
+          topBoundaryVerified: true,
+          bottomBoundaryVerified: true,
+          branchVerified: true,
+          continuityVerified: true,
+          byteBudgetExceeded: false,
+          paginationMetadataValid: true
+        },
+        rawTurns: [
+          { providerMessageId: 'p-u1', role: 'user', text: 'Upload check' },
+          { providerMessageId: 'p-a1', role: 'assistant', text: 'Received' }
+        ]
+      };
+    }
+  });
+
+  // Untracked project conversation redirected to canonical standalone URL commits cleanly via resolveSource.
+  const first = await httpRequest({
+    port: h.port,
+    pth: '/transcripts/query',
+    body: { chatUrl: projectChatUrl, tabId: 'tab-project', refresh: 'full' }
+  });
+  assert.equal(first.status, 200);
+  assert.equal(first.data.turns.length, 2);
+
+  // Subsequent query does NOT hit transcript_sync_active and serves the committed snapshot.
+  const second = await httpRequest({
+    port: h.port,
+    pth: '/transcripts/query',
+    body: { chatUrl: projectChatUrl, roles: ['user'], refresh: 'auto' }
+  });
+  assert.equal(second.status, 200);
+  assert.equal(second.data.turns.length, 1);
+
+  // Empty partial capture maps to 409 transcript_capture_incomplete (never 500 internal_error).
+  captureMode = 'empty';
+  const emptyRes = await httpRequest({
+    port: h.port,
+    pth: '/transcripts/query',
+    body: { chatUrl: projectChatUrl, refresh: 'full' }
+  });
+  assert.equal(emptyRes.status, 409);
+  assert.equal(emptyRes.data.error, 'transcript_capture_incomplete');
+});

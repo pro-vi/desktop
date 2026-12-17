@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { canonicalIdentityKey } from './conversation-identity.mjs';
+import { sameConversationDocumentUrl } from './provider-location.mjs';
 import { assertNoForbiddenSecrets } from './privacy-projection.mjs';
 
 // Ephemeral in-memory cache strictly for non-complete bounded tail captures.
@@ -78,7 +79,7 @@ export function createTailCaptureCache({
     ) {
       return { stored: false, reason: 'stale_generation' };
     }
-    if (expectedDocumentUrl && actualDocumentUrl && expectedDocumentUrl !== actualDocumentUrl) {
+    if (expectedDocumentUrl && actualDocumentUrl && !sameConversationDocumentUrl(expectedDocumentUrl, actualDocumentUrl)) {
       return { stored: false, reason: 'navigation_changed' };
     }
     if (!Array.isArray(turns) || turns.length === 0) {

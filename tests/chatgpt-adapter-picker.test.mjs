@@ -371,3 +371,165 @@ test('buildChatGptPickerVerification reports observed backend provenance and kee
   });
   assert.equal(downgraded.effort.status, 'mismatch');
 });
+
+test('Power slider thumb inside aria-hidden span is discovered in View 1 and hidden in View 2', async () => {
+  let menuOpen = false;
+  let view = 1;
+  let olderHovered = false;
+  let olderPolls = 0;
+
+  function makeNode({ tagName = 'DIV', attrs = {}, text = '', rect = { x: 0, y: 0, width: 100, height: 24 }, style = {}, parent = null, onClick = null, onHover = null }) {
+    const node = {
+      nodeType: 1,
+      tagName,
+      parentElement: parent,
+      innerText: text,
+      textContent: text,
+      disabled: false,
+      _attrs: attrs,
+      _rect: rect,
+      _style: { display: 'block', visibility: 'visible', opacity: '1', pointerEvents: 'auto', ...style },
+      _onClick: onClick,
+      _onHover: onHover,
+      getAttribute: (k) => (Object.hasOwn(attrs, k) ? attrs[k] : null),
+      hasAttribute: (k) => Object.hasOwn(attrs, k),
+      getBoundingClientRect: () => ({ ...rect, left: rect.x, top: rect.y, right: rect.x + rect.width, bottom: rect.y + rect.height }),
+      contains: (other) => {
+        for (let cur = other; cur; cur = cur.parentElement) if (cur === node) return true;
+        return false;
+      },
+      closest: () => null,
+      querySelectorAll: (sel) => {
+        if (sel === '[role="slider"]') return allNodes.filter((n) => n.getAttribute('role') === 'slider' && node.contains(n));
+        return [];
+      },
+      querySelector: () => null
+    };
+    return node;
+  }
+
+  let allNodes = [];
+  let clickTargets = [];
+  function build() {
+    allNodes = [];
+    clickTargets = [];
+    const reg = (n, clickable = true) => { allNodes.push(n); if (clickable) clickTargets.push(n); return n; };
+    reg(makeNode({
+      tagName: 'BUTTON',
+      attrs: { 'aria-label': 'Switch mode, current mode: ChatGPT' },
+      rect: { x: 10, y: 10, width: 80, height: 24 }
+    }));
+    reg(makeNode({
+      tagName: 'BUTTON',
+      attrs: { 'data-composer-navigation-target': 'reasoning', 'aria-label': 'Select ChatGPT model', 'aria-expanded': menuOpen ? 'true' : 'false' },
+      text: '6.2 Sol Medium',
+      rect: { x: 40, y: 400, width: 140, height: 32 },
+      onClick: () => { menuOpen = !menuOpen; if (!menuOpen) { view = 1; olderHovered = false; olderPolls = 0; } }
+    }));
+    if (menuOpen) {
+      const v1 = makeNode({ style: { opacity: view === 1 ? '1' : '0' } });
+      const v2 = makeNode({ style: { opacity: view === 2 ? '1' : '0' }, attrs: view === 2 ? {} : { inert: '', 'aria-hidden': 'true' } });
+      const powerRow = reg(makeNode({
+        attrs: { role: 'menuitem', 'aria-label': 'Power' },
+        rect: { x: 100, y: 200, width: 256, height: 24 },
+        parent: v1
+      }));
+      const ariaHiddenSpan = makeNode({ tagName: 'SPAN', attrs: { 'aria-hidden': 'true' }, parent: powerRow });
+      reg(makeNode({
+        tagName: 'SPAN',
+        attrs: { role: 'slider', 'aria-valuemin': '0', 'aria-valuemax': '5', 'aria-valuenow': '1' },
+        rect: { x: 140, y: 198, width: 28, height: 28 },
+        parent: ariaHiddenSpan
+      }), false);
+      reg(makeNode({
+        attrs: { role: 'menuitem', 'data-model-picker-view-toggle': 'true' },
+        text: 'Select model',
+        rect: { x: 100, y: 160, width: 140, height: 28 },
+        parent: v1,
+        onClick: () => { view = view === 1 ? 2 : 1; }
+      }));
+      reg(makeNode({
+        attrs: { role: 'menuitemradio', 'aria-checked': 'true' },
+        text: 'Default',
+        rect: { x: 100, y: 160, width: 160, height: 28 },
+        parent: v2
+      }));
+      // Older models marks expanded immediately on hover, but mounts submenu item on poll 2.
+      reg(makeNode({
+        attrs: { role: 'menuitem', 'aria-haspopup': 'menu', 'aria-expanded': olderHovered ? 'true' : 'false' },
+        text: 'Older models',
+        rect: { x: 100, y: 220, width: 160, height: 28 },
+        parent: v2,
+        onHover: () => { olderHovered = true; }
+      }));
+      if (olderHovered) {
+        olderPolls += 1;
+        if (olderPolls >= 2) {
+          reg(makeNode({
+            attrs: { role: 'menuitemradio', 'aria-checked': 'false' },
+            text: 'GPT-6.2 Astra',
+            rect: { x: 280, y: 220, width: 160, height: 28 }
+          }));
+        }
+      }
+    }
+    return { allNodes, clickTargets };
+  }
+
+  const page = {
+    evaluate: async (script) => {
+      const { allNodes: nodes } = build();
+      const matches = (node, sel) => sel.split(',').map((s) => s.trim()).some((part) => {
+        if (part === 'button[aria-label^="Switch mode, current mode:"]') return node.tagName === 'BUTTON' && String(node.getAttribute('aria-label') || '').startsWith('Switch mode, current mode:');
+        if (part === 'button[data-composer-navigation-target="reasoning"]') return node.getAttribute('data-composer-navigation-target') === 'reasoning';
+        if (part === '[role="menuitem"][aria-label="Power"]') return node.getAttribute('role') === 'menuitem' && node.getAttribute('aria-label') === 'Power';
+        if (part === '[role="slider"]') return node.getAttribute('role') === 'slider';
+        if (part === '[role="menuitem"][data-model-picker-view-toggle="true"]' || part === '[data-model-picker-view-toggle="true"]') return node.getAttribute('data-model-picker-view-toggle') === 'true';
+        if (part === '[role="menuitem"]' || part === '[aria-haspopup="menu"]' || part === '[role="menuitem"], [aria-haspopup="menu"]') return node.getAttribute('role') === 'menuitem' || node.getAttribute('aria-haspopup') === 'menu';
+        if (part === '[role="menu"]') return menuOpen;
+        if (part.includes('[role="menuitemradio"]')) return ['menuitem', 'menuitemradio'].includes(node.getAttribute('role'));
+        return false;
+      });
+      const ctx = {
+        location: { href: 'https://chatgpt.com/' },
+        window: { getComputedStyle: (n) => n._style },
+        document: {
+          querySelectorAll: (sel) => nodes.filter((n) => matches(n, sel)),
+          getElementById: () => null,
+          elementFromPoint: (x, y) => {
+            const visibleHits = nodes.filter((n) => {
+              for (let c = n; c; c = c.parentElement) if (parseFloat(c._style.opacity) === 0 || c.hasAttribute('inert')) return false;
+              return x >= n._rect.x && x <= n._rect.x + n._rect.width && y >= n._rect.y && y <= n._rect.y + n._rect.height;
+            });
+            return visibleHits.at(-1) || null;
+          }
+        }
+      };
+      return vm.runInNewContext(script, ctx);
+    },
+    moveMouse: async (x, y) => {
+      const { clickTargets: targets } = build();
+      const hit = targets.find((n) => {
+        for (let c = n; c; c = c.parentElement) if (parseFloat(c._style.opacity) === 0 || c.hasAttribute('inert')) return false;
+        return x >= n._rect.x && x <= n._rect.x + n._rect.width && y >= n._rect.y && y <= n._rect.y + n._rect.height;
+      });
+      hit?._onHover?.(x, y);
+    },
+    mouseDown: async (x, y) => {
+      const { clickTargets: targets } = build();
+      const hit = targets.find((n) => {
+        for (let c = n; c; c = c.parentElement) if (parseFloat(c._style.opacity) === 0 || c.hasAttribute('inert')) return false;
+        return x >= n._rect.x && x <= n._rect.x + n._rect.width && y >= n._rect.y && y <= n._rect.y + n._rect.height;
+      });
+      hit?._onClick?.(x, y);
+    },
+    mouseUp: async () => {},
+    sendKey: async (key) => { if (key === 'Escape') { menuOpen = false; view = 1; olderHovered = false; } }
+  };
+
+  const { snapshot } = await discoverChatGptProviderOptions(page, { tabId: 'tab-radix', waitMs: 1_500 });
+  assert.equal(snapshot.efforts.length, 6);
+  assert.equal(snapshot.current.sliderIndex, 1);
+  assert.equal(snapshot.current.surface, 'work');
+  assert.equal(snapshot.models.some((m) => m.label === 'GPT-6.2 Astra' && m.group === 'older'), true);
+});

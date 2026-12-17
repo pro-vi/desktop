@@ -102,6 +102,24 @@ export function canonicalProfileScopeIdForLocation(location, { profileNamespace 
   return PROVIDER_DESCRIPTORS[provider].location.canonicalProfileScopeId(location, { profileNamespace });
 }
 
+export function sameConversationDocumentUrl(expectedUrl, actualUrl) {
+  if (!expectedUrl || !actualUrl) return true;
+  if (expectedUrl === actualUrl) return true;
+  try {
+    const expLoc = locationFromConversationUrl(expectedUrl);
+    const actLoc = locationFromConversationUrl(actualUrl);
+    const expProvider = detectProviderFromLocation(expLoc);
+    const actProvider = detectProviderFromLocation(actLoc);
+    if (!expProvider || expProvider !== actProvider) return false;
+    const expId = providerConversationIdFromLocation(expLoc, { expectedProvider: expProvider });
+    const actId = providerConversationIdFromLocation(actLoc, { expectedProvider: actProvider });
+    if (expId !== actId) return false;
+    return canonicalProfileScopeIdForLocation(expLoc) === canonicalProfileScopeIdForLocation(actLoc);
+  } catch {
+    return false;
+  }
+}
+
 export function assertLocationMatchesScope(location, profileScopeId, { expectedProvider = null } = {}) {
   const provider = detectProviderFromLocation(location);
   if (!provider) {

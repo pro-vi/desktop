@@ -9,7 +9,7 @@ import {
   parseConversationIdentity,
   sameConversationIdentity
 } from './conversation-identity.mjs';
-import { parseStrictOwnedLocation } from './provider-location.mjs';
+import { parseStrictOwnedLocation, sameConversationDocumentUrl } from './provider-location.mjs';
 import { parseSnapshotRef } from './library-blob-store.mjs';
 import { privateFileSystem } from './private-filesystem.mjs';
 import { TRANSCRIPT_CAPTURE_REASONS, deriveWindowComplete } from './transcript-contract.mjs';
@@ -531,13 +531,17 @@ export function createTranscriptStore({
       return entry;
     }
     if (sourceId !== null && entry.sourceId !== sourceId) {
-      // Newly tracked or re-tracked source receives a fresh lifetime id so
-      // captures bound to an earlier lifetime can never commit or resurrect it.
-      if (entry.sourceLifetimeId && !generationState.revokedLifetimes.includes(entry.sourceLifetimeId)) {
-        if (entry.sourceId !== null) generationState.revokedLifetimes.push(entry.sourceLifetimeId);
+      const hadPreviousSource = entry.sourceId !== null;
+      // Only a re-tracked source replacing a prior tracked source receives a
+      // fresh lifetime id; an untracked ad-hoc entry being registered for the
+      // first time preserves its lifetime so an in-flight capture can commit.
+      if (hadPreviousSource && entry.sourceLifetimeId && !generationState.revokedLifetimes.includes(entry.sourceLifetimeId)) {
+        generationState.revokedLifetimes.push(entry.sourceLifetimeId);
       }
       entry.sourceId = sourceId;
-      entry.sourceLifetimeId = newLifetimeId();
+      if (hadPreviousSource) {
+        entry.sourceLifetimeId = newLifetimeId();
+      }
       if (latestLiveSnapshot && entry.freshnessGeneration === null) {
         entry.freshnessGeneration = entry.mutationGeneration;
         entry.lastFreshAt = updatedAt;
@@ -666,7 +670,7 @@ export function createTranscriptStore({
     if (guard.completeness !== undefined && !deriveWindowComplete(guard.completeness)) {
       throw storeError('transcript_commit_incomplete_capture');
     }
-    if (guard.expectedDocumentUrl && guard.actualDocumentUrl && guard.expectedDocumentUrl !== guard.actualDocumentUrl) {
+    if (guard.expectedDocumentUrl && guard.actualDocumentUrl && !sameConversationDocumentUrl(guard.expectedDocumentUrl, guard.actualDocumentUrl)) {
       throw storeError('conversation_navigation_changed');
     }
     if (guard.sourceLifetimeId !== undefined && guard.sourceLifetimeId !== null) {
@@ -897,7 +901,7 @@ export function createTranscriptStore({
     if (guard?.completeness !== undefined && !deriveWindowComplete(guard.completeness)) {
       throw storeError('transcript_commit_incomplete_capture');
     }
-    if (guard?.expectedDocumentUrl && guard?.actualDocumentUrl && guard.expectedDocumentUrl !== guard.actualDocumentUrl) {
+    if (guard?.expectedDocumentUrl && guard?.actualDocumentUrl && !sameConversationDocumentUrl(guard.expectedDocumentUrl, guard.actualDocumentUrl)) {
       throw storeError('conversation_navigation_changed');
     }
     const snapshotRef = parseSnapshotRef(snapshotValue);
@@ -981,7 +985,7 @@ export function createTranscriptStore({
     if (guard?.completeness !== undefined && !deriveWindowComplete(guard.completeness)) {
       throw storeError('transcript_commit_incomplete_capture');
     }
-    if (guard?.expectedDocumentUrl && guard?.actualDocumentUrl && guard.expectedDocumentUrl !== guard.actualDocumentUrl) {
+    if (guard?.expectedDocumentUrl && guard?.actualDocumentUrl && !sameConversationDocumentUrl(guard.expectedDocumentUrl, guard.actualDocumentUrl)) {
       throw storeError('conversation_navigation_changed');
     }
     return await enqueue(async () => {
