@@ -6,7 +6,7 @@ import { assertArtifactFileReady, ensureRunArtifactsDir, registerArtifact } from
 import { assertWithin } from '../orchestrator/security.mjs';
 import { atomicWriteFile, atomicWriteJson } from '../fs-utils.mjs';
 import { normalizeToolUse, toolUseCounts } from '../oneshot-engine.mjs';
-import { oneShotAdapterFor } from '../oneshot-sites/index.mjs';
+import { PROVIDER_DESCRIPTORS } from '../providers/descriptors.mjs';
 import { positiveIntOr, trimOrNull, trimPreview } from './request-fields.mjs';
 import { assertNoModeDowngrade, modeFieldsFromUsage, queryUsageForResult } from './answer-mode.mjs';
 
@@ -259,10 +259,12 @@ export function createRunOutputs({ stateDir }) {
     vendorId: tabMeta?.vendorId || null
   });
 
-  // A one-shot image run saves its full-size images while the page still
-  // shows them, into the folder its outputs are registered from afterwards.
+  // Providers that save full-size images inline during the run (e.g. Gemini)
+  // receive an explicit run folder so their outputs register afterwards.
   const oneShotImageArgs = async ({ runId, tabMeta, imageGeneration, maxImages }) => {
-    if (!imageGeneration || !oneShotAdapterFor(tabMeta?.vendorId)) return {};
+    const id = String(tabMeta?.vendorId || '').trim().toLowerCase();
+    const descriptor = Object.hasOwn(PROVIDER_DESCRIPTORS, id) ? PROVIDER_DESCRIPTORS[id] : null;
+    if (!imageGeneration || !descriptor || !descriptor.savesRunImagesInline) return {};
     return { imageOutDir: await queryOutDir({ runId, tabMeta }), maxImages: positiveIntOr(maxImages, 6, 50) };
   };
 

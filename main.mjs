@@ -35,10 +35,14 @@ import { createPrivateLibraryBlobStore } from './library-blob-store.mjs';
 import { recoverTranscriptLibraryStartup } from './library-startup.mjs';
 import { privateFileSystem } from './private-filesystem.mjs';
 import { createTranscriptReadService } from './transcript-read.mjs';
+import { createLocalArtifactIndex } from './local-artifact-index.mjs';
+import { createTailCaptureCache } from './tail-capture-cache.mjs';
+import { createTranscriptQueryService } from './transcript-query-service.mjs';
 import { createProviderTabOperationLeases } from './provider-tab-operation-leases.mjs';
 import { TabManager } from './tab-manager.mjs';
 import {
   createChatGptTranscriptCapture,
+  createProviderTranscriptCapturePort,
   createTranscriptSyncService
 } from './transcript-sync.mjs';
 import { createTranscriptStore } from './transcript-store.mjs';
@@ -349,6 +353,17 @@ async function main() {
     sources: transcriptStore,
     imported: catalogStore,
     blobs: transcriptBlobs
+  });
+  const localArtifactIndex = createLocalArtifactIndex({ stateDir });
+  const tailCaptureCache = createTailCaptureCache();
+  const transcriptQuery = createTranscriptQueryService({
+    store: transcriptStore,
+    blobs: transcriptBlobs,
+    imported: catalogStore,
+    tailCache: tailCaptureCache,
+    localArtifactIndex,
+    capturePort: createProviderTranscriptCapturePort({ tabs, providerTabOperations }),
+    resolveSource: transcriptSync.resolveSource
   });
 
   // Default tab for legacy callers (no tabId).
@@ -829,6 +844,7 @@ async function main() {
         stateDir,
         transcriptSync,
         transcriptRead,
+        transcriptQuery,
         catalogSync,
         requestExportGrant: requestAgentExportGrant,
         providerTabOperations,

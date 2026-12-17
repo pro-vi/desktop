@@ -1,8 +1,7 @@
 import fs from 'node:fs/promises';
 import { artifactsRoot, ensureArtifactsDir, listArtifacts } from '../../artifact-store.mjs';
 import { deleteBundle, getBundle, listBundles, saveBundle } from '../../bundle-store.mjs';
-import { adapterGeneratesImages } from '../../oneshot-engine.mjs';
-import { oneShotAdapterFor } from '../../oneshot-sites/index.mjs';
+import { PROVIDER_DESCRIPTORS } from '../../providers/descriptors.mjs';
 import {
   getTabIdFromUrl,
   normalizeAbsolutePathList,
@@ -128,15 +127,15 @@ async function exportResearchArtifactsForTab({
   };
 }
 
-// A one-shot vendor has no latest-image download: Gemini's image run saved
-// its images already and Kimi makes none, and an empty list here would read
-// as "no images". It is checked on the vendor before a tab is opened, so a
-// refusal loads no page, and again on the tab resolveTab returned.
+// Gemini's image run saves its full-size images inline during the run and Kimi
+// makes none, so latest-image download refuses both before a tab is opened
+// (preventing an empty list from reading as "no images").
 const assertLatestImageDownload = (vendorId) => {
-  const adapter = oneShotAdapterFor(vendorId);
-  if (!adapter) return;
+  const id = String(vendorId || '').trim().toLowerCase();
+  const descriptor = Object.hasOwn(PROVIDER_DESCRIPTORS, id) ? PROVIDER_DESCRIPTORS[id] : null;
+  if (!descriptor || descriptor.supportsLatestImageDownload) return;
   const error = new Error('image_download_unsupported');
-  error.data = { vendorId, generatesImages: adapterGeneratesImages(adapter) };
+  error.data = { vendorId, generatesImages: descriptor.generatesImages === true };
   throw error;
 };
 

@@ -13,21 +13,30 @@ export const PROVIDER_DESCRIPTORS = Object.freeze({
     name: 'ChatGPT',
     defaultUrl: 'https://chatgpt.com/',
     hosts: chatgptLocation.hosts,
-    location: chatgptLocation
+    location: chatgptLocation,
+    generatesImages: true,
+    savesRunImagesInline: false,
+    supportsLatestImageDownload: true
   }),
   gemini: Object.freeze({
     id: 'gemini',
     name: 'Gemini',
     defaultUrl: 'https://gemini.google.com/',
     hosts: geminiLocation.hosts,
-    location: geminiLocation
+    location: geminiLocation,
+    generatesImages: true,
+    savesRunImagesInline: true,
+    supportsLatestImageDownload: false
   }),
   kimi: Object.freeze({
     id: 'kimi',
     name: 'Kimi',
     defaultUrl: 'https://www.kimi.ai/',
     hosts: kimiLocation.hosts,
-    location: kimiLocation
+    location: kimiLocation,
+    generatesImages: false,
+    savesRunImagesInline: false,
+    supportsLatestImageDownload: false
   })
 });
 
