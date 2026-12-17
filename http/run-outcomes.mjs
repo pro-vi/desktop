@@ -379,6 +379,28 @@ const errorOutcome = (error, op, failure) => {
         : 'The captured surface was never qualified as final output, so nothing was saved.'
     };
   }
+  if (
+    message === 'picker_confirmation_failed' ||
+    message === 'model_intent_unsupported' ||
+    message === 'effort_intent_unsupported' ||
+    message === 'picker_intent_ambiguous' ||
+    message === 'surface_incompatible_with_model' ||
+    message === 'fast_toggle_unsupported'
+  ) {
+    const parts = [
+      detail?.axis ? `axis=${detail.axis}` : null,
+      detail?.reason ? `reason=${detail.reason}` : null,
+      detail?.requested !== undefined && detail?.requested !== null ? `requested=${detail.requested}` : null,
+      detail?.expected !== undefined && detail?.expected !== null ? `expected=${detail.expected}` : null,
+      detail?.observed !== undefined && detail?.observed !== null ? `observed=${detail.observed}` : null,
+      detail?.model ? `model=${detail.model}` : null
+    ].filter(Boolean);
+    return {
+      ...base,
+      status: 'error',
+      detail: parts.length ? `${message} (${parts.join(', ')})` : message
+    };
+  }
   return {
     ...base,
     status: 'error',

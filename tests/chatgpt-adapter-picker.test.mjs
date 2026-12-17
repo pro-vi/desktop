@@ -578,3 +578,71 @@ test('sticky non-Default model (e.g. GPT-6.1 Terra 3-step Work slider) auto-swit
     /surface_incompatible_with_model/
   );
 });
+
+test('buildChatGptPickerVerification verifies live-observed -wm extended (High) and min (Light) efforts', () => {
+  const solHigh = buildChatGptPickerVerification({
+    requested: parsePickerRequest({ effort: 2 }),
+    confirmedBeforeSend: { model: '6.2 Sol', effort: 'High', surface: 'work' },
+    responseModeEvidence: { source: 'response_metadata', modelSlug: 'gpt-6-2-thinking-wm', thinkingEffort: 'extended' }
+  });
+  assert.equal(solHigh.effort.status, 'observed');
+  assert.equal(solHigh.effort.afterAnswer, 'High');
+  assert.equal(solHigh.effort.source, 'response_metadata');
+
+  const astraLight = buildChatGptPickerVerification({
+    requested: parsePickerRequest({ effort: 3, fast: false }),
+    confirmedBeforeSend: { model: '6.3 Astra', effort: 'Light', surface: 'work', fast: false },
+    responseModeEvidence: { source: 'response_metadata', modelSlug: 'gpt-6.3-astra-wm', thinkingEffort: 'min' }
+  });
+  assert.equal(astraLight.model.status, 'observed');
+  assert.equal(astraLight.effort.status, 'observed');
+  assert.equal(astraLight.effort.afterAnswer, 'Light');
+  assert.equal(astraLight.fast.status, 'composer_confirmed');
+  assert.equal(astraLight.fast.requested, false);
+
+  const mismatchLight = buildChatGptPickerVerification({
+    requested: parsePickerRequest({ effort: 2 }),
+    confirmedBeforeSend: { model: '6.2 Sol', effort: 'High', surface: 'work' },
+    responseModeEvidence: { source: 'response_metadata', modelSlug: 'gpt-6-2-thinking-wm', thinkingEffort: 'min' }
+  });
+  assert.equal(mismatchLight.effort.status, 'mismatch');
+  assert.equal(mismatchLight.effort.afterAnswer, 'Light');
+});
+
+test('floating thread composer nested in pointer-events: none wrapper stays actionable', async () => {
+  const { pageScript } = await import('../page-script.mjs');
+  const { readChatGptTwoViewPickerDom } = await import('../providers/chatgpt/picker-v2.mjs');
+
+  const overlay = {
+    nodeType: 1, tagName: 'DIV', parentElement: null,
+    _style: { display: 'block', visibility: 'visible', opacity: '1', pointerEvents: 'none' },
+    getAttribute: () => null, hasAttribute: () => false
+  };
+  const form = {
+    nodeType: 1, tagName: 'FORM', parentElement: overlay,
+    _style: { display: 'block', visibility: 'visible', opacity: '1', pointerEvents: 'auto' },
+    getAttribute: () => null, hasAttribute: () => false
+  };
+  const trigger = {
+    nodeType: 1, tagName: 'BUTTON', parentElement: form,
+    innerText: '6.2 Sol High', textContent: '6.2 Sol High',
+    _style: { display: 'inline-flex', visibility: 'visible', opacity: '1', pointerEvents: 'auto' },
+    _attrs: { 'data-composer-navigation-target': 'reasoning', 'aria-label': 'Select ChatGPT model', 'aria-expanded': 'false' },
+    getAttribute(k) { return Object.hasOwn(this._attrs, k) ? this._attrs[k] : null; },
+    hasAttribute(k) { return Object.hasOwn(this._attrs, k); },
+    getBoundingClientRect: () => ({ x: 40, y: 780, left: 40, top: 780, width: 120, height: 32, right: 160, bottom: 812 }),
+    contains(other) { return other === this; }
+  };
+
+  const sandbox = {
+    location: { href: 'https://chatgpt.com/c/6b24356e-6ce0-83e8-87d3-9461b87c1d45' },
+    window: { getComputedStyle: (n) => n._style },
+    document: {
+      querySelectorAll: (sel) => (sel.includes('reasoning') ? [trigger] : []),
+      getElementById: () => null,
+      elementFromPoint: () => trigger
+    }
+  };
+  const state = vm.runInNewContext(pageScript(readChatGptTwoViewPickerDom, {}), sandbox);
+  assert.equal(state.trigger?.text, '6.2 Sol High');
+});

@@ -620,7 +620,11 @@ export async function discoverChatGptProviderOptions(page, { tabId = null, waitM
   let openedOlderModels = false;
 
   try {
-    let state = await read();
+    let state = await waitForPickerState(
+      read,
+      (s) => Boolean(s?.menuOpen || s?.trigger?.rect),
+      { timeoutMs: Math.min(Math.max(waitMs, 1_500), 3_000), pollMs: 80 }
+    );
     if (!state?.menuOpen && state?.trigger?.rect) {
       await clickCenter(page, state.trigger.rect);
       openedMenu = true;
@@ -783,10 +787,15 @@ export async function discoverChatGptProviderOptions(page, { tabId = null, waitM
     };
   } finally {
     // Restore ONLY overlays opened by discovery without changing active selection.
-    if (openedOlderModels || switchedToView2) {
+    if (openedOlderModels) {
+      await page.sendKey('Escape').catch(() => {});
+      await sleep(60);
+    }
+    if (switchedToView2) {
       const current = await read().catch(() => null);
-      if (switchedToView2 && current?.viewToggle?.rect) {
+      if (!current?.slider && current?.viewToggle?.rect) {
         await clickCenter(page, current.viewToggle.rect).catch(() => {});
+        await waitForPickerState(read, (s) => Boolean(s?.slider || !s?.menuOpen), { timeoutMs: 500, pollMs: 40 }).catch(() => null);
       }
     }
     if (openedMenu) {
@@ -816,13 +825,17 @@ export async function applyChatGptTwoViewPicker(page, {
 
   try {
     await sleep(120);
-    let state = await read();
+    let state = await waitForPickerState(
+      read,
+      (s) => Boolean(s?.menuOpen || s?.trigger?.rect),
+      { timeoutMs: 2_500, pollMs: 80 }
+    );
     if (!state?.menuOpen && state?.trigger?.rect) {
       await clickCenter(page, state.trigger.rect);
       openedMenu = true;
       state = await waitForPickerState(
         read,
-        (s) => Boolean(s?.menuOpen && (s?.slider || s?.viewToggle || (s?.modelItems?.length > 0))),
+        (s) => Boolean(s?.menuOpen && (s?.slider || (s?.modelItems?.length > 0))),
         { timeoutMs: 1_500 }
       );
       if (!state?.menuOpen && state?.trigger?.rect) {
@@ -832,7 +845,7 @@ export async function applyChatGptTwoViewPicker(page, {
           await clickCenter(page, refreshed.trigger.rect);
           state = await waitForPickerState(
             read,
-            (s) => Boolean(s?.menuOpen && (s?.slider || s?.viewToggle || (s?.modelItems?.length > 0))),
+            (s) => Boolean(s?.menuOpen && (s?.slider || (s?.modelItems?.length > 0))),
             { timeoutMs: 1_500 }
           );
         } else {
@@ -875,15 +888,15 @@ export async function applyChatGptTwoViewPicker(page, {
 
     // 2. Select slider step in View 1 if required.
     if (plan.targetStep) {
-      if (!state?.slider && state?.viewToggle?.rect) {
+      if (!state?.slider && (state?.modelItems?.length > 0) && state?.viewToggle?.rect) {
         await clickCenter(page, state.viewToggle.rect);
         state = await waitForPickerState(read, (s) => Boolean(s?.slider), { timeoutMs: 1_500 });
       }
       if (!state?.menuOpen && state?.trigger?.rect) {
         await clickCenter(page, state.trigger.rect);
         openedMenu = true;
-        state = await waitForPickerState(read, (s) => Boolean(s?.slider || s?.viewToggle), { timeoutMs: 1_500 });
-        if (!state?.slider && state?.viewToggle?.rect) {
+        state = await waitForPickerState(read, (s) => Boolean(s?.slider || (s?.modelItems?.length > 0)), { timeoutMs: 1_500 });
+        if (!state?.slider && (state?.modelItems?.length > 0) && state?.viewToggle?.rect) {
           await clickCenter(page, state.viewToggle.rect);
           state = await waitForPickerState(read, (s) => Boolean(s?.slider), { timeoutMs: 1_500 });
         }
@@ -891,7 +904,7 @@ export async function applyChatGptTwoViewPicker(page, {
       if (!state?.slider) {
         throw pickerError('picker_confirmation_failed', {
           axis: 'effort',
-          reason: 'slider_missing',
+          reason: `slider_missing:menu=${Boolean(state?.menuOpen)}:trigger=${Boolean(state?.trigger)}:viewToggle=${Boolean(state?.viewToggle)}:models=${state?.modelItems?.length || 0}`,
           availableOptions
         });
       }
@@ -991,8 +1004,10 @@ export async function applyChatGptTwoViewPicker(page, {
 
 // Builds honest per-axis PickerVerification after an answer completes:
 // - `model`, `effort`, `surface` verify from backend `/backend-api/conversations/<id>`
-//   (`observed`, `source: 'response_metadata'`), leaving unprobed `-wm` efforts (`Light`/`High`)
-//   explicitly `unverified`.
+//   (`observed`, `source: 'response_metadata'`) for all live-observed `-wm`
+//   `thinking_effort` values (`ultra` -> Pro, `extended` -> High,
+//   `standard`/`medium` -> Medium, `min` -> Light), while unprobed/unknown
+//   effort strings stay explicitly `unverified`.
 // - `fast` ALWAYS stays `composer_confirmed` (never falsely reported as backend `observed`).
 export function buildChatGptPickerVerification({
   requested = {},
@@ -1001,7 +1016,9 @@ export function buildChatGptPickerVerification({
 } = {}) {
   const slug = responseModeEvidence?.resolvedModelSlug || responseModeEvidence?.modelSlug || null;
   const thinkingEffort = responseModeEvidence?.thinkingEffort || null;
+  const normalizedThinkingEffort = typeof thinkingEffort === 'string' ? thinkingEffort.trim().toLowerCase() : null;
   const mappedMode = modeIntentForResponseModeEvidence(responseModeEvidence);
+  const isWorkSlug = Boolean(slug && /^gpt-\d+(?:[.-]\d+)*(?:-[a-z0-9]+)*-wm$/i.test(slug));
   const observedSurface = slug ? (slug.endsWith('-wm') ? 'work' : 'chat') : null;
 
   const modelStatus = slug
@@ -1016,7 +1033,9 @@ export function buildChatGptPickerVerification({
     mappedMode === 'extended-pro' ? 'Pro'
       : mappedMode === 'thinking' ? 'Medium'
         : mappedMode === 'instant' ? 'Instant'
-          : null;
+          : (isWorkSlug && normalizedThinkingEffort === 'extended') ? 'High'
+            : (isWorkSlug && normalizedThinkingEffort === 'min') ? 'Light'
+              : null;
 
   let effortStatus = 'unverified';
   if (observedEffortLabel) {

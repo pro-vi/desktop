@@ -12,15 +12,18 @@ export function pageHelpers() {
 
   // Checks whether an ancestor hides or blocks pointer interaction with the node
   // (e.g. a two-view picker keeping the inactive view in the DOM at opacity: 0).
+  // `pointer-events` and `visibility` are CSS-inherited and overridable by
+  // descendants (e.g. floating thread composers nested in `pointer-events: none`
+  // overlays with `pointer-events: auto` on the form), so check them on `node`.
   const isOccluded = (node) => {
     if (!node) return true;
+    const selfStyle = window.getComputedStyle(node);
+    if (selfStyle.pointerEvents === 'none' || selfStyle.visibility === 'hidden') return true;
     for (let cur = node; cur && cur.nodeType === 1; cur = cur.parentElement) {
       if (cur.hasAttribute?.('inert') || cur.getAttribute?.('aria-hidden') === 'true') return true;
       const style = window.getComputedStyle(cur);
       if (
         style.display === 'none' ||
-        style.visibility === 'hidden' ||
-        style.pointerEvents === 'none' ||
         parseFloat(style.opacity || '1') === 0
       ) {
         return true;
@@ -223,11 +226,23 @@ export function readAttachments(a, h) {
     .flatMap((each) => String(each.getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean))
     .map((id) => String(document.getElementById(id)?.textContent || '').trim())
     .find(Boolean) || '';
-  const items = outermost.map((node) => ({
-    text: (h.textOf(node).replace(/\s+/g, ' ').trim() || describedText(node).replace(/\s+/g, ' ')).slice(0, 200),
-    pending: h.matchesAny(node, a.attachmentPending) || h.all(a.attachmentPending, node).some(h.visible),
-    error: h.matchesAny(node, a.attachmentError) || h.all(a.attachmentError, node).some(h.visible)
-  }));
+  const ariaFileLabel = (node) => {
+    const btn = node.querySelector?.('button[aria-label^="Remove "], button[aria-label^="remove "]');
+    const raw = String(btn?.getAttribute?.('aria-label') || '').trim();
+    return raw.replace(/^remove\s+/i, '').trim();
+  };
+  const items = outermost.map((node) => {
+    const visibleText = h.textOf(node).replace(/\s+/g, ' ').trim();
+    const ariaName = ariaFileLabel(node);
+    const combined = visibleText
+      ? (ariaName && !visibleText.toLowerCase().includes(ariaName.toLowerCase()) ? `${visibleText} ${ariaName}` : visibleText)
+      : (ariaName || describedText(node).replace(/\s+/g, ' '));
+    return {
+      text: combined.slice(0, 200),
+      pending: h.matchesAny(node, a.attachmentPending) || h.all(a.attachmentPending, node).some(h.visible),
+      error: h.matchesAny(node, a.attachmentError) || h.all(a.attachmentError, node).some(h.visible)
+    };
+  });
   const errorTexts = roots.flatMap((root) => h.all(a.attachmentError, root))
     .filter(h.visible)
     .map((node) => h.textOf(node).replace(/\s+/g, ' ').trim().slice(0, 200))
