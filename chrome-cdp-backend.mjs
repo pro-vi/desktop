@@ -2,7 +2,6 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
-import { readChatGptResponseMode } from './chatgpt-response-mode.mjs';
 import { rendererEvaluationError } from './browser-backend.mjs';
 import { captureNetworkJsonOverCdp } from './network-json-capture.mjs';
 
@@ -448,16 +447,6 @@ class ChromeCdpPageAdapter {
 
   isClosed() {
     return this.closed;
-  }
-
-  async readResponseMode(options) {
-    return await readChatGptResponseMode({
-      ...options,
-      sendCommand: (method, params) => this.client.send(method, params, this.sessionId),
-      subscribe: (method, handler) => this.client.on(method, (params, sessionId) => {
-        if (sessionId === this.sessionId) handler(params);
-      })
-    });
   }
 
   async captureNetworkJson(options) {
