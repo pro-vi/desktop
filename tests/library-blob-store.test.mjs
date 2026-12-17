@@ -243,11 +243,11 @@ test('library blob store: corruption and unsupported schema fail distinctly on v
     algorithm: 'sha256',
     hash: 'b'.repeat(64),
     contentHash: 'c'.repeat(64),
-    byteLength: Buffer.byteLength('{"schemaVersion":2}')
+    byteLength: Buffer.byteLength('{"schemaVersion":3}')
   };
   const unsupportedPath = store.pathFor(unsupportedRef);
   await fs.mkdir(path.dirname(unsupportedPath), { recursive: true, mode: 0o700 });
-  await fs.writeFile(unsupportedPath, '{"schemaVersion":2}', { mode: 0o600 });
+  await fs.writeFile(unsupportedPath, '{"schemaVersion":3}', { mode: 0o600 });
   await assert.rejects(() => store.getSnapshot(unsupportedRef), /library_blob_schema_unsupported/);
 
   const unsupportedNormalizationBytes = Buffer.from(JSON.stringify({
@@ -285,7 +285,7 @@ test('library blob store: snapshot replay preserves an unsupported-schema error'
     },
     capturedAt: capture.capturedAt
   }, { hashBytes: constantHash });
-  const unsupportedBytes = Buffer.from('{"schemaVersion":2}');
+  const unsupportedBytes = Buffer.from('{"schemaVersion":3}');
   const existingPath = store.pathFor({
     kind: 'snapshot',
     algorithm: 'sha256',
