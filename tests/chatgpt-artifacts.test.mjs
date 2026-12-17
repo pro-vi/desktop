@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 
 import { identityFromOwnedLocation } from '../conversation-identity.mjs';
 import { createPrivateLibraryBlobStore, makeTranscriptSnapshotV2 } from '../library-blob-store.mjs';
@@ -11,6 +12,7 @@ import { detectForbiddenSecret } from '../privacy-projection.mjs';
 import { locationFromConversationUrl } from '../provider-location.mjs';
 import {
   downloadChatGptConversationFiles,
+  downloadChatGptFileViaPage,
   revalidateChatGptFileDescriptor
 } from '../providers/chatgpt/artifacts.mjs';
 import { projectChatGptBackendPages } from '../providers/chatgpt/backend-parser.mjs';
@@ -163,4 +165,49 @@ test('replacing an asset at the same position fails closed with conversation_cha
     }),
     /conversation_scope_mismatch/
   );
+});
+
+test('downloadChatGptFileViaPage executes in-page fetch script cleanly and writes verified bytes without exposing signed URLs', async (t) => {
+  const outDir = await tempDir(t, 'via-page');
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
+  const page = {
+    evaluate: async (script) => {
+      const ctx = {
+        AbortController,
+        setTimeout,
+        clearTimeout,
+        Uint8Array,
+        btoa: (str) => Buffer.from(str, 'binary').toString('base64'),
+        encodeURIComponent,
+        fetch: async (url) => {
+          if (url === '/api/auth/session') {
+            return { ok: true, json: async () => ({ accessToken: 'eyJ-secret-token' }) };
+          }
+          if (String(url).startsWith('/backend-api/estuary/content')) {
+            return {
+              ok: true,
+              headers: new Map([['content-type', 'image/png'], ['content-length', String(pngBytes.length)]]),
+              arrayBuffer: async () => pngBytes.buffer.slice(pngBytes.byteOffset, pngBytes.byteOffset + pngBytes.byteLength)
+            };
+          }
+          return { ok: false, status: 404, headers: new Map() };
+        }
+      };
+      return await vm.runInNewContext(script, ctx);
+    }
+  };
+  const saved = await downloadChatGptFileViaPage(page, {
+    assetId: 'sediment://file_img_test',
+    conversationId: CONV_ID,
+    fileName: 'generated-image.png',
+    mime: 'image/png',
+    outDir,
+    maxBytesPerFile: 1024 * 1024,
+    timeoutMs: 5_000
+  });
+  assert.equal(saved.ok, true);
+  assert.equal(saved.bytes, pngBytes.length);
+  assert.equal(saved.mime, 'image/png');
+  assert.deepEqual(await fs.readFile(saved.path), pngBytes);
+  assert.equal(detectForbiddenSecret(JSON.stringify(saved)).forbidden, false);
 });

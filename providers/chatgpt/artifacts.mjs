@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { atomicWriteFile } from '../../fs-utils.mjs';
 
 import {
   parseArtifactKey,
@@ -13,6 +14,45 @@ import {
 } from '../../conversation-identity.mjs';
 import { assertNoForbiddenSecrets } from '../../privacy-projection.mjs';
 
+const EXT_BY_MIME = Object.freeze({
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+  'application/pdf': '.pdf',
+  'text/markdown': '.md',
+  'text/plain': '.txt',
+  'text/csv': '.csv',
+  'application/json': '.json',
+  'application/zip': '.zip'
+});
+
+function sanitizeOutputFileName(rawName, mime = null) {
+  const base = path.basename(String(rawName || '').replace(/[\r\n\t\0\\/:*?"<>|]+/g, ' ').trim())
+    .replace(/^\.+/, '')
+    .slice(0, 160);
+  const fallbackExt = EXT_BY_MIME[String(mime || '').toLowerCase().split(';')[0].trim()] || '';
+  if (!base) return `artifact-${crypto.randomBytes(4).toString('hex')}${fallbackExt}`;
+  if (!path.extname(base) && fallbackExt) return `${base}${fallbackExt}`;
+  return base;
+}
+
+async function allocateOutputPath(outDir, rawName, mime = null) {
+  const safeName = sanitizeOutputFileName(rawName, mime);
+  const ext = path.extname(safeName);
+  const stem = ext ? safeName.slice(0, -ext.length) : safeName;
+  for (let i = 0; i < 100; i += 1) {
+    const candidateName = i === 0 ? safeName : `${stem}-${i + 1}${ext}`;
+    const candidate = path.join(outDir, candidateName);
+    try {
+      await fs.access(candidate);
+    } catch {
+      return candidate;
+    }
+  }
+  return path.join(outDir, `${stem}-${crypto.randomBytes(4).toString('hex')}${ext}`);
+}
+
 function artifactError(code, data = {}) {
   const err = new Error(code);
   err.code = code;
@@ -23,14 +63,22 @@ function artifactError(code, data = {}) {
 function collectTurnDescriptors(turns = []) {
   const byFileKey = new Map();
   const byTurnSlot = new Map();
-  for (const turn of Array.isArray(turns) ? turns : []) {
+  const list = Array.isArray(turns) ? turns : [];
+  for (let turnIndex = 0; turnIndex < list.length; turnIndex += 1) {
+    const turn = list[turnIndex];
     const allFiles = [
       ...(Array.isArray(turn.attachments) ? turn.attachments : []),
       ...(Array.isArray(turn.artifacts) ? turn.artifacts : [])
     ];
     for (const desc of allFiles) {
       if (!desc?.fileKey) continue;
-      const entry = { turnId: turn.turnId, role: turn.role, descriptor: desc };
+      const entry = {
+        turnId: turn.turnId,
+        turnIndex: Number.isSafeInteger(turn.ordinal) ? turn.ordinal : turnIndex,
+        exchangeId: turn.exchangeId ?? null,
+        role: turn.role,
+        descriptor: desc
+      };
       byFileKey.set(desc.fileKey, entry);
       const slotKey = `${turn.turnId}::${desc.ownership}::${desc.kind}::${desc.occurrenceWithinMessage}`;
       byTurnSlot.set(slotKey, entry);
@@ -186,4 +234,121 @@ export async function downloadChatGptConversationFiles({
   };
   assertNoForbiddenSecrets(outcome, { field: 'downloadChatGptConversationFiles' });
   return outcome;
+}
+
+// Downloads a ChatGPT file or generated image strictly inside the authenticated
+// chatgpt.com renderer without exposing session tokens or signed download URLs
+// outside the browser process.
+export async function downloadChatGptFileViaPage(page, {
+  assetId,
+  conversationId,
+  fileName,
+  mime = null,
+  outDir,
+  maxBytesPerFile = 100 * 1024 * 1024,
+  timeoutMs = 20_000
+} = {}) {
+  const cleanAssetId = String(assetId || '').replace(/^(?:sediment|file-service):\/\//i, '').trim();
+  if (!cleanAssetId) return { ok: false, reason: 'download_unavailable' };
+  if (!page || typeof page.evaluate !== 'function') return { ok: false, reason: 'download_unavailable' };
+
+  const cap = Math.max(1, Number(maxBytesPerFile) || 100 * 1024 * 1024);
+  const timeout = Math.max(1_000, Number(timeoutMs) || 20_000);
+
+  const fetched = await page.evaluate(`(async () => {
+    const assetId = ${JSON.stringify(cleanAssetId)};
+    const convId = ${JSON.stringify(String(conversationId || ''))};
+    const maxBytes = ${cap};
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), ${timeout});
+    try {
+      const sess = await fetch('/api/auth/session', { credentials: 'include', signal: controller.signal })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null);
+      const authHeaders = sess?.accessToken ? { Authorization: 'Bearer ' + sess.accessToken } : {};
+
+      const readBinaryResponse = async (res) => {
+        if (!res || !res.ok) return null;
+        const ct = String(res.headers?.get?.('content-type') || '').trim();
+        if (ct.toLowerCase().startsWith('text/html')) return null;
+        const lenHeader = Number(res.headers?.get?.('content-length') || '0');
+        if (Number.isFinite(lenHeader) && lenHeader > maxBytes) {
+          return { ok: false, reason: 'size_limit_exceeded', maxBytes };
+        }
+        const buf = await res.arrayBuffer();
+        if (buf.byteLength === 0) return null;
+        if (buf.byteLength > maxBytes) {
+          return { ok: false, reason: 'size_limit_exceeded', maxBytes };
+        }
+        const bytes = new Uint8Array(buf);
+        const chunks = [];
+        for (let i = 0; i < bytes.length; i += 0x8000) {
+          chunks.push(String.fromCharCode(...bytes.subarray(i, i + 0x8000)));
+        }
+        return {
+          ok: true,
+          base64: btoa(chunks.join('')),
+          mime: ct ? ct.split(';')[0].trim() : null,
+          bytes: bytes.length
+        };
+      };
+
+      // Strategy 1: same-origin estuary endpoint (works for both uploads and generated images).
+      try {
+        const estUrl = '/backend-api/estuary/content?id=' + encodeURIComponent(assetId) +
+          (convId ? '&conversation_id=' + encodeURIComponent(convId) : '');
+        const estRes = await fetch(estUrl, { credentials: 'include', headers: authHeaders, signal: controller.signal });
+        const out = await readBinaryResponse(estRes);
+        if (out) return out;
+      } catch {}
+
+      // Strategy 2: resolve temporary download metadata in-page and fetch binary without returning the signed URL.
+      try {
+        const metaUrl = '/backend-api/files/download/' + encodeURIComponent(assetId) +
+          (convId ? '?conversation_id=' + encodeURIComponent(convId) : '');
+        const metaRes = await fetch(metaUrl, { credentials: 'include', headers: authHeaders, signal: controller.signal });
+        if (metaRes.ok) {
+          const meta = await metaRes.json().catch(() => null);
+          const dlUrl = typeof meta?.download_url === 'string' && meta.download_url.startsWith('https://')
+            ? meta.download_url
+            : null;
+          if (dlUrl) {
+            const binRes = await fetch(dlUrl, { signal: controller.signal });
+            const out = await readBinaryResponse(binRes);
+            if (out) return { ...out, suggestedName: typeof meta?.file_name === 'string' ? meta.file_name : null };
+          }
+        }
+      } catch {}
+
+      return { ok: false, reason: 'download_unavailable' };
+    } catch (error) {
+      return { ok: false, reason: error?.name === 'AbortError' ? 'timeout' : 'download_unavailable' };
+    } finally {
+      clearTimeout(timer);
+    }
+  })()`);
+
+  if (!fetched?.ok) {
+    return {
+      ok: false,
+      reason: fetched?.reason || 'download_unavailable',
+      ...(fetched?.maxBytes ? { maxBytes: fetched.maxBytes } : {})
+    };
+  }
+  const buffer = Buffer.from(String(fetched.base64 || ''), 'base64');
+  if (buffer.length === 0) return { ok: false, reason: 'artifact_invalid' };
+  if (buffer.length > cap) return { ok: false, reason: 'size_limit_exceeded', maxBytes: cap };
+
+  await fs.mkdir(outDir, { recursive: true });
+  const effectiveMime = fetched.mime || mime || null;
+  const targetPath = await allocateOutputPath(outDir, fetched.suggestedName || fileName, effectiveMime);
+  await atomicWriteFile(targetPath, buffer, { mode: 0o600 });
+  const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
+  return {
+    ok: true,
+    path: targetPath,
+    bytes: buffer.length,
+    mime: effectiveMime,
+    sha256
+  };
 }

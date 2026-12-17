@@ -7,7 +7,14 @@ import { normalizeChatGptModeIntent, normalizeChatGptModelIntent } from './chatg
 import { locationFromConversationUrl, parseChatGptEntryTarget } from './chatgpt-location.mjs';
 import { parseChatGptRecipient, parseDotBinding, assertSameDotBinding, parseDotCursor, encodeDotCursor, parseDotMessageBatch } from './chatgpt-recipient.mjs';
 import { dotPageScript, parseDotPageObservation } from './chatgpt-dot-ui.mjs';
-import { providerConversationIdFromOwnedLocation } from './conversation-identity.mjs';
+import {
+  identityFromOwnedLocation,
+  providerConversationIdFromOwnedLocation
+} from './conversation-identity.mjs';
+import {
+  downloadChatGptFileViaPage,
+  revalidateChatGptFileDescriptor
+} from './providers/chatgpt/artifacts.mjs';
 import { modeIntentForResponseModeEvidence } from './providers/chatgpt/response-metadata.mjs';
 import { ProviderCore } from './provider-core.mjs';
 import { parsePickerRequest, pickerError } from './picker-contract.mjs';
@@ -57,6 +64,7 @@ import {
   chatgptMessageRole
 } from './providers/chatgpt/message-identity.mjs';
 import {
+  captureChatGptConversationV2,
   captureConversation,
   captureConversationBundle,
   chatgptFileCardName,
@@ -814,15 +822,121 @@ export class ChatGPTController {
     } catch {
       return keys.map((artifactKey) => ({ status: 'conversation_changed', artifactKey }));
     }
-    const providerConversationId = providerConversationIdFromOwnedLocation(
-      locationFromConversationUrl(target.chatUrl)
-    );
+    const ownedLocation = locationFromConversationUrl(target.chatUrl);
+    const providerConversationId = providerConversationIdFromOwnedLocation(ownedLocation);
+
+    const v2Keys = keys.filter((k) => k.startsWith('ca2_'));
+    const v1Keys = keys.filter((k) => !k.startsWith('ca2_'));
+    const outcomeByKey = new Map();
+
+    if (v2Keys.length > 0) {
+      const identity = identityFromOwnedLocation('profile-main', ownedLocation);
+      const liveCapture = await captureChatGptConversationV2(this.#chatPage, {
+        mode: 'full',
+        identity,
+        preferBackend: true,
+        maxCaptureBytes: 16 * 1024 * 1024,
+        timeoutMs
+      }).catch(() => null);
+      const liveTurns = Array.isArray(liveCapture?.turns) ? liveCapture.turns : [];
+      for (const artifactKey of v2Keys) {
+        if (liveTurns.length === 0) {
+          outcomeByKey.set(artifactKey, { status: 'download_failed', artifactKey, reason: 'capture_unavailable' });
+          continue;
+        }
+        let matched;
+        try {
+          matched = revalidateChatGptFileDescriptor({
+            requestedKey: artifactKey,
+            expectedIdentity: identity,
+            liveIdentity: identity,
+            liveTurns
+          });
+        } catch (err) {
+          const code = err?.code || err?.message;
+          outcomeByKey.set(
+            artifactKey,
+            code === 'conversation_changed' || code === 'conversation_scope_mismatch'
+              ? { status: 'conversation_changed', artifactKey }
+              : { status: 'not_found', artifactKey }
+          );
+          continue;
+        }
+        const desc = matched.descriptor;
+        if (desc.downloadStatus === 'unavailable_on_provider') {
+          outcomeByKey.set(artifactKey, { status: 'download_failed', artifactKey, reason: 'download_unavailable' });
+          continue;
+        }
+        const saved = await downloadChatGptFileViaPage(this.page, {
+          assetId: desc.providerAssetId,
+          conversationId: providerConversationId,
+          fileName: desc.name,
+          mime: desc.mime,
+          outDir,
+          maxBytesPerFile,
+          timeoutMs
+        });
+        let postConvId = null;
+        try {
+          const postTarget = parseChatGptEntryTarget(await this.getUrl());
+          if (postTarget?.kind === 'canonical-conversation') {
+            postConvId = providerConversationIdFromOwnedLocation(locationFromConversationUrl(postTarget.chatUrl));
+          }
+        } catch {}
+        if (postConvId !== providerConversationId) {
+          if (saved?.path) await removeOwnedDownloadFile(outDir, saved.path).catch(() => {});
+          outcomeByKey.set(artifactKey, { status: 'conversation_changed', artifactKey });
+          continue;
+        }
+        if (!saved?.ok) {
+          if (saved?.reason === 'size_limit_exceeded') {
+            outcomeByKey.set(artifactKey, { status: 'size_limit_exceeded', artifactKey, maxBytes: saved.maxBytes || maxBytesPerFile });
+          } else {
+            outcomeByKey.set(artifactKey, { status: 'download_failed', artifactKey, reason: saved?.reason || 'download_unavailable' });
+          }
+          continue;
+        }
+        const providerMessageId = matched.turnId.startsWith('provider:')
+          ? matched.turnId.slice('provider:'.length)
+          : null;
+        outcomeByKey.set(artifactKey, {
+          status: 'downloaded',
+          artifactKey,
+          filePath: saved.path,
+          originalName: desc.name,
+          mime: saved.mime || desc.mime || null,
+          bytes: saved.bytes,
+          sha256: saved.sha256,
+          provenance: {
+            schemaVersion: 2,
+            artifactKey,
+            conversationUrl: target.chatUrl,
+            provider: identity.provider,
+            profileScopeId: identity.profileScopeId,
+            providerConversationId,
+            turnId: matched.turnId,
+            providerMessageId,
+            providerTurnIndex: matched.turnIndex,
+            ...(matched.exchangeId ? { exchangeId: matched.exchangeId } : {}),
+            ownership: desc.ownership,
+            occurrenceWithinMessage: desc.occurrenceWithinMessage,
+            assetFingerprint: desc.assetFingerprint,
+            name: desc.name,
+            kind: desc.kind
+          }
+        });
+      }
+      if (v1Keys.length === 0) {
+        return keys.map((k) => outcomeByKey.get(k) || { status: 'not_found', artifactKey: k });
+      }
+    }
+
     const bundle = await this.#captureConversationBundle({
       maxCaptureBytes: 16 * 1024 * 1024,
       providerConversationId
     });
     if (bundle.artifactInventory.status !== 'complete') {
-      return keys.map((artifactKey) => ({
+      return keys.map((artifactKey) => outcomeByKey.get(artifactKey) || ({
         status: 'download_failed',
         artifactKey,
         reason: 'capture_unavailable'
@@ -832,7 +946,7 @@ export class ChatGPTController {
       bundle.artifactInventory.items.map((descriptor) => [descriptor.artifactKey, descriptor])
     );
     const outcomes = [];
-    for (const artifactKey of keys) {
+    for (const artifactKey of v1Keys) {
       const descriptor = descriptorByKey.get(artifactKey);
       if (!descriptor) {
         outcomes.push({ status: 'not_found', artifactKey });
@@ -949,7 +1063,10 @@ export class ChatGPTController {
         }
       });
     }
-    return outcomes;
+    for (const outcome of outcomes) {
+      if (outcome?.artifactKey) outcomeByKey.set(outcome.artifactKey, outcome);
+    }
+    return keys.map((k) => outcomeByKey.get(k) || { status: 'not_found', artifactKey: k });
   }
 
   async #openComposerAction(options = {}) {

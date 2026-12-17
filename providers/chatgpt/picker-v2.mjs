@@ -457,6 +457,27 @@ async function clickCenter(page, rect) {
   await page.mouseUp(x, y, { button: 'left', clickCount: 1 });
 }
 
+function focusAndHoverOlderTrigger(_a, h) {
+  const trigger = Array.from(document.querySelectorAll('[role="menuitem"], [aria-haspopup="menu"]'))
+    .find((node) =>
+      node.getAttribute('aria-haspopup') === 'menu' &&
+      h.isActionable(node) &&
+      /older\s+models|legacy\s+models/i.test(`${h.textOf(node)} ${node.getAttribute('aria-label') || ''}`)
+    ) || null;
+  if (!trigger) return false;
+  const r = trigger.getBoundingClientRect();
+  const cx = Math.round(r.left + r.width / 2);
+  const cy = Math.round(r.top + r.height / 2);
+  try { trigger.focus?.(); } catch {}
+  try {
+    if (typeof PointerEvent === 'function') {
+      trigger.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true, pointerType: 'mouse', clientX: cx, clientY: cy }));
+      trigger.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerType: 'mouse', clientX: cx, clientY: cy }));
+    }
+  } catch {}
+  return true;
+}
+
 async function openOlderModelsSubmenu(page, read, olderTrigger, beforeCount, { timeoutMs = 1_200 } = {}) {
   const opened = (s) => (s?.modelItems?.length || 0) > beforeCount;
   // Wait briefly for View 2 slide-in animation to settle, then re-read the exact post-transition rect.
@@ -468,12 +489,17 @@ async function openOlderModelsSubmenu(page, read, olderTrigger, beforeCount, { t
   await page.moveMouse(Math.max(0, cx - 12), cy);
   await sleep(30);
   await page.moveMouse(cx, cy);
-  let state = await waitForPickerState(read, opened, { timeoutMs: Math.min(timeoutMs, 800), pollMs: 50 });
+  let state = await waitForPickerState(read, opened, { timeoutMs: Math.min(timeoutMs, 550), pollMs: 50 });
   if (opened(state)) return state;
-  await clickCenter(page, targetRect);
-  state = await waitForPickerState(read, opened, { timeoutMs: Math.min(timeoutMs, 700), pollMs: 50 });
+  // Unfocused/hidden Electron windows may not fire Radix hover timers from OS-level mouseMove;
+  // focus the SubTrigger and dispatch pointerenter/pointermove + ArrowRight directly.
+  await page.evaluate(pageScript(focusAndHoverOlderTrigger, {})).catch(() => {});
+  state = await waitForPickerState(read, opened, { timeoutMs: Math.min(timeoutMs, 450), pollMs: 50 });
   if (opened(state)) return state;
   await page.sendKey('ArrowRight').catch(() => {});
+  state = await waitForPickerState(read, opened, { timeoutMs: Math.min(timeoutMs, 500), pollMs: 50 });
+  if (opened(state)) return state;
+  await clickCenter(page, targetRect);
   return await waitForPickerState(read, opened, { timeoutMs: Math.min(timeoutMs, 500), pollMs: 50 });
 }
 
@@ -572,9 +598,16 @@ export async function discoverChatGptProviderOptions(page, { tabId = null, waitM
       switchedToView2 = true;
       state = await waitForPickerState(
         read,
-        (s) => Boolean((s?.modelItems?.length > 0) && !s?.slider),
-        { timeoutMs: waitMs }
+        (s) => Boolean((s?.modelItems?.length > 0) && !s?.slider && s?.olderTrigger?.rect),
+        { timeoutMs: Math.min(waitMs, 700) }
       );
+      if (!state?.modelItems?.length || state?.slider) {
+        state = await waitForPickerState(
+          read,
+          (s) => Boolean((s?.modelItems?.length > 0) && !s?.slider),
+          { timeoutMs: waitMs }
+        );
+      }
       rawModels = [...(state?.modelItems || [])];
 
       if (state?.olderTrigger?.rect && !state.olderTrigger.expanded) {
