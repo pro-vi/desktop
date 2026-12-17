@@ -2,8 +2,13 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 import { atomicWriteFile } from './fs-utils.mjs';
-import { DOT_SUBMISSION_STATES, parseChatGptRecipient, parseDotRunFields } from './chatgpt-recipient.mjs';
-import { MODE_READ_LIMIT, modeReadFailureDetail } from './chatgpt-response-mode.mjs';
+import {
+  DOT_SUBMISSION_STATES,
+  MODE_READ_LIMIT,
+  modeReadFailureDetail,
+  parseDotRunFields,
+  parseRunRecipient
+} from './run-recipient-contract.mjs';
 import { countRunFailures, parseRunFailure, restartRunFailure, strongerSubmission } from './run-failure.mjs';
 import {
   LIVE_RUN_STATUSES,
@@ -134,7 +139,7 @@ function normalizeRun(input = {}) {
   const status = normalizeRunStatus(input.status);
   const hasDotData = Object.hasOwn(input, 'dotBinding') || Object.hasOwn(input, 'dotSubmission') || Object.hasOwn(input, 'dotCursor') || input.logicalRequest?.recipient?.kind === 'dot' || input.logicalRequest?.operation === 'dot-talk';
   if (hasDotData && input.recipient?.kind !== 'dot') throw new Error('invalid_dot_run');
-  const recipient = input.recipient === undefined ? null : parseChatGptRecipient(input.recipient);
+  const recipient = input.recipient === undefined ? null : parseRunRecipient(input.recipient);
   const recipientFields = recipient?.kind === 'dot' ? parseDotRunFields(input) : {};
   if (recipient?.kind === 'dot' && status === 'success' && (
     input.kind !== 'send' || !recipientFields.dotBinding || !recipientFields.dotCursor || recipientFields.dotSubmission.state !== 'submitted'

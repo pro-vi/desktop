@@ -1,5 +1,8 @@
 import { locationFromConversationUrl } from './chatgpt-location.mjs';
 import { providerConversationIdFromOwnedLocation } from './conversation-identity.mjs';
+import { MODE_READ_LIMIT, modeReadFailureDetail } from './run-recipient-contract.mjs';
+
+export { MODE_READ_LIMIT, modeReadFailureDetail };
 
 // The mode an answer's model metadata names:
 // - a `-pro`, `-thinking` or `-instant` suffix after a numbered `gpt-`
@@ -37,10 +40,6 @@ export function modeIntentForResponseModeEvidence(evidence) {
   );
 }
 
-// An answer's mode is read at most this many times before a run reports that
-// it could not be read.
-export const MODE_READ_LIMIT = 3;
-
 // A read that failed for one of these reasons may succeed when made again: a
 // browser step failed, the page's conversation response was not seen or not
 // read, or the saved conversation did not yet hold the answer's metadata. Any
@@ -60,13 +59,6 @@ const RETRYABLE_MODE_READ_REASONS = Object.freeze([
 
 export function isRetryableModeReadFailure(reason) {
   return RETRYABLE_MODE_READ_REASONS.includes(reason) || /^conversation_response_status_(?:429|[5-9]\d\d)$/.test(reason);
-}
-
-// The browser's own words for a read step that threw, kept so a run record can
-// say why the read failed: the text as printable ASCII of bounded length, or
-// null when there is none.
-export function modeReadFailureDetail(text) {
-  return typeof text === 'string' ? text.replace(/[^\x20-\x7E]+/g, ' ').trim().slice(0, 200) || null : null;
 }
 
 export function responseModeEvidenceForMessage(value, { conversationUrl, providerMessageId } = {}) {
