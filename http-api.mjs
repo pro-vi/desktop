@@ -47,6 +47,7 @@ export function startHttpApi({
   transcriptSync,
   transcriptRead,
   transcriptQuery = null,
+  localArtifactIndex = null,
   catalogSync,
   requestExportGrant,
   providerTabOperations,
@@ -71,7 +72,7 @@ export function startHttpApi({
     stateDir, tabs, defaultTabId, vendors, tokenRef, onShow, onHide, onShutdown, onOpenArtifactsFolder,
     onWatchFoldersList, onAddWatchFolder, onRemoveWatchFolder, onOpenWatchFolder, onScanWatchFolder,
     getStatus, getCompatibilityStatus, getSettings, onRuntimeChanged, onRunsChanged, transcriptSync,
-    transcriptRead, transcriptQuery, catalogSync, requestExportGrant, idleTabCloseMs,
+    transcriptRead, transcriptQuery, localArtifactIndex, catalogSync, requestExportGrant, idleTabCloseMs,
     operationScopes: providerTabOperations,
     runStore: createRunStore(stateDir),
     // Read when a slot changes, because a later factory provides it.

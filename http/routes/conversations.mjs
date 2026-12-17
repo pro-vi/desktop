@@ -21,7 +21,8 @@ async function registerConversationArtifactOutcome({
   tabs,
   tabId,
   outDir,
-  controllerOutcome
+  controllerOutcome,
+  localArtifactIndex = null
 }) {
   const artifactKey = String(controllerOutcome?.artifactKey || '');
   if (controllerOutcome?.status !== 'downloaded') {
@@ -38,18 +39,39 @@ async function registerConversationArtifactOutcome({
       allowedRoots: [realOutDir]
     });
     const tabMeta = getTabMeta(tabs, tabId);
+    const artifactKind = provenance.kind === 'image' ? 'image' : 'file';
     const record = await registerArtifact({
       stateDir,
       tabId,
       tabKey: tabMeta?.key || null,
       vendorId: tabMeta?.vendorId || null,
-      kind: 'file',
+      kind: artifactKind,
       filePath: ready.realFilePath || ready.filePath,
       originalName: provenance.name,
       mime: controllerOutcome.mime || null,
       source: null,
       meta: { conversationArtifact: provenance }
     });
+    if (localArtifactIndex && typeof localArtifactIndex.recordDownload === 'function' && provenance.schemaVersion === 2) {
+      await localArtifactIndex.recordDownload({
+        fileKey: artifactKey,
+        identity: {
+          provider: provenance.provider,
+          profileScopeId: provenance.profileScopeId,
+          providerConversationId: provenance.providerConversationId
+        },
+        localArtifactId: record.id,
+        path: record.path,
+        name: record.name,
+        kind: artifactKind,
+        mime: record.mime,
+        bytes: Number.isSafeInteger(controllerOutcome.bytes)
+          ? controllerOutcome.bytes
+          : Number.isSafeInteger(ready?.stat?.size) ? ready.stat.size : null,
+        sha256: typeof controllerOutcome.sha256 === 'string' ? controllerOutcome.sha256 : null,
+        savedAt: record.savedAt
+      });
+    }
     return parseConversationArtifactDownloadOutcome({
       status: 'saved',
       artifactKey,
@@ -58,7 +80,7 @@ async function registerConversationArtifactOutcome({
         path: record.path,
         name: record.name,
         mime: record.mime,
-        kind: 'file',
+        kind: artifactKind,
         savedAt: record.savedAt
       },
       provenance
@@ -84,7 +106,7 @@ async function registerConversationArtifactOutcome({
 export function createConversationRoutes({
   stateDir, tabs, defaultTabId, vendors, projectsReady, getPersistedKeyMeta, assertChatTarget,
   persistKeyLocation, scopesForListedTab, requestOperationScopes, reserveOperationScopes,
-  releaseOperationScopes, assertTabNotBusy
+  releaseOperationScopes, assertTabNotBusy, localArtifactIndex = null
 }) {
   return {
     'POST /navigate': async ({ req, res, url, governor }) => {
@@ -398,6 +420,7 @@ export function createConversationRoutes({
                 tabs,
                 tabId,
                 outDir,
+                localArtifactIndex,
                 controllerOutcome: controllerOutcome || {
                   status: 'download_failed',
                   artifactKey,

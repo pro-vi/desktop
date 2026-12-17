@@ -450,8 +450,107 @@ export function emptyPartialConversationArtifactInventory(reason = 'compatibilit
   return parseConversationArtifactInventory({ status: 'partial', reason, items: [] });
 }
 
+const PROVENANCE_V2_REQUIRED_KEYS = Object.freeze([
+  'schemaVersion',
+  'artifactKey',
+  'conversationUrl',
+  'provider',
+  'profileScopeId',
+  'providerConversationId',
+  'turnId',
+  'providerMessageId',
+  'providerTurnIndex',
+  'occurrenceWithinMessage',
+  'assetFingerprint',
+  'name',
+  'kind'
+]);
+const PROVENANCE_V2_ALLOWED_KEYS = Object.freeze([
+  ...PROVENANCE_V2_REQUIRED_KEYS,
+  'exchangeId',
+  'ownership'
+]);
+
+function parseConversationArtifactProvenanceV2(value) {
+  const keys = Object.keys(value);
+  for (const key of keys) {
+    if (!PROVENANCE_V2_ALLOWED_KEYS.includes(key)) {
+      throw contractError('unexpected_fields', 'provenance');
+    }
+  }
+  for (const key of PROVENANCE_V2_REQUIRED_KEYS) {
+    if (!Object.hasOwn(value, key)) {
+      throw contractError('unexpected_fields', 'provenance');
+    }
+  }
+  if (!TURN_FILE_KINDS.includes(value.kind)) {
+    throw contractError('unknown_kind', 'provenance.kind');
+  }
+  const ownership = value.ownership === undefined ? 'assistant-artifact' : value.ownership;
+  if (!TURN_FILE_OWNERSHIPS.includes(ownership)) {
+    throw contractError('invalid_ownership', 'provenance.ownership');
+  }
+  const identity = parseConversationIdentity({
+    provider: value.provider,
+    profileScopeId: value.profileScopeId,
+    providerConversationId: value.providerConversationId
+  });
+  const turnId = typeof value.turnId === 'string' && value.turnId.trim() && value.turnId.length <= 600
+    ? value.turnId.trim()
+    : (() => { throw contractError('invalid_turn_id', 'provenance.turnId'); })();
+  const providerMessageId = value.providerMessageId === null
+    ? null
+    : parseProviderMessageId(value.providerMessageId, 'provenance.providerMessageId');
+  const providerTurnIndex = parseInteger(value.providerTurnIndex, 'provenance.providerTurnIndex');
+  const occurrenceWithinMessage = parseInteger(
+    value.occurrenceWithinMessage,
+    'provenance.occurrenceWithinMessage'
+  );
+  if (typeof value.assetFingerprint !== 'string' || !SHA256_PATTERN.test(value.assetFingerprint)) {
+    throw contractError('invalid_asset_fingerprint', 'provenance.assetFingerprint');
+  }
+  const exchangeId = value.exchangeId === undefined || value.exchangeId === null
+    ? null
+    : typeof value.exchangeId === 'string' && value.exchangeId.trim() && value.exchangeId.length <= 256
+      ? value.exchangeId.trim()
+      : (() => { throw contractError('invalid_exchange_id', 'provenance.exchangeId'); })();
+  const expectedKey = createConversationFileKeyV2({
+    identity,
+    turnId,
+    ownership,
+    kind: value.kind,
+    occurrenceWithinMessage,
+    assetFingerprint: value.assetFingerprint
+  });
+  if (parseArtifactKey(value.artifactKey, 'provenance.artifactKey', { allowV2: true }) !== expectedKey) {
+    throw contractError('contradictory_artifact_key', 'provenance.artifactKey');
+  }
+  const parsed = Object.freeze({
+    schemaVersion: CONVERSATION_ARTIFACT_CONTRACT_VERSION_V2,
+    artifactKey: expectedKey,
+    conversationUrl: parseCanonicalConversationUrl(value.conversationUrl, 'provenance.conversationUrl'),
+    provider: identity.provider,
+    profileScopeId: identity.profileScopeId,
+    providerConversationId: identity.providerConversationId,
+    turnId,
+    providerMessageId,
+    providerTurnIndex,
+    ...(Object.hasOwn(value, 'exchangeId') ? { exchangeId } : {}),
+    ...(Object.hasOwn(value, 'ownership') ? { ownership } : {}),
+    occurrenceWithinMessage,
+    assetFingerprint: value.assetFingerprint,
+    name: parseName(value.name, 'provenance.name'),
+    kind: value.kind
+  });
+  assertNoForbiddenSecrets(parsed, { field: 'provenance', errorCode: 'privacy_projection_forbidden' });
+  return parsed;
+}
+
 export function parseConversationArtifactProvenance(value) {
   if (!isRecord(value)) throw contractError('expected_object', 'provenance');
+  if (value.schemaVersion === CONVERSATION_ARTIFACT_CONTRACT_VERSION_V2) {
+    return parseConversationArtifactProvenanceV2(value);
+  }
   assertExactKeys(value, [
     'schemaVersion',
     'artifactKey',

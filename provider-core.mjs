@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -358,6 +359,8 @@ export class ProviderCore {
     this.onMutationResolved = typeof onMutationResolved === 'function' ? onMutationResolved : null;
     this.timings = Object.freeze({ ...DEFAULT_TIMINGS, ...(adapter.timings || {}), ...timings });
     this.exclusiveTail = Promise.resolve();
+    this.exclusiveStorage = new AsyncLocalStorage();
+    this.exclusiveToken = Symbol('ProviderCore.exclusive');
     this.blocked = false;
     this.quarantined = false;
     this.quarantineReason = null;
@@ -408,10 +411,14 @@ export class ProviderCore {
     }
   }
 
-  // FIFO exclusive execution lock for this tab. A failed task releases the lock
-  // for subsequent callers while keeping operations strictly serialized.
+  // FIFO exclusive execution lock for this tab. Reentrant calls from the same
+  // async execution context run inline so nested controller operations cannot
+  // deadlock, while concurrent callers stay strictly serialized.
   runExclusive(fn) {
-    const run = this.exclusiveTail.then(fn);
+    if (this.exclusiveStorage.getStore() === this.exclusiveToken) {
+      return Promise.resolve().then(fn);
+    }
+    const run = this.exclusiveTail.then(() => this.exclusiveStorage.run(this.exclusiveToken, fn));
     this.exclusiveTail = run.catch(() => {});
     return run;
   }
@@ -573,6 +580,239 @@ export class ProviderCore {
       };
     };
     return options.alreadyExclusive ? await execute() : await this.runExclusive(execute);
+  }
+
+  async prepareChatEntry({ chatUrl = null, projectUrl = null, timeoutMs = 30_000 } = {}) {
+    return await this.runExclusive(async () => {
+      this.#assertNotQuarantined();
+      const ctx = this.#adapterContext();
+      if (typeof this.adapter.entry.prepareEntry === 'function') {
+        await this.adapter.entry.prepareEntry(ctx, { chatUrl, projectUrl, timeoutMs });
+      } else {
+        const currentUrl = await this.getUrl().catch(() => '');
+        const url = chatUrl || projectUrl || this.adapter.location.freshChatUrl(currentUrl);
+        if (url && currentUrl !== url) await this.navigate(url);
+      }
+      const ready = await this.ensureReady({ timeoutMs });
+      return {
+        url: ready.url || (await this.getUrl().catch(() => '')),
+        ready
+      };
+    });
+  }
+
+  async readConversationText({ maxChars = 200_000, includeTranscriptText = false, timeoutMs = 30_000 } = {}) {
+    return await this.runExclusive(async () => {
+      const cap = Math.max(0, Math.floor(Number(maxChars) || 0));
+      const captured = await this.captureConversation({ mode: 'full', timeoutMs });
+      const turns = Array.isArray(captured?.turns) ? captured.turns : [];
+      const transcriptText = turns
+        .map((turn) => {
+          const heading = turn?.role === 'user' ? 'User' : 'Assistant';
+          const body = String(turn?.text || '').trim();
+          return body ? `${heading}:\n${body}` : `${heading}:`;
+        })
+        .join('\n\n');
+      const truncated = cap > 0 && transcriptText.length > cap;
+      const text = truncated ? transcriptText.slice(0, cap) : transcriptText;
+      const projection = {
+        text,
+        truncated,
+        totalChars: transcriptText.length,
+        turnCount: turns.length,
+        complete: Boolean(captured?.complete),
+        ...(includeTranscriptText ? { transcriptText } : {})
+      };
+      assertNoForbiddenSecrets(projection, { field: 'readConversationText' });
+      return projection;
+    });
+  }
+
+  async send(options = {}) {
+    const {
+      text = '',
+      prompt = text,
+      timeoutMs = 60_000,
+      stopAfterSend = false,
+      onProgress = null,
+      recordSubmission = null,
+      onStageChange = null,
+      chatUrl = null,
+      projectUrl = null,
+      expectedProfileScopeId = null
+    } = options;
+    const body = String(prompt ?? '');
+    if (!body.trim()) throw namedError('missing_prompt');
+    if (body.length > 200_000) throw namedError('prompt_too_large');
+    this.#assertNotQuarantined();
+
+    const attemptId = crypto.randomUUID();
+    this.activeAttemptId = attemptId;
+    const submission = createSubmissionAttempt({
+      attemptId,
+      step: 'navigate',
+      recordSubmission,
+      onStageChange
+    });
+    const run = {
+      attemptId,
+      kind: 'send',
+      requested: false,
+      requestedAt: null,
+      reason: null,
+      onProgress,
+      sendClicked: false,
+      pageNotices: [],
+      submission
+    };
+    this.currentRun = run;
+    this.lastSubmissionAttempt = submission;
+
+    let scopedIdentity = null;
+    let mutationStarted = false;
+    const assertAttemptActive = () => {
+      if (this.activeAttemptId !== attemptId || this.quarantined) {
+        throw namedError('stale_attempt_ignored', { attemptId, activeAttemptId: this.activeAttemptId });
+      }
+    };
+
+    try {
+      const ctx = this.#adapterContext({ attemptId, submission, assertAttemptActive });
+      const currentUrlBefore = await this.getUrl().catch(() => '');
+      let targetUrl = chatUrl || null;
+      if (!targetUrl && !projectUrl && currentUrlBefore) {
+        try {
+          const liveLoc = locationFromConversationUrl(currentUrlBefore, { provider: this.vendorId });
+          if (liveLoc) targetUrl = currentUrlBefore;
+        } catch {}
+      }
+      if (targetUrl) {
+        const loc = locationFromConversationUrl(targetUrl, { provider: this.vendorId });
+        if (expectedProfileScopeId) {
+          assertLocationMatchesScope(loc, expectedProfileScopeId, { expectedProvider: this.vendorId });
+        }
+        scopedIdentity = identityFromOwnedLocation(this.profileNamespace, loc);
+      }
+
+      if (typeof this.adapter.entry.prepareEntry === 'function') {
+        await this.adapter.entry.prepareEntry(ctx, { chatUrl: targetUrl, projectUrl, timeoutMs });
+      } else {
+        const dest = targetUrl || projectUrl || this.adapter.location.freshChatUrl(currentUrlBefore);
+        if (dest && currentUrlBefore !== dest) await this.navigate(dest);
+      }
+      const ready = await this.ensureReady({ timeoutMs });
+      submission.documentUrl = ready.url || (await this.getUrl().catch(() => null));
+      if (!scopedIdentity && submission.documentUrl) {
+        try {
+          const liveLoc = locationFromConversationUrl(submission.documentUrl, { provider: this.vendorId });
+          scopedIdentity = identityFromOwnedLocation(this.profileNamespace, liveLoc);
+        } catch {}
+      }
+      submission.scopedIdentity = scopedIdentity;
+
+      submission.step = 'mode';
+      if (typeof this.adapter.entry.ensureSurface === 'function') {
+        await this.adapter.entry.ensureSurface(ctx, {
+          surface: null,
+          pickerIntent: parsePickerRequest({}),
+          research: false,
+          imageGeneration: false
+        });
+      }
+
+      submission.step = 'send';
+      const baseline = await this.adapter.wait.readBaseline(ctx);
+      submission.preSendBaseline = baseline;
+      const typing = typeof this.adapter.composer.stagePrompt === 'function'
+        ? await this.adapter.composer.stagePrompt(ctx, { prompt: body, baseline })
+        : await this.#defaultStagePrompt(ctx, { prompt: body, baseline });
+
+      if (typeof this.adapter.composer.awaitSendReady === 'function') {
+        await this.adapter.composer.awaitSendReady(ctx, {
+          prompt: body,
+          baseline,
+          confirmedPicker: null,
+          attachmentReport: [],
+          imageTool: null
+        });
+      }
+      this.#throwIfStopRequested();
+      assertAttemptActive();
+
+      if (scopedIdentity) {
+        mutationStarted = true;
+        await this.onMutationStart?.({
+          identity: scopedIdentity,
+          identityKey: canonicalIdentityKey(scopedIdentity),
+          documentUrl: submission.documentUrl,
+          attemptId
+        });
+      }
+      await submission.recordDispatchPossible({ documentUrl: submission.documentUrl });
+      this.#throwIfStopRequested();
+      assertAttemptActive();
+
+      const sendReceipt = await this.adapter.composer.clickSend(ctx, {
+        prompt: body,
+        baseline,
+        confirmedPicker: null,
+        attachmentReport: [],
+        imageTool: null
+      });
+      run.sendClicked = true;
+      assertAttemptActive();
+      if (sendReceipt?.acknowledged) {
+        submission.recordSubmissionObserved(sendReceipt);
+      }
+
+      let stopped = null;
+      if (stopAfterSend) {
+        stopped = await this.requestStop({ reason: 'stop_after_send' });
+      }
+      const conversationUrl = await this.getUrl().catch(() => submission.documentUrl);
+      if (scopedIdentity && mutationStarted) {
+        await this.onMutationResolved?.({
+          identity: scopedIdentity,
+          identityKey: canonicalIdentityKey(scopedIdentity),
+          state: 'idle',
+          attemptId
+        });
+      }
+      const sendResult = {
+        ok: true,
+        sent: true,
+        vendorId: this.vendorId,
+        attemptId,
+        submissionStage: submission.stage,
+        conversationUrl,
+        sendReceipt,
+        typing,
+        ...(stopped ? { stopped } : {})
+      };
+      assertNoForbiddenSecrets(sendResult, { field: 'sendResult' });
+      return sendResult;
+    } catch (error) {
+      if (error && typeof error === 'object') {
+        error.attemptId = attemptId;
+        error.submissionStage = submission.stage;
+        stampRunFailure(error, submission);
+      }
+      if (scopedIdentity && mutationStarted) {
+        const nextMutationState = submission.stage === 'not_submitted' ? 'idle' : 'submission_uncertain';
+        try {
+          await this.onMutationResolved?.({
+            identity: scopedIdentity,
+            identityKey: canonicalIdentityKey(scopedIdentity),
+            state: nextMutationState,
+            attemptId
+          });
+        } catch {}
+      }
+      throw error;
+    } finally {
+      if (this.currentRun === run) this.currentRun = null;
+      if (this.activeAttemptId === attemptId) this.activeAttemptId = null;
+    }
   }
 
   async downloadConversationArtifacts(options = {}) {
@@ -1030,21 +1270,36 @@ export class ProviderCore {
     let mismatch = null;
     for (let attempt = 1; attempt <= 2; attempt += 1) {
       await this.page.sendKey('A', { modifiers: [process.platform === 'darwin' ? 'meta' : 'control'] });
+      await this.evalScript((a, h) => {
+        const node = h.first(a.composer);
+        if (!node) return;
+        if (node.matches?.('textarea, input')) node.select?.();
+        else window.getSelection?.()?.selectAllChildren(node);
+      }, selectors).catch(() => {});
       await this.page.sendKey('Backspace');
       const lines = prompt.split('\n');
       for (let i = 0; i < lines.length; i += 1) {
         this.#throwIfStopRequested();
         if (lines[i]) await this.page.insertText(lines[i]);
         if (i < lines.length - 1) {
-          await ctx.submission.recordDispatchPossible({ reason: 'shift_return_newline' });
+          await ctx.submission.recordDispatchPossible({ reason: 'shift_enter_newline' });
           this.#throwIfStopRequested();
-          await this.page.sendKey('Return', { modifiers: ['shift'] });
+          await this.page.sendKey('Enter', { modifiers: ['shift'] });
         }
       }
       const afterTyping = await this.evalScript(readTurns, selectors);
       if (afterTyping.userTurns > Number(baseline?.userTurns || 0)) {
-        ctx.submission.recordSubmissionObserved({ observedBy: 'early_user_turn' });
-        throw namedError('prompt_sent_early', { userTurns: afterTyping.userTurns });
+        const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+        const latestUser = typeof this.adapter.composer.readLastUserText === 'function'
+          ? await this.adapter.composer.readLastUserText(ctx).catch(() => null)
+          : null;
+        const promptOneLine = norm(prompt);
+        const latestOneLine = norm(latestUser);
+        const matchesPrompt = !latestOneLine || promptOneLine.includes(latestOneLine) || latestOneLine.includes(promptOneLine);
+        if (matchesPrompt) {
+          ctx.submission.recordSubmissionObserved({ observedBy: 'early_user_turn' });
+          throw namedError('prompt_sent_early', { userTurns: afterTyping.userTurns });
+        }
       }
       const staged = await this.evalScript(readComposer, selectors);
       if (!staged?.found) throw namedError('missing_staged_prompt', { reason: 'composer_not_found' });

@@ -143,6 +143,7 @@ export const RUN_FAILURE_CODES = Object.freeze({
   // capture: reading the finished answer and its files from the page
   answer_capture_failed: code('capture', 'Answer not captured'),
   conversation_capture_timeout: code('capture', 'Capture timed out'),
+  conversation_artifacts_unsupported: code('capture', 'Conversation artifacts unsupported'),
   image_download_failed: code('capture', 'Image not saved'),
   file_reader_error: code('capture', 'File not read'),
   // finalize: what http-api.mjs checks and writes after the provider answered
