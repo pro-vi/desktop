@@ -673,9 +673,12 @@ export function normalizeLiveCaptureV2({ identity, rawTurns = [] } = {}) {
 
     let turnIdentity;
     let turnId;
-    if (raw.providerMessageId !== null && raw.providerMessageId !== undefined) {
+    const rawProviderMessageId = raw.providerMessageId !== null && raw.providerMessageId !== undefined
+      ? raw.providerMessageId
+      : (raw.identity?.kind === 'provider' ? raw.identity.providerMessageId : null);
+    if (rawProviderMessageId !== null && rawProviderMessageId !== undefined) {
       const providerMessageId = parseTranscriptProviderMessageId(
-        raw.providerMessageId,
+        rawProviderMessageId,
         `rawTurns.${ordinal}.providerMessageId`
       );
       if (providerIds.has(providerMessageId)) {

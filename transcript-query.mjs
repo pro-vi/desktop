@@ -293,7 +293,11 @@ function findTurnIndex(turns, turnRef, { isPartial }) {
 }
 
 function attachLocalDownload(descriptor, localLookup) {
-  const local = typeof localLookup === 'function' ? localLookup(descriptor.fileKey) : null;
+  const local = localLookup instanceof Map
+    ? (localLookup.get(descriptor.fileKey) || null)
+    : typeof localLookup === 'function'
+      ? localLookup(descriptor.fileKey)
+      : null;
   if (!local) return descriptor;
   return Object.freeze({
     ...descriptor,

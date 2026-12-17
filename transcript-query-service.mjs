@@ -60,9 +60,9 @@ function queryRequiresCompleteHistory(query) {
   return false;
 }
 
-function buildLocalArtifactLookup(localArtifactIndex, turns) {
+async function buildLocalArtifactLookup(localArtifactIndex, turns) {
   if (!localArtifactIndex || typeof localArtifactIndex.lookupMany !== 'function') {
-    return Promise.resolve(null);
+    return null;
   }
   const keys = [];
   for (const turn of Array.isArray(turns) ? turns : []) {
@@ -70,8 +70,9 @@ function buildLocalArtifactLookup(localArtifactIndex, turns) {
       if (typeof file?.fileKey === 'string' && file.fileKey) keys.push(file.fileKey);
     }
   }
-  if (keys.length === 0) return Promise.resolve(null);
-  return localArtifactIndex.lookupMany(keys);
+  if (keys.length === 0) return null;
+  const entries = await localArtifactIndex.lookupMany(keys);
+  return (fileKey) => entries.get(fileKey) || null;
 }
 
 function resolveRequestedIdentity(request) {
