@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 import { CHATGPT_CONTROLLER_MODULES } from '../chatgpt-controller-modules.mjs';
 import { DOT_HTTP_ERROR_STATUS } from '../chatgpt-recipient.mjs';
-import { ONESHOT_ERRORS } from '../oneshot-engine.mjs';
+import { PROVIDER_ERRORS } from '../provider-errors.mjs';
 import {
   RUN_FAILURE_CODES,
   RUN_STEPS,
@@ -32,19 +32,22 @@ const repoDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const read = (file) => fs.readFile(path.join(repoDir, file), 'utf8');
 const SUBMISSIONS = ['not-submitted', 'unknown', 'submitted'];
 
-async function listHttpModules() {
-  const files = ['http-api.mjs'];
-  const walk = async (relDir) => {
-    const entries = await fs.readdir(path.join(repoDir, relDir), { withFileTypes: true }).catch(() => []);
+async function listModulesIn(relDir, initial = []) {
+  const files = [...initial];
+  const walk = async (dir) => {
+    const entries = await fs.readdir(path.join(repoDir, dir), { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
-      const relPath = path.posix.join(relDir, entry.name);
+      const relPath = path.posix.join(dir, entry.name);
       if (entry.isDirectory()) await walk(relPath);
       else if (entry.isFile() && entry.name.endsWith('.mjs')) files.push(relPath);
     }
   };
-  await walk('http');
+  await walk(relDir);
   return files.sort();
 }
+
+const listHttpModules = () => listModulesIn('http', ['http-api.mjs']);
+const listProviderModules = () => listModulesIn('providers', ['provider-core.mjs']);
 
 // The codes a file can throw as an error's message: every quoted literal in
 // the first argument of a call that builds the error (`new Error(...)`, and
@@ -65,7 +68,6 @@ function literalThrownCodes(source, builders) {
 // `fail(...)` builds image_download_failed from a reason, so only its
 // `namedError` names codes; chatgpt-dot-ui.mjs's `fail(code)` names one.
 const CODE_SOURCES = [
-  { file: 'oneshot-engine.mjs', builders: ['new Error', 'namedError'] },
   { file: 'chatgpt-dot-ui.mjs', builders: ['new Error', 'fail'] },
   { file: 'tab-manager.mjs', builders: ['new Error'] }
 ];
@@ -77,7 +79,10 @@ const NOT_RUN_FAILURES = Object.freeze({
   invalid_dot_batch: 'a Dot read result; reads make no run',
   invalid_dot_run: 'the run store\'s own check on a record; a run that hits it cannot be written at all',
   run_status_unconfirmed: 'names a run whose final write failed; it is never a failure code',
-  missing_key: 'ensureTab without a key, refused before a run exists'
+  missing_key: 'ensureTab without a key, refused before a run exists',
+  owned_conversation_required: 'a location parser check; refused before a run exists',
+  invalid_provider_conversation_id: 'a location parser check; refused before a run exists',
+  provider_profile_invalid: 'module-load profile schema validation; never ends a created run'
 });
 
 test('run-failure: every code that can end a created run is registered', async () => {
@@ -92,6 +97,15 @@ test('run-failure: every code that can end a created run is registered', async (
     }
   }
   counts['chatgpt-controller.mjs'] = controllerCodes.size;
+  const providerCodes = new Set();
+  for (const file of await listProviderModules()) {
+    const codes = literalThrownCodes(await read(file), ['new Error', 'namedError', 'geminiError', 'kimiError', 'pickerError']);
+    for (const code of codes) {
+      providerCodes.add(code);
+      if (!Object.hasOwn(RUN_FAILURE_CODES, code) && !Object.hasOwn(NOT_RUN_FAILURES, code)) missing.push(`${file}: ${code}`);
+    }
+  }
+  counts['provider-core+providers'] = providerCodes.size;
   for (const { file, builders } of CODE_SOURCES) {
     const codes = literalThrownCodes(await read(file), builders);
     counts[file] = codes.size;
@@ -101,13 +115,13 @@ test('run-failure: every code that can end a created run is registered', async (
     if (!Object.hasOwn(RUN_FAILURE_CODES, code) && !Object.hasOwn(NOT_RUN_FAILURES, code)) missing.push(`DOT_HTTP_ERROR_STATUS: ${code}`);
   }
   // The extraction must be reading the producers, not matching nothing.
-  assert.ok(counts['chatgpt-controller.mjs'] >= 40 && counts['oneshot-engine.mjs'] >= 30, JSON.stringify(counts));
+  assert.ok(counts['chatgpt-controller.mjs'] >= 40 && counts['provider-core+providers'] >= 30, JSON.stringify(counts));
   assert.deepEqual(missing, []);
   for (const code of Object.keys(NOT_RUN_FAILURES)) assert.equal(Object.hasOwn(RUN_FAILURE_CODES, code), false, code);
 });
 
-test('run-failure: every one-shot error code is registered', () => {
-  assert.deepEqual(Object.keys(ONESHOT_ERRORS).filter((code) => !Object.hasOwn(RUN_FAILURE_CODES, code)), []);
+test('run-failure: every provider error code is registered', () => {
+  assert.deepEqual(Object.keys(PROVIDER_ERRORS).filter((code) => !Object.hasOwn(RUN_FAILURE_CODES, code)), []);
 });
 
 test('run-failure: every registered code maps to exactly one step and has a label', async () => {
@@ -129,7 +143,8 @@ test('run-failure: every registered code maps to exactly one step and has a labe
 test('run-failure: every phase the producers and http-api.mjs write is in a step', async () => {
   const unmapped = [];
   const httpModules = await listHttpModules();
-  for (const file of [...CHATGPT_CONTROLLER_MODULES, 'oneshot-engine.mjs', ...httpModules]) {
+  const providerModules = await listProviderModules();
+  for (const file of [...CHATGPT_CONTROLLER_MODULES, ...providerModules, ...httpModules]) {
     // `phase: 'x'`, and the literals of a conditional phase.
     for (const statement of (await read(file)).matchAll(/phase: ([^,}\n]+)/g)) {
       for (const literal of statement[1].matchAll(/'([a-z_]+)'/g)) {
@@ -206,7 +221,7 @@ test('run-failure: no outcome detail can claim nothing was sent unless the attem
   // found in their source, comment lines left out.
   const claims = [];
   const httpModules = await listHttpModules();
-  for (const file of [...httpModules, 'oneshot-engine.mjs']) {
+  for (const file of [...httpModules, 'provider-errors.mjs']) {
     for (const line of (await read(file)).split('\n')) {
       if (line.trim().startsWith('//')) continue;
       const found = line.match(new RegExp(NOTHING_SENT_CLAIM.source + '[^.\'"`]*\\.', 'gi')) || [];
@@ -223,8 +238,8 @@ test('run-failure: no outcome detail can claim nothing was sent unless the attem
       assert.doesNotMatch(runFailureText({ ...failure, submission }, { detail }).detail, NOTHING_SENT_CLAIM, `${claim} (${submission})`);
     }
   }
-  // The one-shot details themselves, as they render.
-  for (const [code, entry] of Object.entries(ONESHOT_ERRORS)) {
+  // The provider error details themselves, as they render.
+  for (const [code, entry] of Object.entries(PROVIDER_ERRORS)) {
     for (const data of [{}, { stage: 'before_send' }, { reason: 'tools_menu_not_opened', pageVisibility: 'hidden' }]) {
       const detail = entry.detail(data);
       assert.doesNotMatch(runFailureText({ code, step: 'send', submission: 'unknown' }, { detail }).detail, NOTHING_SENT_CLAIM, code);
