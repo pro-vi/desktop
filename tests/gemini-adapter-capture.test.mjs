@@ -6,7 +6,7 @@ import path from 'node:path';
 
 import { makeTranscriptSnapshotV2 } from '../library-blob-store.mjs';
 import { ProviderCore } from '../provider-core.mjs';
-import { geminiAdapter } from '../providers/gemini/adapter.mjs';
+import { createGeminiAdapter, geminiAdapter } from '../providers/gemini/adapter.mjs';
 import { createTailCaptureCache } from '../tail-capture-cache.mjs';
 import { normalizeLiveCaptureV2, parseNormalizedTranscriptV2 } from '../transcript-contract.mjs';
 import { createFakePage, el, FAST_TIMINGS as FAST } from './fixtures/oneshot-fake-dom.mjs';
@@ -114,7 +114,9 @@ function renderConversation(state) {
       el('div', {
         matches: [branch('user-turn', kind)],
         children: [
-          ...(exchange.files || []).map((name) => el('div', { matches: [branch('turn-attachment-item', kind)], text: name })),
+          ...(exchange.files || []).map((file) => (typeof file === 'string'
+            ? el('div', { matches: [branch('turn-attachment-item', kind)], text: file })
+            : el('button', { matches: [branch('turn-attachment-item', kind)], attrs: file.attrs || {}, text: file.text || '' }))),
           // The page shows one paragraph per typed line.
           ...(state.textless ? [] : exchange.prompt.split('\n')).map((line) => el('p', { text: line })),
           el('button', { text: 'Edit prompt' })
@@ -170,7 +172,7 @@ function renderConversation(state) {
   return body;
 }
 
-function makeConversation({ ui = 'react', exchanges = EXCHANGES(), url = CHAT_URL, ...overrides } = {}) {
+function makeConversation({ ui = 'react', exchanges = EXCHANGES(), url = CHAT_URL, adapter = geminiAdapter, ...overrides } = {}) {
   const state = {
     ui, exchanges, loadedFrom: 0, scrolls: false, scrollTop: 0, keepsOnly: null, stop: false, draws: true,
     stamps: {}, chipClicks: [], saves: [], card: null, cardShows: null, lastCard: null, imageMenu: null, menu: null,
@@ -210,7 +212,7 @@ function makeConversation({ ui = 'react', exchanges = EXCHANGES(), url = CHAT_UR
     };
     return { ready: Promise.resolve(true), outcome, cancel: () => { state.cancelled = true; clearTimeout(timer); settle({ status: 'cancelled' }); } };
   };
-  const core = new ProviderCore({ page, adapter: geminiAdapter, timings: FAST });
+  const core = new ProviderCore({ page, adapter, timings: FAST });
   return { state, page, core };
 }
 
@@ -268,7 +270,7 @@ for (const ui of ['react', 'angular']) {
     assert.deepEqual(captured.sources, { state: 'partial', reason: NOT_EXPANDED });
     assert.deepEqual(captured.toolUse, { state: 'unread', reason: NOT_EXPANDED });
     assert.deepEqual(Object.values(captured.filesStateByTurn), [
-      'enumeration_unverified', 'enumeration_unverified', 'enumeration_unverified', 'enumeration_unverified', 'enumeration_unverified', 'observed'
+      'verified_empty', 'enumeration_unverified', 'verified_empty', 'enumeration_unverified', 'verified_empty', 'observed'
     ]);
     assertPassive(chat);
   });
@@ -439,13 +441,35 @@ test('gemini capture: turns that show before their text are waited for, and neve
     (error) => error.code === 'conversation_capture_timeout' && error.data.reason === 'conversation_message_text_unavailable');
 });
 
-test('gemini capture: a sent file is listed apart from the prompt, but the list is not claimed to be whole', async () => {
-  const { core } = makeConversation({ exchanges: [{ id: id(1), prompt: 'Summarize this.', files: ['brief.pdf'], answer: 'Done.' }] });
+test('gemini capture: a sent file is listed apart from the prompt, with verified user filesState when selector is live-observed', async () => {
+  const { core } = makeConversation({
+    exchanges: [{
+      id: id(1),
+      prompt: 'Summarize this.',
+      files: [{ attrs: { 'aria-label': 'View file agentify-live-probe-note.txt' }, text: 'TXT\nagentify…be-note.txt' }],
+      answer: 'Done.'
+    }]
+  });
   const captured = await core.captureConversation({ mode: 'full' });
   assert.equal(captured.turns[0].text, 'Summarize this.');
   const [file] = captured.turns[0].attachments;
-  assert.deepEqual([file.name, file.ownership, file.provenance, file.downloadStatus], ['brief.pdf', 'user-attachment', 'dom', 'unverified']);
-  assert.equal(captured.filesStateByTurn[captured.turns[0].turnId], 'enumeration_unverified');
+  assert.deepEqual([file.name, file.ownership, file.provenance, file.downloadStatus], ['agentify-live-probe-note.txt', 'user-attachment', 'dom', 'unverified']);
+  assert.equal(captured.filesStateByTurn[captured.turns[0].turnId], 'observed');
+
+  // When turn-attachment-item has only guess branches, user turns stay enumeration_unverified.
+  const rawProfile = JSON.parse(await fs.readFile(new URL('../providers/gemini/profile.json', import.meta.url), 'utf8'));
+  const guessProfile = {
+    ...rawProfile,
+    anchors: rawProfile.anchors.map((a) => (a.id === 'turn-attachment-item'
+      ? { ...a, branches: a.branches.map((b) => ({ ...b, source: 'guess' })) }
+      : a))
+  };
+  const { core: guessCore } = makeConversation({
+    adapter: createGeminiAdapter({ profile: guessProfile }),
+    exchanges: [{ id: id(1), prompt: 'Summarize this.', files: ['brief.pdf'], answer: 'Done.' }]
+  });
+  const guessCaptured = await guessCore.captureConversation({ mode: 'full' });
+  assert.equal(guessCaptured.filesStateByTurn[guessCaptured.turns[0].turnId], 'enumeration_unverified');
 });
 
 test('gemini capture: text in the thinking panel is not answer text', async () => {
