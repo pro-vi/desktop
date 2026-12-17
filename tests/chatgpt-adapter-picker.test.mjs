@@ -533,3 +533,48 @@ test('Power slider thumb inside aria-hidden span is discovered in View 1 and hid
   assert.equal(snapshot.current.surface, 'work');
   assert.equal(snapshot.models.some((m) => m.label === 'GPT-6.2 Astra' && m.group === 'older'), true);
 });
+
+test('sticky non-Default model (e.g. GPT-6.1 Terra 3-step Work slider) auto-switches back to Default for Chat surface or 6-step Power indices', () => {
+  const stickyTerraOptions = {
+    vendorId: 'chatgpt',
+    current: { model: 'GPT-6.1 Terra', effort: 'Light', sliderIndex: 0, surface: 'work', fast: null },
+    models: [
+      { optionId: 'default', label: 'Default', group: 'primary', selected: false, disabled: false, impliedSurface: 'unknown', supportsFast: 'unknown' },
+      { optionId: 'terra', label: 'GPT-6.1 Terra', group: 'primary', selected: true, disabled: false, impliedSurface: 'work', supportsFast: 'unknown' }
+    ],
+    efforts: [
+      { sliderIndex: 0, optionId: 'step-0', label: 'Light', modelLabel: 'GPT-6.1 Terra', impliedSurface: 'work', supportsFast: false, selected: true, disabled: false },
+      { sliderIndex: 1, optionId: 'step-1', label: 'Level 2', modelLabel: 'GPT-6.1 Terra', impliedSurface: 'work', supportsFast: false, selected: false, disabled: false },
+      { sliderIndex: 2, optionId: 'step-2', label: 'Level 3', modelLabel: 'GPT-6.1 Terra', impliedSurface: 'work', supportsFast: false, selected: false, disabled: false }
+    ],
+    surfaces: [{ id: 'chat', active: false, supported: true }, { id: 'work', active: true, supported: true }],
+    tools: []
+  };
+
+  const chatPlan = resolveChatGptPickerPlan({
+    pickerIntent: parsePickerRequest({ surface: 'chat', effort: 0 }),
+    options: stickyTerraOptions
+  });
+  assert.equal(chatPlan.requiresView2, true);
+  assert.equal(chatPlan.targetModel?.label, 'Default');
+  assert.equal(chatPlan.targetStep?.sliderIndex, 0);
+  assert.equal(chatPlan.targetStep?.impliedSurface, 'chat');
+
+  const astraPlan = resolveChatGptPickerPlan({
+    pickerIntent: parsePickerRequest({ effort: 3, fast: false }),
+    options: stickyTerraOptions
+  });
+  assert.equal(astraPlan.requiresView2, true);
+  assert.equal(astraPlan.targetModel?.label, 'Default');
+  assert.equal(astraPlan.targetStep?.sliderIndex, 3);
+  assert.equal(astraPlan.targetFast, false);
+
+  // Explicitly pinning GPT-6.1 Terra + surface: chat still fails closed!
+  assert.throws(
+    () => resolveChatGptPickerPlan({
+      pickerIntent: parsePickerRequest({ modelIntent: 'GPT-6.1 Terra', surface: 'chat' }),
+      options: stickyTerraOptions
+    }),
+    /surface_incompatible_with_model/
+  );
+});

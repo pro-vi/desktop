@@ -71,12 +71,13 @@ export function resolveChatGptPickerPlan({
 
   const intent = pickerIntent || { model: null, effort: null, surface: null, fast: null, optOut: false, legacyModeIntent: null };
   const models = Array.isArray(options?.models) ? options.models : [];
-  const efforts = Array.isArray(options?.efforts) && options.efforts.length > 0
-    ? options.efforts
-    : CHATGPT_POWER_SLIDER_STEPS.map((s) => ({ ...s, selected: false, disabled: false }));
+  const defaultModel = models.find((m) => normCompact(m.label) === 'default' && !m.disabled) || null;
+  const currentModel = options?.current?.model || null;
+  const isCurrentlyDefault = !currentModel || normCompact(currentModel) === 'default';
 
   // 1. Resolve explicit model if requested.
   let targetModel = null;
+  let switchingBackToDefault = false;
   if (intent.model !== null) {
     targetModel = models.find((m) => modelMatchesQuery(m.label, intent.model) || modelMatchesQuery(m.optionId, intent.model)) || null;
     if (!targetModel) {
@@ -94,7 +95,28 @@ export function resolveChatGptPickerPlan({
         availableOptions: options
       });
     }
+  } else if (
+    !isCurrentlyDefault &&
+    defaultModel &&
+    (intent.surface === 'chat' || intent.effort !== null || intent.legacyModeIntent !== null || intent.fast !== null)
+  ) {
+    // ChatGPT persists a previous View-2 model selection (e.g. GPT-6.1 Terra,
+    // which has only a 3-step Work slider) across tabs. When a caller targets
+    // Chat surface, a 6-level Power slider step, a legacy mode alias, or Fast
+    // without naming a non-Default model, switch View 2 back to `Default` so
+    // the 6-level Power slider is restored before applying effort/surface/fast.
+    targetModel = defaultModel;
+    switchingBackToDefault = true;
   }
+
+  const useSixStepDefaultCatalog =
+    switchingBackToDefault ||
+    (targetModel && normCompact(targetModel.label) === 'default');
+  const efforts = useSixStepDefaultCatalog
+    ? CHATGPT_POWER_SLIDER_STEPS.map((s) => ({ ...s, selected: false, disabled: false }))
+    : (Array.isArray(options?.efforts) && options.efforts.length > 0
+        ? options.efforts
+        : CHATGPT_POWER_SLIDER_STEPS.map((s) => ({ ...s, selected: false, disabled: false })));
 
   // 2. Research vs explicit Work pin guard:
   //    - Explicit `surface: 'work'` or explicit Work-only model + `research: true` MUST fail closed.
@@ -259,7 +281,7 @@ export function resolveChatGptPickerPlan({
     targetStep,
     targetSurface: intent.surface || (effectiveSurface !== 'unknown' ? effectiveSurface : null),
     targetFast: intent.fast,
-    requiresView2: Boolean(targetModel && normCompact(targetModel.label) !== 'default'),
+    requiresView2: Boolean(targetModel && (switchingBackToDefault || !targetModel.selected)),
     requiresOlderModels: Boolean(targetModel && targetModel.group === 'older')
   });
 }
@@ -419,7 +441,17 @@ export function readChatGptTwoViewPickerDom(a, h) {
 function inferImpliedSurface(label, explicit = null) {
   if (explicit === 'chat' || explicit === 'work') return explicit;
   const norm = normCompact(label);
-  if (norm.includes('63astra') || norm.includes('astra')) return 'work';
+  if (norm === 'default') return 'unknown';
+  if (
+    norm.includes('63astra') ||
+    norm.includes('62astra') ||
+    norm.includes('astra') ||
+    norm.includes('61terra') ||
+    norm.includes('6luna') ||
+    norm.includes('work')
+  ) {
+    return 'work';
+  }
   return 'unknown';
 }
 
@@ -619,15 +651,6 @@ export async function discoverChatGptProviderOptions(page, { tabId = null, waitM
     const view1Fast = state?.fastToggle || null;
     const activeMode = state?.activeMode || 'chatgpt';
     const currentIndex = Number.isSafeInteger(view1Slider?.value) ? view1Slider.value : null;
-    const currentStepMeta = currentIndex !== null ? (CHATGPT_POWER_SLIDER_STEPS[currentIndex] || null) : null;
-
-    const efforts = view1Slider
-      ? CHATGPT_POWER_SLIDER_STEPS.slice(0, (view1Slider.max ?? 5) + 1).map((step) => ({
-          ...step,
-          selected: step.sliderIndex === currentIndex,
-          disabled: false
-        }))
-      : [];
 
     let rawModels = [...(state?.modelItems || [])];
 
@@ -666,6 +689,46 @@ export async function discoverChatGptProviderOptions(page, { tabId = null, waitM
       }
     }
 
+    const preliminarySelected = rawModels.find((m) => m.selected);
+    const preliminarySelectedLabel = preliminarySelected ? normalizeOptionLabel(preliminarySelected.rawLabel) : null;
+    const isDefaultSixLevelSlider = Boolean(
+      view1Slider &&
+      (view1Slider.max ?? 5) === 5 &&
+      (!preliminarySelectedLabel || normCompact(preliminarySelectedLabel) === 'default')
+    );
+    const currentStepMeta = isDefaultSixLevelSlider && currentIndex !== null
+      ? (CHATGPT_POWER_SLIDER_STEPS[currentIndex] || null)
+      : null;
+
+    const statusEffortLabel = !isDefaultSixLevelSlider && view1Slider?.statusText
+      ? String(view1Slider.statusText).split(',')[0].trim() || null
+      : null;
+
+    const efforts = view1Slider
+      ? (isDefaultSixLevelSlider
+          ? CHATGPT_POWER_SLIDER_STEPS.map((step) => ({
+              ...step,
+              selected: step.sliderIndex === currentIndex,
+              disabled: false
+            }))
+          : Array.from({ length: Math.max(1, (view1Slider.max ?? 0) - (view1Slider.min ?? 0) + 1) }, (_, idx) => {
+              const sliderIndex = (view1Slider.min ?? 0) + idx;
+              const stepModel = preliminarySelectedLabel || null;
+              const implied = stepModel ? inferImpliedSurface(stepModel) : 'work';
+              return {
+                sliderIndex,
+                optionId: `step-${sliderIndex}`,
+                label: sliderIndex === currentIndex && statusEffortLabel ? statusEffortLabel : `Level ${sliderIndex + 1}`,
+                modelLabel: stepModel,
+                effortToken: null,
+                impliedSurface: implied === 'unknown' ? 'work' : implied,
+                supportsFast: stepModel ? inferSupportsFast(stepModel) : false,
+                selected: sliderIndex === currentIndex,
+                disabled: false
+              };
+            }))
+      : [];
+
     const models = rawModels.map((item) => {
       const label = normalizeOptionLabel(item.rawLabel);
       const isAstra = normCompact(label).includes('63astra');
@@ -684,7 +747,7 @@ export async function discoverChatGptProviderOptions(page, { tabId = null, waitM
           : isSol
             ? CHATGPT_POWER_SLIDER_STEPS.filter((s) => s.modelLabel === '6.2 Sol')
             : normCompact(label) === 'default'
-              ? efforts
+              ? CHATGPT_POWER_SLIDER_STEPS
               : 'unknown'
       };
     });
@@ -700,7 +763,7 @@ export async function discoverChatGptProviderOptions(page, { tabId = null, waitM
         url: state?.url || '',
         current: {
           model: selectedModel,
-          effort: currentStepMeta?.label || null,
+          effort: currentStepMeta?.label || statusEffortLabel || null,
           sliderIndex: currentIndex,
           surface: currentSurface === 'chat' || currentSurface === 'work' ? currentSurface : null,
           fast: view1Fast ? view1Fast.checked : null,
@@ -799,10 +862,14 @@ export async function applyChatGptTwoViewPicker(page, {
         });
       }
       await clickCenter(page, match.rect);
+      const selectingDefault = normCompact(plan.targetModel.label) === 'default';
       state = await waitForPickerState(
         read,
-        (s) => !s?.menuOpen || Boolean((s?.modelItems || []).find((i) => modelMatchesQuery(i.rawLabel, plan.targetModel.label))?.selected),
-        { timeoutMs: 800 }
+        (s) => !s?.menuOpen ||
+          (selectingDefault
+            ? Boolean(s?.slider && (s.slider.max ?? 5) === 5)
+            : Boolean(s?.slider || (s?.modelItems || []).find((i) => modelMatchesQuery(i.rawLabel, plan.targetModel.label))?.selected)),
+        { timeoutMs: 1_200 }
       );
     }
 
@@ -857,7 +924,8 @@ export async function applyChatGptTwoViewPicker(page, {
     // 4. Re-read ALL requested axes after mutations to confirm before Send!
     const reread = await read();
     const observedSlider = reread?.slider?.value ?? null;
-    const isDefaultSixStepSlider = Boolean(reread?.slider && (reread.slider.max ?? 5) === 5 && !plan.requiresView2);
+    const targetIsDefault = !plan.targetModel || normCompact(plan.targetModel.label) === 'default';
+    const isDefaultSixStepSlider = Boolean(reread?.slider && (reread.slider.max ?? 5) === 5 && targetIsDefault);
     const observedStep = isDefaultSixStepSlider && Number.isSafeInteger(observedSlider)
       ? (CHATGPT_POWER_SLIDER_STEPS[observedSlider] || null)
       : null;
@@ -894,7 +962,9 @@ export async function applyChatGptTwoViewPicker(page, {
 
     return Object.freeze({
       confirmed: true,
-      model: plan.targetModel?.label || observedStep?.modelLabel || null,
+      model: (plan.targetModel && normCompact(plan.targetModel.label) !== 'default')
+        ? plan.targetModel.label
+        : (observedStep?.modelLabel || plan.targetModel?.label || null),
       effort: observedStep?.label || statusEffortLabel || (plan.targetStep?.label ?? null),
       sliderIndex: observedSlider,
       surface: observedSurface,
