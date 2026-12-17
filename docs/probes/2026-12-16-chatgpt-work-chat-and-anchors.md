@@ -1,9 +1,9 @@
 # ChatGPT Unified Work/Chat Surface, `-wm` Mode Verification, Deep Research, and Anchors
 
 - **Date:** 2026-12-16, from 08:40 PST
-- **Status:** Implemented, full suite checked, and read-only live checks run on the restarted app (details below). No live prompt was sent.
-- **Surface:** ChatGPT web UI in Agentify Desktop's authenticated Electron session, read over a local DevTools port (`--remote-debugging-port=9339`, 127.0.0.1 only) on a hand-started Electron after verifying the running app had no in-flight queries or running runs (`activeQueries` empty, `inflightQueries` 0, no `running` run).
-- **Consent:** No prompt was sent. Menus were opened and closed with Escape; the six-level Power slider was stepped across indices 0–5 on the default project page and restored to its starting level (index 5, `6.3 Astra Pro`).
+- **Status:** Implemented (`8c6a968`, Tart CI green), read-only checks passed, and three consented live send probes completed on 2026-12-16 (details below).
+- **Surface:** Initial read-only DOM/network inspection used a local DevTools port (`--remote-debugging-port=9339`, 127.0.0.1 only) on a hand-started Electron after verifying zero in-flight runs; all subsequent read-only and live send probes ran against the normal production Electron app (no DevTools port) through public stdio MCP.
+- **Consent:** Initial inspection sent no prompt (menus opened/closed with Escape; slider stepped 0–5 and restored to 5). Three scoped live send probes (`db5061f3`, `f3a29dbf`, `d5efda11`) ran after explicit user consent on 2026-12-16 20:26 PST.
 
 ## Questions
 
@@ -86,9 +86,27 @@ Restarted the normal production Electron app (`PID 3687`, port `52808`, `started
 6. **Full deterministic test suite (`npm test`):**
    - 1444 / 1444 passed, 0 failed, 0 skipped.
 
-### Not live-tested yet (requires scoped live-send consent)
+### Live send probes (2026-12-16 20:27–20:46 PST, commit `8c6a968`)
 
-- Live follow-up send in an existing Work (`-wm`) conversation (`Work with ChatGPT` composer).
-- Live fresh `extended-pro` send (exercising the promoted `chat-mode-button` and `send-button` anchors and inline `-wm` + `thinking_effort` response verification on the first write).
-- Live Deep Research activation and run starting from a Work-model tab (exercising the Work → `instant` switch + `+` menu retry).
+After idle `agentify_shutdown` and clean respawn (`PID 43244`, port `56572`, `startedAt: 2026-12-17T04:27:54.442Z`), three consented probes ran through real public stdio MCP (`mcp-server.mjs --tool-profile full`) on owned temporary keys (all closed afterwards):
+
+1. **Probe 1 — Fresh `extended-pro` query (`db5061f3-cbe4-41e1-9d03-823c97121e91`, key `probe-live-20261216-work-chat`):**
+   - Finished `status: "success"`, `submission: "submitted"`, `modeIntent: "extended-pro"` -> `modeUsed: "extended-pro"`, `modeVerification: "observed"`, `modeVerificationReason: null`, `degradedFrom: null`, `modeReadFailures: null`.
+   - `responseModeEvidence`: `modelSlug: "gpt-6.3-astra-wm"`, `thinkingEffort: "ultra"`, `conversationId: "6b2364d8-c9c8-83e8-9427-d015bfd7b9f4"`, `providerMessageId: "47188231-aef5-559a-884b-ef58e6a73687"`.
+   - `promptDelivery.complete: true` (`missingLineCount: 0`), `transcript.state: "ready"` (`turnCount: 2`), `assistant_response.md` saved (111 bytes, SHA-256 `4d5ebea7…` matches receipt `responseSha256`).
+   - All six exercised compatibility capabilities recorded `ok / postcondition-satisfied` (`readiness`, `composer`, `submit`, `mode-model`, `response`, `transcript`), `verdict: "observed-healthy"`.
+2. **Probe 2 — Follow-up `thinking` query on the owned Work (`-wm`) conversation (`f3a29dbf-f212-47cb-83f6-abcfb24ace4f`, conversation `6b2364d8`):**
+   - Pre-send `agentify_ensure_ready` confirmed `chatSurface: { active: true, reason: "chat_surface_confirmed", surface: "work", mode: "chatgpt", composerLabel: "Work with ChatGPT" }`.
+   - Passed `#ensureChat`, switched the 6-level Power slider down from `6.3 Astra Pro` to `thinking`, and finished `status: "success"`, `submission: "submitted"`, `modeUsed: "thinking"`, `modeVerification: "observed"`, `degradedFrom: null`.
+   - `responseModeEvidence`: `modelSlug: "gpt-6-2-thinking-wm"`, `thinkingEffort: "standard"`, `providerMessageId: "134f40e2-58a4-524a-bcdd-cc9aaf6c6ace"`.
+   - `promptDelivery.complete: true` (`missingLineCount: 0`), `assistant_response.md` saved (99 bytes, SHA-256 `bb07e078…` matches receipt `responseSha256`). Note: `transcript.state` stayed `pending` because the probe script closed the tab immediately after `agentify_wait_run` returned before the detached post-finalize snapshot completed.
+   - Compatibility observations confirmed canonical branches matched directly (`chat-mode-button-canonical`, `prompt-textarea-canonical`, `send-button-canonical`, `assistant-message-canonical`), keeping `verdict: "observed-healthy"`.
+3. **Probe 3 — Deep Research starting from a Work-model tab (`d5efda11-e1cc-4c52-bdb2-5622e0335336`, key `probe-live-20261216-research`):**
+   - Pre-research page check confirmed the fresh tab started on `6.2 Sol Medium` (Work model, level 1, where Deep Research is hidden from `+`).
+   - `#activateResearchModeImpl` automatically switched the slider to `instant` (`seq 56577`: `mode-model` -> `chat-mode-button-canonical`, `ok`), reopened `+` (`seq 56580`: `research` -> `composer-menu-button-canonical`, `ok`), activated Deep Research (`researchMeta.activation.activated: true`, `error: null`), and submitted the prompt (`seq 56582`: `submit` -> `send-button-canonical`, `ok`; `submission: "submitted"`, conversation `6b2368f3-31e4-83e8-a4a7-716806fc54e1`). Subsequent read-only inspection of `6b2368f3` showed Deep Research markers on the page.
+   - **Wait interrupted by probe harness bug (and side finding):** At 45 s, `agentify_wait_run` returned `isError: true` (soft wait timeout without a `timedOut` boolean in `structuredContent`); the probe script mistakenly exited its loop and called `agentify_tab_close` while `d5efda11` was still `running`. `agentify_tab_close` closed the active tab without refusing, destroying the `BrowserWindow` mid-wait (`failure: { step: "wait", code: "unregistered_failure", submission: "submitted", detail: "Object has been destroyed" }`, `seq 56585–56587`), which left `compatibility.capabilities.research` at `fail / terminal-failed` and `verdict: "drift"` until a Deep Research run finishes cleanly. Report export (`file` capability) was therefore not reached.
+
+### Still not live-tested
+
+- Deep Research completion wait and Markdown report export (`file` capability) after the Work → `instant` switch (interrupted by the probe harness closing the tab mid-wait above).
 - `thinking_effort` values for 6.2 Sol `High` (level 2) and 6.3 Astra `Light` (level 3) answers (stay unverified / `null` until observed).
