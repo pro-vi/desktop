@@ -381,7 +381,7 @@ test('http-multi-provider: Gemini /u/0 vs /u/1 and Kimi kimi.ai vs kimi.com isol
 
   // Track gemU1 in the durable transcript store so full captures persist snapshots.
   await transcriptStore.register({
-    label: 'Gemini U1 Tracked',
+    label: 'Gemini Account 1 Tracked',
     tags: [],
     key: 'gem-main',
     identity: gemU1Identity,
