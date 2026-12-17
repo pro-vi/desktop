@@ -1,6 +1,6 @@
 # ADR 0020: Unify ChatGPT, Gemini, and Kimi on ProviderCore and Capability-Scoped Adapters
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-17
 - **Deciders:** Agentify Desktop maintainer (`2026-12-17-agentify-models-and-queryable-chat` mission; revised after Codex `gpt-6.3-astra` review `01a2830a-2d4b-7af3-a21b-cef49d9dc091`)
 - **Supersedes:** ADR 0017 (two-engine split between `OneShotController` and `ChatGPTController`)
@@ -92,8 +92,8 @@ Negative:
 
 ## References
 
-- `provider-core.mjs`, `provider-location.mjs`, `providers/descriptors.mjs`, `providers/registry.mjs`, `providers/chatgpt/`, `providers/gemini/`, `providers/kimi/` (planned)
+- `provider-core.mjs`, `provider-location.mjs`, `provider-errors.mjs`, `providers/profile-schema.mjs`, `providers/descriptors.mjs`, `providers/registry.mjs`, `providers/chatgpt/`, `providers/gemini/`, `providers/kimi/`
 - `conversation-identity.mjs`, `transcript-sync.mjs`, `state.mjs`, `run-store.mjs`, `run-failure.mjs`, `electron-browser-backend.mjs`, `chrome-cdp-backend.mjs`, `main.mjs`, `ui/control-center.js`, `vendors.json`
 - Superseded plan: `docs/plans/2026-12-15-002-refactor-split-controller-by-step-plan.md`
 - ADR 0001, ADR 0002, ADR 0004, ADR 0007, ADR 0009, ADR 0010, ADR 0014, ADR 0015, ADR 0016, ADR 0017, ADR 0018, ADR 0019
-- Mission probes & review: `2026-12-17-agentify-models-and-queryable-chat/probe-chatgpt-live.md`, `probe-gemini-kimi.md`, Codex `gpt-6.3-astra` session `01a2830a-2d4b-7af3-a21b-cef49d9dc091`
+- Live evidence: `docs/probes/2026-12-17-multi-provider-live-verification.md`

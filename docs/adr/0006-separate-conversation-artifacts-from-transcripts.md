@@ -1,7 +1,7 @@
 # ADR 0006: Separate Conversation Artifacts from Transcripts
 
-- **Status:** Accepted
-- **Date:** 2026-08-09
+- **Status:** Amended by [ADR 0022](0022-transcript-v2-per-turn-files-and-queryable-chat-log.md)
+- **Date:** 2026-08-09 (amended 2026-12-17)
 - **Deciders:** Agentify Desktop maintainers and the 2026-08-09 implementation session
 
 ## Context

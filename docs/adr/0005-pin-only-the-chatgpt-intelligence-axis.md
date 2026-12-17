@@ -1,7 +1,7 @@
 # ADR 0005: Pin Only the ChatGPT Intelligence Axis
 
-- **Status:** Accepted
-- **Date:** 2026-08-03
+- **Status:** Superseded by [ADR 0021](0021-discoverable-multi-provider-picker-and-surface-control.md)
+- **Date:** 2026-08-03 (superseded 2026-12-17)
 - **Deciders:** Agentify Desktop maintainers and the 2026-08-03 triage session
 
 ## Context

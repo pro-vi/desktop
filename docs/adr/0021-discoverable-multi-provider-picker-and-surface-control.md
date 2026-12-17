@@ -1,6 +1,6 @@
 # ADR 0021: Discoverable Multi-Provider Picker and Surface Control
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-17
 - **Deciders:** Agentify Desktop maintainer (`2026-12-17-agentify-models-and-queryable-chat` mission; revised after Codex `gpt-6.3-astra` review `01a2830a-2d4b-7af3-a21b-cef49d9dc091`)
 - **Supersedes:** ADR 0005 (Pin Only the ChatGPT Intelligence Axis)
@@ -53,7 +53,7 @@ Add a read-only discovery endpoint (`POST /provider-options`) and `core`-profile
 - **Pre-send:** Resolve a compatible plan across all requested axes, apply changes, and **reread ALL requested axes** after every action capable of altering another axis (e.g., switching model can reset effort, surface, or `Fast`), then confirm again immediately before Send. Any missing, disabled, ambiguous, or drifted axis fails closed (`picker_intent_conflict`, `picker_intent_ambiguous`, `model_intent_unsupported`, `effort_intent_unsupported`, `surface_incompatible_with_model`, `fast_toggle_unsupported`, `picker_confirmation_failed`) carrying `availableOptions`, and nothing is sent.
 - **Post-answer (per-axis provenance—never conflating UI confirmation with backend metadata):**
   Run records store a structured per-axis `pickerVerification` object (`{ model, effort, surface, fast }`), where each axis independently records `{ requested, confirmedBeforeSend, afterAnswer, status: 'observed' | 'composer_confirmed' | 'unverified' | 'mismatch', source }`:
-  - **ChatGPT:** `model`, `effort`, and `surface` (`-wm` vs non-`-wm`) verify from `/backend-api/conversations/<id>` (`status: 'observed'`, `source: 'response_metadata'`, repeated up to `MODE_READ_LIMIT` per ADR 0018). Unprobed `-wm` effort strings remain `'unverified'` until live-observed. **`fast`** is reported as `composer_confirmed` (never inferred as backend-observed unless response metadata exposes a verified fast field).
+  - **ChatGPT:** `model`, `effort`, and `surface` (`-wm` vs non-`-wm`) verify from `/backend-api/conversations/<id>` (`status: 'observed'`, `source: 'response_metadata'`, repeated up to `MODE_READ_LIMIT` per ADR 0018), mapping live-observed `-wm` `thinking_effort` values (`ultra` → `Pro`, `extended` → `High`, `standard`/`medium` → `Medium`, `min` → `Light`) while leaving unprobed/unknown effort strings `'unverified'`. **`fast`** is reported as `composer_confirmed` (never inferred as backend-observed unless response metadata exposes a verified fast field).
   - **Gemini:** `model` and `effort` (`Thinking level`) verify from reopened Base UI menu + trigger `aria-label` (`status: 'composer_confirmed'`, `source: 'composer_after_answer'`), ignoring quota notices in sublabels.
   - **Kimi:** Both `model` (`span.name`) and `effort` (`span.current-effort`) verify visibly after answer (`status: 'composer_confirmed'`, `source: 'composer_after_answer'`), reporting `degradedFrom` if either drifted.
   - Legacy top-level run fields (`modeUsed`, `modelUsed`, `effortUsed`, `surfaceUsed`, `fastUsed`, `modeVerification`, `degradedFrom`) are derived deterministically from `pickerVerification`.
@@ -82,8 +82,8 @@ Negative:
 
 ## References
 
-- `picker-contract.mjs`, `providers/chatgpt/picker.mjs`, `providers/gemini/picker.mjs`, `providers/kimi/picker.mjs` (planned)
+- `picker-contract.mjs`, `providers/chatgpt/picker-v2.mjs`, `providers/chatgpt/picker.mjs`, `providers/gemini/picker.mjs`, `providers/kimi/picker.mjs`
 - `chatgpt-mode-intent.mjs`, `chatgpt-response-mode.mjs`, `chatgpt-ui-primitives.mjs`, `mcp-server.mjs`, `mcp-tool-profile.mjs`
 - Superseded ADR: `docs/adr/0005-pin-only-the-chatgpt-intelligence-axis.md`
 - Related ADRs: ADR 0004, ADR 0018, ADR 0020
-- Live evidence & review: `docs/probes/2026-12-16-chatgpt-work-chat-and-anchors.md`, mission `probe-chatgpt-live.md`, `probe-gemini-kimi.md`, Codex `gpt-6.3-astra` session `01a2830a-2d4b-7af3-a21b-cef49d9dc091`
+- Live evidence: `docs/probes/2026-12-16-chatgpt-work-chat-and-anchors.md`, `docs/probes/2026-12-17-multi-provider-live-verification.md`

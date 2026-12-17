@@ -1,6 +1,6 @@
 # ADR 0022: Transcript v2, Per-Turn Files, Non-Full-Scroll Capture, and Queryable Chat-Log API
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-17
 - **Deciders:** Agentify Desktop maintainer (`2026-12-17-agentify-models-and-queryable-chat` mission; revised after Codex `gpt-6.3-astra` review `01a2830a-2d4b-7af3-a21b-cef49d9dc091`)
 - **Amends:** ADR 0006 (unifies per-turn input/output file descriptors inside `Transcript v2` while keeping browser-owned downloads, zero signed URLs, and separate local download state), ADR 0011 (extends pointer-first auto-tracked transcripts to multi-provider `Transcript v2` and structured querying)
@@ -86,7 +86,7 @@ Positive:
 Negative:
 
 - Adds `mutationGeneration` / `sourceLifetimeId` state tracking and a separate local artifact index alongside `transcript-store.mjs`.
-- Multi-page ChatGPT backend capture and Gemini sent-turn attachment selectors remain explicitly unverified until live candidate verification.
+- Multi-page ChatGPT backend pagination stays explicitly unverified until a live page-2 backward response is observed (full virtualized DOM capture independently satisfies complete reads); Gemini's sent-turn attachment selector (`button[aria-label^="View file "]`) was live-observed and promoted on 2026-12-17.
 
 ## Revisit Triggers
 
@@ -96,8 +96,8 @@ Negative:
 
 ## References
 
-- `transcript-contract.mjs`, `transcript-query.mjs`, `tail-capture-cache.mjs`, `privacy-projection.mjs`, `local-artifact-index.mjs` (planned)
+- `transcript-contract.mjs`, `transcript-query.mjs`, `transcript-query-service.mjs`, `tail-capture-cache.mjs`, `privacy-projection.mjs`, `local-artifact-index.mjs`
 - `transcript-read.mjs`, `transcript-store.mjs`, `transcript-sync.mjs`, `library-blob-store.mjs`, `conversation-artifact-contract.mjs`, `mcp-server.mjs`, `mcp-tool-profile.mjs`
 - Amended ADRs: `docs/adr/0006-separate-conversation-artifacts-from-transcripts.md`, `docs/adr/0011-transcript-by-default-pointer-first.md`
 - Related ADRs: ADR 0003, ADR 0008, ADR 0015, ADR 0020, ADR 0021
-- Live evidence & review: mission `probe-chatgpt-live.md`, `probe-gemini-kimi.md`, Codex `gpt-6.3-astra` session `01a2830a-2d4b-7af3-a21b-cef49d9dc091`
+- Live evidence: `docs/probes/2026-12-17-multi-provider-live-verification.md`

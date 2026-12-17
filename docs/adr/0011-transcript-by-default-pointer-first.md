@@ -1,7 +1,7 @@
 # ADR 0011: Transcript by Default, Pointer-First Results
 
-- **Status:** Accepted
-- **Date:** 2026-09-17
+- **Status:** Amended by [ADR 0022](0022-transcript-v2-per-turn-files-and-queryable-chat-log.md)
+- **Date:** 2026-09-17 (amended 2026-12-17)
 - **Deciders:** Agentify Desktop maintainers and the 2026-09-17 build session
 - **References:** `docs/probes/2026-09-17-transcript-default-probe.md`, `docs/plans/2026-09-17-003-feat-transcript-by-default-pointer-first-plan.md`, one ChatGPT Pro extended consult (`run 7fc6a9c0`), ADR 0008–0010
 
