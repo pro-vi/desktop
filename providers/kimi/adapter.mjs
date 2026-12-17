@@ -192,10 +192,13 @@ export function createKimiAdapter({ profile = kimiProfile } = {}) {
       throw kimiError('conversation_navigation_changed', { reason: 'earlier_turns_changed_before_send' });
     }
     baseline.expectedUserText = prompt;
+    baseline._awaitSendReadyDone = true;
   }
 
   async function clickSend(ctx, { prompt, baseline, confirmedPicker = null, attachmentReport = [] }) {
-    await awaitSendReady(ctx, { prompt, baseline, confirmedPicker, attachmentReport });
+    if (!baseline?._awaitSendReadyDone) {
+      await awaitSendReady(ctx, { prompt, baseline, confirmedPicker, attachmentReport });
+    }
     seenBy(ctx).attachmentReport = attachmentReport;
     const send = requireSend(await readSend(ctx));
     ctx.throwIfStopRequested();
@@ -337,6 +340,7 @@ export function createKimiAdapter({ profile = kimiProfile } = {}) {
     picker,
     composer: Object.freeze({
       clearDraftAttachments: capture.clearDraftAttachments,
+      awaitSendReady,
       clickSend,
       clickStop,
       readLastUserText: (ctx) => ctx.evalScript(readLastUserText, selectors)

@@ -432,9 +432,10 @@ test('a picker that changes while the prompt is typed, or as Send is read, stops
     if (js.includes('function readSendButton(')) waiting.state.model = 'Instant';
     return await evaluate(js);
   };
-  // By then the core has recorded that a send may follow.
+  // Because awaitSendReady runs before the dispatch gate, a drift while waiting
+  // for Send stays not_submitted so retries remain safe.
   await assert.rejects(waiting.ask({ modeIntent: 'k3' }), (error) => (
-    error.code === 'picker_confirmation_failed' && error.submissionStage === 'dispatch_possible'
+    error.code === 'picker_confirmation_failed' && error.submissionStage === 'not_submitted'
   ));
   assert.equal(waiting.state.sent, 0);
 });

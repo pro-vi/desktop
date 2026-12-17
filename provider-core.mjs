@@ -755,6 +755,15 @@ export class ProviderCore {
           });
         }
       }
+      if (typeof this.adapter.composer.awaitSendReady === 'function') {
+        await this.adapter.composer.awaitSendReady(ctx, {
+          prompt,
+          baseline,
+          confirmedPicker,
+          attachmentReport,
+          imageTool
+        });
+      }
       this.#throwIfStopRequested();
       assertAttemptActive();
 
@@ -857,6 +866,7 @@ export class ProviderCore {
           promptDelivery,
           typing,
           sendReceipt,
+          ...(run.pageNotices?.length && !captured?.meta?.pageNotices ? { pageNotices: [...run.pageNotices] } : {}),
           ...(captured?.meta || {})
         }
       };

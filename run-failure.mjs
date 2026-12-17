@@ -75,6 +75,7 @@ export const RUN_FAILURE_CODES = Object.freeze({
   navigation_document_not_replaced: code('navigate', 'Page did not reload'),
   navigation_document_epoch_unavailable: code('navigate', 'Page not readable'),
   invalid_chatgpt_url: code('navigate', 'ChatGPT URL invalid'),
+  invalid_provider_url: code('navigate', 'Provider URL invalid'),
   project_unavailable: code('navigate', 'Project unavailable'),
   run_location_mismatch: code('navigate', 'Tab left its chat location'),
   'conversation-not-live-bound': code('navigate', 'Conversation not live-bound'),
