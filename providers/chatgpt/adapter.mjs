@@ -9,6 +9,12 @@ import {
   applyModelIntent
 } from './picker.mjs';
 import {
+  applyChatGptTwoViewPicker,
+  buildChatGptPickerVerification,
+  discoverChatGptProviderOptions
+} from './picker-v2.mjs';
+import { normalizeChatGptModelIntent } from '../../chatgpt-mode-intent.mjs';
+import {
   attachFiles,
   clickSend,
   readPromptDelivery,
@@ -24,10 +30,8 @@ import {
   readPageText
 } from './capture.mjs';
 import {
-  modeIntentForResponseModeEvidence,
   readChatGptResponseMetadataFromPage
 } from './response-metadata.mjs';
-import { createAxisVerification } from '../../picker-contract.mjs';
 
 export function createChatGptAdapter({
   chatPage = null,
@@ -83,22 +87,27 @@ export function createChatGptAdapter({
     },
     picker: {
       listOptions: async (ctx) => {
-        const url = await ctx.page.getUrl().catch(() => 'https://chatgpt.com/');
-        return {
-          url,
-          current: { model: null, effort: null, sliderIndex: null, surface: null, fast: null, rawLabel: null, slug: null },
-          models: [],
-          efforts: [],
-          surfaces: [
-            { id: 'chat', label: 'Chat', active: true, supported: true },
-            { id: 'work', label: 'Work', active: false, supported: true }
-          ],
-          tools: [{ id: 'research', label: 'Deep research', supported: true, active: false }]
-        };
+        const discovered = await discoverChatGptProviderOptions(ctx.page, { tabId: ctx.tabId || null });
+        return discovered.snapshot;
       },
-      applySelection: async (ctx, pickerIntent) => {
+      applySelection: async (ctx, pickerIntent, { research = false } = {}) => {
         const cp = getPage(ctx);
-        if (!cp) return { confirmed: true, applied: pickerIntent };
+        const hasTwoViewAxis = Boolean(
+          pickerIntent &&
+          (
+            pickerIntent.effort !== null ||
+            pickerIntent.surface !== null ||
+            pickerIntent.fast !== null ||
+            (pickerIntent.model && !normalizeChatGptModelIntent(pickerIntent.model, { fallback: null }))
+          )
+        );
+        if (!cp || hasTwoViewAxis || research) {
+          return await applyChatGptTwoViewPicker(ctx.page, {
+            pickerIntent,
+            research,
+            tabId: ctx.tabId || null
+          });
+        }
         const run = getRun(ctx);
         const modeActivation = pickerIntent?.legacyModeIntent
           ? await applyModeIntent(cp, run, { modeIntent: pickerIntent.legacyModeIntent })
@@ -113,7 +122,7 @@ export function createChatGptAdapter({
           applied: pickerIntent
         };
       },
-      readAfterAnswer: async (ctx, { requested, answerProof, conversationUrl }) => {
+      readAfterAnswer: async (ctx, { requested, confirmedBeforeSend, answerProof, conversationUrl }) => {
         const cp = getPage(ctx);
         const providerMessageId = answerProof?.providerMessageId || null;
         if (!cp || !providerMessageId) return null;
@@ -121,39 +130,11 @@ export function createChatGptAdapter({
           conversationUrl,
           providerMessageId
         });
-        const modeUsed = modeIntentForResponseModeEvidence(responseModeEvidence);
-        return {
-          model: createAxisVerification({
-            requested: requested?.model ?? null,
-            confirmedBeforeSend: requested?.model ?? null,
-            afterAnswer: responseModeEvidence?.resolvedModelSlug || responseModeEvidence?.modelSlug || null,
-            status: responseModeEvidence ? 'observed' : 'unverified',
-            source: responseModeEvidence ? 'response_metadata' : null
-          }),
-          effort: createAxisVerification({
-            requested: requested?.effort ?? null,
-            confirmedBeforeSend: requested?.effort ?? null,
-            afterAnswer: responseModeEvidence?.thinkingEffort || modeUsed || null,
-            status: modeUsed ? 'observed' : 'unverified',
-            source: responseModeEvidence ? 'response_metadata' : null
-          }),
-          surface: createAxisVerification({
-            requested: requested?.surface ?? null,
-            confirmedBeforeSend: requested?.surface ?? null,
-            afterAnswer: responseModeEvidence?.modelSlug?.endsWith('-wm') ? 'work' : (responseModeEvidence ? 'chat' : null),
-            status: responseModeEvidence ? 'observed' : 'unverified',
-            source: responseModeEvidence ? 'response_metadata' : null
-          }),
-          fast: requested?.fast !== null && requested?.fast !== undefined
-            ? createAxisVerification({
-                requested: requested.fast,
-                confirmedBeforeSend: requested.fast,
-                afterAnswer: null,
-                status: 'composer_confirmed',
-                source: 'composer_checkbox'
-              })
-            : null
-        };
+        return buildChatGptPickerVerification({
+          requested,
+          confirmedBeforeSend,
+          responseModeEvidence
+        });
       }
     },
     composer: {

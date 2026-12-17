@@ -1,0 +1,749 @@
+import { pageScript } from '../../page-script.mjs';
+import {
+  createAxisVerification,
+  createPickerVerification,
+  createProviderOptionsSnapshot,
+  normalizeOptionLabel,
+  pickerError
+} from '../../picker-contract.mjs';
+import { modeIntentForResponseModeEvidence } from './response-metadata.mjs';
+
+export const CHATGPT_POWER_SLIDER_STEPS = Object.freeze([
+  Object.freeze({ sliderIndex: 0, optionId: 'step-0', label: 'Instant', modelLabel: '6.2 Sol', effortToken: 'instant', impliedSurface: 'chat', supportsFast: false }),
+  Object.freeze({ sliderIndex: 1, optionId: 'step-1', label: 'Medium', modelLabel: '6.2 Sol', effortToken: 'medium', impliedSurface: 'work', supportsFast: false }),
+  Object.freeze({ sliderIndex: 2, optionId: 'step-2', label: 'High', modelLabel: '6.2 Sol', effortToken: 'high', impliedSurface: 'work', supportsFast: false }),
+  Object.freeze({ sliderIndex: 3, optionId: 'step-3', label: 'Light', modelLabel: '6.3 Astra', effortToken: 'light', impliedSurface: 'work', supportsFast: true }),
+  Object.freeze({ sliderIndex: 4, optionId: 'step-4', label: 'Medium', modelLabel: '6.3 Astra', effortToken: 'medium', impliedSurface: 'work', supportsFast: true }),
+  Object.freeze({ sliderIndex: 5, optionId: 'step-5', label: 'Pro', modelLabel: '6.3 Astra', effortToken: 'pro', impliedSurface: 'work', supportsFast: true })
+]);
+
+function normToken(value) {
+  return normalizeOptionLabel(value).toLowerCase().replace(/[^a-z0-9.]+/g, ' ').trim();
+}
+
+export function isChatGptWorkOnlyModelLabel(label) {
+  const norm = normCompact(label);
+  if (!norm) return false;
+  return norm.includes('63astra') || norm.includes('astra') || norm.endsWith('wm');
+}
+
+function normCompact(value) {
+  return normalizeOptionLabel(value).toLowerCase().replace(/[^a-z0-9]+/g, '');
+}
+
+function modelMatchesQuery(optionLabel, requestedModel) {
+  const opt = normCompact(optionLabel);
+  const req = normCompact(requestedModel);
+  if (!opt || !req) return false;
+  if (opt === req) return true;
+  // Allow matching "6.3 Astra" against "GPT-6.3 Astra" and vice versa.
+  const optNoGpt = opt.replace(/^gpt/, '');
+  const reqNoGpt = req.replace(/^gpt/, '');
+  return optNoGpt === reqNoGpt || opt.includes(req) || (reqNoGpt.length >= 4 && optNoGpt === reqNoGpt);
+}
+
+function effortMatchesStep(step, requestedEffort) {
+  if (typeof requestedEffort === 'number') return step.sliderIndex === requestedEffort;
+  const req = normToken(requestedEffort);
+  if (!req) return false;
+  if (req === 'extended pro' || req === 'extended-pro') return normToken(step.label) === 'pro';
+  if (req === 'reasoning') return normToken(step.label) === 'medium';
+  return normToken(step.label) === req;
+}
+
+// Pure conditionally aware planner for ChatGPT's two-view merged picker.
+// Evaluates model, effort/sliderIndex, workspace surface (chat/work), fast
+// toggle, and Deep Research compatibility BEFORE touching the composer.
+export function resolveChatGptPickerPlan({
+  pickerIntent,
+  options,
+  research = false,
+  activeMode = 'chatgpt'
+} = {}) {
+  if (activeMode && String(activeMode).toLowerCase() !== 'chatgpt') {
+    throw pickerError('surface_incompatible_with_model', {
+      axis: 'surface',
+      reason: 'codex_mode_refused',
+      activeMode,
+      availableOptions: options
+    });
+  }
+
+  const intent = pickerIntent || { model: null, effort: null, surface: null, fast: null, optOut: false, legacyModeIntent: null };
+  const models = Array.isArray(options?.models) ? options.models : [];
+  const efforts = Array.isArray(options?.efforts) && options.efforts.length > 0
+    ? options.efforts
+    : CHATGPT_POWER_SLIDER_STEPS.map((s) => ({ ...s, selected: false, disabled: false }));
+
+  // 1. Resolve explicit model if requested.
+  let targetModel = null;
+  if (intent.model !== null) {
+    targetModel = models.find((m) => modelMatchesQuery(m.label, intent.model) || modelMatchesQuery(m.optionId, intent.model)) || null;
+    if (!targetModel) {
+      throw pickerError('model_intent_unsupported', {
+        axis: 'model',
+        requested: intent.model,
+        availableOptions: options
+      });
+    }
+    if (targetModel.disabled) {
+      throw pickerError('model_intent_unsupported', {
+        axis: 'model',
+        reason: 'option_disabled',
+        requested: intent.model,
+        availableOptions: options
+      });
+    }
+  }
+
+  // 2. Research vs explicit Work pin guard:
+  //    - Explicit `surface: 'work'` or explicit Work-only model + `research: true` MUST fail closed.
+  //    - Unpinned `research: true` (`surface: null`, `model: null`) is allowed to auto-switch to Chat/Instant!
+  if (research) {
+    if (intent.surface === 'work') {
+      throw pickerError('surface_incompatible_with_model', {
+        axis: 'surface',
+        reason: 'research_incompatible_with_work_surface',
+        requested: intent.surface,
+        availableOptions: options
+      });
+    }
+    if (targetModel && targetModel.impliedSurface === 'work') {
+      throw pickerError('surface_incompatible_with_model', {
+        axis: 'surface',
+        reason: 'research_incompatible_with_work_model',
+        requested: targetModel.label,
+        availableOptions: options
+      });
+    }
+  }
+
+  // 3. Resolve target slider step / effort.
+  let targetStep = null;
+  const legacyMode = intent.legacyModeIntent;
+
+  if (intent.effort !== null) {
+    let candidates = efforts.filter((e) => !e.disabled && effortMatchesStep(e, intent.effort));
+    if (targetModel && normCompact(targetModel.label) !== 'default') {
+      const modelScoped = candidates.filter((e) => e.modelLabel && modelMatchesQuery(e.modelLabel, targetModel.label));
+      if (modelScoped.length > 0) candidates = modelScoped;
+      else if (Array.isArray(targetModel.compatibleEfforts)) {
+        const compatIds = new Set(targetModel.compatibleEfforts.map((c) => c.sliderIndex ?? normToken(c.label)));
+        candidates = candidates.filter((e) => compatIds.has(e.sliderIndex) || compatIds.has(normToken(e.label)));
+      }
+    }
+    if (candidates.length === 0) {
+      throw pickerError('effort_intent_unsupported', {
+        axis: 'effort',
+        requested: intent.effort,
+        model: targetModel?.label || null,
+        availableOptions: options
+      });
+    }
+    if (candidates.length > 1) {
+      // If caller pinned surface: 'chat' or 'work', narrow by surface first.
+      if (intent.surface) {
+        const surfaceFiltered = candidates.filter((e) => e.impliedSurface === intent.surface);
+        if (surfaceFiltered.length === 1) candidates = surfaceFiltered;
+      }
+    }
+    if (candidates.length > 1) {
+      // Bare effort: 'medium' on 6-level Default slider (where both 6.2 Sol Medium step 1
+      // and 6.3 Astra Medium step 4 exist) MUST fail closed with picker_intent_ambiguous!
+      throw pickerError('picker_intent_ambiguous', {
+        axis: 'effort',
+        requested: intent.effort,
+        candidates: candidates.map((c) => ({
+          sliderIndex: c.sliderIndex,
+          label: c.label,
+          modelLabel: c.modelLabel || null
+        })),
+        availableOptions: options
+      });
+    }
+    targetStep = candidates[0];
+  } else if (legacyMode && !targetModel) {
+    // Deterministic legacy alias mapping:
+    //   - thinking -> step 1 (6.2 Sol Medium, preserving prior behavior)
+    //   - instant -> step 0 (6.2 Sol Instant)
+    //   - extended-pro -> highest Pro step (step 5)
+    if (legacyMode === 'instant') {
+      targetStep = efforts.find((e) => e.sliderIndex === 0) || efforts.find((e) => normToken(e.label) === 'instant') || null;
+    } else if (legacyMode === 'thinking') {
+      targetStep = efforts.find((e) => e.sliderIndex === 1) || efforts.find((e) => normToken(e.label) === 'medium') || null;
+    } else if (legacyMode === 'extended-pro') {
+      targetStep = efforts.find((e) => normToken(e.label) === 'pro') || efforts.at(-1) || null;
+    }
+    if (!targetStep || targetStep.disabled) {
+      throw pickerError('effort_intent_unsupported', {
+        axis: 'effort',
+        requested: legacyMode,
+        availableOptions: options
+      });
+    }
+  } else if (intent.surface !== null && !targetModel) {
+    // Surface-only request without explicit model or effort:
+    if (intent.surface === 'chat') {
+      targetStep = efforts.find((e) => e.impliedSurface === 'chat' && !e.disabled) || null;
+      if (!targetStep) {
+        throw pickerError('surface_incompatible_with_model', {
+          axis: 'surface',
+          requested: 'chat',
+          availableOptions: options
+        });
+      }
+    } else if (intent.surface === 'work') {
+      const currentStep = efforts.find((e) => e.selected && e.impliedSurface === 'work' && !e.disabled);
+      targetStep = currentStep || efforts.find((e) => e.impliedSurface === 'work' && !e.disabled) || null;
+      if (!targetStep) {
+        throw pickerError('surface_incompatible_with_model', {
+          axis: 'surface',
+          requested: 'work',
+          availableOptions: options
+        });
+      }
+    }
+  }
+
+  // 4. Validate surface compatibility against resolved model and step.
+  const effectiveSurface = targetStep?.impliedSurface && targetStep.impliedSurface !== 'unknown'
+    ? targetStep.impliedSurface
+    : targetModel?.impliedSurface && targetModel.impliedSurface !== 'unknown'
+      ? targetModel.impliedSurface
+      : options?.current?.surface || 'unknown';
+
+  if (intent.surface !== null && effectiveSurface !== 'unknown' && effectiveSurface !== intent.surface) {
+    throw pickerError('surface_incompatible_with_model', {
+      axis: 'surface',
+      requested: intent.surface,
+      impliedSurface: effectiveSurface,
+      model: targetModel?.label || targetStep?.modelLabel || null,
+      availableOptions: options
+    });
+  }
+
+  // Also check explicit model vs explicit slider step surface/model conflict.
+  if (targetModel && targetStep && normCompact(targetModel.label) !== 'default') {
+    if (targetStep.modelLabel && !modelMatchesQuery(targetStep.modelLabel, targetModel.label)) {
+      throw pickerError('effort_intent_unsupported', {
+        axis: 'effort',
+        reason: 'step_belongs_to_other_model',
+        requested: intent.effort,
+        model: targetModel.label,
+        availableOptions: options
+      });
+    }
+  }
+
+  // 5. Validate Fast toggle compatibility (`fast: true` on non-Astra fails closed; `fast: false` preserved).
+  const currentStep = efforts.find((e) => e.selected) || null;
+  const effectiveFastSupport = targetStep
+    ? targetStep.supportsFast
+    : targetModel
+      ? targetModel.supportsFast
+      : currentStep
+        ? currentStep.supportsFast
+        : 'unknown';
+
+  if (intent.fast === true && effectiveFastSupport === false) {
+    throw pickerError('fast_toggle_unsupported', {
+      axis: 'fast',
+      requested: true,
+      model: targetModel?.label || targetStep?.modelLabel || options?.current?.model || null,
+      availableOptions: options
+    });
+  }
+
+  return Object.freeze({
+    targetModel,
+    targetStep,
+    targetSurface: intent.surface || (effectiveSurface !== 'unknown' ? effectiveSurface : null),
+    targetFast: intent.fast,
+    requiresView2: Boolean(targetModel && normCompact(targetModel.label) !== 'default'),
+    requiresOlderModels: Boolean(targetModel && targetModel.group === 'older')
+  });
+}
+
+// Page-side reader for ChatGPT's two-view merged picker.
+// Enforces occlusion + hit-test filtering (`h.isActionable`) so View 2 items
+// behind an `opacity: 0` ancestor are NEVER treated as clickable while View 1 is active.
+export function readChatGptTwoViewPickerDom(a, h) {
+  const modePrefix = 'Switch mode, current mode:';
+  const modeSwitches = Array.from(document.querySelectorAll(`button[aria-label^="${modePrefix}"]`));
+  const modeSwitch = modeSwitches.find(h.visible) || modeSwitches[0] || null;
+  const activeMode = (modeSwitch?.getAttribute?.('aria-label') || '').slice(modePrefix.length).trim().toLowerCase() || 'chatgpt';
+
+  const trigger = h.firstActionable([
+    'button[data-composer-navigation-target="reasoning"]',
+    'button[aria-label^="Select ChatGPT model"]',
+    '[data-testid="model-switcher-dropdown-button"]'
+  ]);
+  const triggerText = trigger ? h.textOf(trigger).replace(/\s+/g, ' ').trim() : null;
+  const reasoningAttr = trigger?.getAttribute?.('data-selected-reasoning-effort') || null;
+  const menuOpen = trigger?.getAttribute?.('aria-expanded') === 'true' ||
+    Boolean(h.firstActionable(['[data-merged-picker="true"]', '[role="menu"]']));
+
+  const slider = h.firstActionable(['[role="slider"]']);
+  let sliderInfo = null;
+  if (slider) {
+    const min = Number(slider.getAttribute('aria-valuemin'));
+    const max = Number(slider.getAttribute('aria-valuemax'));
+    const now = Number(slider.getAttribute('aria-valuenow'));
+    const descId = slider.getAttribute('aria-describedby');
+    const statusText = descId
+      ? h.textOf(document.getElementById(descId)).replace(/\s+/g, ' ').trim()
+      : String(slider.getAttribute('aria-valuetext') || '').trim();
+    sliderInfo = {
+      min: Number.isFinite(min) ? min : 0,
+      max: Number.isFinite(max) ? max : 5,
+      value: Number.isFinite(now) ? now : null,
+      statusText,
+      rect: h.rectOf(slider)
+    };
+  }
+
+  const fastNode = h.firstActionable(['[role="menuitemcheckbox"][aria-label="Fast"]']);
+  const fastToggle = fastNode
+    ? {
+        checked: fastNode.getAttribute('aria-checked') === 'true',
+        disabled: fastNode.getAttribute('aria-disabled') === 'true',
+        rect: h.rectOf(fastNode)
+      }
+    : null;
+
+  const viewToggleNode = h.firstActionable(['[role="menuitem"][data-model-picker-view-toggle="true"]', '[data-model-picker-view-toggle="true"]']);
+  const viewToggle = viewToggleNode
+    ? { label: h.textOf(viewToggleNode).replace(/\s+/g, ' ').trim(), rect: h.rectOf(viewToggleNode) }
+    : null;
+
+  const olderTriggerNode = Array.from(document.querySelectorAll('[role="menuitem"]'))
+    .find((node) => node.getAttribute('aria-haspopup') === 'menu' && h.isActionable(node) && /older\s+models|legacy\s+models/i.test(h.textOf(node)));
+  const olderTrigger = olderTriggerNode
+    ? {
+        label: h.textOf(olderTriggerNode).replace(/\s+/g, ' ').trim(),
+        expanded: olderTriggerNode.getAttribute('aria-expanded') === 'true',
+        rect: h.rectOf(olderTriggerNode)
+      }
+    : null;
+
+  // Read ONLY actionable menu items (skipping opacity: 0 occluded View 2 items!).
+  const modelItems = [];
+  const menuItems = Array.from(document.querySelectorAll('button, a, li, label, [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="option"], [role="radio"], [data-radix-collection-item]'))
+    .filter((node) =>
+      (node.getAttribute('role') === 'menuitem' || node.getAttribute('role') === 'menuitemradio') &&
+      h.isActionable(node) &&
+      node.getAttribute('data-model-picker-view-toggle') !== 'true' &&
+      node !== olderTriggerNode
+    );
+  for (const node of menuItems) {
+    const raw = h.textOf(node).replace(/\s+/g, ' ').trim();
+    if (!raw) continue;
+    const isOlderSubmenu = Boolean(node.closest?.('[data-older-models-menu="true"], [data-submenu="older-models"]'));
+    const impliedAttr = String(node.getAttribute('data-implied-surface') || '').toLowerCase();
+    const fastAttr = node.getAttribute('data-supports-fast');
+    modelItems.push({
+      optionId: node.getAttribute('data-model-id') || node.getAttribute('data-testid') || raw,
+      rawLabel: raw,
+      group: isOlderSubmenu ? 'older' : 'primary',
+      selected: node.getAttribute('aria-checked') === 'true' || node.getAttribute('data-selected') === 'true',
+      disabled: node.getAttribute('aria-disabled') === 'true' || Boolean(node.disabled),
+      impliedSurface: impliedAttr === 'chat' || impliedAttr === 'work' ? impliedAttr : null,
+      supportsFast: fastAttr === 'true' ? true : fastAttr === 'false' ? false : null,
+      rect: h.rectOf(node)
+    });
+  }
+
+  return {
+    url: String(location.href || ''),
+    activeMode,
+    trigger: trigger ? { text: triggerText, reasoningAttr, rect: h.rectOf(trigger) } : null,
+    menuOpen,
+    slider: sliderInfo,
+    fastToggle,
+    viewToggle,
+    olderTrigger,
+    modelItems
+  };
+}
+
+function inferImpliedSurface(label, explicit = null) {
+  if (explicit === 'chat' || explicit === 'work') return explicit;
+  const norm = normCompact(label);
+  if (norm.includes('63astra') || norm.includes('astra')) return 'work';
+  return 'unknown';
+}
+
+function inferSupportsFast(label, explicit = null) {
+  if (typeof explicit === 'boolean') return explicit;
+  const norm = normCompact(label);
+  if (norm.includes('63astra') || norm.includes('astra')) return true;
+  if (norm.includes('62sol') || norm.includes('52') || norm.includes('54') || norm.includes('55')) return false;
+  return 'unknown';
+}
+
+async function clickCenter(page, rect) {
+  const x = Math.round(rect.x + rect.w / 2);
+  const y = Math.round(rect.y + rect.h / 2);
+  await page.moveMouse(x, y);
+  await page.mouseDown(x, y, { button: 'left', clickCount: 1 });
+  await page.mouseUp(x, y, { button: 'left', clickCount: 1 });
+}
+
+async function clickSliderStep(page, slider, targetIndex) {
+  const min = slider.min ?? 0;
+  const max = slider.max ?? 5;
+  const steps = Math.max(1, max - min);
+  const fraction = (targetIndex - min) / steps;
+  const x = Math.round(slider.rect.x + slider.rect.w * fraction);
+  const y = Math.round(slider.rect.y + slider.rect.h / 2);
+  await page.moveMouse(x, y);
+  await page.mouseDown(x, y, { button: 'left', clickCount: 1 });
+  await page.mouseUp(x, y, { button: 'left', clickCount: 1 });
+}
+
+// Read-only conditionally aware discovery of ChatGPT's two-view merged picker
+// (View 1 slider + Fast; View 2 models + Older models). Restores ONLY the
+// overlays opened by this discovery call without mutating active selection.
+export async function discoverChatGptProviderOptions(page, { tabId = null } = {}) {
+  const read = () => page.evaluate(pageScript(readChatGptTwoViewPickerDom, {}));
+  let openedMenu = false;
+  let switchedToView2 = false;
+  let openedOlderModels = false;
+
+  try {
+    let state = await read();
+    if (!state?.menuOpen && state?.trigger?.rect) {
+      await clickCenter(page, state.trigger.rect);
+      openedMenu = true;
+      state = await read();
+    }
+
+    const view1Slider = state?.slider || null;
+    const view1Fast = state?.fastToggle || null;
+    const activeMode = state?.activeMode || 'chatgpt';
+    const currentIndex = Number.isSafeInteger(view1Slider?.value) ? view1Slider.value : null;
+    const currentStepMeta = currentIndex !== null ? (CHATGPT_POWER_SLIDER_STEPS[currentIndex] || null) : null;
+
+    const efforts = view1Slider
+      ? CHATGPT_POWER_SLIDER_STEPS.slice(0, (view1Slider.max ?? 5) + 1).map((step) => ({
+          ...step,
+          selected: step.sliderIndex === currentIndex,
+          disabled: false
+        }))
+      : [];
+
+    let rawModels = [...(state?.modelItems || [])];
+
+    // Toggle to View 2 via `data-model-picker-view-toggle` if present and actionable.
+    if (state?.viewToggle?.rect) {
+      await clickCenter(page, state.viewToggle.rect);
+      switchedToView2 = true;
+      state = await read();
+      rawModels = [...(state?.modelItems || [])];
+
+      if (state?.olderTrigger?.rect && !state.olderTrigger.expanded) {
+        await clickCenter(page, state.olderTrigger.rect);
+        openedOlderModels = true;
+        const afterOlder = await read();
+        const existingIds = new Set(rawModels.map((m) => normalizeOptionLabel(m.rawLabel)));
+        for (const item of afterOlder?.modelItems || []) {
+          const clean = normalizeOptionLabel(item.rawLabel);
+          if (!existingIds.has(clean)) {
+            existingIds.add(clean);
+            rawModels.push({ ...item, group: item.group === 'older' ? 'older' : 'older' });
+          }
+        }
+      }
+    }
+
+    const models = rawModels.map((item) => {
+      const label = normalizeOptionLabel(item.rawLabel);
+      const isAstra = normCompact(label).includes('63astra');
+      const isSol = normCompact(label).includes('62sol');
+      return {
+        optionId: item.optionId || label,
+        label,
+        sublabel: null,
+        group: item.group || 'primary',
+        selected: Boolean(item.selected),
+        disabled: Boolean(item.disabled),
+        impliedSurface: inferImpliedSurface(label, item.impliedSurface),
+        supportsFast: inferSupportsFast(label, item.supportsFast),
+        compatibleEfforts: isAstra
+          ? CHATGPT_POWER_SLIDER_STEPS.filter((s) => s.modelLabel === '6.3 Astra')
+          : isSol
+            ? CHATGPT_POWER_SLIDER_STEPS.filter((s) => s.modelLabel === '6.2 Sol')
+            : normCompact(label) === 'default'
+              ? efforts
+              : 'unknown'
+      };
+    });
+
+    const selectedModel = models.find((m) => m.selected)?.label || currentStepMeta?.modelLabel || null;
+    const currentSurface = currentStepMeta?.impliedSurface || (selectedModel ? inferImpliedSurface(selectedModel) : null);
+
+    return {
+      activeMode,
+      snapshot: createProviderOptionsSnapshot({
+        vendorId: 'chatgpt',
+        tabId,
+        url: state?.url || '',
+        current: {
+          model: selectedModel,
+          effort: currentStepMeta?.label || null,
+          sliderIndex: currentIndex,
+          surface: currentSurface === 'chat' || currentSurface === 'work' ? currentSurface : null,
+          fast: view1Fast ? view1Fast.checked : null,
+          rawLabel: state?.trigger?.text || null,
+          slug: null
+        },
+        models,
+        efforts,
+        surfaces: [
+          { id: 'chat', label: 'Chat', active: currentSurface === 'chat', supported: activeMode === 'chatgpt' },
+          { id: 'work', label: 'Work', active: currentSurface === 'work', supported: activeMode === 'chatgpt' }
+        ],
+        tools: [
+          { id: 'research', label: 'Deep research', supported: activeMode === 'chatgpt', active: false }
+        ]
+      })
+    };
+  } finally {
+    // Restore ONLY overlays opened by discovery without changing active selection.
+    if (openedOlderModels || switchedToView2) {
+      const current = await read().catch(() => null);
+      if (switchedToView2 && current?.viewToggle?.rect) {
+        await clickCenter(page, current.viewToggle.rect).catch(() => {});
+      }
+    }
+    if (openedMenu) {
+      await page.sendKey('Escape').catch(() => {});
+    }
+  }
+}
+
+// Applies a multi-axis ChatGPT PickerIntent across View 1 (6-level Power slider
+// + Fast) and View 2 (models + Older models), NEVER clicking occluded opacity: 0
+// items, and re-reading ALL requested axes before returning confirmed.
+export async function applyChatGptTwoViewPicker(page, {
+  pickerIntent,
+  research = false,
+  tabId = null
+} = {}) {
+  const { activeMode, snapshot: availableOptions } = await discoverChatGptProviderOptions(page, { tabId });
+  const plan = resolveChatGptPickerPlan({
+    pickerIntent,
+    options: availableOptions,
+    research,
+    activeMode
+  });
+
+  const read = () => page.evaluate(pageScript(readChatGptTwoViewPickerDom, {}));
+  let openedMenu = false;
+
+  try {
+    let state = await read();
+    if (!state?.menuOpen && state?.trigger?.rect) {
+      await clickCenter(page, state.trigger.rect);
+      openedMenu = true;
+      state = await read();
+    }
+
+    // 1. Select model in View 2 (or Older models) if required.
+    if (plan.requiresView2 && plan.targetModel) {
+      if (state?.viewToggle?.rect) {
+        await clickCenter(page, state.viewToggle.rect);
+        state = await read();
+      }
+      if (plan.requiresOlderModels && state?.olderTrigger?.rect && !state.olderTrigger.expanded) {
+        await clickCenter(page, state.olderTrigger.rect);
+        state = await read();
+      }
+      const match = (state?.modelItems || []).find((item) =>
+        modelMatchesQuery(item.rawLabel, plan.targetModel.label)
+      );
+      if (!match || match.disabled) {
+        throw pickerError('model_intent_unsupported', {
+          axis: 'model',
+          requested: plan.targetModel.label,
+          availableOptions
+        });
+      }
+      await clickCenter(page, match.rect);
+      state = await read();
+    }
+
+    // 2. Select slider step in View 1 if required.
+    if (plan.targetStep) {
+      if (!state?.slider && state?.viewToggle?.rect) {
+        await clickCenter(page, state.viewToggle.rect);
+        state = await read();
+      }
+      if (!state?.menuOpen && state?.trigger?.rect) {
+        await clickCenter(page, state.trigger.rect);
+        openedMenu = true;
+        state = await read();
+      }
+      if (!state?.slider) {
+        throw pickerError('picker_confirmation_failed', {
+          axis: 'effort',
+          reason: 'slider_missing',
+          availableOptions
+        });
+      }
+      if (state.slider.value !== plan.targetStep.sliderIndex) {
+        await clickSliderStep(page, state.slider, plan.targetStep.sliderIndex);
+        state = await read();
+      }
+    }
+
+    // 3. Apply explicit Fast checkbox (`true` or `false`) if requested.
+    if (plan.targetFast !== null) {
+      if (!state?.menuOpen && state?.trigger?.rect) {
+        await clickCenter(page, state.trigger.rect);
+        openedMenu = true;
+        state = await read();
+      }
+      if (!state?.fastToggle) {
+        if (plan.targetFast === true) {
+          throw pickerError('fast_toggle_unsupported', {
+            axis: 'fast',
+            requested: true,
+            availableOptions
+          });
+        }
+      } else if (state.fastToggle.checked !== plan.targetFast) {
+        await clickCenter(page, state.fastToggle.rect);
+        state = await read();
+      }
+    }
+
+    // 4. Re-read ALL requested axes after mutations to confirm before Send!
+    const reread = await read();
+    const observedSlider = reread?.slider?.value ?? null;
+    const observedStep = Number.isSafeInteger(observedSlider) ? (CHATGPT_POWER_SLIDER_STEPS[observedSlider] || null) : null;
+    const observedFast = reread?.fastToggle ? reread.fastToggle.checked : false;
+    const observedSurface = observedStep?.impliedSurface || plan.targetSurface || null;
+
+    if (plan.targetStep && observedSlider !== plan.targetStep.sliderIndex) {
+      throw pickerError('picker_confirmation_failed', {
+        axis: 'effort',
+        expected: plan.targetStep.sliderIndex,
+        observed: observedSlider,
+        availableOptions
+      });
+    }
+    if (plan.targetFast !== null && observedFast !== plan.targetFast) {
+      throw pickerError('picker_confirmation_failed', {
+        axis: 'fast',
+        expected: plan.targetFast,
+        observed: observedFast,
+        availableOptions
+      });
+    }
+    if (pickerIntent?.surface && observedSurface && observedSurface !== pickerIntent.surface) {
+      throw pickerError('surface_incompatible_with_model', {
+        axis: 'surface',
+        expected: pickerIntent.surface,
+        observed: observedSurface,
+        availableOptions
+      });
+    }
+
+    return Object.freeze({
+      confirmed: true,
+      model: plan.targetModel?.label || observedStep?.modelLabel || null,
+      effort: observedStep?.label || (plan.targetStep?.label ?? null),
+      sliderIndex: observedSlider,
+      surface: observedSurface,
+      fast: plan.targetFast !== null ? observedFast : (reread?.fastToggle ? observedFast : null),
+      availableOptions
+    });
+  } finally {
+    if (openedMenu) {
+      await page.sendKey('Escape').catch(() => {});
+    }
+  }
+}
+
+// Builds honest per-axis PickerVerification after an answer completes:
+// - `model`, `effort`, `surface` verify from backend `/backend-api/conversations/<id>`
+//   (`observed`, `source: 'response_metadata'`), leaving unprobed `-wm` efforts (`Light`/`High`)
+//   explicitly `unverified`.
+// - `fast` ALWAYS stays `composer_confirmed` (never falsely reported as backend `observed`).
+export function buildChatGptPickerVerification({
+  requested = {},
+  confirmedBeforeSend = {},
+  responseModeEvidence = null
+} = {}) {
+  const slug = responseModeEvidence?.resolvedModelSlug || responseModeEvidence?.modelSlug || null;
+  const thinkingEffort = responseModeEvidence?.thinkingEffort || null;
+  const mappedMode = modeIntentForResponseModeEvidence(responseModeEvidence);
+  const observedSurface = slug ? (slug.endsWith('-wm') ? 'work' : 'chat') : null;
+
+  const modelStatus = slug
+    ? (requested.model && !modelMatchesQuery(slug, requested.model) && normCompact(requested.model) !== 'default'
+        ? (slug.includes('astra') && normCompact(requested.model).includes('astra') ? 'observed'
+          : slug.includes('6-2') && normCompact(requested.model).includes('62sol') ? 'observed'
+          : 'mismatch')
+        : 'observed')
+    : 'unverified';
+
+  const observedEffortLabel =
+    mappedMode === 'extended-pro' ? 'Pro'
+      : mappedMode === 'thinking' ? 'Medium'
+        : mappedMode === 'instant' ? 'Instant'
+          : null;
+
+  let effortStatus = 'unverified';
+  if (observedEffortLabel) {
+    const confirmedEff = confirmedBeforeSend?.effort || null;
+    if (confirmedEff && normToken(confirmedEff) !== normToken(observedEffortLabel)) {
+      effortStatus = 'mismatch';
+    } else {
+      effortStatus = 'observed';
+    }
+  }
+
+  let surfaceStatus = 'unverified';
+  if (observedSurface) {
+    if (requested.surface && requested.surface !== observedSurface) {
+      surfaceStatus = 'mismatch';
+    } else {
+      surfaceStatus = 'observed';
+    }
+  }
+
+  return createPickerVerification({
+    model: createAxisVerification({
+      requested: requested.model ?? null,
+      confirmedBeforeSend: confirmedBeforeSend?.model ?? null,
+      afterAnswer: slug,
+      status: modelStatus,
+      source: slug ? 'response_metadata' : null
+    }),
+    effort: createAxisVerification({
+      requested: requested.effort ?? requested.legacyModeIntent ?? null,
+      confirmedBeforeSend: confirmedBeforeSend?.effort ?? null,
+      afterAnswer: observedEffortLabel || thinkingEffort,
+      status: effortStatus,
+      source: observedEffortLabel ? 'response_metadata' : null
+    }),
+    surface: createAxisVerification({
+      requested: requested.surface ?? null,
+      confirmedBeforeSend: confirmedBeforeSend?.surface ?? null,
+      afterAnswer: observedSurface,
+      status: surfaceStatus,
+      source: observedSurface ? 'response_metadata' : null
+    }),
+    fast: requested.fast !== null && requested.fast !== undefined
+      ? createAxisVerification({
+          requested: requested.fast,
+          confirmedBeforeSend: confirmedBeforeSend?.fast ?? null,
+          afterAnswer: null,
+          status: 'composer_confirmed',
+          source: 'composer_checkbox'
+        })
+      : null
+  });
+}

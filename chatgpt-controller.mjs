@@ -10,7 +10,13 @@ import { dotPageScript, parseDotPageObservation } from './chatgpt-dot-ui.mjs';
 import { providerConversationIdFromOwnedLocation } from './conversation-identity.mjs';
 import { modeIntentForResponseModeEvidence } from './providers/chatgpt/response-metadata.mjs';
 import { ProviderCore } from './provider-core.mjs';
+import { parsePickerRequest, pickerError } from './picker-contract.mjs';
 import { createChatGptAdapter } from './providers/chatgpt/adapter.mjs';
+import {
+  applyChatGptTwoViewPicker,
+  buildChatGptPickerVerification,
+  isChatGptWorkOnlyModelLabel
+} from './providers/chatgpt/picker-v2.mjs';
 import {
   ChatGPTPage,
   HOST_DOM_COLLECTION_HELPERS_JS,
@@ -1110,6 +1116,9 @@ export class ChatGPTController {
     imageGeneration = false,
     modeIntent = null,
     modelIntent = null,
+    effort = null,
+    surface = null,
+    fast = null,
     durableObservation = false,
     reconcileGraceMs = null,
     recoveryTimeoutMs = null,
@@ -1125,23 +1134,53 @@ export class ChatGPTController {
     try {
       await this.#ensureChat({ timeoutMs });
       run.step = 'mode';
-      const modeIntentActivation = await this.#applyModeIntent({ modeIntent, timeoutMs: Math.min(timeoutMs, 20_000) });
-      const modeIntentProvenance = buildModeIntentProvenance({ activation: modeIntentActivation, modeIntent, stage: 'before_send' });
-      if (modeIntentProvenance) {
+      const useTwoViewPicker = Boolean(
+        effort !== null ||
+        surface !== null ||
+        fast !== null ||
+        (modelIntent && !normalizeChatGptModelIntent(modelIntent, { fallback: null }))
+      );
+      let parsedPickerIntent = null;
+      let confirmedTwoViewPicker = null;
+      if (useTwoViewPicker) {
+        parsedPickerIntent = parsePickerRequest({ modelIntent, effort, surface, fast, modeIntent });
+        confirmedTwoViewPicker = await this.runCompatibilityCapability(
+          'mode-model',
+          async () => await applyChatGptTwoViewPicker(this.page, {
+            pickerIntent: parsedPickerIntent,
+            research: false,
+            tabId: this.tabId
+          }),
+          {
+            anchorId: 'chat-mode-button',
+            resolveAnchorAfterOperation: true,
+            postcondition: (r) => r?.confirmed === true,
+            authoritativeTerminal: true
+          }
+        );
         await this.#emitProgress({
-          phase: 'mode_intent_confirmed',
-          modeIntent: modeIntentProvenance.requestedIntent,
-          modeIntentProvenance
+          phase: 'picker_confirmed',
+          pickerConfirmation: confirmedTwoViewPicker
         });
-      }
-      const modelIntentActivation = await this.#applyModelIntent({ modelIntent, timeoutMs: Math.min(timeoutMs, 20_000) });
-      const modelIntentProvenance = buildModelIntentProvenance({ activation: modelIntentActivation, modelIntent, stage: 'before_prompt' });
-      if (modelIntentProvenance) {
-        await this.#emitProgress({
-          phase: 'model_intent_confirmed',
-          modelIntent: modelIntentProvenance.requestedIntent,
-          modelIntentProvenance
-        });
+      } else {
+        const modeIntentActivation = await this.#applyModeIntent({ modeIntent, timeoutMs: Math.min(timeoutMs, 20_000) });
+        const modeIntentProvenance = buildModeIntentProvenance({ activation: modeIntentActivation, modeIntent, stage: 'before_send' });
+        if (modeIntentProvenance) {
+          await this.#emitProgress({
+            phase: 'mode_intent_confirmed',
+            modeIntent: modeIntentProvenance.requestedIntent,
+            modeIntentProvenance
+          });
+        }
+        const modelIntentActivation = await this.#applyModelIntent({ modelIntent, timeoutMs: Math.min(timeoutMs, 20_000) });
+        const modelIntentProvenance = buildModelIntentProvenance({ activation: modelIntentActivation, modelIntent, stage: 'before_prompt' });
+        if (modelIntentProvenance) {
+          await this.#emitProgress({
+            phase: 'model_intent_confirmed',
+            modelIntent: modelIntentProvenance.requestedIntent,
+            modelIntentProvenance
+          });
+        }
       }
       run.step = 'send';
       await this.#attachFiles(attachments);
@@ -1190,6 +1229,13 @@ export class ChatGPTController {
       const modeUsed = modeIntentForResponseModeEvidence(responseModeEvidence);
       const degradedFrom = requestedModeIntent && modeUsed && modeUsed !== requestedModeIntent ? { modeIntent: requestedModeIntent } : null;
       const modeVerification = this.vendorId === 'chatgpt' && !imageGeneration ? modeUsed ? 'observed' : 'unverified' : null;
+      const pickerVerification = (confirmedTwoViewPicker || responseModeEvidence)
+        ? buildChatGptPickerVerification({
+            requested: parsedPickerIntent || { model: modelIntent, effort: null, surface: null, fast: null, legacyModeIntent: requestedModeIntent },
+            confirmedBeforeSend: confirmedTwoViewPicker || {},
+            responseModeEvidence
+          })
+        : null;
       result.meta = {
         ...result.meta,
         modeUsed,
@@ -1200,6 +1246,7 @@ export class ChatGPTController {
         modeVerificationReason: modeVerification === 'unverified' ? unverifiedReason : null,
         responseModeEvidence,
         degradedFrom,
+        ...(pickerVerification ? { pickerVerification } : {}),
         ...(modeReadFailures?.length ? { modeReadFailures } : {})
       };
       await this.#emitProgress({ phase: degradedFrom ? 'mode_intent_mismatch' : modeUsed ? 'response_mode_verified' : 'response_mode_unverified', modeUsed, degradedFrom });
@@ -1220,7 +1267,16 @@ export class ChatGPTController {
     );
   }
 
-  async #activateResearchModeImpl({ timeoutMs = 20_000 } = {}) {
+  async #activateResearchModeImpl({ timeoutMs = 20_000, surface = null, modelIntent = null } = {}) {
+    if (surface === 'work' || (modelIntent && isChatGptWorkOnlyModelLabel(modelIntent))) {
+      throw pickerError('surface_incompatible_with_model', {
+        axis: 'surface',
+        reason: surface === 'work'
+          ? 'research_incompatible_with_work_surface'
+          : 'research_incompatible_with_work_model',
+        requested: surface || modelIntent
+      });
+    }
     await this.#emitProgress({ phase: 'activating_research_mode' });
     const menuSel = JSON.stringify(this.selectors.researchModeMenu || '');
     const activeSel = JSON.stringify(this.selectors.researchModeActive || '');
@@ -1740,7 +1796,7 @@ export class ChatGPTController {
     };
   }
 
-  async research({ prompt, attachments = [], timeoutMs = 45 * 60_000, outDir = path.join(this.stateDir, 'downloads'), onProgress = null, recordSubmission = null } = {}) {
+  async research({ prompt, attachments = [], timeoutMs = 45 * 60_000, outDir = path.join(this.stateDir, 'downloads'), onProgress = null, recordSubmission = null, surface = null, modelIntent = null } = {}) {
     if (this.recipient.kind === 'dot') throw new Error('recipient_conflict');
     if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('missing_prompt');
     if (prompt.length > 200_000) throw new Error('prompt_too_large');
@@ -1755,7 +1811,7 @@ export class ChatGPTController {
       try {
         await this.#ensureChat({ timeoutMs: effectiveTimeoutMs });
         run.step = 'mode';
-        const researchActivation = await this.#activateResearchMode({ timeoutMs: 30_000 });
+        const researchActivation = await this.#activateResearchMode({ timeoutMs: 30_000, surface, modelIntent });
         researchMeta = buildResearchMeta({
           activated: true,
           conversationUrl: await this.getUrl().catch(() => null)

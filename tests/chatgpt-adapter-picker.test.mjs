@@ -1,0 +1,373 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+
+import { parsePickerRequest } from '../picker-contract.mjs';
+import {
+  applyChatGptTwoViewPicker,
+  buildChatGptPickerVerification,
+  discoverChatGptProviderOptions,
+  resolveChatGptPickerPlan
+} from '../providers/chatgpt/picker-v2.mjs';
+
+// Realistic in-memory fake DOM modelling ChatGPT's two-view merged picker:
+// - View 1 holds the 6-level Power slider + `Fast` checkbox (only on Astra levels 3-5)
+// - View 2 sits inside an `opacity: 0` wrapper while View 1 is active (MUST NOT be clicked before toggling View 2!)
+// - `Older models` submenu holds sunset-badged models (`GPT-5.2 Pro leaving on Dec 23`)
+function createFakeTwoViewChatGptPage({ initialStep = 5, initialFast = true, activeMode = 'chatgpt' } = {}) {
+  const state = {
+    url: 'https://chatgpt.com/',
+    activeMode,
+    menuOpen: false,
+    view: 1, // 1 = Power slider + Fast, 2 = Model list
+    olderOpen: false,
+    step: initialStep,
+    fast: initialFast,
+    selectedModel: 'Default',
+    occludedClicks: 0,
+    escapeCount: 0
+  };
+
+  const stepLabels = [
+    'Instant, 1 of 6.',
+    'Medium, 2 of 6.',
+    'High, 3 of 6.',
+    'Light, 4 of 6.',
+    'Medium, 5 of 6.',
+    'Pro, 6 of 6. Consumes usage faster'
+  ];
+
+  function makeNode({
+    tagName = 'DIV',
+    attrs = {},
+    text = '',
+    rect = { x: 100, y: 100, width: 120, height: 32 },
+    style = {},
+    parent = null,
+    onClick = null,
+    closestMatch = {}
+  }) {
+    const node = {
+      nodeType: 1,
+      tagName,
+      parentElement: parent,
+      innerText: text,
+      textContent: text,
+      disabled: attrs['aria-disabled'] === 'true',
+      _attrs: attrs,
+      _rect: rect,
+      _style: { display: 'block', visibility: 'visible', opacity: '1', pointerEvents: 'auto', ...style },
+      _onClick: onClick,
+      getAttribute: (k) => (Object.hasOwn(attrs, k) ? attrs[k] : null),
+      hasAttribute: (k) => Object.hasOwn(attrs, k),
+      getBoundingClientRect: () => ({ ...rect, left: rect.x, top: rect.y, right: rect.x + rect.width, bottom: rect.y + rect.height }),
+      contains: (other) => other === node,
+      closest: (sel) => closestMatch[sel] || null
+    };
+    return node;
+  }
+
+  function buildDom() {
+    const allNodes = [];
+    const clickTargets = [];
+    const register = (n, clickable = true) => {
+      allNodes.push(n);
+      if (clickable) clickTargets.push(n);
+      return n;
+    };
+
+    const modeSwitch = register(makeNode({
+      tagName: 'BUTTON',
+      attrs: { 'aria-label': `Switch mode, current mode: ${state.activeMode === 'codex' ? 'Codex' : 'ChatGPT'}` },
+      rect: { x: 10, y: 10, width: 80, height: 24 }
+    }));
+
+    const trigger = register(makeNode({
+      tagName: 'BUTTON',
+      attrs: {
+        'data-composer-navigation-target': 'reasoning',
+        'aria-label': 'Select ChatGPT model',
+        'aria-expanded': state.menuOpen ? 'true' : 'false'
+      },
+      text: `Select ChatGPT model ${state.selectedModel}`,
+      rect: { x: 40, y: 400, width: 160, height: 32 },
+      onClick: () => { state.menuOpen = !state.menuOpen; if (!state.menuOpen) { state.view = 1; state.olderOpen = false; } }
+    }));
+
+    let statusNode = null;
+    if (state.menuOpen) {
+      const view1Wrap = makeNode({ style: { opacity: state.view === 1 ? '1' : '0' } });
+      const view2Wrap = makeNode({ style: { opacity: state.view === 2 ? '1' : '0' } });
+
+      statusNode = makeNode({ attrs: { id: 'slider-status' }, text: stepLabels[state.step], parent: view1Wrap });
+
+      register(makeNode({
+        attrs: {
+          role: 'slider',
+          'aria-valuemin': '0',
+          'aria-valuemax': '5',
+          'aria-valuenow': String(state.step),
+          'aria-describedby': 'slider-status'
+        },
+        rect: { x: 100, y: 200, width: 250, height: 28 },
+        parent: view1Wrap,
+        onClick: (x) => {
+          const frac = Math.max(0, Math.min(1, (x - 100) / 250));
+          state.step = Math.round(frac * 5);
+        }
+      }));
+
+      if (state.step >= 3) {
+        register(makeNode({
+          attrs: { role: 'menuitemcheckbox', 'aria-label': 'Fast', 'aria-checked': state.fast ? 'true' : 'false' },
+          text: 'Fast Increased usage',
+          rect: { x: 100, y: 240, width: 200, height: 30 },
+          parent: view1Wrap,
+          onClick: () => { state.fast = !state.fast; }
+        }));
+      }
+
+      register(makeNode({
+        attrs: { role: 'menuitem', 'data-model-picker-view-toggle': 'true' },
+        text: state.view === 1 ? 'Choose model' : 'Back',
+        rect: { x: 100, y: 280, width: 200, height: 30 },
+        onClick: () => { state.view = state.view === 1 ? 2 : 1; state.olderOpen = false; }
+      }));
+
+      const primaryModels = [
+        { id: 'default', label: 'Default', surface: '', fast: '' },
+        { id: 'gpt-6.3-astra', label: 'GPT-6.3 Astra', surface: 'work', fast: 'true' },
+        { id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', surface: '', fast: 'false' }
+      ];
+      primaryModels.forEach((m, idx) => {
+        register(makeNode({
+          attrs: {
+            role: 'menuitem',
+            'data-model-id': m.id,
+            'aria-checked': state.selectedModel === m.label ? 'true' : 'false',
+            ...(m.surface ? { 'data-implied-surface': m.surface } : {}),
+            ...(m.fast ? { 'data-supports-fast': m.fast } : {})
+          },
+          text: m.label,
+          rect: { x: 100, y: 100 + idx * 32, width: 200, height: 28 },
+          parent: view2Wrap,
+          onClick: () => {
+            if (state.view !== 2) { state.occludedClicks += 1; return; }
+            state.selectedModel = m.label;
+          }
+        }));
+      });
+
+      register(makeNode({
+        attrs: { role: 'menuitem', 'aria-haspopup': 'menu', 'aria-expanded': state.olderOpen ? 'true' : 'false' },
+        text: 'Older models',
+        rect: { x: 100, y: 320, width: 200, height: 28 },
+        parent: view2Wrap,
+        onClick: () => {
+          if (state.view !== 2) { state.occludedClicks += 1; return; }
+          state.olderOpen = true;
+        }
+      }));
+
+      if (state.olderOpen && state.view === 2) {
+        const olderWrap = makeNode({ attrs: { 'data-older-models-menu': 'true' }, parent: view2Wrap });
+        register(makeNode({
+          attrs: {
+            role: 'menuitem',
+            'data-model-id': 'gpt-5.2-pro',
+            'aria-checked': state.selectedModel === 'GPT-5.2 Pro' ? 'true' : 'false'
+          },
+          text: 'GPT-5.2 Pro leaving on Dec 23',
+          rect: { x: 320, y: 320, width: 220, height: 28 },
+          parent: olderWrap,
+          closestMatch: { '[data-older-models-menu="true"], [data-submenu="older-models"]': olderWrap },
+          onClick: () => { state.selectedModel = 'GPT-5.2 Pro'; }
+        }));
+      }
+    }
+
+    const matchSelector = (node, selector) => selector.split(',').map((s) => s.trim()).some((part) => {
+      if (part === 'button[data-composer-navigation-target="reasoning"]') return node === trigger;
+      if (part === 'button[aria-label^="Switch mode, current mode:"]') return node === modeSwitch;
+      if (part === '[role="slider"]') return node.getAttribute('role') === 'slider';
+      if (part === '[role="menuitemcheckbox"][aria-label="Fast"]') return node.getAttribute('role') === 'menuitemcheckbox' && node.getAttribute('aria-label') === 'Fast';
+      if (part === '[role="menuitem"][data-model-picker-view-toggle="true"]' || part === '[data-model-picker-view-toggle="true"]') return node.getAttribute('data-model-picker-view-toggle') === 'true';
+      if (part === '[role="menuitem"][aria-haspopup="menu"]') return node.getAttribute('role') === 'menuitem' && node.getAttribute('aria-haspopup') === 'menu';
+      if (part === '[role="menuitem"]' || part === '[role="menuitemradio"]') return node.getAttribute('role') === 'menuitem' || node.getAttribute('role') === 'menuitemradio';
+      return false;
+    });
+
+    const isNodeOccluded = (node) => {
+      for (let cur = node; cur; cur = cur.parentElement) {
+        if (cur._style?.opacity === '0' || cur._style?.display === 'none') return true;
+      }
+      return false;
+    };
+
+    const document = {
+      querySelectorAll: (sel) => allNodes.filter((n) => matchSelector(n, sel)),
+      getElementById: (id) => (id === 'slider-status' ? statusNode : null),
+      elementFromPoint: (x, y) => {
+        // Return topmost non-occluded node covering (x, y).
+        for (let i = clickTargets.length - 1; i >= 0; i -= 1) {
+          const n = clickTargets[i];
+          if (isNodeOccluded(n)) continue;
+          const r = n._rect;
+          if (x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height) return n;
+        }
+        return null;
+      }
+    };
+    const window = { getComputedStyle: (n) => n._style };
+    return { document, window, location: { href: state.url } };
+  }
+
+  let lastX = 0;
+  let lastY = 0;
+  return {
+    state,
+    getUrl: async () => state.url,
+    evaluate: async (js) => {
+      const env = buildDom();
+      return vm.runInNewContext(js, env);
+    },
+    moveMouse: async (x, y) => { lastX = x; lastY = y; },
+    mouseDown: async (x, y) => { lastX = x; lastY = y; },
+    mouseUp: async (x, y) => {
+      const env = buildDom();
+      const target = env.document.elementFromPoint(x ?? lastX, y ?? lastY);
+      if (target?._onClick) target._onClick(x ?? lastX, y ?? lastY);
+    },
+    sendKey: async (key) => {
+      if (key === 'Escape') {
+        state.escapeCount += 1;
+        state.menuOpen = false;
+        state.view = 1;
+        state.olderOpen = false;
+      }
+    }
+  };
+}
+
+test('two-view ChatGPT discovery reads View 1, View 2, and Older models, strips sunset badge, and restores overlays', async () => {
+  const page = createFakeTwoViewChatGptPage({ initialStep: 5, initialFast: true });
+  const { snapshot } = await discoverChatGptProviderOptions(page, { tabId: 'tab-1' });
+
+  assert.equal(snapshot.vendorId, 'chatgpt');
+  assert.equal(snapshot.current.sliderIndex, 5);
+  assert.equal(snapshot.current.fast, true);
+  assert.equal(snapshot.efforts.length, 6);
+  assert.ok(snapshot.models.some((m) => m.label === 'GPT-6.3 Astra' && m.group === 'primary'));
+  assert.ok(snapshot.models.some((m) => m.label === 'GPT-5.2 Pro' && m.group === 'older'), 'sunset badge must be stripped');
+  assert.equal(page.state.menuOpen, false, 'discovery must close menu it opened');
+  assert.equal(page.state.step, 5, 'discovery must not alter active slider step');
+  assert.equal(page.state.fast, true, 'discovery must not alter active fast flag');
+  assert.equal(page.state.occludedClicks, 0, 'must never click occluded opacity: 0 View 2 items');
+});
+
+test('two-view ChatGPT picker applies model, numeric 0 effort, fast false, Older models, and fails closed on ambiguity', async () => {
+  // 1. GPT-6.3 Astra + medium + fast: false selects step 4 and unchecks Fast.
+  const pageAstra = createFakeTwoViewChatGptPage({ initialStep: 5, initialFast: true });
+  const astraApplied = await applyChatGptTwoViewPicker(pageAstra, {
+    pickerIntent: parsePickerRequest({ modelIntent: 'GPT-6.3 Astra', effort: 'medium', fast: false })
+  });
+  assert.equal(astraApplied.confirmed, true);
+  assert.equal(astraApplied.sliderIndex, 4);
+  assert.strictEqual(astraApplied.fast, false);
+  assert.equal(pageAstra.state.fast, false);
+  assert.equal(pageAstra.state.occludedClicks, 0);
+
+  // 2. Numeric effort: 0 + surface: 'chat' moves slider to step 0 (Instant).
+  const pageZero = createFakeTwoViewChatGptPage({ initialStep: 5, initialFast: false });
+  const zeroApplied = await applyChatGptTwoViewPicker(pageZero, {
+    pickerIntent: parsePickerRequest({ effort: 0, surface: 'chat' })
+  });
+  assert.equal(zeroApplied.confirmed, true);
+  assert.strictEqual(zeroApplied.sliderIndex, 0);
+  assert.equal(zeroApplied.surface, 'chat');
+
+  // 3. Legacy modeIntent: 'thinking' deterministically selects step 1 (6.2 Sol Medium).
+  const pageThinking = createFakeTwoViewChatGptPage({ initialStep: 5, initialFast: false });
+  const thinkingApplied = await applyChatGptTwoViewPicker(pageThinking, {
+    pickerIntent: parsePickerRequest({ modeIntent: 'thinking' })
+  });
+  assert.equal(thinkingApplied.sliderIndex, 1);
+
+  // 4. Older model (`GPT-5.2 Pro`) toggles View 2 -> Older models without touching occluded items.
+  const pageOlder = createFakeTwoViewChatGptPage({ initialStep: 5, initialFast: false });
+  const olderApplied = await applyChatGptTwoViewPicker(pageOlder, {
+    pickerIntent: parsePickerRequest({ modelIntent: 'GPT-5.2 Pro' })
+  });
+  assert.equal(olderApplied.confirmed, true);
+  assert.equal(pageOlder.state.selectedModel, 'GPT-5.2 Pro');
+  assert.equal(pageOlder.state.occludedClicks, 0);
+
+  // 5. Bare effort: 'medium' on Default without modelIntent or sliderIndex fails closed with picker_intent_ambiguous!
+  const pageAmbiguous = createFakeTwoViewChatGptPage({ initialStep: 5, initialFast: false });
+  await assert.rejects(
+    () => applyChatGptTwoViewPicker(pageAmbiguous, {
+      pickerIntent: parsePickerRequest({ effort: 'medium' })
+    }),
+    (err) => err.code === 'picker_intent_ambiguous' && err.data.candidates.length === 2
+  );
+});
+
+test('chatgpt_surface_guard_non_firing_cases and firing incompatibilities', async () => {
+  const page = createFakeTwoViewChatGptPage({ initialStep: 5, initialFast: false });
+  const { snapshot: options } = await discoverChatGptProviderOptions(page);
+
+  // Firing cases:
+  assert.throws(
+    () => resolveChatGptPickerPlan({ pickerIntent: parsePickerRequest({ surface: 'chat', modelIntent: 'GPT-6.3 Astra' }), options }),
+    /surface_incompatible_with_model/
+  );
+  assert.throws(
+    () => resolveChatGptPickerPlan({ pickerIntent: parsePickerRequest({ surface: 'work' }), options, research: true }),
+    /surface_incompatible_with_model/
+  );
+  assert.throws(
+    () => resolveChatGptPickerPlan({ pickerIntent: parsePickerRequest({ modelIntent: 'GPT-6.3 Astra' }), options, research: true }),
+    /surface_incompatible_with_model/
+  );
+  assert.throws(
+    () => resolveChatGptPickerPlan({ pickerIntent: parsePickerRequest({ effort: 0, fast: true }), options }),
+    /fast_toggle_unsupported/
+  );
+  assert.throws(
+    () => resolveChatGptPickerPlan({ pickerIntent: parsePickerRequest({ effort: 0 }), options, activeMode: 'codex' }),
+    /surface_incompatible_with_model/
+  );
+
+  // Adjacent non-firing cases (MUST PASS):
+  assert.doesNotThrow(() => resolveChatGptPickerPlan({ pickerIntent: parsePickerRequest({ modelIntent: 'GPT-6.3 Astra' }), options }));
+  assert.doesNotThrow(() => resolveChatGptPickerPlan({ pickerIntent: parsePickerRequest({ surface: 'chat', effort: 0 }), options }));
+  assert.doesNotThrow(() => resolveChatGptPickerPlan({ pickerIntent: parsePickerRequest({}), options, research: true }));
+});
+
+test('buildChatGptPickerVerification reports observed backend provenance and keeps fast composer_confirmed', () => {
+  const verified = buildChatGptPickerVerification({
+    requested: parsePickerRequest({ modelIntent: 'GPT-6.3 Astra', effort: 5, surface: 'work', fast: true }),
+    confirmedBeforeSend: { model: 'GPT-6.3 Astra', effort: 'Pro', surface: 'work', fast: true },
+    responseModeEvidence: { source: 'response_metadata', modelSlug: 'gpt-6.3-astra-wm', thinkingEffort: 'ultra' }
+  });
+  assert.equal(verified.model.status, 'observed');
+  assert.equal(verified.effort.status, 'observed');
+  assert.equal(verified.surface.status, 'observed');
+  assert.equal(verified.fast.status, 'composer_confirmed');
+
+  // Unprobed -wm effort (`high`) remains unverified rather than falsely observed!
+  const unprobed = buildChatGptPickerVerification({
+    requested: parsePickerRequest({ effort: 2 }),
+    confirmedBeforeSend: { model: '6.2 Sol', effort: 'High', surface: 'work' },
+    responseModeEvidence: { source: 'response_metadata', modelSlug: 'gpt-6-2-thinking-wm', thinkingEffort: 'high' }
+  });
+  assert.equal(unprobed.effort.status, 'unverified');
+
+  // Downgraded effort (`ultra` requested, `standard` returned) marks mismatch!
+  const downgraded = buildChatGptPickerVerification({
+    requested: parsePickerRequest({ effort: 5 }),
+    confirmedBeforeSend: { model: '6.3 Astra', effort: 'Pro', surface: 'work' },
+    responseModeEvidence: { source: 'response_metadata', modelSlug: 'gpt-6.3-astra-wm', thinkingEffort: 'standard' }
+  });
+  assert.equal(downgraded.effort.status, 'mismatch');
+});
