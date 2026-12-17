@@ -1,5 +1,7 @@
 const CORE_TOOLS = [
   'agentify_query',
+  'agentify_provider_options',
+  'agentify_query_transcript',
   'agentify_dot_talk',
   'agentify_dot_read',
   'agentify_dot_wait',
@@ -28,6 +30,7 @@ export const MCP_TOOL_PROFILES = Object.freeze({
     'agentify_sync_transcript',
     'agentify_list_transcripts',
     'agentify_get_transcript',
+    'agentify_query_transcript',
     'agentify_forget_transcript'
   ]),
   browser: Object.freeze([

@@ -6,7 +6,9 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 
-import { locationFromConversationUrl } from './chatgpt-location.mjs';
+import { locationFromConversationUrl } from './provider-location.mjs';
+import { SUPPORTED_PROVIDER_IDS } from './providers/descriptors.mjs';
+import { assertNoForbiddenSecrets, detectForbiddenSecret, sanitizeBrowserText } from './privacy-projection.mjs';
 import { DOT_OPERATION_SCHEMAS, parseDotOperationRequest, parseDotMessageBatch, parseDotDelivery, parseDotRunFields } from './chatgpt-recipient.mjs';
 import { waitForDotMessages } from './dot-message-waiter.mjs';
 import {
@@ -20,6 +22,7 @@ import {
 } from './conversation-catalog-contract.mjs';
 import {
   CHATGPT_CONVERSATION_ID_PATTERN,
+  PROVIDER_CONVERSATION_ID_PATTERN,
   LIBRARY_LOCAL_ID_PATTERN,
   PROFILE_SCOPE_ID_PATTERN,
   formatConversationIdentity,
@@ -307,7 +310,19 @@ function desktopStatusSummaryText(summary) {
 
 function registerTool(name, def, handler) {
   if (!enabledTools.has(name)) return;
-  server.registerTool(name, def, handler);
+  server.registerTool(name, def, async (args, extra) => {
+    try {
+      return await handler(args, extra);
+    } catch (error) {
+      const msg = String(error?.message || error || 'tool_error');
+      if (detectForbiddenSecret(msg).forbidden) {
+        const sanitized = new Error(sanitizeBrowserText(msg));
+        if (error?.code) sanitized.code = error.code;
+        throw sanitized;
+      }
+      throw error;
+    }
+  });
 }
 
 async function getConn() {
@@ -317,9 +332,9 @@ async function getConn() {
 const TRANSCRIPT_SHA256 = /^[a-f0-9]{64}$/;
 const TRANSCRIPT_ISO_DATE_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const transcriptIdentitySchema = z.object({
-  provider: z.literal('chatgpt'),
+  provider: z.enum(SUPPORTED_PROVIDER_IDS),
   profileScopeId: z.string().regex(PROFILE_SCOPE_ID_PATTERN),
-  providerConversationId: z.string().regex(CHATGPT_CONVERSATION_ID_PATTERN)
+  providerConversationId: z.string().regex(PROVIDER_CONVERSATION_ID_PATTERN)
 }).strict();
 
 const transcriptSnapshotRefSchema = z.object({
@@ -369,14 +384,22 @@ const transcriptAttemptSchema = z.object({
 const transcriptLocationSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('standalone-conversation'),
+    provider: z.enum(SUPPORTED_PROVIDER_IDS).optional(),
     conversationUrl: z.string().url(),
-    sourceUrl: z.string().url().optional()
+    sourceUrl: z.string().url().optional(),
+    accountScope: z.string().optional(),
+    host: z.string().optional(),
+    gemId: z.string().nullable().optional()
   }).strict(),
   z.object({
     kind: z.literal('project-conversation'),
+    provider: z.enum(SUPPORTED_PROVIDER_IDS).optional(),
     projectUrl: z.string().url(),
     conversationUrl: z.string().url(),
-    sourceUrl: z.string().url().optional()
+    sourceUrl: z.string().url().optional(),
+    accountScope: z.string().optional(),
+    host: z.string().optional(),
+    gemId: z.string().nullable().optional()
   }).strict()
 ]);
 
@@ -1023,8 +1046,11 @@ registerTool(
       liveSourceId: z.string().regex(LIBRARY_LOCAL_ID_PATTERN).optional()
         .describe('Tracked Transcript Library source id returned with sourceKey and conversationUrl; enables fail-closed live continuation validation.'),
       projectUrl: z.string().optional().describe('ChatGPT Project URL (e.g., https://chatgpt.com/g/g-p-{id}/project). Routes conversations into the project.'),
-      modeIntent: z.string().optional().describe('ChatGPT reasoning intent, a level on the model menu Power slider: extended-pro (Pro, its top level, gpt-6.3-astra-wm), thinking (Medium, gpt-6-2-thinking-wm), instant (Instant, its lowest, gpt-6-2). none skips reasoning selection. Handles both Chat (Instant) and Work (-wm) conversations under ChatGPT mode while still refusing Codex or legacy Work-only surfaces. Separate from the vendor `model` hint. Gemini takes the intents its account menu offers: fast, thinking, pro (free) or fast, deeper, code (Google AI Pro); Kimi takes instant, k2.8-preview, k3, k3.1-pro.'),
-      modelIntent: z.string().optional().describe('Optional explicit ChatGPT generation intent for this query only. Supported intents: gpt-5.5-pro, gpt-5.4-pro. Any other value is rejected before sending rather than ignored, so a successful run always means the requested generation was applied. Omit to leave the picker as-is. The controller also fails closed when the UI cannot confirm the requested generation.'),
+      modeIntent: z.string().optional().describe('Legacy reasoning/mode alias (ChatGPT: extended-pro, thinking, instant, none; Gemini: fast, thinking, pro, deeper, code; Kimi: instant, k2.8-preview, k3, k3.1-pro). Prefer explicit modelIntent/effort/surface/fast discovered via agentify_provider_options for exact control.'),
+      modelIntent: z.string().optional().describe('Explicit provider UI model label for this query (discovered live via agentify_provider_options across ChatGPT, Gemini, and Kimi, plus legacy aliases gpt-5.5-pro / gpt-5.4-pro). Fails closed before sending if unavailable or unconfirmed.'),
+      effort: z.union([z.string(), z.number().int().min(0).max(20)]).optional().describe('Explicit thinking/power effort level or zero-based slider index (e.g. 0 for Instant, "High", "Light", "Pro", "Minimal", "Medium"). Fails closed if ambiguous or incompatible with the chosen model.'),
+      surface: z.enum(['chat', 'work']).optional().describe('ChatGPT workspace surface pin ("chat" or "work"). Fails closed if incompatible with the selected model or Deep Research.'),
+      fast: z.boolean().optional().describe('Explicit ChatGPT Fast checkbox toggle (true or false). Fails closed on models/providers that do not support Fast.'),
       bundleName: z.string().optional().describe('Named context bundle to merge into this query before sending.'),
       prompt: z.string().describe('Prompt to send to ChatGPT.'),
       promptPrefix: z.string().optional().describe('Optional reusable instruction block prepended before packed context and prompt.'),
@@ -1050,6 +1076,9 @@ registerTool(
     projectUrl,
     modeIntent,
     modelIntent,
+    effort,
+    surface,
+    fast,
     bundleName,
     prompt,
     promptPrefix,
@@ -1092,6 +1121,9 @@ registerTool(
         projectUrl,
         modeIntent,
         modelIntent,
+        ...(effort !== undefined ? { effort } : {}),
+        ...(surface !== undefined ? { surface } : {}),
+        ...(fast !== undefined ? { fast } : {}),
         bundleName,
         prompt,
         promptPrefix,
@@ -1239,6 +1271,130 @@ registerTool(
 );
 
 registerTool(
+  'agentify_provider_options',
+  {
+    description:
+      'Read-only discovery of live provider UI picker options (models, Older models, effort/thinking levels, Chat vs Work workspace surfaces, Fast toggle, and tools) for ChatGPT, Gemini, or Kimi without modifying active selection or sending a prompt.',
+    inputSchema: {
+      model: z.string().optional().describe('Target provider/vendor hint ("chatgpt", "gemini", "kimi").'),
+      tabId: z.string().optional().describe('Tab/session id to inspect.'),
+      key: z.string().optional().describe('Stable tab key to inspect or open.'),
+      chatUrl: z.string().optional().describe('Optional conversation URL whose provider tab should be inspected.'),
+      createIfMissing: z.boolean().optional().describe('Create the tab if missing (default true).'),
+      timeoutMs: z.number().int().positive().max(120_000).optional().describe('Discovery timeout in milliseconds (default 30000).')
+    }
+  },
+  async ({ model, tabId, key, chatUrl, createIfMissing, timeoutMs }) => {
+    const conn = await getConn();
+    const data = await requestJson({
+      ...conn,
+      method: 'POST',
+      path: '/provider-options',
+      body: {
+        source: 'mcp',
+        ...(model !== undefined ? { model } : {}),
+        ...(tabId !== undefined ? { tabId } : {}),
+        ...(key !== undefined ? { key } : {}),
+        ...(chatUrl !== undefined ? { chatUrl } : {}),
+        ...(createIfMissing !== undefined ? { createIfMissing } : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {})
+      }
+    });
+    assertNoForbiddenSecrets(data, { field: 'mcp.providerOptions' });
+    const modelLabels = Array.isArray(data?.models) ? data.models.map((m) => m.label).filter(Boolean).join(', ') : '';
+    const effortLabels = Array.isArray(data?.efforts) ? data.efforts.map((e) => e.label).filter(Boolean).join(', ') : '';
+    const summary = [
+      `provider=${data?.vendorId || model || 'unknown'} tabId=${data?.tabId || ''}`,
+      data?.current ? `current=${JSON.stringify(data.current)}` : null,
+      modelLabels ? `models=[${modelLabels}]` : null,
+      effortLabels ? `efforts=[${effortLabels}]` : null
+    ].filter(Boolean).join('\n');
+    return {
+      content: [{ type: 'text', text: summary }],
+      structuredContent: data
+    };
+  }
+);
+
+const transcriptQueryCursorSchema = z.discriminatedUnion('kind', [
+  z.object({
+    schemaVersion: z.literal(2),
+    kind: z.literal('snapshot'),
+    identityKey: z.string().min(1),
+    snapshotHash: z.string().regex(TRANSCRIPT_SHA256),
+    anchorTurnId: z.string().min(1),
+    direction: z.enum(['forward', 'backward']),
+    order: z.enum(['chronological', 'reverse']),
+    filterHash: z.string().min(1)
+  }).strict(),
+  z.object({
+    schemaVersion: z.literal(2),
+    kind: z.literal('live-window'),
+    identityKey: z.string().min(1),
+    captureGeneration: z.number().int().nonnegative(),
+    windowId: z.string().min(1),
+    anchorTurnId: z.string().min(1),
+    direction: z.enum(['forward', 'backward']),
+    order: z.enum(['chronological', 'reverse']),
+    filterHash: z.string().min(1)
+  }).strict()
+]);
+
+registerTool(
+  'agentify_query_transcript',
+  {
+    description:
+      'Primary queryable chat-log reader across ChatGPT, Gemini, and Kimi. Supports bounded tail reads without scrolling from turn 0 (tail, direction="backward"), compact role-filtered outlines (roles=["user"], previewChars), direct turn lookup with paired reply (turnId, includeReply=true), anchor slicing (anchorTurnId, relation="before"|"after"|"around"), per-turn file descriptors (attachments[] and artifacts[] with ca2_ fileKey handles and filesState), dual continuation cursors, and aggregate maxResponseBytes budgeting (default 200000). Use agentify_read_conversation instead only when you want a forced live capture exported to a local Markdown/JSON file, and use agentify_download_conversation_artifacts to download specific ca2_ file keys.',
+    inputSchema: z.object({
+      identity: transcriptIdentitySchema.optional().describe('Canonical multi-provider conversation identity.'),
+      chatUrl: z.string().url().optional().describe('Canonical ChatGPT, Gemini, or Kimi conversation URL.'),
+      profileScopeId: z.string().regex(PROFILE_SCOPE_ID_PATTERN).optional().describe('Optional profile scope id when querying by chatUrl (defaults to profile-main).'),
+      key: z.string().optional().describe('Optional tab key hint for live capture.'),
+      tabId: z.string().optional().describe('Optional tab id hint for live capture.'),
+      snapshot: transcriptSnapshotRefSchema.optional().describe('Pin query offline to a specific immutable snapshot ref (implies refresh="never").'),
+      turnId: z.union([z.string().min(1), z.number().int().nonnegative()]).optional().describe('Direct turn lookup by turnId, providerMessageId, or complete-snapshot ordinal.'),
+      includeReply: z.boolean().optional().describe('With turnId on a user turn, also return the paired assistant reply turns.'),
+      anchorTurnId: z.union([z.string().min(1), z.number().int().nonnegative()]).optional().describe('Anchor turn for before/after/around slicing.'),
+      relation: z.enum(['before', 'after', 'around']).optional().describe('Anchor slice direction (default "around").'),
+      beforeCount: z.number().int().min(0).max(100).optional().describe('Turns before anchor when relation="around" (default 2).'),
+      afterCount: z.number().int().min(0).max(100).optional().describe('Turns after anchor when relation="around" (default 2).'),
+      includeAnchor: z.boolean().optional().describe('Include the anchor turn itself for before/after slices.'),
+      direction: z.enum(['forward', 'backward']).optional().describe('Pagination direction.'),
+      tail: z.number().int().min(1).max(100).optional().describe('Read the latest N turns directly from tail without scrolling from turn 0.'),
+      order: z.enum(['chronological', 'reverse']).optional().describe('Returned turn order (default "chronological").'),
+      roles: z.array(z.enum(['user', 'assistant', 'system', 'tool'])).min(1).optional().describe('Filter turns by role (escalates to full capture under refresh="auto").'),
+      cursor: transcriptQueryCursorSchema.optional().describe('Continuation cursor returned by a prior agentify_query_transcript response.'),
+      limit: z.number().int().min(1).max(100).optional().describe('Maximum turns to return (default 20, max 100).'),
+      previewChars: z.number().int().min(1).max(50_000).optional().describe('Truncate each turn text to at most N characters for compact outlines.'),
+      includeFiles: z.boolean().optional().describe('Include per-turn attachments[] and artifacts[] descriptors (default true).'),
+      maxResponseBytes: z.number().int().min(512).max(2 * 1024 * 1024).optional().describe('Aggregate serialized response byte budget (default 200000).'),
+      refresh: z.enum(['auto', 'tail', 'full', 'never']).optional().describe('Freshness mode: auto (locally observed freshness), tail (live bounded tail), full (live full capture), or never (offline snapshot only).')
+    }).strict()
+  },
+  async (request) => {
+    const conn = await getConn();
+    const data = await requestJson({
+      ...conn,
+      method: 'POST',
+      path: '/transcripts/query',
+      body: request
+    });
+    assertNoForbiddenSecrets(data, { field: 'mcp.queryTranscript' });
+    const turns = Array.isArray(data?.turns) ? data.turns : [];
+    const header = `coverage=${data?.coverage || 'unknown'} turns=${turns.length} hasEarlier=${!!data?.hasEarlier} hasLater=${!!data?.hasLater}${data?.truncatedByBytes ? ' truncatedByBytes=true' : ''}`;
+    const rendered = turns.map((turn) => {
+      const filesCount = (turn.attachments?.length || 0) + (turn.artifacts?.length || 0);
+      const fileTag = filesCount > 0 ? ` [files:${filesCount}]` : '';
+      return `[${turn.turnId}] (${turn.role}${fileTag}) ${turn.text || ''}`;
+    });
+    return {
+      content: [{ type: 'text', text: [header, ...rendered].join('\n') }],
+      structuredContent: data
+    };
+  }
+);
+
+registerTool(
   'agentify_read_conversation',
   {
     description:
@@ -1273,13 +1429,13 @@ registerTool(
   'agentify_download_conversation_artifacts',
   {
     description:
-      'Download selected file artifacts from anywhere in a ChatGPT conversation. First call agentify_read_conversation and pass artifactKey values from artifactInventory. Agentify uses the authenticated browser session, saves files to its local artifact store without opening a native Save dialog, and returns one outcome per requested key.',
+      'Download selected user attachments or assistant file/image artifacts from a ChatGPT, Gemini, or Kimi conversation. Pass fileKey/artifactKey values (ca2_ or legacy ca1_) returned by agentify_query_transcript or agentify_read_conversation. Agentify revalidates conversation identity and assetFingerprint against the live page, downloads through the authenticated browser session without opening a native Save dialog, updates the local artifact index without mutating immutable snapshot hashes, and returns one outcome per requested key.',
     inputSchema: {
-      model: z.string().optional().describe('Target vendor hint for tab selection. Use ChatGPT.'),
+      model: z.string().optional().describe('Target vendor hint for tab selection ("chatgpt", "gemini", "kimi").'),
       tabId: z.string().optional().describe('Tab/session id to use.'),
       key: z.string().optional().describe('Stable tab key; creates a tab if missing.'),
-      chatUrl: z.string().optional().describe('Canonical ChatGPT conversation URL containing the inventoried artifacts.'),
-      artifactKeys: z.array(z.string()).describe('Stable artifactKey values returned by agentify_read_conversation.'),
+      chatUrl: z.string().optional().describe('Canonical conversation URL containing the inventoried files.'),
+      artifactKeys: z.array(z.string()).describe('Stable fileKey/artifactKey values (ca2_ or ca1_) returned by agentify_query_transcript or agentify_read_conversation.'),
       maxFiles: z.number().optional().describe('Maximum selected files to process. Default 6, maximum 50.'),
       maxBytesPerFile: z.number().optional().describe('Maximum bytes allowed for each file. Default 100 MiB, maximum 1 GiB.'),
       timeoutMs: z.number().optional().describe('Per-file download timeout in milliseconds. Default 20000, maximum 120000.')

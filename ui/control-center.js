@@ -122,11 +122,12 @@ function getBridge() {
 }
 const fallbackVendors = [
   { id: 'chatgpt', name: 'ChatGPT', status: 'supported' },
+  { id: 'gemini', name: 'Gemini', status: 'supported' },
+  { id: 'kimi', name: 'Kimi', status: 'supported' },
   { id: 'perplexity', name: 'Perplexity', status: 'supported' },
   { id: 'claude', name: 'Claude', status: 'supported' },
   { id: 'grok', name: 'Grok', status: 'supported' },
-  { id: 'aistudio', name: 'Google AI Studio', status: 'supported' },
-  { id: 'gemini', name: 'Gemini', status: 'supported' }
+  { id: 'aistudio', name: 'Google AI Studio', status: 'supported' }
 ];
 
 function hasApi(name) {
@@ -295,9 +296,18 @@ function setLibraryBusy(busy) {
   el('btnRefreshLibrary').disabled = !!busy;
 }
 
+const SUPPORTED_IDENTITY_PROVIDERS = new Set(['chatgpt', 'gemini', 'kimi']);
+
 function formatIdentity(identity) {
-  if (!identity || identity.provider !== 'chatgpt') return 'Unknown conversation';
-  return `chatgpt/${identity.profileScopeId}/${identity.providerConversationId}`;
+  if (
+    !identity ||
+    !SUPPORTED_IDENTITY_PROVIDERS.has(identity.provider) ||
+    !identity.profileScopeId ||
+    !identity.providerConversationId
+  ) {
+    return 'Unknown conversation';
+  }
+  return `${identity.provider}/${identity.profileScopeId}/${identity.providerConversationId}`;
 }
 
 function addBadge(parent, label, className = 'dim') {

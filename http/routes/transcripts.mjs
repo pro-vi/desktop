@@ -431,6 +431,10 @@ export function createTranscriptRoutes({
         if (outcome?.revokedLifetimeId && typeof transcriptQuery?.onSourceForgotten === 'function') {
           transcriptQuery.onSourceForgotten(outcome.revokedLifetimeId);
         }
+        if (outcome && typeof outcome === 'object') {
+          const { revokedLifetimeId: _revoked, ...publicOutcome } = outcome;
+          return publicOutcome;
+        }
         return outcome;
       });
     }
