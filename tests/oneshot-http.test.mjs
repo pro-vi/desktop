@@ -60,7 +60,7 @@ async function startWithController(t, controller) {
 }
 
 function engineController(queryImpl) {
-  const calls = { query: [], navigate: [] };
+  const calls = { query: [], send: [], navigate: [] };
   return {
     calls,
     engine: 'oneshot',
@@ -71,6 +71,10 @@ function engineController(queryImpl) {
     query: async (args) => {
       calls.query.push(args);
       return await queryImpl(args);
+    },
+    send: async (args) => {
+      calls.send.push(args);
+      return { ok: true, sent: true, conversationUrl: 'https://www.kimi.ai/chat/d4ofake' };
     }
   };
 }
@@ -186,18 +190,18 @@ test('oneshot-http: a Kimi result without completion evidence is not saved as an
   assert.equal(listed.data.runs[0].outputManifest, null);
 });
 
-test('oneshot-http: a Kimi query asked to continue a chat or use a project is refused before any page work', async (t) => {
+test('oneshot-http: a Kimi query asked to use a project is refused before any page work', async (t) => {
   const controller = engineController(async () => { throw new Error('query must not run'); });
   const { port } = await startWithController(t, controller);
   const response = await req({
     port,
     method: 'POST',
     pth: '/query',
-    body: { prompt: 'p', vendorId: 'kimi', key: 'bench-kimi', chatUrl: 'https://www.kimi.ai/chat/abc', projectUrl: 'https://www.kimi.ai/project/x' }
+    body: { prompt: 'p', vendorId: 'kimi', key: 'bench-kimi', projectUrl: 'https://www.kimi.ai/project/x' }
   });
-  assert.equal(response.status, 400);
-  assert.equal(response.data.error, 'oneshot_location_unsupported');
-  assert.deepEqual(response.data.data.fields, ['chatUrl', 'projectUrl']);
+  assert.equal(response.status, 409);
+  assert.equal(response.data.error, 'project_unavailable');
+  assert.equal(response.data.data.field, 'projectUrl');
   assert.equal(controller.calls.query.length, 0);
 });
 
@@ -272,14 +276,16 @@ test('oneshot-http: a failure after Send keeps the chat URL on the run', async (
   assert.equal(run.conversationUrl, 'https://www.kimi.ai/chat/held-reply');
 });
 
-test('oneshot-http: /send on a Kimi tab is refused before any run is recorded', async (t) => {
+test('oneshot-http: /send on a Kimi tab invokes the controller send path and records a run', async (t) => {
   const controller = engineController(async () => { throw new Error('query must not run'); });
   const { port } = await startWithController(t, controller);
   const response = await req({ port, method: 'POST', pth: '/send', body: { text: 'follow up', vendorId: 'kimi', key: 'bench-kimi' } });
-  assert.equal(response.status, 400);
-  assert.equal(response.data.error, 'oneshot_send_unsupported');
+  assert.equal(response.status, 200, JSON.stringify(response.data));
+  assert.equal(controller.calls.send.length, 1);
+  assert.equal(controller.calls.send[0].text, 'follow up');
   const listed = await req({ port, method: 'POST', pth: '/runs/list', body: {} });
-  assert.equal(listed.data.runs.length, 0);
+  assert.equal(listed.data.runs.length, 1);
+  assert.equal(listed.data.runs[0].kind, 'send');
 });
 
 test('oneshot-http: the record keeps the engine\'s repairs and capture notes, and an incomplete capture is labeled', async (t) => {
