@@ -1,9 +1,9 @@
-import { locationFromConversationUrl } from '../chatgpt-location.mjs';
+import { locationFromConversationUrl } from '../provider-location.mjs';
 
 // Publishes a finished run's conversation transcript and tracks its state on
 // the run record.
 
-export function createRunTranscripts({ transcriptSync, operationScopes, runStore }) {
+export function createRunTranscripts({ transcriptSync, transcriptQuery = null, operationScopes, runStore }) {
   function attachTranscriptState(runId, transcript) {
     return Promise.resolve()
       .then(() => runStore.attachTranscript(runId, transcript))
@@ -58,6 +58,10 @@ export function createRunTranscripts({ transcriptSync, operationScopes, runStore
         sourceId = resolved.source.id;
       }
       try {
+        // Yield tab exclusivity priority when an interactive query or tail read is running.
+        if (typeof transcriptQuery?.waitForInteractiveYield === 'function') {
+          await transcriptQuery.waitForInteractiveYield({ maxWaitMs: 2_000 }).catch(() => {});
+        }
         const result = await transcriptSync.sync(sourceId, 'post-query');
         const outcome = result?.outcome;
         if (outcome?.kind !== 'complete' || !outcome.snapshot) {
@@ -102,16 +106,20 @@ export function createRunTranscripts({ transcriptSync, operationScopes, runStore
   async function reconcilePendingTranscripts() {
     if (!transcriptSync || typeof transcriptSync.sync !== 'function') return;
     try {
-      const { runs } = await runStore.list({ limit: 200 });
-      for (const run of runs || []) {
-        const transcript = run?.outputManifest?.transcript;
+      const listed = await runStore.list({ limit: 200 });
+      const summaries = Array.isArray(listed) ? listed : (Array.isArray(listed?.runs) ? listed.runs : []);
+      for (const summary of summaries) {
+        const transcript = summary?.outputManifest?.transcript;
         if (transcript?.state !== 'pending') continue;
+        const fullRun = (typeof runStore.get === 'function' && summary?.id)
+          ? (await Promise.resolve(runStore.get(summary.id)).catch(() => null)) || summary
+          : summary;
         publishRunTranscript({
-          runId: run.id,
-          liveSourceId: run.logicalRequest?.liveSourceId || null,
-          key: run.key,
-          conversationUrl: run.conversationUrl,
-          providerMessageId: run.responseDebug?.providerMessageId || null
+          runId: fullRun.id,
+          liveSourceId: fullRun.logicalRequest?.liveSourceId || null,
+          key: fullRun.key,
+          conversationUrl: fullRun.conversationUrl,
+          providerMessageId: fullRun.responseDebug?.providerMessageId || null
         });
       }
     } catch {}

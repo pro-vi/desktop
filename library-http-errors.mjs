@@ -18,17 +18,23 @@ const TRANSCRIPT_HTTP_STATUS_BY_ERROR_CODE = createStatusMap([
     'invalid_profile_scope_id',
     'invalid_conversation_identity',
     'invalid_provider_conversation_id',
+    'invalid_provider_url',
     'transcript_confirmation_required',
     'transcript_request_invalid',
     'transcript_source_invalid',
     'transcript_track_invalid',
-    'transcript_page_limit'
+    'transcript_page_limit',
+    'transcript_query_conflict',
+    'transcript_query_invalid',
+    'transcript_anchor_filtered_out',
+    'transcript_ordinal_requires_complete'
   ]],
   [404, [
     'tab_not_found',
     'transcript_source_not_found',
     'transcript_identity_not_found',
-    'transcript_snapshot_not_found'
+    'transcript_snapshot_not_found',
+    'transcript_turn_not_found'
   ]],
   [409, [
     'key_vendor_mismatch',
@@ -41,7 +47,15 @@ const TRANSCRIPT_HTTP_STATUS_BY_ERROR_CODE = createStatusMap([
     'transcript_sync_active',
     'transcript_no_complete_snapshot',
     'transcript_snapshot_identity_mismatch',
-    'transcript_cursor_mismatch'
+    'transcript_cursor_mismatch',
+    'transcript_full_capture_required',
+    'transcript_window_exhausted_full_required',
+    'transcript_mutation_pending',
+    'transcript_source_forgotten',
+    'transcript_stale_capture',
+    'conversation_navigation_changed',
+    'transcript_capture_incomplete',
+    'transcript_commit_incomplete_capture'
   ]],
   [413, [
     'body_too_large',
@@ -56,6 +70,9 @@ const TRANSCRIPT_HTTP_STATUS_BY_ERROR_CODE = createStatusMap([
     'transcript_controller_unavailable',
     'transcript_service_unavailable',
     'transcript_import_index_invalid',
+    'transcript_capture_failed',
+    'transcript_capture_port_required',
+    'privacy_projection_forbidden',
     'library_blob_corrupt',
     'library_blob_hash_collision',
     'library_blob_hash_failure',

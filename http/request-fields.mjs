@@ -99,26 +99,33 @@ export function assertNoModelIntent(body) {
 export function normalizeQueryModelIntent(body, { isChatGpt = true } = {}) {
   const raw = trimOrNull(body?.modelIntent);
   if (!raw) return null;
-  if (!isChatGpt) {
+  if (isChatGpt && body?.imageGeneration) {
     const err = new Error('model_intent_unsupported');
     err.data = {
       modelIntent: raw,
       normalizedModelIntent: normalizeChatGptModelIntent(raw, { fallback: null }),
-      reason: 'modelIntent is supported only for ChatGPT query requests.'
+      reason: 'Image-generation requests use modeIntent only; modelIntent is text-query only.'
     };
     throw err;
   }
-  const normalized = normalizeChatGptModelIntent(raw, { fallback: null });
-  if (normalized && !body?.imageGeneration) return normalized;
-  const err = new Error('model_intent_unsupported');
-  err.data = {
-    modelIntent: raw,
-    normalizedModelIntent: normalized,
-    reason: body?.imageGeneration
-      ? 'Image-generation requests use modeIntent only; modelIntent is text-query only.'
-      : 'Unsupported ChatGPT modelIntent. Supported values are gpt-5.5-pro and gpt-5.4-pro.'
-  };
-  throw err;
+  if (!isChatGpt) return raw;
+  return normalizeChatGptModelIntent(raw, { fallback: null }) || raw;
+}
+
+export function parseQueryPickerFields(body) {
+  const out = {};
+  if (body && typeof body === 'object') {
+    if (Object.hasOwn(body, 'effort') && body.effort !== undefined) {
+      out.effort = body.effort;
+    }
+    if (Object.hasOwn(body, 'surface') && body.surface !== undefined) {
+      out.surface = body.surface;
+    }
+    if (Object.hasOwn(body, 'fast') && body.fast !== undefined) {
+      out.fast = body.fast;
+    }
+  }
+  return out;
 }
 
 export const trimPreview = (value, max = 140) => {

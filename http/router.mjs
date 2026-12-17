@@ -6,6 +6,7 @@ import { parseResponseDebug, parseResponseRecovery } from '../run-store.mjs';
 import { createProviderSlotLeases } from '../provider-slot-leases.mjs';
 import { catalogHttpStatusForErrorCode, transcriptHttpStatusForErrorCode } from '../library-http-errors.mjs';
 import { ONESHOT_ERRORS } from '../oneshot-engine.mjs';
+import { detectForbiddenSecret, sanitizeBrowserText } from '../privacy-projection.mjs';
 import { reconcileTimeoutDetail, stagingFailureFields } from './run-outcomes.mjs';
 
 // The HTTP server every route runs behind (loopback and token checks, error
@@ -56,10 +57,44 @@ function authOk(req, token) {
   return hdr.slice('Bearer '.length).trim() === token;
 }
 
+function sanitizeErrorPayload(value) {
+  if (value === null || value === undefined) return value;
+  try {
+    const check = detectForbiddenSecret(value);
+    if (!check.forbidden) return value;
+  } catch {}
+  if (typeof value === 'string') return sanitizeBrowserText(value);
+  return { redacted: true, reason: 'privacy_projection_sanitized' };
+}
+
 function mapErrorToHttp(error) {
-  const msg = String(error?.message || '');
+  const msg = String(error?.code || error?.message || '');
+  const safeData = sanitizeErrorPayload(error?.data || null);
   if (error?.code === 'invalid_conversation_artifact_contract') {
-    return { code: 400, body: { error: 'invalid_conversation_artifact_contract', data: error?.data || null } };
+    return { code: 400, body: { error: 'invalid_conversation_artifact_contract', data: safeData } };
+  }
+  if ([
+    'picker_intent_invalid',
+    'picker_intent_conflict',
+    'picker_intent_ambiguous',
+    'effort_intent_unsupported',
+    'surface_incompatible_with_model',
+    'fast_toggle_unsupported',
+    'provider_options_unsupported',
+    'invalid_provider_url'
+  ].includes(msg)) {
+    return { code: 400, body: { error: msg, data: safeData } };
+  }
+  if ([
+    'picker_confirmation_failed',
+    'conversation_scope_mismatch',
+    'conversation_changed',
+    'retry_not_safe_to_resend'
+  ].includes(msg)) {
+    return { code: 409, body: { error: msg, data: safeData } };
+  }
+  if (msg === 'privacy_projection_forbidden') {
+    return { code: 500, body: { error: 'privacy_projection_forbidden' } };
   }
   if (msg === 'body_too_large') return { code: 413, body: { error: 'body_too_large' } };
   if (msg === 'invalid_json') return { code: 400, body: { error: 'invalid_json' } };
@@ -278,7 +313,14 @@ export function createHttpRouter({ host, serverId, tokenRef, getGovernor, record
       const runFailure = error?.runFailure || {};
       const mapped = mapErrorToHttp(error);
       if (mapped) return sendJson(res, mapped.code, { ...mapped.body, ...runFailure });
-      return sendJson(res, 500, { error: 'internal_error', message: error?.message || String(error), data: error?.data || null, ...runFailure });
+      const rawMessage = error?.message || String(error);
+      const safeMessage = detectForbiddenSecret(rawMessage).forbidden ? sanitizeBrowserText(rawMessage) : rawMessage;
+      return sendJson(res, 500, {
+        error: 'internal_error',
+        message: safeMessage,
+        data: sanitizeErrorPayload(error?.data || null),
+        ...runFailure
+      });
     }
   });
 }

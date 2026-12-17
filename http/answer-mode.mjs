@@ -10,6 +10,7 @@ import { parseModeReadFailures } from '../run-store.mjs';
 export const assertConfirmedModelIntent = ({ modelIntent, activeQuery }) => {
   const targetIntent = normalizeChatGptModelIntent(modelIntent, { fallback: null });
   if (!targetIntent) return;
+  if (activeQuery?.pickerConfirmation?.confirmed === true) return;
   const provenance = activeQuery?.modelIntentProvenance || null;
   const provenanceIntent = normalizeChatGptModelIntent(
     provenance?.requestedIntent || provenance?.targetIntent || provenance?.activeIntent,

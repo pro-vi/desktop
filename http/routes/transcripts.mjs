@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
-import { locationFromConversationUrl, parseChatGptEntryTarget } from '../../chatgpt-location.mjs';
+import { locationFromConversationUrl, parseEntryTarget } from '../../provider-location.mjs';
+import { SUPPORTED_PROVIDER_IDS } from '../../providers/descriptors.mjs';
+import { assertNoForbiddenSecrets } from '../../privacy-projection.mjs';
 import {
   LIBRARY_LOCAL_ID_PATTERN,
   identityFromOwnedLocation,
@@ -19,6 +21,32 @@ const TRANSCRIPT_REQUEST_KEYS = Object.freeze({
   track: Object.freeze(['label', 'tags', 'key', 'profileScopeId']),
   sync: Object.freeze(['sourceId']),
   get: Object.freeze(['identity', 'snapshot', 'cursor', 'limit', 'includePaths']),
+  query: Object.freeze([
+    'identity',
+    'chatUrl',
+    'profileScopeId',
+    'key',
+    'tabId',
+    'snapshot',
+    'turnId',
+    'includeReply',
+    'anchorTurnId',
+    'relation',
+    'beforeCount',
+    'afterCount',
+    'includeAnchor',
+    'direction',
+    'tail',
+    'order',
+    'roles',
+    'cursor',
+    'limit',
+    'previewChars',
+    'includeFiles',
+    'maxResponseBytes',
+    'refresh',
+    'pendingWaitMs'
+  ]),
   forget: Object.freeze(['sourceId', 'confirm'])
 });
 
@@ -126,7 +154,7 @@ function safeCatalogImportSummary(value) {
 }
 
 export function createTranscriptRoutes({
-  tabs, defaultTabId, vendors, transcriptSync, transcriptRead, catalogSync, requestExportGrant,
+  tabs, defaultTabId, vendors, transcriptSync, transcriptRead, transcriptQuery = null, catalogSync, requestExportGrant,
   scopesForListedTab, distinctScopes, reserveOperationScopes, releaseOperationScopes, assertTabNotBusy
 }) {
   return {
@@ -284,7 +312,8 @@ export function createTranscriptRoutes({
           reserveOperationScopes({ heldScopes, scopes: scopesForListedTab(tabId), operation: op, tabId });
           const controller = tabs.getControllerById(tabId);
           const tabMeta = getTabMeta(tabs, tabId);
-          if (normalizeVendorToken(tabMeta?.vendorId) !== 'chatgpt') {
+          const tabVendor = normalizeVendorToken(tabMeta?.vendorId);
+          if (!SUPPORTED_PROVIDER_IDS.includes(tabVendor)) {
             throw transcriptRequestError('owned_conversation_required');
           }
           if (
@@ -297,14 +326,14 @@ export function createTranscriptRoutes({
           const currentUrl = await runExclusive(controller, async () => await controller.getUrl());
           let target;
           try {
-            target = parseChatGptEntryTarget(currentUrl);
+            target = parseEntryTarget(currentUrl, { provider: tabVendor });
           } catch {
             throw transcriptRequestError('owned_conversation_required');
           }
           if (target?.kind !== 'canonical-conversation') {
             throw transcriptRequestError('owned_conversation_required');
           }
-          const location = locationFromConversationUrl(target.chatUrl);
+          const location = locationFromConversationUrl(target.chatUrl, { provider: tabVendor });
           const identity = identityFromOwnedLocation(body.profileScopeId, location);
           return await transcriptSync.track({
             label: body.label,
@@ -363,6 +392,28 @@ export function createTranscriptRoutes({
       });
     },
 
+    'POST /transcripts/query': async ({ req, res, url }) => {
+      return await sendTranscriptResponse(res, async () => {
+        if (url.search) throw transcriptRequestError();
+        const body = await parseBody(req);
+        if (
+          !body ||
+          typeof body !== 'object' ||
+          Array.isArray(body) ||
+          (!Object.hasOwn(body, 'identity') && !Object.hasOwn(body, 'chatUrl')) ||
+          Object.keys(body).some((key) => !TRANSCRIPT_REQUEST_KEYS.query.includes(key))
+        ) {
+          throw transcriptRequestError();
+        }
+        if (!transcriptQuery || typeof transcriptQuery.query !== 'function') {
+          throw transcriptRequestError('transcript_service_unavailable');
+        }
+        const out = await transcriptQuery.query(body);
+        assertNoForbiddenSecrets(out, { field: 'http.transcripts.query' });
+        return out;
+      });
+    },
+
     'POST /transcripts/forget': async ({ req, res, url }) => {
       return await sendTranscriptResponse(res, async () => {
         if (url.search) throw transcriptRequestError();
@@ -376,7 +427,11 @@ export function createTranscriptRoutes({
         }
         if (body.confirm !== true) throw transcriptRequestError('transcript_confirmation_required');
         if (!transcriptSync || typeof transcriptSync.forget !== 'function') throw transcriptRequestError('transcript_service_unavailable');
-        return await transcriptSync.forget(body.sourceId);
+        const outcome = await transcriptSync.forget(body.sourceId);
+        if (outcome?.revokedLifetimeId && typeof transcriptQuery?.onSourceForgotten === 'function') {
+          transcriptQuery.onSourceForgotten(outcome.revokedLifetimeId);
+        }
+        return outcome;
       });
     }
   };
