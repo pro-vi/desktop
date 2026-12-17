@@ -511,6 +511,22 @@ async function dismissOpenMenus(page, read, { maxEscapes = 3 } = {}) {
   }
 }
 
+function focusActiveSlider(_a, h) {
+  const isSliderHidden = (node) => {
+    for (let cur = node; cur && cur.nodeType === 1; cur = cur.parentElement) {
+      if (cur.hasAttribute?.('inert')) return true;
+      const style = window.getComputedStyle(cur);
+      if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) return true;
+    }
+    return false;
+  };
+  const slider = Array.from(document.querySelectorAll('[role="slider"]'))
+    .find((node) => h.visible(node) && !isSliderHidden(node) && Number.isFinite(Number(node.getAttribute('aria-valuenow')))) || null;
+  if (!slider) return false;
+  try { slider.focus?.(); } catch {}
+  return document.activeElement === slider;
+}
+
 async function moveSliderToStep(page, read, slider, targetIndex) {
   const min = slider.min ?? 0;
   const max = slider.max ?? 5;
@@ -518,22 +534,45 @@ async function moveSliderToStep(page, read, slider, targetIndex) {
   const fraction = (targetIndex - min) / steps;
   const trackInset = Math.min(14, Math.max(0, slider.rect.w / 4));
   const usableW = Math.max(0, slider.rect.w - trackInset * 2);
-  const x = Math.round(slider.rect.x + trackInset + usableW * fraction);
-  const y = Math.round(slider.rect.y + slider.rect.h / 2);
-  await page.moveMouse(x, y);
+  const targetX = Math.round(slider.rect.x + trackInset + usableW * fraction);
+  const targetY = Math.round(slider.rect.y + slider.rect.h / 2);
+
+  // Stage 1: Direct track click at target mark.
+  await page.moveMouse(targetX, targetY);
   await sleep(10);
-  await page.mouseDown(x, y, { button: 'left', clickCount: 1 });
+  await page.mouseDown(targetX, targetY, { button: 'left', clickCount: 1 });
   await sleep(30);
-  await page.mouseUp(x, y, { button: 'left', clickCount: 1 });
-  let state = await waitForPickerState(read, (s) => s?.slider?.value === targetIndex, { timeoutMs: 350, pollMs: 50 });
+  await page.mouseUp(targetX, targetY, { button: 'left', clickCount: 1 });
+  let state = await waitForPickerState(read, (s) => s?.slider?.value === targetIndex, { timeoutMs: 400, pollMs: 50 });
   if (state?.slider?.value === targetIndex || !state?.slider) return state;
-  // Fallback for Radix Power slider rows that ignore track clicks and step on ArrowLeft/ArrowRight.
-  await clickCenter(page, state.slider.thumbRect || state.slider.rect);
+
+  // Stage 2: Drag thumb from its current center to the target mark.
+  if (state.slider.thumbRect && state.slider.thumbRect.w > 0 && state.slider.thumbRect.h > 0) {
+    const thumbX = Math.round(state.slider.thumbRect.x + state.slider.thumbRect.w / 2);
+    const thumbY = Math.round(state.slider.thumbRect.y + state.slider.thumbRect.h / 2);
+    await page.moveMouse(thumbX, thumbY);
+    await sleep(20);
+    await page.mouseDown(thumbX, thumbY, { button: 'left', clickCount: 1 });
+    await sleep(60);
+    await page.moveMouse(targetX, targetY);
+    await sleep(40);
+    await page.mouseUp(targetX, targetY, { button: 'left', clickCount: 1 });
+    state = await waitForPickerState(read, (s) => s?.slider?.value === targetIndex, { timeoutMs: 400, pollMs: 50 });
+    if (state?.slider?.value === targetIndex || !state?.slider) return state;
+  }
+
+  // Stage 3: Focus `[role="slider"]` directly in-page (bypassing pointer-events: none
+  // wrappers) and step with ArrowLeft/ArrowRight one notch at a time.
+  const focused = await page.evaluate(pageScript(focusActiveSlider, {})).catch(() => false);
+  if (!focused) {
+    await clickCenter(page, state.slider.thumbRect || state.slider.rect);
+  }
+  await sleep(80);
   for (let i = 0; i < 8 && state?.slider && state.slider.value !== targetIndex; i += 1) {
     const key = state.slider.value < targetIndex ? 'ArrowRight' : 'ArrowLeft';
     const before = state.slider.value;
     await page.sendKey(key);
-    state = await waitForPickerState(read, (s) => s?.slider?.value !== before, { timeoutMs: 300, pollMs: 40 });
+    state = await waitForPickerState(read, (s) => s?.slider?.value !== before, { timeoutMs: 350, pollMs: 40 });
     if (state?.slider?.value === before) break;
   }
   return state;
@@ -713,6 +752,7 @@ export async function applyChatGptTwoViewPicker(page, {
   let openedMenu = false;
 
   try {
+    await sleep(120);
     let state = await read();
     if (!state?.menuOpen && state?.trigger?.rect) {
       await clickCenter(page, state.trigger.rect);
@@ -722,6 +762,20 @@ export async function applyChatGptTwoViewPicker(page, {
         (s) => Boolean(s?.menuOpen && (s?.slider || s?.viewToggle || (s?.modelItems?.length > 0))),
         { timeoutMs: 1_500 }
       );
+      if (!state?.menuOpen && state?.trigger?.rect) {
+        await sleep(200);
+        const refreshed = await read();
+        if (!refreshed?.menuOpen && refreshed?.trigger?.rect) {
+          await clickCenter(page, refreshed.trigger.rect);
+          state = await waitForPickerState(
+            read,
+            (s) => Boolean(s?.menuOpen && (s?.slider || s?.viewToggle || (s?.modelItems?.length > 0))),
+            { timeoutMs: 1_500 }
+          );
+        } else {
+          state = refreshed;
+        }
+      }
     }
 
     // 1. Select model in View 2 (or Older models) if required.
@@ -803,7 +857,13 @@ export async function applyChatGptTwoViewPicker(page, {
     // 4. Re-read ALL requested axes after mutations to confirm before Send!
     const reread = await read();
     const observedSlider = reread?.slider?.value ?? null;
-    const observedStep = Number.isSafeInteger(observedSlider) ? (CHATGPT_POWER_SLIDER_STEPS[observedSlider] || null) : null;
+    const isDefaultSixStepSlider = Boolean(reread?.slider && (reread.slider.max ?? 5) === 5 && !plan.requiresView2);
+    const observedStep = isDefaultSixStepSlider && Number.isSafeInteger(observedSlider)
+      ? (CHATGPT_POWER_SLIDER_STEPS[observedSlider] || null)
+      : null;
+    const statusEffortLabel = !observedStep && reread?.slider?.statusText
+      ? String(reread.slider.statusText).split(',')[0].trim() || null
+      : null;
     const observedFast = reread?.fastToggle ? reread.fastToggle.checked : false;
     const observedSurface = observedStep?.impliedSurface || plan.targetSurface || null;
 
@@ -835,7 +895,7 @@ export async function applyChatGptTwoViewPicker(page, {
     return Object.freeze({
       confirmed: true,
       model: plan.targetModel?.label || observedStep?.modelLabel || null,
-      effort: observedStep?.label || (plan.targetStep?.label ?? null),
+      effort: observedStep?.label || statusEffortLabel || (plan.targetStep?.label ?? null),
       sliderIndex: observedSlider,
       surface: observedSurface,
       fast: plan.targetFast !== null ? observedFast : (reread?.fastToggle ? observedFast : null),

@@ -1,6 +1,10 @@
 import crypto from 'node:crypto';
 import { parseChatGptRecipient } from '../../chatgpt-recipient.mjs';
-import { resolveChatGptChatProfile, resolveChatGptQueryProfile } from '../../chatgpt-mode-intent.mjs';
+import {
+  normalizeChatGptModelIntent,
+  resolveChatGptChatProfile,
+  resolveChatGptQueryProfile
+} from '../../chatgpt-mode-intent.mjs';
 import { derivedChatKey } from '../../chatgpt-location.mjs';
 import { ensureRunArtifactsDir } from '../../artifact-store.mjs';
 import { getBundle } from '../../bundle-store.mjs';
@@ -396,6 +400,13 @@ export function createQueryRoutes({
       }
       const requestedModelIntent = normalizeQueryModelIntent({ ...body, imageGeneration }, { isChatGpt });
       const pickerFields = parseQueryPickerFields(body);
+      const hasExplicitPickerAxis = Boolean(
+        pickerFields.effort != null ||
+        pickerFields.surface != null ||
+        pickerFields.fast != null ||
+        (requestedModelIntent && !normalizeChatGptModelIntent(requestedModelIntent, { fallback: null }))
+      );
+      const effectiveModeIntentInput = trimOrNull(body.modeIntent) || (hasExplicitPickerAxis ? 'none' : null);
       const initialSavedMeta = getPersistedKeyMeta(tabKey);
       if (tabKey && hasPersistedKeyMeta(tabKey) && (initialSavedMeta?.recipient?.kind || 'chat') !== recipient.kind) {
         throw new Error('recipient_conflict');
@@ -407,7 +418,7 @@ export function createQueryRoutes({
           tabId: body?.tabId ? String(body.tabId).trim() : null,
           chatUrl: suppliedChatUrl,
           projectUrl: suppliedProjectUrl,
-          modeIntent: trimOrNull(body.modeIntent),
+          modeIntent: effectiveModeIntentInput,
           modelIntent: requestedModelIntent,
           settings,
           savedMeta: initialSavedMeta

@@ -120,6 +120,7 @@ function stubController(vendorId, overrides = {}) {
   return {
     calls,
     runExclusive: async (fn) => await fn(),
+    navigate: async () => {},
     getUrl: async () => overrides.url || baseUrl,
     prepareChatEntry: async () => ({ url: overrides.url || baseUrl }),
     listProviderOptions: async (opts) => {
@@ -213,6 +214,24 @@ test('http-multi-provider: /provider-options, multi-axis /query, /send, and /rea
   assert.equal(gemini.calls.query[0].modelIntent, 'Deeper analysis');
   assert.strictEqual(gemini.calls.query[0].effort, 0);
   assert.strictEqual(gemini.calls.query[0].fast, false);
+
+  // 2b. Explicit ChatGPT effort/surface query opts out of legacy default extended-pro modeIntent
+  const chatExplicit = await httpJson({
+    port,
+    pth: '/query',
+    body: {
+      vendorId: 'chatgpt',
+      key: 'chat-explicit',
+      chatUrl: 'https://chatgpt.com/c/11111111-2222-4333-8444-555555555555',
+      prompt: 'instant check',
+      surface: 'chat',
+      effort: 0
+    }
+  });
+  assert.equal(chatExplicit.status, 200, JSON.stringify(chatExplicit.data));
+  assert.strictEqual(chatgpt.calls.query[0].modeIntent, null);
+  assert.strictEqual(chatgpt.calls.query[0].effort, 0);
+  assert.equal(chatgpt.calls.query[0].surface, 'chat');
 
   // 3. Cross-provider URL is rejected on /query and /send
   const crossQuery = await httpJson({
