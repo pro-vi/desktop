@@ -5,7 +5,7 @@ import {
   parseConversationIdentity,
   sameConversationIdentity
 } from './conversation-identity.mjs';
-import { conversationUrlForLocation } from './chatgpt-location.mjs';
+import { conversationUrlForLocation } from './provider-location.mjs';
 import { parseSnapshotRef } from './library-blob-store.mjs';
 import { renderTranscript, TRANSCRIPT_PAGE_MAX_TEXT_CHARS } from './transcript-contract.mjs';
 import { parseTranscriptSourceKey } from './transcript-source-contract.mjs';

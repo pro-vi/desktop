@@ -3,16 +3,12 @@ import path from 'node:path';
 
 import {
   LIBRARY_LOCAL_ID_PATTERN,
+  assertIdentityMatchesLocation,
   formatConversationIdentity,
   parseConversationIdentity,
-  providerConversationIdFromOwnedLocation,
   sameConversationIdentity
 } from './conversation-identity.mjs';
-import {
-  conversationUrlForLocation,
-  locationFromConversationUrl,
-  parseChatGptEntryTarget
-} from './chatgpt-location.mjs';
+import { parseStrictOwnedLocation } from './provider-location.mjs';
 import { parseSnapshotRef } from './library-blob-store.mjs';
 import { privateFileSystem } from './private-filesystem.mjs';
 import { TRANSCRIPT_CAPTURE_REASONS } from './transcript-contract.mjs';
@@ -105,32 +101,8 @@ function parseIsoDateTime(value) {
 }
 
 function parseOwnedLocation(value) {
-  if (!isRecord(value) || !['standalone-conversation', 'project-conversation'].includes(value.kind)) {
-    throw storeError('transcript_source_invalid');
-  }
-  const expectedKeys = value.kind === 'project-conversation'
-    ? ['kind', 'projectUrl', 'conversationUrl', ...(value.sourceUrl === undefined ? [] : ['sourceUrl'])]
-    : ['kind', 'conversationUrl', ...(value.sourceUrl === undefined ? [] : ['sourceUrl'])];
-  if (!exactKeys(value, expectedKeys)) throw storeError('transcript_source_invalid');
-  let canonical;
-  try {
-    let sourceUrl = null;
-    if (value.sourceUrl !== undefined) {
-      const sourceTarget = parseChatGptEntryTarget(value.sourceUrl);
-      if (sourceTarget?.kind !== 'shared-snapshot') throw storeError('transcript_source_invalid');
-      sourceUrl = sourceTarget.chatUrl;
-    }
-    canonical = locationFromConversationUrl(value.conversationUrl, { sourceUrl });
-  } catch {
-    throw storeError('transcript_source_invalid');
-  }
-  if (
-    canonical.kind !== value.kind ||
-    (value.kind === 'project-conversation' && canonical.projectUrl !== value.projectUrl) ||
-    (value.sourceUrl !== undefined && canonical.sourceUrl !== value.sourceUrl)
-  ) {
-    throw storeError('transcript_source_invalid');
-  }
+  const canonical = parseStrictOwnedLocation(value);
+  if (!canonical) throw storeError('transcript_source_invalid');
   return canonical;
 }
 
@@ -205,7 +177,9 @@ function parseSource(value, { persisted = true } = {}) {
     }
     throw error;
   }
-  if (providerConversationIdFromOwnedLocation(target.location) !== identity.providerConversationId) {
+  try {
+    assertIdentityMatchesLocation(identity, target.location);
+  } catch {
     throw storeError(persisted ? 'transcript_store_corrupt_state' : 'transcript_source_identity_mismatch');
   }
   if (typeof value.enabled !== 'boolean') throw storeError(persisted ? 'transcript_store_corrupt_state' : 'transcript_source_invalid');
@@ -429,7 +403,9 @@ function parseRegisterInput(value, randomId, now) {
   if (!exactKeys(value, ['identity', 'label', 'tags', 'key', 'target'])) throw storeError('transcript_source_invalid');
   const identity = parseConversationIdentity(value.identity);
   const target = parseTarget(value.target);
-  if (providerConversationIdFromOwnedLocation(target.location) !== identity.providerConversationId) {
+  try {
+    assertIdentityMatchesLocation(identity, target.location);
+  } catch {
     throw storeError('transcript_source_identity_mismatch');
   }
   return parseSource({

@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 
-import { parseChatGptEntryTarget } from './chatgpt-location.mjs';
+import { parseEntryTarget } from './provider-location.mjs';
 
 export const TRANSCRIPT_SCHEMA_VERSION = 1;
 export const TRANSCRIPT_NORMALIZATION_VERSION = 1;
@@ -141,7 +141,7 @@ function parseCanonicalConversationUrl(value, { nullable = false } = {}) {
   if (nullable && value === null) return null;
   let target;
   try {
-    target = parseChatGptEntryTarget(value);
+    target = parseEntryTarget(value);
   } catch {
     throw contractError('invalid_conversation_url', 'conversationUrl');
   }

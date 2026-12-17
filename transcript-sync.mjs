@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import {
+  assertIdentityMatchesLocation,
   identityFromOwnedLocation,
   sameConversationIdentity
 } from './conversation-identity.mjs';
@@ -7,7 +8,8 @@ import {
   conversationUrlForLocation,
   locationFromConversationUrl,
   projectUrlForLocation
-} from './chatgpt-location.mjs';
+} from './provider-location.mjs';
+import { getProviderDescriptor } from './providers/descriptors.mjs';
 import { makeTranscriptSnapshot, parseSnapshotRef } from './library-blob-store.mjs';
 import {
   normalizeLiveCapture,
@@ -15,9 +17,8 @@ import {
 } from './transcript-contract.mjs';
 
 const TRACK_KEYS = Object.freeze(['label', 'tags', 'key', 'identity', 'location']);
-// Automatic tracking namespaces fresh sources under one local scope; the
-// conversation identity — not the scope — is the dedup anchor, so an existing
-// same-conversation source under any scope wins before a create.
+// Automatic tracking namespaces fresh sources under a canonical browser-profile
+// namespace combined with any provider account/origin scope derived from location.
 const AUTO_TRACK_PROFILE_SCOPE_ID = 'profile-main';
 const TRANSPORT_CODES = new Set([
   'ECONNABORTED',
@@ -197,6 +198,9 @@ export function createChatGptTranscriptCapture({
     };
     let tabId = null;
     let controller = null;
+    const sourceDescriptor = getProviderDescriptor(source.identity.provider);
+    const resolvedVendorId = sourceDescriptor.id || vendorId;
+    const resolvedVendorName = sourceDescriptor.name || vendorName;
     try {
       try {
         reserveScope(`key:${source.key}`);
@@ -206,8 +210,8 @@ export function createChatGptTranscriptCapture({
           key: source.key,
           name: source.label,
           url: conversationUrl,
-          vendorId,
-          vendorName,
+          vendorId: resolvedVendorId,
+          vendorName: resolvedVendorName,
           show: false,
           projectUrl: projectUrlForLocation(source.target.location)
         });
@@ -236,9 +240,15 @@ export function createChatGptTranscriptCapture({
               await controller.captureConversation({ maxCaptureBytes: captureLimit })
             );
             if (capture.conversationUrl !== null) {
+              const observedLocation = locationFromConversationUrl(capture.conversationUrl);
+              try {
+                assertIdentityMatchesLocation(source.identity, observedLocation);
+              } catch {
+                throw syncError('transcript_capture_identity_mismatch');
+              }
               const observedIdentity = identityFromOwnedLocation(
                 source.identity.profileScopeId,
-                locationFromConversationUrl(capture.conversationUrl)
+                observedLocation
               );
               if (!sameConversationIdentity(observedIdentity, source.identity)) {
                 throw syncError('transcript_capture_identity_mismatch');
@@ -308,21 +318,24 @@ export function createTranscriptSyncService({
     }));
   }
 
-  // Idempotent resolution for automatic tracking: the conversation is the
-  // anchor, so an existing source for the same provider conversation wins
-  // regardless of which profile scope named it; a key already bound to a
-  // different conversation is never rebound. Register-exists races resolve
-  // by re-reading the winner.
-  async function resolveSource({ key, location, label = 'Auto-tracked conversation', tags = [] } = {}) {
-    const identity = identityFromOwnedLocation(AUTO_TRACK_PROFILE_SCOPE_ID, location);
+  // Idempotent resolution for automatic tracking keyed strictly by canonical
+  // scoped identity (provider, profileScopeId, providerConversationId) so two
+  // distinct accounts or origins sharing a provider-local conversation id never
+  // alias. A key already bound to a different scoped conversation is never
+  // rebound; register-exists races resolve by re-reading the same scoped winner.
+  async function resolveSource({
+    key,
+    location,
+    profileScopeId = AUTO_TRACK_PROFILE_SCOPE_ID,
+    label = 'Auto-tracked conversation',
+    tags = []
+  } = {}) {
+    const identity = identityFromOwnedLocation(profileScopeId, location);
     const exact = await store.findSource(identity);
     if (exact) return { status: 'resolved', source: exact, created: false };
     const sources = await store.list();
-    const byConversation = sources.find(({ identity: candidate }) =>
-      candidate.provider === identity.provider &&
-      candidate.providerConversationId === identity.providerConversationId
-    );
-    if (byConversation) return { status: 'resolved', source: byConversation, created: false };
+    const sameScoped = sources.find(({ identity: candidate }) => sameConversationIdentity(candidate, identity));
+    if (sameScoped) return { status: 'resolved', source: sameScoped, created: false };
     const keyOwner = sources.find((source) => source.key === key);
     if (keyOwner) return { status: 'skipped', reason: 'key-bound-elsewhere', source: null };
     try {
@@ -337,10 +350,7 @@ export function createTranscriptSyncService({
     } catch (error) {
       if (error?.message !== 'transcript_source_exists' && error?.message !== 'transcript_source_key_exists') throw error;
       const raced = await store.findSource(identity) ||
-        (await store.list()).find(({ identity: candidate }) =>
-          candidate.provider === identity.provider &&
-          candidate.providerConversationId === identity.providerConversationId
-        );
+        (await store.list()).find(({ identity: candidate }) => sameConversationIdentity(candidate, identity));
       if (raced) return { status: 'resolved', source: raced, created: false };
       return { status: 'skipped', reason: 'key-bound-elsewhere', source: null };
     }

@@ -3,10 +3,11 @@ import path from 'node:path';
 
 import {
   LIBRARY_LOCAL_ID_PATTERN,
+  assertIdentityMatchesLocation,
   parseConversationIdentity,
   providerConversationIdFromOwnedLocation
 } from './conversation-identity.mjs';
-import { locationFromConversationUrl, parseChatGptEntryTarget } from './chatgpt-location.mjs';
+import { locationFromConversationUrl, parseEntryTarget } from './provider-location.mjs';
 import { privateFileSystem } from './private-filesystem.mjs';
 import {
   TRANSCRIPT_NORMALIZATION_VERSION,
@@ -108,7 +109,7 @@ function checkedHash(hashBytes, bytes) {
 function parseCanonicalConversationUrl(value) {
   let target = null;
   try {
-    target = parseChatGptEntryTarget(value);
+    target = parseEntryTarget(value);
   } catch {}
   if (!target || target.kind !== 'canonical-conversation') throw blobError('library_blob_invalid_snapshot');
   return target.chatUrl;
@@ -237,9 +238,14 @@ export function parseTranscriptSnapshot(value, { hashBytes = defaultHashBytes } 
   }
   const origin = parseOrigin(value.origin);
   if (origin.kind === 'live-capture') {
-    const providerConversationId = providerConversationIdFromOwnedLocation(
-      locationFromConversationUrl(origin.conversationUrl)
-    );
+    let originLocation;
+    try {
+      originLocation = locationFromConversationUrl(origin.conversationUrl);
+      assertIdentityMatchesLocation(identity, originLocation);
+    } catch {
+      throw blobError('library_blob_invalid_snapshot');
+    }
+    const providerConversationId = providerConversationIdFromOwnedLocation(originLocation);
     const providerIdCount = normalized.turns.filter(({ identity }) => identity.kind === 'provider').length;
     if (
       providerConversationId !== identity.providerConversationId ||

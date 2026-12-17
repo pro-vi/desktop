@@ -11,6 +11,13 @@ import {
   normalizeChatGptModeIntent,
   normalizePersistedChatGptKeyMeta
 } from './chatgpt-mode-intent.mjs';
+import {
+  conversationUrlForLocation,
+  decodePersistedLocation,
+  detectProviderFromLocation,
+  projectUrlForLocation
+} from './provider-location.mjs';
+import { detectProviderFromUrl, isSupportedProviderId } from './providers/descriptors.mjs';
 
 export function defaultStateDir() {
   return process.env.AGENTIFY_DESKTOP_STATE_DIR || path.join(os.homedir(), '.agentify-desktop');
@@ -157,7 +164,48 @@ export async function writeSettings(settings, stateDir = defaultStateDir()) {
   return normalized;
 }
 
-// --- Key metadata persistence (key -> { projectUrl, conversationUrl, modeIntent }) ---
+// --- Key metadata persistence (key -> { vendorId?, location, projectUrl, conversationUrl, modeIntent, pickerIntent? }) ---
+
+function normalizePersistedKeyMeta(input) {
+  if (input && typeof input === 'object' && !Array.isArray(input)) {
+    const explicitVendor = isSupportedProviderId(input.vendorId) ? input.vendorId : null;
+    const detectedVendor =
+      explicitVendor ||
+      detectProviderFromLocation(input.location) ||
+      detectProviderFromUrl(input.conversationUrl) ||
+      detectProviderFromUrl(input.projectUrl);
+    if (detectedVendor && detectedVendor !== 'chatgpt') {
+      const location = decodePersistedLocation(input, { vendorId: detectedVendor });
+      const modeIntent = typeof input.modeIntent === 'string' && input.modeIntent.trim()
+        ? input.modeIntent.trim()
+        : null;
+      const pickerIntent = input.pickerIntent && typeof input.pickerIntent === 'object' && !Array.isArray(input.pickerIntent)
+        ? { ...input.pickerIntent }
+        : null;
+      return {
+        vendorId: detectedVendor,
+        location,
+        projectUrl: projectUrlForLocation(location),
+        conversationUrl: conversationUrlForLocation(location),
+        modeIntent,
+        ...(pickerIntent ? { pickerIntent } : {})
+      };
+    }
+    const normalizedChatGpt = normalizePersistedChatGptKeyMeta(input);
+    const pickerIntent = input.pickerIntent && typeof input.pickerIntent === 'object' && !Array.isArray(input.pickerIntent)
+      ? { ...input.pickerIntent }
+      : null;
+    if (explicitVendor === 'chatgpt' || pickerIntent) {
+      return {
+        ...(explicitVendor ? { vendorId: explicitVendor } : {}),
+        ...normalizedChatGpt,
+        ...(pickerIntent ? { pickerIntent } : {})
+      };
+    }
+    return normalizedChatGpt;
+  }
+  return normalizePersistedChatGptKeyMeta(input);
+}
 
 function projectsPath(stateDir = defaultStateDir()) {
   return path.join(stateDir, 'projects.json');
@@ -171,7 +219,7 @@ export async function readProjects(stateDir = defaultStateDir()) {
     for (const [k, v] of Object.entries(raw)) {
       // Backwards compat: old format stored bare strings (projectUrl only).
       try {
-        out[k] = normalizePersistedChatGptKeyMeta(v);
+        out[k] = normalizePersistedKeyMeta(v);
       } catch {
         // Preserve an invalid entry so saving another key cannot discard it.
         // The key's consumer validates it again and reports its own error.
