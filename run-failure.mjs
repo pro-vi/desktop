@@ -35,6 +35,15 @@ export const RUN_FAILURE_CODES = Object.freeze({
   prompt_too_large: code('admission', 'Prompt too large'),
   model_intent_unsupported: code('admission', 'Model not offered'),
   mode_intent_unsupported: code('admission', 'Mode not offered'),
+  picker_intent_conflict: code('admission', 'Picker options conflict'),
+  picker_intent_ambiguous: code('admission', 'Picker selection ambiguous'),
+  effort_intent_unsupported: code('admission', 'Effort level not offered'),
+  surface_incompatible_with_model: code('admission', 'Surface incompatible with model'),
+  fast_toggle_unsupported: code('admission', 'Fast toggle unsupported'),
+  conversation_scope_mismatch: code('admission', 'Conversation scope mismatch'),
+  capability_unsupported: code('admission', 'Capability unsupported'),
+  retry_submission_uncertain: code('admission', 'Retry blocked until prior send is verified'),
+  privacy_projection_forbidden: code('capture', 'Sensitive provider data rejected'),
   oneshot_location_unsupported: code('admission', 'Location not supported'),
   oneshot_send_unsupported: code('admission', 'Send not supported'),
   oneshot_adapter_invalid: code('admission', 'Site adapter invalid'),
@@ -84,6 +93,9 @@ export const RUN_FAILURE_CODES = Object.freeze({
   model_intent_activation_failed: code('mode', 'ChatGPT model unavailable'),
   research_mode_activation_failed: code('mode', 'Deep Research unavailable'),
   mode_intent_unavailable: code('mode', 'Mode unavailable'),
+  picker_confirmation_failed: code('mode', 'Picker selection not confirmed'),
+  conversation_navigation_changed: code('navigate', 'Conversation navigated away'),
+  conversation_changed: code('capture', 'Conversation file changed'),
   image_tool_not_found: code('mode', 'Image tool not found'),
   image_tool_not_confirmed: code('mode', 'Image tool not on'),
   // send: attaching files, typing, the send gesture and its acknowledgement
@@ -165,6 +177,9 @@ const RUN_STEP_BY_PHASE = Object.freeze({
   model_intent_confirmed: 'mode',
   activating_research_mode: 'mode',
   applying_mode: 'mode',
+  discovering_options: 'mode',
+  applying_picker: 'mode',
+  picker_confirmed: 'mode',
   enabling_image_tool: 'mode',
   image_tool_confirmed: 'mode',
   uploading_files: 'send',
@@ -183,6 +198,7 @@ const RUN_STEP_BY_PHASE = Object.freeze({
   mode_intent_mismatch: 'capture',
   exporting_output: 'capture',
   saving_images: 'capture',
+  capturing_transcript: 'capture',
   answer_captured: 'capture'
 });
 
@@ -203,6 +219,106 @@ export function strongerSubmission(...states) {
   let best = 0;
   for (const state of states) best = Math.max(best, DOT_SUBMISSION_STATES.indexOf(state));
   return DOT_SUBMISSION_STATES[best];
+}
+
+// Monotonic 5-stage submission lifecycle owned by ProviderCore.
+// Once an attempt reaches `dispatch_possible` synchronously before the send
+// gesture, no error, stop, navigation, crash, or timeout may ever move it back
+// to `not_submitted`.
+export const SUBMISSION_STAGES = Object.freeze([
+  'not_submitted',
+  'dispatch_possible',
+  'submission_observed',
+  'answer_identified',
+  'answer_qualified'
+]);
+
+export function strongerSubmissionStage(...stages) {
+  let best = 0;
+  for (const stage of stages) {
+    const idx = SUBMISSION_STAGES.indexOf(stage);
+    if (idx > best) best = idx;
+  }
+  return SUBMISSION_STAGES[best];
+}
+
+export function legacySubmissionFromStage(stage) {
+  const idx = SUBMISSION_STAGES.indexOf(stage);
+  if (idx <= 0) return 'not-submitted';
+  if (idx === 1) return 'unknown';
+  return 'submitted';
+}
+
+export function isRetrySafeToResend(attemptOrStage) {
+  const stage = typeof attemptOrStage === 'string'
+    ? attemptOrStage
+    : attemptOrStage?.stage ?? null;
+  if (stage !== null) return stage === 'not_submitted';
+  const legacy = typeof attemptOrStage === 'object' ? attemptOrStage?.submission : null;
+  return legacy === 'not-submitted';
+}
+
+export function createSubmissionAttempt({
+  attemptId,
+  scopedIdentity = null,
+  documentUrl = null,
+  preSendBaseline = null,
+  confirmedPicker = null,
+  preSendStopToken = null,
+  step = 'navigate',
+  recordSubmission = null,
+  onStageChange = null
+} = {}) {
+  const attempt = {
+    attemptId: String(attemptId || ''),
+    scopedIdentity,
+    documentUrl,
+    preSendBaseline,
+    confirmedPicker,
+    preSendStopToken,
+    sendReceipt: null,
+    answerProof: null,
+    completionEvidence: null,
+    stage: 'not_submitted',
+    step,
+    submission: 'not-submitted',
+    ...(typeof recordSubmission === 'function' ? { recordSubmission, recordedSubmission: 'not-submitted' } : {}),
+    transitionTo(nextStage, details = null) {
+      const next = strongerSubmissionStage(attempt.stage, nextStage);
+      if (next !== attempt.stage) {
+        attempt.stage = next;
+        attempt.submission = strongerSubmission(attempt.submission, legacySubmissionFromStage(next));
+        try { onStageChange?.(next, details, attempt); } catch {}
+      }
+      return attempt.stage;
+    },
+    async recordDispatchPossible(details = null) {
+      await recordSendGesture(attempt);
+      attempt.transitionTo('dispatch_possible', details);
+      return attempt.stage;
+    },
+    recordSubmissionObserved(receipt = null) {
+      if (receipt !== null) attempt.sendReceipt = receipt;
+      recordSendAcknowledged(attempt);
+      return attempt.transitionTo('submission_observed', receipt);
+    },
+    recordAnswerIdentified(turnProof = null) {
+      if (turnProof !== null) attempt.answerProof = turnProof;
+      recordSendAcknowledged(attempt);
+      return attempt.transitionTo('answer_identified', turnProof);
+    },
+    recordAnswerQualified(evidence = null) {
+      if (SUBMISSION_STAGES.indexOf(attempt.stage) < SUBMISSION_STAGES.indexOf('answer_identified')) {
+        const err = new Error('completion_evidence_missing');
+        err.code = 'completion_evidence_missing';
+        err.data = { reason: 'answer_not_identified', stage: attempt.stage, attemptId: attempt.attemptId };
+        throw stampRunFailure(err, attempt);
+      }
+      if (evidence !== null) attempt.completionEvidence = evidence;
+      return attempt.transitionTo('answer_qualified', evidence);
+    }
+  };
+  return attempt;
 }
 
 // One attempt's evidence, kept by the code that runs it: the step it is in,

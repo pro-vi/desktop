@@ -1,0 +1,273 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { ProviderCore, verifyRetryAllowed } from '../provider-core.mjs';
+import { createAxisVerification } from '../picker-contract.mjs';
+
+function makeFakePage(initialUrl = 'https://chatgpt.com/c/6941a0b1-aaaa-4222-8333-444455556666') {
+  let currentUrl = initialUrl;
+  return {
+    navigate: async (url) => { currentUrl = url; },
+    getUrl: async () => currentUrl,
+    evaluate: async () => null,
+    moveMouse: async () => {},
+    mouseDown: async () => {},
+    mouseUp: async () => {},
+    sendKey: async () => {},
+    insertText: async () => {}
+  };
+}
+
+function makeStubAdapter(overrides = {}) {
+  const state = {
+    sendClicked: false,
+    polls: 0,
+    clickSendHook: null,
+    pollHook: null,
+    qualifyHook: null,
+    ...overrides.state
+  };
+  return {
+    id: overrides.id || 'chatgpt',
+    name: overrides.name || 'ChatGPT',
+    defaultUrl: 'https://chatgpt.com/',
+    timings: { pollMs: 5, uiCheckMs: 50 },
+    location: {
+      freshChatUrl: () => 'https://chatgpt.com/'
+    },
+    entry: {
+      detectPageState: async () => ({
+        url: 'https://chatgpt.com/c/6941a0b1-aaaa-4222-8333-444455556666',
+        readyState: 'complete',
+        visibility: 'visible',
+        composerVisible: true,
+        userTurns: 1,
+        assistantTurns: 1
+      }),
+      ...(overrides.entry || {})
+    },
+    picker: {
+      listOptions: async () => ({
+        url: 'https://chatgpt.com/',
+        current: { model: 'Default', effort: 'High', sliderIndex: 5, surface: 'work', fast: false },
+        models: [],
+        efforts: [],
+        surfaces: [{ id: 'work', label: 'Work', active: true, supported: true }],
+        tools: []
+      }),
+      applySelection: async (_ctx, intent) => ({
+        confirmed: true,
+        applied: intent
+      }),
+      readAfterAnswer: async (_ctx, { requested }) => ({
+        model: createAxisVerification({ requested: requested.model, confirmedBeforeSend: requested.model, afterAnswer: requested.model, status: 'observed', source: 'response_metadata' }),
+        effort: createAxisVerification({ requested: requested.effort, confirmedBeforeSend: requested.effort, afterAnswer: requested.effort, status: 'observed', source: 'response_metadata' }),
+        surface: createAxisVerification({ requested: requested.surface, confirmedBeforeSend: requested.surface, afterAnswer: requested.surface, status: 'observed', source: 'response_metadata' }),
+        fast: createAxisVerification({ requested: requested.fast, confirmedBeforeSend: requested.fast, afterAnswer: requested.fast, status: 'composer_confirmed', source: 'composer_checkbox' })
+      }),
+      ...(overrides.picker || {})
+    },
+    composer: {
+      stagePrompt: async () => ({ attempts: 1 }),
+      clickSend: async (ctx, args) => {
+        state.sendClicked = true;
+        if (state.clickSendHook) return await state.clickSendHook(ctx, args);
+        return { acknowledged: true, observedBy: 'user_turn' };
+      },
+      readLastUserText: async () => 'Hello monotonic core',
+      ...(overrides.composer || {})
+    },
+    wait: {
+      readBaseline: async () => ({ userTurns: 1, assistantTurns: 1, lastAssistantId: 'a-0' }),
+      pollTurnState: async (ctx, baseline) => {
+        state.polls += 1;
+        if (state.pollHook) return await state.pollHook(ctx, baseline, state.polls);
+        return { generating: false, stopVisible: false, assistantTurnId: 'a-1', text: 'Answer text' };
+      },
+      isNewAssistantTurn: (poll, baseline) => ({
+        isNew: Boolean(poll?.assistantTurnId && poll.assistantTurnId !== baseline.lastAssistantId),
+        turnId: poll?.assistantTurnId || null,
+        proof: { providerMessageId: poll?.assistantTurnId || null }
+      }),
+      qualifyCompletion: async (poll, baseline, ctx, info) => {
+        if (state.qualifyHook) return await state.qualifyHook(poll, baseline, ctx, info);
+        return { qualified: true, evidence: { kind: 'assistant-node', providerMessageId: poll.assistantTurnId } };
+      },
+      ...(overrides.wait || {})
+    },
+    capture: {
+      captureConversation: async () => ({
+        complete: true,
+        turns: [],
+        completeness: {
+          topBoundaryVerified: true,
+          bottomBoundaryVerified: true,
+          branchVerified: true,
+          continuityVerified: true,
+          byteBudgetExceeded: false,
+          paginationMetadataValid: true
+        }
+      }),
+      captureAnswer: async () => ({ markdown: 'Answer text', text: 'Answer text', sources: [] }),
+      ...(overrides.capture || {})
+    },
+    capabilities: overrides.capabilities || {},
+    _state: state
+  };
+}
+
+test('monotonic 5-stage submission lifecycle progresses in order and records dispatch_possible before clickSend', async () => {
+  const events = [];
+  const adapter = makeStubAdapter({
+    state: {
+      clickSendHook: async (ctx) => {
+        // dispatch_possible MUST already be recorded before clickSend executes!
+        assert.equal(ctx.submission.stage, 'dispatch_possible');
+        events.push('clickSend');
+        return { acknowledged: true, observedBy: 'stop_control' };
+      }
+    }
+  });
+  const core = new ProviderCore({
+    page: makeFakePage(),
+    adapter,
+    onMutationStart: () => events.push('mutationStart'),
+    onMutationResolved: ({ state }) => events.push(`mutationResolved:${state}`)
+  });
+
+  const result = await core.query({
+    prompt: 'Hello monotonic core',
+    effort: 0,
+    fast: false,
+    surface: 'chat',
+    recordSubmission: async (state) => { events.push(`recordSubmission:${state}`); },
+    onStageChange: (stage) => { events.push(`stage:${stage}`); }
+  });
+
+  assert.equal(result.meta.submissionStage, 'answer_qualified');
+  assert.strictEqual(result.meta.pickerIntent.effort, 0);
+  assert.strictEqual(result.meta.pickerIntent.fast, false);
+  assert.equal(result.meta.pickerVerification.fast.status, 'composer_confirmed');
+  const dispatchIdx = events.indexOf('stage:dispatch_possible');
+  const clickIdx = events.indexOf('clickSend');
+  assert.ok(dispatchIdx >= 0 && clickIdx > dispatchIdx, `dispatch_possible must precede clickSend: ${events.join(',')}`);
+  assert.ok(events.includes('stage:submission_observed'));
+  assert.ok(events.includes('stage:answer_identified'));
+  assert.ok(events.includes('stage:answer_qualified'));
+  assert.equal(events.at(-1), 'mutationResolved:idle');
+});
+
+test('failure, stop, and timeout preserve monotonic submission stage and block blind retry after dispatch_possible', async () => {
+  // 1. Failure persisting dispatch_possible aborts BEFORE clickSend (stays not_submitted).
+  const adapterNoSend = makeStubAdapter();
+  const coreNoSend = new ProviderCore({ page: makeFakePage(), adapter: adapterNoSend });
+  await assert.rejects(
+    () => coreNoSend.query({
+      prompt: 'Must not click if persistence fails',
+      recordSubmission: async () => { throw new Error('disk_full'); }
+    }),
+    (err) => err.message === 'submission_not_recorded' && err.submissionStage === 'not_submitted'
+  );
+  assert.equal(adapterNoSend._state.sendClicked, false);
+  assert.equal(verifyRetryAllowed(coreNoSend.lastSubmissionAttempt), true);
+
+  // 2. Stop/error right during clickSend (after dispatch_possible) NEVER reverts to not_submitted.
+  const mutationOutcomes = [];
+  const adapterMidDispatch = makeStubAdapter({
+    state: {
+      clickSendHook: async () => { throw new Error('renderer_navigated_mid_click'); }
+    }
+  });
+  const coreMidDispatch = new ProviderCore({
+    page: makeFakePage(),
+    adapter: adapterMidDispatch,
+    onMutationResolved: ({ state }) => mutationOutcomes.push(state)
+  });
+  await assert.rejects(
+    () => coreMidDispatch.query({ prompt: 'Navigate mid send' }),
+    (err) => err.submissionStage === 'dispatch_possible' && err.failureSubmission === 'unknown'
+  );
+  assert.deepEqual(mutationOutcomes, ['submission_uncertain']);
+  assert.throws(() => verifyRetryAllowed(coreMidDispatch.lastSubmissionAttempt), /retry_submission_uncertain/);
+
+  // 3. Stop during wait after answer_identified preserves answer_identified monotonically.
+  let coreDuringWait;
+  const adapterStopWait = makeStubAdapter({
+    state: {
+      qualifyHook: async () => {
+        await coreDuringWait.requestStop({ reason: 'user_stop' });
+        return { qualified: false };
+      }
+    }
+  });
+  coreDuringWait = new ProviderCore({ page: makeFakePage(), adapter: adapterStopWait });
+  await assert.rejects(
+    () => coreDuringWait.query({ prompt: 'Stop after turn identified', timeoutMs: 200 }),
+    (err) => err.message === 'query_aborted' && err.submissionStage === 'answer_identified'
+  );
+  assert.throws(() => verifyRetryAllowed(coreDuringWait.lastSubmissionAttempt), /retry_submission_uncertain/);
+});
+
+test('late completion from a quarantined or timed-out attempt cannot advance a subsequent run', async () => {
+  let releaseFirstPoll;
+  const firstPollEntered = new Promise((resolve) => {
+    // resolved when poll 1 begins
+    releaseFirstPoll = { enter: resolve };
+  });
+  const releaseGate = new Promise((resolve) => { releaseFirstPoll.release = resolve; });
+
+  let runNumber = 0;
+  const adapter = makeStubAdapter({
+    state: {
+      pollHook: async (_ctx, _baseline, polls) => {
+        if (runNumber === 1 && polls === 1) {
+          releaseFirstPoll.enter();
+          await releaseGate;
+        }
+        return { generating: false, stopVisible: false, assistantTurnId: `a-${runNumber}`, text: `Answer ${runNumber}` };
+      }
+    }
+  });
+  const core = new ProviderCore({ page: makeFakePage(), adapter });
+
+  runNumber = 1;
+  const firstPromise = core.query({ prompt: 'First attempt', timeoutMs: 500 });
+  await firstPollEntered;
+
+  // Quarantine invalidates attempt 1's activeAttemptId.
+  core.quarantine('host_timeout');
+  releaseFirstPoll.release();
+
+  await assert.rejects(() => firstPromise, /stale_attempt_ignored/);
+
+  // After clearing quarantine, run 2 succeeds cleanly with its own attemptId.
+  core.clearQuarantine();
+  runNumber = 2;
+  const second = await core.query({ prompt: 'Second attempt', timeoutMs: 500 });
+  assert.equal(second.meta.submissionStage, 'answer_qualified');
+  assert.equal(second.meta.answerProof.providerMessageId, 'a-2');
+});
+
+test('missing optional capabilities fail closed with typed unsupported errors', async () => {
+  const core = new ProviderCore({
+    page: makeFakePage('https://www.kimi.ai/chat/d5119f544a4282b90a070001'),
+    adapter: makeStubAdapter({ id: 'kimi', name: 'Kimi', capabilities: {} })
+  });
+
+  await assert.rejects(
+    () => core.query({ prompt: 'Draw a cat', imageGeneration: true, imageOutDir: '/tmp/out' }),
+    /image_generation_unsupported/
+  );
+  await assert.rejects(
+    () => core.query({ prompt: 'Deep research', research: true }),
+    /research_requires_chatgpt/
+  );
+  await assert.rejects(
+    () => core.query({ prompt: 'Dot msg', recipient: { kind: 'dot' } }),
+    /recipient_conflict/
+  );
+  await assert.rejects(
+    () => core.downloadConversationArtifacts({ artifactKeys: [] }),
+    /conversation_artifacts_unsupported/
+  );
+});

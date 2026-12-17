@@ -1,0 +1,131 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  createAxisVerification,
+  createPickerVerification,
+  createProviderOptionsSnapshot,
+  degradedFromPickerVerification,
+  hasExplicitPickerRequest,
+  mergeResolvedLegacyAliases,
+  normalizeOptionLabel,
+  parsePickerRequest
+} from '../picker-contract.mjs';
+
+test('parsePickerRequest preserves numeric 0 effort and explicit false fast flag', () => {
+  const parsed = parsePickerRequest({
+    modelIntent: 'GPT-6.2 Sol',
+    effort: 0,
+    surface: 'chat',
+    fast: false
+  });
+  assert.equal(parsed.model, 'GPT-6.2 Sol');
+  assert.strictEqual(parsed.effort, 0);
+  assert.equal(parsed.surface, 'chat');
+  assert.strictEqual(parsed.fast, false);
+  assert.equal(parsed.optOut, false);
+  assert.equal(hasExplicitPickerRequest(parsed), true);
+
+  const fromStringZero = parsePickerRequest({ effort: '0' });
+  assert.strictEqual(fromStringZero.effort, 0);
+
+  const empty = parsePickerRequest({});
+  assert.equal(empty.effort, null);
+  assert.equal(empty.fast, null);
+  assert.equal(empty.surface, null);
+  assert.equal(hasExplicitPickerRequest(empty), false);
+});
+
+test('parsePickerRequest rejects conflicting top-level, nested, and opt-out combinations', () => {
+  assert.throws(
+    () => parsePickerRequest({ modelIntent: 'GPT-6.3 Astra', pickerIntent: { model: 'GPT-6.2 Sol' } }),
+    /picker_intent_conflict/
+  );
+  assert.throws(
+    () => parsePickerRequest({ effort: 0, pickerIntent: { effort: 5 } }),
+    /picker_intent_conflict/
+  );
+  assert.throws(
+    () => parsePickerRequest({ fast: false, pickerIntent: { fast: true } }),
+    /picker_intent_conflict/
+  );
+  assert.throws(
+    () => parsePickerRequest({ modeIntent: 'none', effort: 'high' }),
+    /picker_intent_conflict/
+  );
+  assert.throws(
+    () => parsePickerRequest({ surface: 'research' }),
+    /surface_incompatible_with_model/
+  );
+  assert.throws(
+    () => parsePickerRequest({ fast: 'yes' }),
+    /fast_toggle_unsupported/
+  );
+
+  // Matching top-level and nested values succeed without conflict.
+  const matching = parsePickerRequest({
+    effort: 0,
+    fast: false,
+    pickerIntent: { effort: 0, fast: false, surface: 'chat' }
+  });
+  assert.strictEqual(matching.effort, 0);
+  assert.strictEqual(matching.fast, false);
+  assert.equal(matching.surface, 'chat');
+});
+
+test('mergeResolvedLegacyAliases merges aliases cleanly and rejects contradictions', () => {
+  const base = parsePickerRequest({ modeIntent: 'thinking' });
+  const merged = mergeResolvedLegacyAliases(base, { effort: 1, surface: 'chat' });
+  assert.equal(merged.effort, 1);
+  assert.equal(merged.surface, 'chat');
+
+  const conflicting = parsePickerRequest({ modeIntent: 'extended-pro', surface: 'chat' });
+  assert.throws(
+    () => mergeResolvedLegacyAliases(conflicting, { effort: 5, surface: 'work' }),
+    /picker_intent_conflict/
+  );
+});
+
+test('normalizeOptionLabel strips transient sunset badges and ProviderOptionsSnapshot validates conditionally', () => {
+  assert.equal(normalizeOptionLabel('GPT-5.2 Pro leaving on Dec 23'), 'GPT-5.2 Pro');
+  assert.equal(normalizeOptionLabel('  GPT-6.3   Astra  '), 'GPT-6.3 Astra');
+
+  const snapshot = createProviderOptionsSnapshot({
+    vendorId: 'chatgpt',
+    tabId: 'tab-1',
+    url: 'https://chatgpt.com/',
+    current: { model: 'Default', effort: 'High', sliderIndex: 5, surface: 'work', fast: false },
+    models: [
+      { optionId: 'gpt-6.3-astra', label: 'GPT-6.3 Astra', group: 'primary', selected: false, disabled: false, impliedSurface: 'work', supportsFast: true, compatibleEfforts: [{ label: 'High', sliderIndex: 5 }] },
+      { optionId: 'gpt-5.2-pro', label: 'GPT-5.2 Pro leaving on Dec 23', group: 'older', selected: false, disabled: false, impliedSurface: 'unknown', supportsFast: false, compatibleEfforts: 'unknown' }
+    ],
+    efforts: [
+      { optionId: 'step-0', label: 'Instant', sliderIndex: 0, modelLabel: '6.2 Sol', impliedSurface: 'chat', supportsFast: false, selected: false, disabled: false }
+    ],
+    surfaces: [
+      { id: 'chat', label: 'Chat', active: false, supported: true },
+      { id: 'work', label: 'Work', active: true, supported: true }
+    ],
+    tools: [{ id: 'research', label: 'Deep research', supported: true, active: false }]
+  });
+  assert.equal(snapshot.models[1].label, 'GPT-5.2 Pro');
+  assert.equal(snapshot.current.fast, false);
+
+  assert.throws(() => createProviderOptionsSnapshot({
+    vendorId: 'chatgpt',
+    url: 'https://files.oaiusercontent.com/bad?sig=secret123'
+  }), /privacy_projection_forbidden/);
+});
+
+test('per-axis PickerVerification reports honest provenance and degradedFrom drifts', () => {
+  const verification = createPickerVerification({
+    model: createAxisVerification({ requested: 'GPT-6.3 Astra', confirmedBeforeSend: 'GPT-6.3 Astra', afterAnswer: 'gpt-6.3-astra-wm', status: 'observed', source: 'response_metadata' }),
+    effort: createAxisVerification({ requested: 'high', confirmedBeforeSend: 'High', afterAnswer: 'standard', status: 'mismatch', source: 'composer_label' }),
+    surface: createAxisVerification({ requested: 'work', confirmedBeforeSend: 'work', afterAnswer: 'work', status: 'observed', source: 'response_metadata' }),
+    fast: createAxisVerification({ requested: false, confirmedBeforeSend: false, afterAnswer: false, status: 'composer_confirmed', source: 'composer_checkbox' })
+  });
+  assert.equal(verification.fast.status, 'composer_confirmed');
+  const degraded = degradedFromPickerVerification(verification);
+  assert.deepEqual(Object.keys(degraded), ['effort']);
+  assert.equal(degraded.effort.afterAnswer, 'standard');
+});

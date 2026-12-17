@@ -4,6 +4,7 @@ import path from 'node:path';
 import electron from 'electron';
 import { readChatGptResponseMode } from './chatgpt-response-mode.mjs';
 import { rendererEvaluationError } from './browser-backend.mjs';
+import { captureNetworkJsonOverCdp } from './network-json-capture.mjs';
 
 import {
   DEEP_RESEARCH_IFRAME_SELECTOR,
@@ -215,6 +216,21 @@ class ElectronPageAdapter {
       }
     }));
     return observation ?? { unavailable: 'debugger_unavailable' };
+  }
+
+  async captureNetworkJson(options) {
+    const result = await this.#withDebugger(async (debuggerClient) => await captureNetworkJsonOverCdp({
+      ...options,
+      sendCommand: (method, params) => debuggerClient.sendCommand(method, params),
+      subscribe: (method, handler) => {
+        const listener = (_event, observedMethod, params, sessionId) => {
+          if (!sessionId && observedMethod === method) handler(params);
+        };
+        debuggerClient.on('message', listener);
+        return () => debuggerClient.removeListener('message', listener);
+      }
+    }));
+    return result ?? { ok: false, reason: 'debugger_unavailable' };
   }
 
   async beginNavigationGuard(matchesUrl) {
