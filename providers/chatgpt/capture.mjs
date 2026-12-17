@@ -12,6 +12,7 @@ import {
   parseConversationCapture,
   projectLegacyConversationWindowText
 } from '../../transcript-contract.mjs';
+import { captureChatGptBackendConversation } from './backend-parser.mjs';
 
 // The scrollable ancestor holding every served message node; a box inside
 // one message (a wide table, a collapsed long prompt) can scroll too.
@@ -252,6 +253,56 @@ export async function readPageText(page, { maxChars = 200_000, readDeepResearchT
       }
     }
     return { text, truncated: totalChars > cap, totalChars };
+}
+
+export async function captureChatGptConversationV2(page, {
+  mode = 'full',
+  identity = null,
+  preferBackend = true,
+  maxCaptureBytes = 4 * 1024 * 1024,
+  timeoutMs = 15_000,
+  firstMessageWaitMs = 10_000,
+  firstMessagePollMs = 500,
+  trigger = 'reload',
+  fetchOlderPage = null,
+  domFileCardsByMessageId = null
+} = {}) {
+  const rawPage = page?.page || page;
+  let fallbackReason = null;
+  if (preferBackend && rawPage && typeof rawPage.captureNetworkJson === 'function') {
+    const conversationUrl = typeof page?.getUrl === 'function'
+      ? await page.getUrl().catch(() => '')
+      : (typeof rawPage?.getUrl === 'function' ? await rawPage.getUrl().catch(() => '') : '');
+    const backend = await captureChatGptBackendConversation({
+      page: rawPage,
+      conversationUrl,
+      identity,
+      mode,
+      timeoutMs,
+      maxBytes: Math.max(maxCaptureBytes, 16 * 1024 * 1024),
+      trigger,
+      fetchOlderPage,
+      domFileCardsByMessageId
+    });
+    if (backend?.ok) {
+      return backend;
+    }
+    fallbackReason = backend?.reason || 'backend_capture_failed';
+  } else {
+    fallbackReason = 'backend_capture_unsupported';
+  }
+  const dom = await captureConversation(page, {
+    maxCaptureBytes,
+    firstMessageWaitMs,
+    firstMessagePollMs
+  });
+  return {
+    ...dom,
+    captureSource: 'dom',
+    fallbackReason,
+    mode,
+    complete: dom?.status === 'complete'
+  };
 }
 
 export async function captureConversation(page, { maxCaptureBytes = 4 * 1024 * 1024, firstMessageWaitMs = 10_000, firstMessagePollMs = 500 } = {}) {

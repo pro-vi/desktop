@@ -26,9 +26,18 @@ import {
   waitForAssistantStable
 } from './wait.mjs';
 import {
+  captureChatGptConversationV2,
   captureConversation,
   readPageText
 } from './capture.mjs';
+import {
+  captureChatGptBackendConversation,
+  projectChatGptBackendPages
+} from './backend-parser.mjs';
+import {
+  downloadChatGptConversationFiles,
+  revalidateChatGptFileDescriptor
+} from './artifacts.mjs';
 import {
   readChatGptResponseMetadataFromPage
 } from './response-metadata.mjs';
@@ -204,6 +213,9 @@ export function createChatGptAdapter({
     capture: {
       captureConversation: async (ctx, options = {}) => {
         const cp = getPage(ctx);
+        if (options?.v2 || options?.preferBackend) {
+          return await captureChatGptConversationV2(cp || ctx.page, options);
+        }
         if (cp) return await captureConversation(cp, options);
         return { complete: true, turns: [] };
       },
@@ -234,8 +246,29 @@ export function createChatGptAdapter({
         readMessages: (opts) => controller?.readDotMessages?.(opts),
         talk: (opts) => controller?.talkDot?.(opts)
       },
+      backendTranscript: {
+        capture: async (ctx, opts = {}) => await captureChatGptBackendConversation({
+          page: ctx.page,
+          conversationUrl: opts.conversationUrl || (await ctx.page.getUrl().catch(() => '')),
+          ...opts
+        }),
+        projectPages: projectChatGptBackendPages
+      },
       conversationArtifacts: {
-        download: async (_ctx, opts) => controller?.downloadConversationArtifacts?.(opts)
+        download: async (_ctx, opts = {}) => {
+          if (
+            opts?.v2 ||
+            (Array.isArray(opts?.artifactKeys) &&
+              opts.artifactKeys.some((k) => String(k).startsWith('ca2_')) &&
+              typeof opts.captureLiveState === 'function' &&
+              typeof opts.triggerBrowserDownload === 'function')
+          ) {
+            return await downloadChatGptConversationFiles(opts);
+          }
+          return await controller?.downloadConversationArtifacts?.(opts);
+        },
+        downloadV2: downloadChatGptConversationFiles,
+        revalidateDescriptor: revalidateChatGptFileDescriptor
       }
     }
   });

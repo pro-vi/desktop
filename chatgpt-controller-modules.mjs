@@ -12,6 +12,8 @@ export const CHATGPT_CONTROLLER_MODULES = Object.freeze([
   'providers/chatgpt/send.mjs',
   'providers/chatgpt/message-identity.mjs',
   'providers/chatgpt/capture.mjs',
+  'providers/chatgpt/backend-parser.mjs',
+  'providers/chatgpt/artifacts.mjs',
   'providers/chatgpt/wait.mjs',
   'providers/chatgpt/response-metadata.mjs'
 ]);

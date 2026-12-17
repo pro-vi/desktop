@@ -1,0 +1,456 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { identityFromOwnedLocation } from '../conversation-identity.mjs';
+import { detectForbiddenSecret } from '../privacy-projection.mjs';
+import { locationFromConversationUrl } from '../provider-location.mjs';
+import {
+  captureChatGptBackendConversation,
+  projectChatGptBackendPages
+} from '../providers/chatgpt/backend-parser.mjs';
+import { captureChatGptConversationV2 } from '../providers/chatgpt/capture.mjs';
+
+const CONV_ID = '6941a0b1-1111-4222-8333-444455556666';
+const CONV_URL = `https://chatgpt.com/c/${CONV_ID}`;
+const IDENTITY = identityFromOwnedLocation('profile-main', locationFromConversationUrl(CONV_URL));
+
+test('regenerated reply does not attach abandoned branch image to active text answer', () => {
+  const payload = {
+    conversation_id: CONV_ID,
+    current_node: 'asst-active',
+    mapping: {
+      root: { id: 'root', parent: null, message: null },
+      'user-1': {
+        id: 'user-1',
+        parent: 'root',
+        message: {
+          id: 'user-1',
+          author: { role: 'user' },
+          content: { content_type: 'text', parts: ['Draw or describe a triangle'] },
+          metadata: { turn_exchange_id: 'ex-1' }
+        }
+      },
+      'tool-abandoned': {
+        id: 'tool-abandoned',
+        parent: 'user-1',
+        message: {
+          id: 'tool-abandoned',
+          author: { role: 'tool' },
+          content: {
+            content_type: 'multimodal_text',
+            parts: [{ content_type: 'image_asset_pointer', asset_pointer: 'sediment://file_abandoned_img', width: 1024, height: 1024 }]
+          },
+          metadata: { turn_exchange_id: 'ex-1' }
+        }
+      },
+      'asst-abandoned': {
+        id: 'asst-abandoned',
+        parent: 'tool-abandoned',
+        message: {
+          id: 'asst-abandoned',
+          author: { role: 'assistant' },
+          content: { content_type: 'text', parts: ['Old image reply'] },
+          metadata: { turn_exchange_id: 'ex-1' }
+        }
+      },
+      'asst-active': {
+        id: 'asst-active',
+        parent: 'user-1',
+        message: {
+          id: 'asst-active',
+          author: { role: 'assistant' },
+          content: { content_type: 'text', parts: ['A triangle has three sides.'] },
+          metadata: { turn_exchange_id: 'ex-1', model_slug: 'gpt-6.3-astra-wm', thinking_effort: 'ultra' }
+        }
+      }
+    }
+  };
+
+  const projected = projectChatGptBackendPages({ pages: [payload], identity: IDENTITY, expectedConversationId: CONV_ID });
+  assert.equal(projected.ok, true);
+  assert.equal(projected.complete, true);
+  assert.equal(projected.turns.length, 2);
+  assert.equal(projected.turns[1].text, 'A triangle has three sides.');
+  assert.deepEqual(projected.turns[1].artifacts, [], 'abandoned branch image must never leak onto active reply');
+  assert.equal(projected.filesStateByTurn['provider:asst-active'], 'verified_empty');
+});
+
+test('edited user prompt keeps only edited active branch and drops sibling subtree', () => {
+  const payload = {
+    conversation_id: CONV_ID,
+    current_node: 'asst-v2',
+    mapping: {
+      root: { id: 'root', parent: null, message: null },
+      'user-v1': {
+        id: 'user-v1',
+        parent: 'root',
+        message: { id: 'user-v1', author: { role: 'user' }, content: { content_type: 'text', parts: ['Original draft prompt'] } }
+      },
+      'asst-v1': {
+        id: 'asst-v1',
+        parent: 'user-v1',
+        message: { id: 'asst-v1', author: { role: 'assistant' }, content: { content_type: 'text', parts: ['Original answer'] } }
+      },
+      'user-v2': {
+        id: 'user-v2',
+        parent: 'root',
+        message: { id: 'user-v2', author: { role: 'user' }, content: { content_type: 'text', parts: ['Edited final prompt'] } }
+      },
+      'asst-v2': {
+        id: 'asst-v2',
+        parent: 'user-v2',
+        message: { id: 'asst-v2', author: { role: 'assistant' }, content: { content_type: 'text', parts: ['Edited final answer'] } }
+      }
+    }
+  };
+  const projected = projectChatGptBackendPages({ pages: [payload], identity: IDENTITY, expectedConversationId: CONV_ID });
+  assert.equal(projected.ok, true);
+  assert.deepEqual(projected.turns.map((t) => t.text), ['Edited final prompt', 'Edited final answer']);
+});
+
+test('multiple assistant messages per exchange and missing turn_exchange_id group cleanly along parent chain', () => {
+  const payload = {
+    conversation_id: CONV_ID,
+    page_info: { has_previous_page: false, has_next_page: false },
+    messages: [
+      { id: 'u1', parent_id: null, author: { role: 'user' }, content: { content_type: 'text', parts: ['Step by step please'] }, metadata: {} },
+      { id: 'a1', parent_id: 'u1', author: { role: 'assistant' }, content: { content_type: 'text', parts: ['Part 1'] }, metadata: {} },
+      { id: 'a2', parent_id: 'a1', author: { role: 'assistant' }, content: { content_type: 'text', parts: ['Part 2'] }, metadata: {} }
+    ]
+  };
+  const projected = projectChatGptBackendPages({ pages: [payload], identity: IDENTITY, expectedConversationId: CONV_ID });
+  assert.equal(projected.ok, true);
+  assert.equal(projected.turns.length, 3);
+  assert.equal(projected.turns[0].exchangeId, 'chain-ex:u1');
+  assert.equal(projected.turns[1].exchangeId, 'chain-ex:u1');
+  assert.equal(projected.turns[2].exchangeId, 'chain-ex:u1');
+});
+
+test('tool output and assistant text split across page boundary join without duplicate synthetic turn', () => {
+  const olderPage = {
+    conversation_id: CONV_ID,
+    page_info: { has_previous_page: false, previous_cursor: null },
+    messages: [
+      {
+        id: 'u-1',
+        parent_id: null,
+        author: { role: 'user' },
+        content: { content_type: 'text', parts: ['Generate chart'] },
+        metadata: { turn_exchange_id: 'ex-split' }
+      },
+      {
+        id: 'tool-1',
+        parent_id: 'u-1',
+        author: { role: 'tool' },
+        content: {
+          content_type: 'multimodal_text',
+          parts: [{ content_type: 'image_asset_pointer', asset_pointer: 'sediment://file_chart_1', width: 800, height: 600, metadata: { name: 'chart.png' } }]
+        },
+        metadata: { turn_exchange_id: 'ex-split' }
+      }
+    ]
+  };
+  const newerPage = {
+    conversation_id: CONV_ID,
+    page_info: { has_previous_page: true, previous_cursor: 'cur-page-1', has_next_page: false },
+    messages: [
+      {
+        id: 'a-1',
+        parent_id: 'tool-1',
+        author: { role: 'assistant' },
+        content: { content_type: 'text', parts: ['Here is your chart.'] },
+        metadata: { turn_exchange_id: 'ex-split', model_slug: 'gpt-6.3-astra-wm', thinking_effort: 'ultra' }
+      }
+    ]
+  };
+  const projected = projectChatGptBackendPages({
+    pages: [olderPage, newerPage],
+    identity: IDENTITY,
+    expectedConversationId: CONV_ID
+  });
+  assert.equal(projected.ok, true);
+  assert.equal(projected.complete, true);
+  assert.equal(projected.turns.length, 2, 'must NOT synthesize a duplicate turn across page boundary');
+  assert.equal(projected.turns[1].text, 'Here is your chart.');
+  assert.equal(projected.turns[1].artifacts.length, 1);
+  assert.equal(projected.turns[1].artifacts[0].name, 'chart.png');
+});
+
+test('asset-only active exchange synthesizes one assistant turn and deduplicates duplicate user uploads', () => {
+  const payload = {
+    conversation_id: CONV_ID,
+    page_info: { has_previous_page: false, has_next_page: false },
+    messages: [
+      {
+        id: 'u-upload',
+        parent_id: null,
+        author: { role: 'user' },
+        content: {
+          content_type: 'multimodal_text',
+          parts: [
+            { content_type: 'image_asset_pointer', asset_pointer: 'sediment://file_abc123', width: 640, height: 480, size_bytes: 12000 },
+            'Restyle this image'
+          ]
+        },
+        metadata: {
+          turn_exchange_id: 'ex-img',
+          attachments: [
+            { id: 'file_abc123', name: 'photo.webp', mime_type: 'image/webp', size: 12000, width: 640, height: 480 }
+          ]
+        }
+      },
+      {
+        id: 'tool-out',
+        parent_id: 'u-upload',
+        author: { role: 'tool' },
+        content: {
+          content_type: 'multimodal_text',
+          parts: [{ content_type: 'image_asset_pointer', asset_pointer: 'sediment://file_out999', width: 1024, height: 1024, metadata: { name: 'restyled.png' } }]
+        },
+        metadata: { turn_exchange_id: 'ex-img' }
+      }
+    ]
+  };
+  const projected = projectChatGptBackendPages({ pages: [payload], identity: IDENTITY, expectedConversationId: CONV_ID });
+  assert.equal(projected.ok, true);
+  assert.equal(projected.turns.length, 2);
+  // Duplicate upload in metadata.attachments + multimodal_text merged into 1 TurnFileDescriptor!
+  assert.equal(projected.turns[0].attachments.length, 1);
+  assert.equal(projected.turns[0].attachments[0].name, 'photo.webp');
+  assert.equal(projected.turns[0].attachments[0].width, 640);
+  // Asset-only active exchange synthesized 1 assistant turn carrying the generated artifact.
+  assert.equal(projected.turns[1].role, 'assistant');
+  assert.equal(projected.turns[1].artifacts.length, 1);
+  assert.equal(projected.turns[1].artifacts[0].name, 'restyled.png');
+});
+
+test('chatgpt_backend_keeps_visible_text_and_code_blocks while excluding internal thoughts and unknown types', () => {
+  const payload = {
+    conversation_id: CONV_ID,
+    page_info: { has_previous_page: false, has_next_page: false },
+    messages: [
+      { id: 'u1', parent_id: null, author: { role: 'user' }, content: { content_type: 'text', parts: ['Share thoughts and code'] }, metadata: { turn_exchange_id: 'e1' } },
+      { id: 't1', parent_id: 'u1', author: { role: 'assistant' }, content: { content_type: 'thoughts', parts: ['SECRET INTERNAL THOUGHT'] }, metadata: { turn_exchange_id: 'e1' } },
+      { id: 't2', parent_id: 't1', author: { role: 'assistant' }, content: { content_type: 'reasoning_recap', parts: ['Thought for 5s'] }, metadata: { turn_exchange_id: 'e1' } },
+      { id: 't3', parent_id: 't2', author: { role: 'assistant' }, content: { content_type: 'code', parts: ['internal_python_exec()'] }, metadata: { turn_exchange_id: 'e1' } },
+      { id: 't4', parent_id: 't3', author: { role: 'assistant' }, content: { content_type: 'execution_output', parts: ['raw stdout'] }, metadata: { turn_exchange_id: 'e1' } },
+      { id: 't5', parent_id: 't4', author: { role: 'assistant' }, content: { content_type: 'mystery_internal_v9', parts: ['unknown blob'] }, metadata: { turn_exchange_id: 'e1' } },
+      { id: 't6', parent_id: 't5', author: { role: 'assistant' }, content: { content_type: 'text', parts: ['Hidden preamble'] }, metadata: { turn_exchange_id: 'e1', is_thinking_preamble_message: true } },
+      {
+        id: 'a1',
+        parent_id: 't6',
+        author: { role: 'assistant' },
+        content: {
+          content_type: 'text',
+          parts: ['My thoughts on this:\n```js\nconst ok = true;\n```\nSee [file](https://files.oaiusercontent.com/f1?sig=secret123)']
+        },
+        metadata: { turn_exchange_id: 'e1' }
+      }
+    ]
+  };
+  const projected = projectChatGptBackendPages({ pages: [payload], identity: IDENTITY, expectedConversationId: CONV_ID });
+  assert.equal(projected.ok, true);
+  assert.equal(projected.turns.length, 2);
+  assert.ok(projected.turns[1].text.includes('My thoughts on this:'));
+  assert.ok(projected.turns[1].text.includes('```js\nconst ok = true;\n```'));
+  assert.equal(projected.turns[1].text.includes('SECRET INTERNAL THOUGHT'), false);
+  assert.equal(projected.turns[1].text.includes('internal_python_exec'), false);
+  assert.equal(detectForbiddenSecret(JSON.stringify(projected)).forbidden, false);
+});
+
+test('complete_tail_capture_commits_when_all_bounds_verified and partial/invalid pages fail closed cleanly', () => {
+  // 2-turn work_pro chat where tail page proves has_previous_page: false -> complete!
+  const twoTurnComplete = projectChatGptBackendPages({
+    pages: [{
+      conversation_id: CONV_ID,
+      page_info: { has_previous_page: false, has_next_page: false },
+      messages: [
+        { id: 'u1', parent_id: null, author: { role: 'user' }, content: { content_type: 'text', parts: ['Hello'] }, metadata: {} },
+        { id: 'a1', parent_id: 'u1', author: { role: 'assistant' }, content: { content_type: 'text', parts: ['Hi'] }, metadata: { model_slug: 'gpt-6.3-astra-wm', thinking_effort: 'ultra' } }
+      ]
+    }],
+    identity: IDENTITY,
+    expectedConversationId: CONV_ID
+  });
+  assert.equal(twoTurnComplete.ok, true);
+  assert.equal(twoTurnComplete.complete, true);
+  assert.equal(twoTurnComplete.hasEarlier, false);
+
+  // Long 182-turn chat tail page with has_previous_page: true -> complete: false (tail-only)!
+  const tailOnly = projectChatGptBackendPages({
+    pages: [{
+      conversation_id: CONV_ID,
+      page_info: { has_previous_page: true, previous_cursor: 'cur-172' },
+      messages: [
+        { id: 'u181', parent_id: 'a180', author: { role: 'user' }, content: { content_type: 'text', parts: ['Latest Q'] }, metadata: {} },
+        { id: 'a181', parent_id: 'u181', author: { role: 'assistant' }, content: { content_type: 'text', parts: ['Latest A'] }, metadata: {} }
+      ]
+    }],
+    identity: IDENTITY,
+    expectedConversationId: CONV_ID
+  });
+  assert.equal(tailOnly.ok, true);
+  assert.equal(tailOnly.complete, false);
+  assert.equal(tailOnly.hasEarlier, true);
+
+  // Missing page_info forces paginationMetadataValid: false -> complete: false!
+  const missingPageInfo = projectChatGptBackendPages({
+    pages: [{
+      conversation_id: CONV_ID,
+      messages: [
+        { id: 'u1', parent_id: null, author: { role: 'user' }, content: { content_type: 'text', parts: ['Q'] }, metadata: {} },
+        { id: 'a1', parent_id: 'u1', author: { role: 'assistant' }, content: { content_type: 'text', parts: ['A'] }, metadata: {} }
+      ]
+    }],
+    identity: IDENTITY,
+    expectedConversationId: CONV_ID
+  });
+  assert.equal(missingPageInfo.ok, true);
+  assert.equal(missingPageInfo.complete, false);
+  assert.equal(missingPageInfo.completeness.paginationMetadataValid, false);
+
+  // Wrong conversation_id, cyclic cursor, and ambiguous multi-branch without active head return ok: false for DOM fallback!
+  assert.equal(
+    projectChatGptBackendPages({
+      pages: [{ conversation_id: 'wrong-id', page_info: { has_previous_page: false }, messages: [] }],
+      identity: IDENTITY,
+      expectedConversationId: CONV_ID
+    }).ok,
+    false
+  );
+  assert.equal(
+    projectChatGptBackendPages({
+      pages: [
+        { conversation_id: CONV_ID, page_info: { has_previous_page: true, previous_cursor: 'same-cur' }, messages: [{ id: 'm1', author: { role: 'user' }, content: { content_type: 'text', parts: ['a'] } }] },
+        { conversation_id: CONV_ID, page_info: { has_previous_page: true, previous_cursor: 'same-cur' }, messages: [{ id: 'm2', author: { role: 'assistant' }, content: { content_type: 'text', parts: ['b'] } }] }
+      ],
+      identity: IDENTITY,
+      expectedConversationId: CONV_ID
+    }).reason,
+    'cyclic_pagination_cursor'
+  );
+  assert.equal(
+    projectChatGptBackendPages({
+      pages: [{
+        conversation_id: CONV_ID,
+        page_info: { has_previous_page: false },
+        messages: [
+          { id: 'u1', parent_id: null, author: { role: 'user' }, content: { content_type: 'text', parts: ['q'] } },
+          { id: 'a1', parent_id: 'u1', author: { role: 'assistant' }, content: { content_type: 'text', parts: ['branch A'] } },
+          { id: 'a2', parent_id: 'u1', author: { role: 'assistant' }, content: { content_type: 'text', parts: ['branch B'] } }
+        ]
+      }],
+      identity: IDENTITY,
+      expectedConversationId: CONV_ID
+    }).reason,
+    'ambiguous_branch_without_active_head'
+  );
+});
+
+test('captureChatGptBackendConversation paginates via captureNetworkJson and captureChatGptConversationV2 falls back cleanly on error', async () => {
+  const url = `https://chatgpt.com/c/${CONV_ID}`;
+  let matchedUrl = false;
+  const pageWithBackend = {
+    getUrl: async () => url,
+    captureNetworkJson: async ({ matchUrl }) => {
+      matchedUrl = matchUrl(`https://chatgpt.com/backend-api/conversations/${CONV_ID}`) &&
+        !matchUrl(`https://chatgpt.com/backend-api/conversations/other-id`);
+      return {
+        ok: true,
+        status: 200,
+        body: {
+          conversation_id: CONV_ID,
+          page_info: { has_previous_page: true, previous_cursor: 'cur-1' },
+          messages: [
+            { id: 'u2', parent_id: 'a1', author: { role: 'user' }, content: { content_type: 'text', parts: ['Second Q'] }, metadata: {} },
+            { id: 'a2', parent_id: 'u2', author: { role: 'assistant' }, content: { content_type: 'text', parts: ['Second A'] }, metadata: {} }
+          ]
+        }
+      };
+    }
+  };
+
+  // Tail mode reads only page 1 and reports complete: false, coverage: tail.
+  const tail = await captureChatGptBackendConversation({
+    page: pageWithBackend,
+    conversationUrl: url,
+    identity: IDENTITY,
+    mode: 'tail'
+  });
+  assert.equal(matchedUrl, true);
+  assert.equal(tail.ok, true);
+  assert.equal(tail.complete, false);
+  assert.equal(tail.coverage, 'tail');
+  assert.equal(tail.turns.length, 2);
+
+  // Full mode with fetchOlderPage stitches both pages and proves complete: true.
+  const full = await captureChatGptBackendConversation({
+    page: pageWithBackend,
+    conversationUrl: url,
+    identity: IDENTITY,
+    mode: 'full',
+    fetchOlderPage: async ({ cursor }) => {
+      assert.equal(cursor, 'cur-1');
+      return {
+        ok: true,
+        status: 200,
+        body: {
+          conversation_id: CONV_ID,
+          page_info: { has_previous_page: false },
+          messages: [
+            { id: 'u1', parent_id: null, author: { role: 'user' }, content: { content_type: 'text', parts: ['First Q'] }, metadata: {} },
+            { id: 'a1', parent_id: 'u1', author: { role: 'assistant' }, content: { content_type: 'text', parts: ['First A'] }, metadata: {} }
+          ]
+        }
+      };
+    }
+  });
+  assert.equal(full.ok, true);
+  assert.equal(full.complete, true);
+  assert.equal(full.coverage, 'full');
+  assert.equal(full.turns.length, 4);
+
+  // Backend HTTP 500 discards cleanly and falls back to DOM capture without leaking backend state.
+  let domCalled = false;
+  const fallbackChatPage = {
+    page: {
+      getUrl: async () => url,
+      captureNetworkJson: async () => ({ ok: false, reason: 'http_error', status: 500 })
+    },
+    getUrl: async () => url,
+    selectors: {},
+    transcriptDependencySelector: () => '[data-message-author-role]',
+    eval: async () => {
+      domCalled = true;
+      return { status: 'partial', reason: 'conversation_messages_not_found', rawTurns: [], evidence: { messageCount: 0 } };
+    },
+    evalCapture: async () => {
+      domCalled = true;
+      return {
+        status: 'partial',
+        reason: 'conversation_messages_not_found',
+        rawTurns: [],
+        evidence: {
+          topBoundary: false,
+          bottomBoundary: false,
+          orderedWindowStitching: false,
+          scrollPasses: 0,
+          windowCount: 1,
+          messageCount: 0,
+          providerIdCount: 0,
+          byteCount: 0
+        }
+      };
+    },
+    runCaptureWithHostDeadline: async (op) => await op(),
+    runCompatibilityCapability: async (_cap, fn) => await fn()
+  };
+  const fallback = await captureChatGptConversationV2(fallbackChatPage, {
+    mode: 'full',
+    identity: IDENTITY,
+    firstMessageWaitMs: 0
+  });
+  assert.equal(domCalled, true);
+  assert.equal(fallback.captureSource, 'dom');
+  assert.equal(fallback.fallbackReason, 'http_error');
+});
