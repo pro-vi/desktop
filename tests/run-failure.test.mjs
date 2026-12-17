@@ -32,6 +32,20 @@ const repoDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const read = (file) => fs.readFile(path.join(repoDir, file), 'utf8');
 const SUBMISSIONS = ['not-submitted', 'unknown', 'submitted'];
 
+async function listHttpModules() {
+  const files = ['http-api.mjs'];
+  const walk = async (relDir) => {
+    const entries = await fs.readdir(path.join(repoDir, relDir), { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      const relPath = path.posix.join(relDir, entry.name);
+      if (entry.isDirectory()) await walk(relPath);
+      else if (entry.isFile() && entry.name.endsWith('.mjs')) files.push(relPath);
+    }
+  };
+  await walk('http');
+  return files.sort();
+}
+
 // The codes a file can throw as an error's message: every quoted literal in
 // the first argument of a call that builds the error (`new Error(...)`, and
 // the file's own helpers), so `res?.error || 'send_failed'` yields
@@ -114,7 +128,8 @@ test('run-failure: every registered code maps to exactly one step and has a labe
 
 test('run-failure: every phase the producers and http-api.mjs write is in a step', async () => {
   const unmapped = [];
-  for (const file of [...CHATGPT_CONTROLLER_MODULES, 'oneshot-engine.mjs', 'http-api.mjs']) {
+  const httpModules = await listHttpModules();
+  for (const file of [...CHATGPT_CONTROLLER_MODULES, 'oneshot-engine.mjs', ...httpModules]) {
     // `phase: 'x'`, and the literals of a conditional phase.
     for (const statement of (await read(file)).matchAll(/phase: ([^,}\n]+)/g)) {
       for (const literal of statement[1].matchAll(/'([a-z_]+)'/g)) {
@@ -190,7 +205,8 @@ test('run-failure: no outcome detail can claim nothing was sent unless the attem
   // Every detail sentence the outcome builders write that makes the claim,
   // found in their source, comment lines left out.
   const claims = [];
-  for (const file of ['http-api.mjs', 'oneshot-engine.mjs']) {
+  const httpModules = await listHttpModules();
+  for (const file of [...httpModules, 'oneshot-engine.mjs']) {
     for (const line of (await read(file)).split('\n')) {
       if (line.trim().startsWith('//')) continue;
       const found = line.match(new RegExp(NOTHING_SENT_CLAIM.source + '[^.\'"`]*\\.', 'gi')) || [];
