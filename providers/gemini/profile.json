@@ -55,7 +55,7 @@
     {
       "id": "stop-button",
       "branches": [
-        { "id": "stop-test-id", "kind": "canonical", "source": "guess", "selector": "button[data-test-id=\"stop-button\"]" },
+        { "id": "stop-test-id", "kind": "canonical", "source": "live-page", "selector": "button[data-test-id=\"stop-button\"]" },
         { "id": "stop-label", "kind": "canonical", "source": "guess", "selector": "button[aria-label=\"Stop\"]" },
         { "id": "stop-response", "kind": "legacy", "source": "live-page", "selector": "button[aria-label=\"Stop response\"]" }
       ]
@@ -77,13 +77,15 @@
     {
       "id": "file-input",
       "branches": [
-        { "id": "upload-input", "kind": "canonical", "source": "guess", "selector": "input[type=\"file\"]:not(.hidden-file-input)" },
+        { "id": "upload-input-multiple", "kind": "canonical", "source": "live-page", "selector": "input[type=\"file\"][multiple]:not(.hidden-file-input)" },
+        { "id": "upload-input", "kind": "canonical", "source": "live-page", "selector": "input[type=\"file\"]:not(.hidden-file-input)" },
         { "id": "documents-input", "kind": "legacy", "source": "live-page", "selector": "images-files-uploader input.hidden-file-input[type=\"file\"]" }
       ]
     },
     {
       "id": "attachment-item",
       "branches": [
+        { "id": "attachment-tile", "kind": "canonical", "source": "live-page", "selector": "[data-test-id=\"attachment-tile\"]" },
         { "id": "file-preview-test-id", "kind": "canonical", "source": "guess", "selector": "[data-test-id*=\"file-preview\"]" },
         { "id": "file-preview", "kind": "legacy", "source": "live-page", "selector": "uploader-file-preview" }
       ]
@@ -132,6 +134,7 @@
     {
       "id": "turn-attachment-item",
       "branches": [
+        { "id": "sent-file-view-button", "kind": "canonical", "source": "live-page", "selector": "button[aria-label^=\"View file \"]" },
         { "id": "sent-file-preview-test-id", "kind": "canonical", "source": "guess", "selector": "[data-test-id*=\"file-preview\"]" },
         { "id": "sent-file-preview", "kind": "legacy", "source": "guess", "selector": "user-query-file-preview" }
       ]

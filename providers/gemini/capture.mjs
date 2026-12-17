@@ -272,9 +272,13 @@ const readConversation = geminiPageFunction((a, h, dom) => {
         return {
           ...base,
           text: dom.userText(node),
-          files: dom.sentFiles(node).map((file) => ({
-            name: dom.clean(h.textOf(file) || file.getAttribute('aria-label') || file.getAttribute('title')).slice(0, 300)
-          }))
+          files: dom.sentFiles(node).map((file) => {
+            const aria = dom.clean(file.getAttribute('aria-label'));
+            const fromViewAria = /^view\s+file\s+/i.test(aria) ? aria.replace(/^view\s+file\s+/i, '').trim() : '';
+            return {
+              name: dom.clean(fromViewAria || h.textOf(file) || aria || file.getAttribute('title')).slice(0, 300)
+            };
+          })
         };
       }
       return {
