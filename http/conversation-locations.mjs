@@ -4,9 +4,11 @@ import { normalizePersistedChatGptKeyMeta } from '../chatgpt-mode-intent.mjs';
 import {
   conversationUrlForLocation,
   locationFromConversationUrl,
-  locationFromProjectUrl,
-  parseChatGptEntryTarget,
+  parseEntryTarget,
   projectUrlForLocation
+} from '../provider-location.mjs';
+import {
+  locationFromProjectUrl
 } from '../chatgpt-location.mjs';
 import { providerConversationIdFromOwnedLocation } from '../conversation-identity.mjs';
 
@@ -25,6 +27,10 @@ function normalizeLocationUrl(value) {
 export function extractConversationUrl(value) {
   const text = normalizeLocationUrl(value);
   if (!text) return null;
+  try {
+    const target = parseEntryTarget(text);
+    if (target?.kind === 'canonical-conversation') return target.chatUrl;
+  } catch {}
   try {
     const parsed = new URL(text);
     return /\/c\/[^/]+\/?$/.test(parsed.pathname) ? parsed.toString() : null;
@@ -110,7 +116,7 @@ function locationPatchForPersistence({ url = null, projectUrl = null, conversati
 // conversation ids, so callers route through this instead.
 export function isCanonicalConversationUrl(url) {
   try {
-    return parseChatGptEntryTarget(url)?.kind === 'canonical-conversation';
+    return parseEntryTarget(url)?.kind === 'canonical-conversation';
   } catch {
     return false;
   }

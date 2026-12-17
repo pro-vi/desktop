@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { parseChatGptEntryTarget } from '../../chatgpt-location.mjs';
+import { parseEntryTarget } from '../../provider-location.mjs';
 import {
   parseConversationArtifactDownloadBatch,
   parseConversationArtifactDownloadOutcome,
@@ -223,7 +223,7 @@ export function createConversationRoutes({
       // navigates, and never touches the composer or submit path, so capturing a
       // supplied conversation cannot append a turn to it. Parse before resolving
       // a tab so an unusable URL fails without creating one.
-      const entryTarget = body.chatUrl ? parseChatGptEntryTarget(body.chatUrl) : null;
+      const entryTarget = body.chatUrl ? parseEntryTarget(body.chatUrl) : null;
       const { scope, scopes: initialScopes } = requestOperationScopes(body, { requestUrl: url });
       const op = {
         id: crypto.randomUUID(),
@@ -336,7 +336,7 @@ export function createConversationRoutes({
         maxBytesPerFile: positiveIntOr(body.maxBytesPerFile, 100 * 1024 * 1024, 1024 * 1024 * 1024),
         timeoutMs: positiveIntOr(body.timeoutMs, 20_000, 120_000)
       });
-      const entryTarget = body.chatUrl ? parseChatGptEntryTarget(body.chatUrl) : null;
+      const entryTarget = body.chatUrl ? parseEntryTarget(body.chatUrl) : null;
       const { scope, scopes: initialScopes } = requestOperationScopes(body, { requestUrl: url });
       const op = {
         id: crypto.randomUUID(),

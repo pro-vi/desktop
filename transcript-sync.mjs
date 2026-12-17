@@ -271,6 +271,103 @@ export function createChatGptTranscriptCapture({
   return Object.freeze({ captureOwnedSource });
 }
 
+export function createProviderTranscriptCapturePort({
+  tabs,
+  providerTabOperations,
+  maxCaptureBytes = 4 * 1024 * 1024,
+  navigationTimeoutMs = 30_000
+} = {}) {
+  if (!tabs || typeof tabs.ensureTab !== 'function' || typeof tabs.getControllerById !== 'function') {
+    throw syncError('transcript_tabs_required');
+  }
+  if (
+    !providerTabOperations ||
+    typeof providerTabOperations.currentOwnerId !== 'function' ||
+    typeof providerTabOperations.reserve !== 'function' ||
+    typeof providerTabOperations.release !== 'function'
+  ) {
+    throw syncError('transcript_tab_operations_required');
+  }
+
+  async function runModeCapture({ mode, identity, location, source = null, key = null, tabId: requestedTabId = null } = {}) {
+    const effectiveLocation = location || source?.target?.location || null;
+    const conversationUrl = conversationUrlForLocation(effectiveLocation);
+    if (!conversationUrl || !identity) {
+      throw syncError('transcript_capture_source_invalid');
+    }
+    const descriptor = getProviderDescriptor(identity.provider);
+    const effectiveKey = key || source?.key || `${descriptor.id}-query-${identity.providerConversationId.slice(0, 12)}`;
+    const ownerId = providerTabOperations.currentOwnerId() || crypto.randomUUID();
+    const operation = {
+      id: ownerId,
+      kind: `transcript-query-${mode}`,
+      key: effectiveKey,
+      source: 'transcript-query',
+      phase: 'resolving_tab',
+      startedAt: Date.now()
+    };
+    const acquiredScopes = [];
+    const reserveScope = (scope) => {
+      if (!scope || acquiredScopes.includes(scope)) return;
+      if (providerTabOperations.reserve(scope, operation)) acquiredScopes.push(scope);
+    };
+    try {
+      reserveScope(`key:${effectiveKey}`);
+      let tabId = requestedTabId;
+      if (!tabId) {
+        const existingTab = (tabs.listTabs?.() || []).find((tab) => tab?.key === effectiveKey) || null;
+        if (existingTab?.id) {
+          tabId = existingTab.id;
+        } else {
+          tabId = await tabs.ensureTab({
+            key: effectiveKey,
+            name: source?.label || descriptor.name,
+            url: conversationUrl,
+            vendorId: descriptor.id,
+            vendorName: descriptor.name,
+            show: false,
+            projectUrl: projectUrlForLocation(effectiveLocation)
+          });
+        }
+      }
+      reserveScope(`tab:${tabId}`);
+      const controller = tabs.getControllerById(tabId);
+      if (!controller || typeof controller.runExclusive !== 'function' || typeof controller.captureConversation !== 'function') {
+        throw syncError('transcript_capture_controller_invalid');
+      }
+      return await controller.runExclusive(async () => {
+        if (typeof controller.prepareChatEntry === 'function') {
+          await controller.prepareChatEntry({ chatUrl: conversationUrl, timeoutMs: navigationTimeoutMs });
+        }
+        const captured = await controller.captureConversation({
+          mode,
+          v2: true,
+          preferBackend: true,
+          identity,
+          maxCaptureBytes,
+          alreadyExclusive: true
+        });
+        const observedUrl = captured?.conversationUrl || (typeof controller.getUrl === 'function' ? await controller.getUrl().catch(() => null) : null);
+        if (observedUrl) {
+          const observedLocation = locationFromConversationUrl(observedUrl, { provider: identity.provider });
+          assertIdentityMatchesLocation(identity, observedLocation);
+        }
+        return {
+          ...captured,
+          conversationUrl: observedUrl || conversationUrl
+        };
+      });
+    } finally {
+      for (const scope of acquiredScopes.reverse()) providerTabOperations.release(scope, ownerId);
+    }
+  }
+
+  return Object.freeze({
+    captureTail: (opts) => runModeCapture({ ...opts, mode: 'tail' }),
+    captureFull: (opts) => runModeCapture({ ...opts, mode: 'full' })
+  });
+}
+
 export function createTranscriptSyncService({
   store,
   blobs,
