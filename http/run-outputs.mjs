@@ -293,15 +293,33 @@ export function createRunOutputs({ stateDir }) {
       throw err;
     }
     const outDir = await queryOutDir({ runId, tabMeta });
-    // A one-shot site's mode intent is its own word, which ChatGPT
-    // normalization would drop; what its page showed is in answerSettings.
-    const oneShot = result?.meta?.oneShot === true;
+    const vendorIdNorm = String(tabMeta?.vendorId || '').trim().toLowerCase();
+    const isNonChatGpt = Boolean(vendorIdNorm && vendorIdNorm !== 'chatgpt');
+    const structuredAnswer = result?.meta?.oneShot === true || (
+      isNonChatGpt && (
+        result?.meta?.plainText !== undefined ||
+        Array.isArray(result?.meta?.sources) ||
+        Array.isArray(result?.meta?.images)
+      )
+    );
+    const baseUsage = queryUsageForResult({ result, conversationUrl, modeIntent, modelIntent, activeQuery });
     const usage = {
-      ...queryUsageForResult({ result, conversationUrl, modeIntent, modelIntent, activeQuery }),
-      ...(oneShot ? { modeIntent: trimOrNull(modeIntent), degradedFrom: result.meta.degradedFrom || null } : {})
+      ...baseUsage,
+      ...(isNonChatGpt || result?.meta?.oneShot === true
+        ? {
+          modeIntent: trimOrNull(modeIntent),
+          modelIntent: trimOrNull(modelIntent),
+          degradedFrom: result?.meta?.degradedFrom || baseUsage.degradedFrom || null
+        }
+        : baseUsage.modeVerificationReason === 'evidence_identity_mismatch'
+          ? {}
+          : result?.meta?.pickerVerification
+            ? { degradedFrom: baseUsage.degradedFrom || result?.meta?.degradedFrom || null }
+            : {})
     };
-    // A one-shot image answer is its saved images: one that saved none is not a success.
-    const savedImages = oneShot && completionEvidence.source === 'image-output'
+    const pickerVerification = result?.meta?.pickerVerification || null;
+    // A provider that saves images inline (e.g. Gemini) reports its saved images here.
+    const savedImages = structuredAnswer && completionEvidence.source === 'image-output'
       ? (Array.isArray(result.meta.images) ? result.meta.images : [])
       : null;
     if (savedImages && !savedImages.length) {
@@ -310,7 +328,7 @@ export function createRunOutputs({ stateDir }) {
       throw err;
     }
     const responsePath = await writeQueryResponseFile({ outDir, text: result?.text || '' });
-    const oneShotRecord = oneShot ? await writeOneShotAnswerFiles({ outDir, meta: result.meta }) : null;
+    const oneShotRecord = structuredAnswer ? await writeOneShotAnswerFiles({ outDir, meta: result.meta }) : null;
     // The registered artifact keeps the file's real path, so the record does too.
     const images = savedImages
       ? await Promise.all(savedImages.map(async (image) => ({ ...image, path: await fs.realpath(image.path).catch(() => image.path) })))
@@ -328,6 +346,7 @@ export function createRunOutputs({ stateDir }) {
         modeIntent: usage.modeIntent || null,
         modelIntent: usage.modelIntent || null,
         modelUsed: usage.modelUsed || null,
+        ...(pickerVerification ? { pickerVerification } : {}),
         ...modeFieldsFromUsage(usage),
         completionEvidence: { source: completionEvidence.source, observedAt: completionEvidence.observedAt },
         responsePath,
@@ -383,6 +402,7 @@ export function createRunOutputs({ stateDir }) {
       ...(oneShotRecord || {}),
       ...(images ? { images } : {}),
       modelUsed: usage.modelUsed || null,
+      ...(pickerVerification ? { pickerVerification } : {}),
       ...modeFieldsFromUsage(usage),
       // Transcript publication state persisted with the manifest: `pending`
       // means the detached post-query publication owes this run a terminal

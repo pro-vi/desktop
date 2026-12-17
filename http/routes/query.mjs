@@ -5,7 +5,6 @@ import { derivedChatKey } from '../../chatgpt-location.mjs';
 import { ensureRunArtifactsDir } from '../../artifact-store.mjs';
 import { getBundle } from '../../bundle-store.mjs';
 import { prepareQueryContext } from '../../context-packer.mjs';
-import { oneShotAdapterFor } from '../../oneshot-sites/index.mjs';
 import {
   normalizeQueryModelIntent,
   normalizeVendorToken,
@@ -18,7 +17,7 @@ import {
 } from '../request-fields.mjs';
 import { assertNoForbiddenSecrets } from '../../privacy-projection.mjs';
 import { identityFromOwnedLocation } from '../../conversation-identity.mjs';
-import { locationFromConversationUrl } from '../../provider-location.mjs';
+import { locationFromConversationUrl, parseEntryTarget } from '../../provider-location.mjs';
 import { extractConversationUrl, isCanonicalConversationUrl } from '../conversation-locations.mjs';
 import {
   chatGptPersistedMetaPatch,
@@ -378,18 +377,20 @@ export function createQueryRoutes({
       const effectiveVendorId = normalizeVendorToken(advisoryTabMeta?.vendorId || vendor?.id || '');
       if (advisoryTabMeta && (advisoryTabMeta.recipient?.kind || 'chat') !== recipient.kind) throw new Error('recipient_conflict');
       const isChatGpt = effectiveVendorId === 'chatgpt';
-      // A one-shot site opens a fresh chat for every run, so it never
-      // reuses a saved conversation or a ChatGPT project, and takes its own modeIntent.
-      const oneShot = !!oneShotAdapterFor(effectiveVendorId);
-      if (oneShot) {
-        const fields = [
-          suppliedChatUrl ? 'chatUrl' : null,
-          trimOrNull(body.projectUrl) ? 'projectUrl' : null,
-          hasLiveSourceId ? 'liveSourceId' : null
-        ].filter(Boolean);
-        if (fields.length) {
-          const error = new Error('oneshot_location_unsupported');
-          error.data = { vendorId: effectiveVendorId, fields };
+      const suppliedProjectUrl = trimOrNull(body.projectUrl);
+      if (!isChatGpt && suppliedProjectUrl) {
+        const error = new Error('project_unavailable');
+        error.code = 'project_unavailable';
+        error.data = { vendorId: effectiveVendorId, field: 'projectUrl' };
+        throw error;
+      }
+      let nonChatGptEntryTarget = null;
+      if (!isChatGpt && suppliedChatUrl) {
+        nonChatGptEntryTarget = parseEntryTarget(suppliedChatUrl);
+        if (nonChatGptEntryTarget.provider !== effectiveVendorId) {
+          const error = new Error('invalid_provider_url');
+          error.code = 'invalid_provider_url';
+          error.data = { vendorId: effectiveVendorId, urlProvider: nonChatGptEntryTarget.provider };
           throw error;
         }
       }
@@ -405,7 +406,7 @@ export function createQueryRoutes({
           key: tabKey,
           tabId: body?.tabId ? String(body.tabId).trim() : null,
           chatUrl: suppliedChatUrl,
-          projectUrl: trimOrNull(body.projectUrl),
+          projectUrl: suppliedProjectUrl,
           modeIntent: trimOrNull(body.modeIntent),
           modelIntent: requestedModelIntent,
           settings,
@@ -418,16 +419,14 @@ export function createQueryRoutes({
         requestUrl: url
       });
       const savedMeta = getPersistedKeyMeta(requestedKey);
-      const projectUrl = chatProfile
-        ? chatProfile.projectUrl
-        : oneShot ? null : trimOrNull(body.projectUrl) || savedMeta?.projectUrl || settings.defaultProjectUrl || null;
+      const projectUrl = chatProfile ? chatProfile.projectUrl : null;
       const savedConversationUrl = chatProfile
         ? chatProfile.conversationUrl
-        : (imageGeneration || oneShot ? null : savedMeta?.conversationUrl || null);
-      const modeIntent = chatProfile?.modeIntent || (oneShot ? trimOrNull(body.modeIntent)?.toLowerCase() || null : null);
+        : (imageGeneration || suppliedChatUrl ? null : savedMeta?.conversationUrl || null);
+      const modeIntent = chatProfile?.modeIntent || (!isChatGpt ? trimOrNull(body.modeIntent)?.toLowerCase() || null : null);
       const modelIntent = chatProfile?.modelIntent || requestedModelIntent || null;
-      const persistKeyLocationForRun = (chatProfile ? chatProfile.persistKeyLocation : !imageGeneration && !oneShot);
-      const entryTarget = chatProfile?.entryTarget || null;
+      const persistKeyLocationForRun = chatProfile ? chatProfile.persistKeyLocation : !imageGeneration;
+      const entryTarget = chatProfile?.entryTarget || nonChatGptEntryTarget || null;
       const requestedRunId = parseRequestedRunId(body.runId);
       if (requestedRunId && runStore.get(requestedRunId)) throw new Error('run_id_conflict');
       const op = {
@@ -457,7 +456,7 @@ export function createQueryRoutes({
         const tabMeta = getTabMeta(tabs, tabId);
         if ((tabMeta?.recipient?.kind || 'chat') !== recipient.kind) throw new Error('recipient_conflict');
         if (hasLiveSourceId) assertLiveContinuationTab(liveContinuationSource, tabMeta);
-        const tabPatch = oneShot ? {} : chatGptTabMetaPatch({ projectUrl, modeIntent });
+        const tabPatch = !isChatGpt ? {} : chatGptTabMetaPatch({ projectUrl, modeIntent });
         if (chatProfile?.locationSource === 'explicit-chat') tabPatch.projectUrl = projectUrl || null;
         if (Object.keys(tabPatch).length) tabs.updateTabMeta?.(tabId, tabPatch);
         const queryPersistPatch = requestedKey && persistKeyLocationForRun
@@ -517,7 +516,8 @@ export function createQueryRoutes({
             imageGeneration,
             modeIntent,
             modelIntent,
-            oneShot
+            oneShot: !isChatGpt,
+            isChatGpt
           })
         });
         runCreated = true;
@@ -547,7 +547,7 @@ export function createQueryRoutes({
           });
           packed.context.summary.clampedLimits = clampedLimits;
           const controller = tabs.getControllerById(tabId);
-          const effectiveProjectUrl = oneShot ? null : projectUrl || getTabMeta(tabs, tabId)?.projectUrl || null;
+          const effectiveProjectUrl = !isChatGpt ? null : projectUrl || getTabMeta(tabs, tabId)?.projectUrl || null;
           await patchRunRecord(op.id, {
             materializedReplay: materializedReplay({ packed, timeoutMs }),
             packedContextSummary: packed.context?.summary || null,
@@ -555,19 +555,25 @@ export function createQueryRoutes({
           });
           const runQuery = async () => {
             const execution = await runExclusive(controller, async () => {
-              if (entryTarget) {
-                patchActiveQuery(tabId, {
-                  phase: entryTarget.kind === 'shared-snapshot' ? 'opening_shared_chat' : 'resuming_conversation'
-                });
+              const nonChatTargetChatUrl = !isChatGpt ? (entryTarget?.chatUrl || savedConversationUrl || null) : null;
+              if (isChatGpt) {
+                if (entryTarget) {
+                  patchActiveQuery(tabId, {
+                    phase: entryTarget.kind === 'shared-snapshot' ? 'opening_shared_chat' : 'resuming_conversation'
+                  });
+                  await controller.prepareChatEntry({ chatUrl: entryTarget.chatUrl, timeoutMs });
+                } else if (savedConversationUrl || effectiveProjectUrl) {
+                  await ensureRunLocation({
+                    controller,
+                    tabId,
+                    timeoutMs,
+                    conversationUrl: savedConversationUrl,
+                    projectUrl: effectiveProjectUrl
+                  });
+                }
+              } else if (hasLiveSourceId && entryTarget && typeof controller.prepareChatEntry === 'function') {
+                patchActiveQuery(tabId, { phase: 'resuming_conversation' });
                 await controller.prepareChatEntry({ chatUrl: entryTarget.chatUrl, timeoutMs });
-              } else if (savedConversationUrl || effectiveProjectUrl) {
-                await ensureRunLocation({
-                  controller,
-                  tabId,
-                  timeoutMs,
-                  conversationUrl: savedConversationUrl,
-                  projectUrl: effectiveProjectUrl
-                });
               }
               if (hasLiveSourceId) {
                 const preSendSource = await requireLiveContinuationBinding({
@@ -609,6 +615,7 @@ export function createQueryRoutes({
                   recordSubmission: runSubmissionRecorder(op.id),
                   imageGeneration,
                   ...(await oneShotImageArgs({ runId: op.id, tabMeta, imageGeneration, maxImages: body.maxImages })),
+                  ...(!isChatGpt && nonChatTargetChatUrl ? { chatUrl: nonChatTargetChatUrl } : {}),
                   modeIntent,
                   modelIntent,
                   ...pickerFields,
@@ -635,7 +642,7 @@ export function createQueryRoutes({
             });
             const result = execution.result;
             const activeQuery = activeQueries.get(tabId);
-            assertConfirmedModelIntent({ modelIntent, activeQuery });
+            if (isChatGpt) assertConfirmedModelIntent({ modelIntent, activeQuery });
             // Keep the conversation URL associated with the captured answer.
             const conversationUrl = execution.conversationUrl;
             if (entryTarget?.kind === 'shared-snapshot' && !extractConversationUrl(conversationUrl)) {
@@ -829,13 +836,18 @@ export function createQueryRoutes({
         const tabMeta = getTabMeta(tabs, tabId);
         const effectiveKey = tabKey || tabMeta?.key || null;
         const settings = await getSettings?.() || {};
-        const isChatGpt = normalizeVendorToken(tabMeta?.vendorId || '') === 'chatgpt';
-        if (suppliedChatUrl && !isChatGpt) throw new Error('invalid_vendor');
-        // A one-shot site has no follow-up send: every query is a fresh chat.
-        if (oneShotAdapterFor(tabMeta?.vendorId)) {
-          const error = new Error('oneshot_send_unsupported');
-          error.data = { vendorId: tabMeta?.vendorId || null };
+        const effectiveVendorId = normalizeVendorToken(tabMeta?.vendorId || '');
+        const isChatGpt = effectiveVendorId === 'chatgpt';
+        let nonChatEntryTarget = null;
+        if (!isChatGpt && trimOrNull(body.projectUrl)) {
+          const error = new Error('project_unavailable');
+          error.code = 'project_unavailable';
+          error.data = { vendorId: effectiveVendorId, field: 'projectUrl' };
           throw error;
+        }
+        if (suppliedChatUrl && !isChatGpt) {
+          nonChatEntryTarget = parseEntryTarget(suppliedChatUrl);
+          if (nonChatEntryTarget.provider !== effectiveVendorId) throw new Error('invalid_vendor');
         }
         const chatProfile = isChatGpt
           ? resolveChatGptChatProfile({
@@ -847,7 +859,7 @@ export function createQueryRoutes({
             savedMeta: getPersistedKeyMeta(effectiveKey)
           })
           : null;
-        const entryTarget = chatProfile?.entryTarget || null;
+        const entryTarget = chatProfile?.entryTarget || nonChatEntryTarget || null;
         const activeOp = {
           ...op,
           key: effectiveKey,
@@ -897,12 +909,12 @@ export function createQueryRoutes({
           vendorId: tabMeta?.vendorId || null,
           mode: 'fail-fast'
         }, async () => await runExclusive(controller, async () => {
-          if (entryTarget) {
+          if (isChatGpt && entryTarget) {
             patchActiveQuery(tabId, {
               phase: entryTarget.kind === 'shared-snapshot' ? 'opening_shared_chat' : 'resuming_conversation'
             });
             await controller.prepareChatEntry({ chatUrl: entryTarget.chatUrl, timeoutMs });
-          } else if (chatProfile?.conversationUrl || chatProfile?.projectUrl) {
+          } else if (isChatGpt && (chatProfile?.conversationUrl || chatProfile?.projectUrl)) {
             await ensureRunLocation({
               controller,
               tabId,
@@ -916,6 +928,7 @@ export function createQueryRoutes({
             text,
             timeoutMs,
             stopAfterSend,
+            ...(!isChatGpt && entryTarget?.chatUrl ? { chatUrl: entryTarget.chatUrl } : {}),
             onProgress: (patch) => patchActiveQuery(tabId, patch),
             recordSubmission: runSubmissionRecorder(op.id)
           });

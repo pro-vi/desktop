@@ -151,7 +151,8 @@ export const logicalQueryRequest = ({
   imageGeneration,
   modeIntent,
   modelIntent,
-  oneShot = false
+  oneShot = false,
+  isChatGpt = !oneShot
 }) => ({
   prompt: String(prompt || ''),
   promptPrefix: String(promptPrefix || ''),
@@ -171,10 +172,13 @@ export const logicalQueryRequest = ({
   chatUrl: String(chatUrl || '').trim() || null,
   projectUrl: String(projectUrl || '').trim() || null,
   imageGeneration: !!imageGeneration,
-  ...(oneShot && imageGeneration && body?.maxImages !== undefined ? { maxImages: positiveIntOr(body.maxImages, 6, 50) } : {}),
-  // A one-shot site's intents are its own words; ChatGPT normalization would drop them.
-  modeIntent: oneShot ? trimOrNull(modeIntent) : normalizeChatGptModeIntent(modeIntent, { fallback: null }),
-  modelIntent: normalizeChatGptModelIntent(modelIntent, { fallback: null }),
+  ...(!isChatGpt && imageGeneration && body?.maxImages !== undefined ? { maxImages: positiveIntOr(body.maxImages, 6, 50) } : {}),
+  ...(Object.hasOwn(body || {}, 'effort') && body.effort !== undefined ? { effort: body.effort } : {}),
+  ...(Object.hasOwn(body || {}, 'surface') && body.surface !== undefined ? { surface: body.surface } : {}),
+  ...(Object.hasOwn(body || {}, 'fast') && body.fast !== undefined ? { fast: body.fast } : {}),
+  // Non-ChatGPT providers use their own picker vocabulary; ChatGPT normalization would drop it.
+  modeIntent: !isChatGpt ? trimOrNull(modeIntent) : normalizeChatGptModeIntent(modeIntent, { fallback: null }),
+  modelIntent: !isChatGpt ? trimOrNull(modelIntent) : (normalizeChatGptModelIntent(modelIntent, { fallback: null }) || trimOrNull(modelIntent))
 });
 
 export const logicalResearchRequest = ({

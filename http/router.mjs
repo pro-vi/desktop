@@ -81,6 +81,8 @@ function mapErrorToHttp(error) {
     'surface_incompatible_with_model',
     'fast_toggle_unsupported',
     'provider_options_unsupported',
+    'capability_unsupported',
+    'conversation_artifacts_unsupported',
     'invalid_provider_url'
   ].includes(msg)) {
     return { code: 400, body: { error: msg, data: safeData } };
@@ -89,7 +91,8 @@ function mapErrorToHttp(error) {
     'picker_confirmation_failed',
     'conversation_scope_mismatch',
     'conversation_changed',
-    'retry_not_safe_to_resend'
+    'retry_not_safe_to_resend',
+    'retry_submission_uncertain'
   ].includes(msg)) {
     return { code: 409, body: { error: msg, data: safeData } };
   }

@@ -14,11 +14,8 @@ import {
   resolveChromeProfileMode,
   resolveChromeProfileName
 } from './browser-backend.mjs';
-import { ChatGPTController } from './chatgpt-controller.mjs';
-import { OneShotController } from './oneshot-engine.mjs';
-import { oneShotAdapterFor } from './oneshot-sites/index.mjs';
+import { createProviderControllerFactory } from './provider-controller-factory.mjs';
 import {
-  createProviderCompatibilityBridge,
   loadChatGptCompatibilityProfile,
   serializeChatGptCompatibilityStatus
 } from './chatgpt-compatibility.mjs';
@@ -270,6 +267,7 @@ async function main() {
   });
   await watchFolders.start();
 
+  let transcriptQuery = null;
   const tabs = new TabManager({
     browserBackend,
     maxTabs: resolveMaxTabs(settings),
@@ -278,43 +276,23 @@ async function main() {
     // The HTTP server starts after the tab manager; a tab that closes before
     // it exists has nothing kept there to forget.
     onClosed: (tabId) => server?.forgetTab(tabId),
-    createController: async ({ tabId, page, vendorId, vendorName, recipient }) => {
-      const onBlocked = async (st) => {
-        await tabs.needsAttention(tabId, st);
-      };
-      const onUnblocked = async () => {
-        await tabs.resolvedAttention(tabId);
-      };
-      const oneShotAdapter = oneShotAdapterFor(vendorId);
-      if (oneShotAdapter) {
-        return new OneShotController({ page, adapter: oneShotAdapter, vendorId, vendorName, onBlocked, onUnblocked });
+    createController: createProviderControllerFactory({
+      selectors,
+      selectorOverrides,
+      chatGptCompatibilityProfile,
+      compatibilityStore,
+      browserBackendKind,
+      stateDir,
+      serverId,
+      onBlockedForTab: async (tabId, st) => await tabs.needsAttention(tabId, st),
+      onUnblockedForTab: async (tabId) => await tabs.resolvedAttention(tabId),
+      onMutationStart: async ({ identity, documentUrl }) => {
+        await transcriptQuery?.onMutationStart?.(identity, { expectedDocumentUrl: documentUrl || null });
+      },
+      onMutationResolved: async ({ identity, state }) => {
+        await transcriptQuery?.onMutationResolved?.(identity, state);
       }
-      const compatibilityBridge = createProviderCompatibilityBridge({
-        vendorId,
-        vendorName,
-        selectors,
-        selectorOverrides,
-        profile: chatGptCompatibilityProfile,
-        onCompatibilityObservation: async (observation) => await compatibilityStore.record(observation)
-      });
-      const controllerSelectors = compatibilityBridge.uiContract.kind === 'chatgpt'
-        ? compatibilityBridge.uiContract.legacySelectors
-        : selectors;
-      const controller = new ChatGPTController({
-        page,
-        selectors: controllerSelectors,
-        vendorId,
-        vendorName,
-        recipient,
-        ...compatibilityBridge,
-        compatibilityBackend: browserBackendKind === 'chrome-cdp' ? 'chrome-cdp' : 'electron',
-        stateDir,
-        onBlocked,
-        onUnblocked
-      });
-      controller.serverId = serverId;
-      return controller;
-    }
+    })
   });
 
   const transcriptBlobs = createPrivateLibraryBlobStore({ stateDir, fileSystem: privateFileSystem });
@@ -356,7 +334,7 @@ async function main() {
   });
   const localArtifactIndex = createLocalArtifactIndex({ stateDir });
   const tailCaptureCache = createTailCaptureCache();
-  const transcriptQuery = createTranscriptQueryService({
+  transcriptQuery = createTranscriptQueryService({
     store: transcriptStore,
     blobs: transcriptBlobs,
     imported: catalogStore,
@@ -845,6 +823,7 @@ async function main() {
         transcriptSync,
         transcriptRead,
         transcriptQuery,
+        localArtifactIndex,
         catalogSync,
         requestExportGrant: requestAgentExportGrant,
         providerTabOperations,
