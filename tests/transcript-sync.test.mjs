@@ -660,13 +660,14 @@ test('transcript sync: automatic resolution is idempotent by conversation and ne
   assert.equal(second.created, false);
   assert.equal(second.source.id, first.source.id);
 
-  // A source for the SAME conversation under a different profile scope wins
-  // over creating a fresh auto source — the conversation is the anchor.
+  // A source under a different profile scope stays isolated from profile-main;
+  // re-resolving profile-main still returns the original profile-main source.
   const explicit = await service.track(trackInput({ thread: 'resolve-thread', key: 'explicit-key', scope: 'personal' }));
   const third = await service.resolveSource({ key: 'yet-another-key', location });
   assert.equal(third.status, 'resolved');
   assert.equal(third.created, false);
-  assert.equal(third.source.identity.providerConversationId, explicit.identity.providerConversationId);
+  assert.equal(third.source.id, first.source.id);
+  assert.notEqual(third.source.id, explicit.id);
 
   // A key bound to a different conversation is never rebound.
   const elsewhere = await service.resolveSource({
@@ -677,10 +678,10 @@ test('transcript sync: automatic resolution is idempotent by conversation and ne
   assert.equal(elsewhere.reason, 'key-bound-elsewhere');
 });
 
-test('transcript sync: a register race resolves to the concurrent winner', async () => {
+test('transcript sync: a register race resolves to the concurrent same-scope winner', async () => {
   const existing = {
     id: 'source-existing',
-    identity: { provider: 'chatgpt', profileScopeId: 'personal', providerConversationId: 'race-thread' },
+    identity: { provider: 'chatgpt', profileScopeId: 'profile-main', providerConversationId: 'race-thread' },
     key: 'raced-key',
     enabled: true
   };
