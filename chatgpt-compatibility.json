@@ -2136,6 +2136,22 @@
     "dependency": "pro-usage-warning-dialog",
     "reason": "the provider-visible \"Pro consumes usage faster\" dialog holds a Pro send until it is answered; the send wait presses its \"Got it\" (English UI), which sends at the selected level if nothing changed under the dialog, at most once per send, and never its \"Adjust effort\"",
     "selector": "[role=\"dialog\"], [role=\"alertdialog\"]"
+  },
+  {
+    "id": "controller-dom-067",
+    "capabilityId": "mode-model",
+    "kind": "dependency",
+    "dependency": "two-view-older-models-submenu-trigger",
+    "reason": "the provider-visible View 2 model menu exposes the Older models submenu trigger as a menuitem with aria-haspopup=\"menu\"",
+    "selector": "[role=\"menuitem\"], [aria-haspopup=\"menu\"]"
+  },
+  {
+    "id": "controller-dom-068",
+    "capabilityId": "mode-model",
+    "kind": "dependency",
+    "dependency": "two-view-power-slider-thumb",
+    "reason": "the provider-visible View 1 Power slider thumb carries role=\"slider\" inside the active Power row and is read and focused for keyboard stepping",
+    "selector": "[role=\"slider\"]"
   }
 ]
 }
