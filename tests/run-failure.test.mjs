@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { CHATGPT_CONTROLLER_MODULES } from '../chatgpt-controller-modules.mjs';
 import { DOT_HTTP_ERROR_STATUS } from '../chatgpt-recipient.mjs';
 import { ONESHOT_ERRORS } from '../oneshot-engine.mjs';
 import {
@@ -50,7 +51,6 @@ function literalThrownCodes(source, builders) {
 // `fail(...)` builds image_download_failed from a reason, so only its
 // `namedError` names codes; chatgpt-dot-ui.mjs's `fail(code)` names one.
 const CODE_SOURCES = [
-  { file: 'chatgpt-controller.mjs', builders: ['new Error'] },
   { file: 'oneshot-engine.mjs', builders: ['new Error', 'namedError'] },
   { file: 'chatgpt-dot-ui.mjs', builders: ['new Error', 'fail'] },
   { file: 'tab-manager.mjs', builders: ['new Error'] }
@@ -69,6 +69,15 @@ const NOT_RUN_FAILURES = Object.freeze({
 test('run-failure: every code that can end a created run is registered', async () => {
   const missing = [];
   const counts = {};
+  const controllerCodes = new Set();
+  for (const file of CHATGPT_CONTROLLER_MODULES) {
+    const codes = literalThrownCodes(await read(file), ['new Error']);
+    for (const code of codes) {
+      controllerCodes.add(code);
+      if (!Object.hasOwn(RUN_FAILURE_CODES, code) && !Object.hasOwn(NOT_RUN_FAILURES, code)) missing.push(`${file}: ${code}`);
+    }
+  }
+  counts['chatgpt-controller.mjs'] = controllerCodes.size;
   for (const { file, builders } of CODE_SOURCES) {
     const codes = literalThrownCodes(await read(file), builders);
     counts[file] = codes.size;
@@ -105,7 +114,7 @@ test('run-failure: every registered code maps to exactly one step and has a labe
 
 test('run-failure: every phase the producers and http-api.mjs write is in a step', async () => {
   const unmapped = [];
-  for (const file of ['chatgpt-controller.mjs', 'oneshot-engine.mjs', 'http-api.mjs']) {
+  for (const file of [...CHATGPT_CONTROLLER_MODULES, 'oneshot-engine.mjs', 'http-api.mjs']) {
     // `phase: 'x'`, and the literals of a conditional phase.
     for (const statement of (await read(file)).matchAll(/phase: ([^,}\n]+)/g)) {
       for (const literal of statement[1].matchAll(/'([a-z_]+)'/g)) {
