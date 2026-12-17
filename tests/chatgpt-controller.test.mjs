@@ -5825,39 +5825,56 @@ test('chatgpt-controller: query applies the requested model intent before sendin
 });
 
 test('chatgpt-controller: an unsupported model intent fails before the composer is touched', async () => {
-  const evaluations = [];
+  let typed = 0;
+  let pickerClicks = 0;
+  let otherClicks = 0;
   const page = {
     async navigate() {},
+    async getUrl() { return 'https://chatgpt.com/'; },
+    async insertText() { typed += 1; },
+    async moveMouse() {},
+    async mouseDown(x, y) {
+      if (x >= 10 && x <= 90 && y >= 10 && y <= 40) pickerClicks += 1;
+      else otherClicks += 1;
+    },
+    async mouseUp() {},
+    async sendKey() {},
     async evaluate(js) {
-      evaluations.push(js);
       if (js.includes('const hasTurnstile')) return readyState();
-      throw new Error(`unexpected page evaluation: ${String(js).slice(0, 80)}`);
+      if (js.includes('prompt-textarea')) return { ok: true };
+      return {
+        url: 'https://chatgpt.com/',
+        trigger: { label: 'Select ChatGPT model 6.3 Astra Pro', effort: 'ultra', rect: { x: 10, y: 10, w: 80, h: 30 } },
+        surface: { surface: 'work', isWorkConversation: true, composerLabel: 'Work with ChatGPT' },
+        menuOpen: pickerClicks > 0,
+        slider: null,
+        fastToggle: null,
+        viewToggle: null,
+        olderTrigger: null,
+        modelItems: pickerClicks > 0
+          ? [{ rawLabel: 'GPT-6.3 Astra', selected: true, disabled: false, rect: { x: 10, y: 50, w: 120, h: 24 } }]
+          : []
+      };
     }
   };
   const controller = new ChatGPTController({ page, selectors: { promptTextarea: '#prompt-textarea' } });
 
-  // A generation name the picker offers but this build cannot express. Returning
-  // a satisfied activation here would send the query on whatever the tab already
-  // had selected while reporting a pin that never happened.
+  // A generation name not offered by the live picker fails closed with
+  // model_intent_unsupported carrying discovered availableOptions before any
+  // composer typing or send.
   await assert.rejects(
     controller.query({ prompt: 'agentify', timeoutMs: 5_000, modelIntent: 'gpt-5.6-sol' }),
     (error) => {
       assert.equal(error.message, 'model_intent_unsupported');
-      assert.equal(error.data.reason, 'model_intent_unrecognized');
-      assert.equal(error.data.requestedIntent, 'gpt-5.6-sol');
-      assert.equal(error.data.targetIntent, null);
-      assert.deepEqual(error.data.supportedIntents, ['gpt-5.5-pro', 'gpt-5.4-pro']);
+      assert.equal(error.data.axis, 'model');
+      assert.equal(error.data.requested, 'gpt-5.6-sol');
+      assert.ok(error.data.availableOptions);
       return true;
     }
   );
 
-  // Readiness is the only thing allowed to have run: no picker traversal, no
-  // typing, no send.
-  assert.ok(evaluations.length > 0);
-  assert.ok(
-    evaluations.every((js) => String(js).includes('const hasTurnstile')),
-    'only the readiness probe may run before an unsupported intent is rejected'
-  );
+  assert.equal(typed, 0, 'composer must not be typed into when model is unsupported');
+  assert.equal(otherClicks, 0, 'no composer or send click may happen when model is unsupported');
 });
 
 test('chatgpt-controller: model intent ignores pure Extended Pro mode chips', async () => {
