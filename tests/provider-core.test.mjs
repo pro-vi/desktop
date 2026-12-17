@@ -1,8 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { ProviderCore, verifyRetryAllowed } from '../provider-core.mjs';
+import {
+  ProviderCore,
+  compareStagedPrompt,
+  matchAttachments,
+  normalizeToolUse,
+  promptDeliveryFor,
+  toolUseCounts,
+  verifyRetryAllowed
+} from '../provider-core.mjs';
 import { createAxisVerification } from '../picker-contract.mjs';
+import { pageScript, readAttachments } from '../page-script.mjs';
+import { parseProviderProfile } from '../providers/profile-schema.mjs';
+import { createDocument, el, runInDocument } from './fixtures/provider-fake-dom.mjs';
 
 function makeFakePage(initialUrl = 'https://chatgpt.com/c/6941a0b1-aaaa-4222-8333-444455556666') {
   let currentUrl = initialUrl;
@@ -269,5 +280,69 @@ test('missing optional capabilities fail closed with typed unsupported errors', 
   await assert.rejects(
     () => core.downloadConversationArtifacts({ artifactKeys: [] }),
     /conversation_artifacts_unsupported/
+  );
+});
+
+test('compareStagedPrompt, matchAttachments, promptDeliveryFor, normalizeToolUse, and readAttachments invariants', async () => {
+  assert.equal(compareStagedPrompt('a\nb', 'a\n\nb', { usesValue: true })?.firstDifference.line, 2);
+  const diff = compareStagedPrompt('alpha\nbeta\ngamma', 'alpha\ngamma');
+  assert.equal(diff.firstDifference.line, 2);
+  assert.equal(diff.firstDifference.expected.startsWith('beta'), true);
+
+  const expected = [{ name: 'brief.pdf' }, { name: 'a-very-long-client-profile.docx' }];
+  assert.equal(matchAttachments(expected, { items: [{ text: 'brief.pdf 12KB' }, { text: 'a-very-long-client-profile.docx' }] }).done, true);
+  assert.deepEqual(
+    matchAttachments([{ name: 'probe-brief.pdf' }, { name: 'probe-notes.docx' }], { items: [{ text: 'probe-brief PDF 622 Bytes' }, { text: 'DOCX probe-notes' }] }).report.map((item) => item.matchedBy),
+    ['stem-and-extension', 'stem-and-extension']
+  );
+  assert.equal(matchAttachments(expected, { items: [{ text: 'brief.pdf' }, { text: 'a-very-lon….docx' }] }).done, false);
+  assert.equal(matchAttachments([{ name: 'case-brief.pdf' }, { name: 'case-brief.docx' }], { items: [{ text: 'case-brief DOCX' }] }).done, false);
+  assert.equal(matchAttachments([{ name: 'report.pdf' }], { items: [{ text: 'q3-report.pdf' }] }).done, false);
+  assert.equal(
+    matchAttachments([{ name: 'doc_02_bank_statement.pdf' }], { items: [{ text: 'doc_02_ban..._statement pdf' }] }).report[0].matchedBy,
+    'shortened-name'
+  );
+  assert.equal(
+    matchAttachments([{ name: 'doc_02_bank_statement.docx' }], { items: [{ text: 'PDF doc_02_ban..._statement' }] }).report[0].matchedBy,
+    null
+  );
+
+  assert.deepEqual(promptDeliveryFor('a', null), { checked: false });
+  const delivery = promptDeliveryFor('First line\nSecond line\nThird', 'First line Third');
+  assert.equal(delivery.complete, false);
+  assert.equal(delivery.firstMissingLineNumber, 2);
+  assert.deepEqual(delivery.missingLines, ['Second line']);
+
+  assert.deepEqual(normalizeToolUse({ state: 'none' }), { state: 'none', reason: null, steps: [] });
+  assert.deepEqual(normalizeToolUse({ state: 'unread', reason: 'expander_missing' }), { state: 'unread', reason: 'expander_missing', steps: null });
+  assert.deepEqual(normalizeToolUse({ state: 'shown', steps: [] }), { state: 'unread', reason: 'tool_use_shown_without_steps', steps: null });
+  const shown = normalizeToolUse({ state: 'shown', steps: [{ tool: 'web_search', kind: 'search', title: ' Found 2 web pages ', count: 2, pages: [{ url: 'https://a.example/', title: 'A' }, { url: '' }] }] });
+  assert.deepEqual(toolUseCounts(shown), { state: 'shown', reason: null, stepCount: 1, searchCount: 1, pageCount: 1 });
+
+  // Nested chip counts once, and truncated tile reads full filename from Remove button aria-label.
+  const nestedChip = el('div', {
+    matches: ['[data-test-id="attachment-tile"]'],
+    children: [
+      el('span', { matches: ['[data-test-id="attachment-tile"]'], text: 'TXT' }),
+      el('button', {
+        matches: ['button[aria-label^="Remove "], button[aria-label^="remove "]'],
+        attrs: { 'aria-label': 'Remove agentify-live-probe-note.txt' },
+        text: 'close'
+      }),
+      el('span', { text: 'agentify…be-note.txt' })
+    ]
+  });
+  const doc = createDocument({ body: [nestedChip] });
+  const read = await runInDocument(pageScript(readAttachments, {
+    attachmentItem: ['[data-test-id="attachment-tile"]'],
+    attachmentPending: [],
+    attachmentError: []
+  }), doc);
+  assert.equal(read.items.length, 1);
+  assert.equal(matchAttachments([{ name: 'agentify-live-probe-note.txt' }], read).done, true);
+
+  assert.throws(
+    () => parseProviderProfile({ schemaVersion: 1, vendorId: 'gemini', contractVersion: '1', anchors: [], capabilities: [] }, { vendorId: 'gemini', requiredAnchorIds: ['composer'] }),
+    /provider_profile_invalid/
   );
 });

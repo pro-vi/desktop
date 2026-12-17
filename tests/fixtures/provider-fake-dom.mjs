@@ -1,4 +1,4 @@
-// A minimal DOM for running the one-shot engine's page scripts under node:vm.
+// A minimal DOM for running provider page scripts under node:vm.
 // An element matches a selector only when it lists that exact selector string
 // (or, for a bare tag list such as "textarea, input", by its tag), so a test
 // states which profile branches each element answers to.

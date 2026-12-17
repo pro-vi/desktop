@@ -1,0 +1,106 @@
+// Shared provider error codes with their HTTP statuses and human-readable
+// run outcome detail formatters. Each code's label lives in `run-failure.mjs`.
+
+// A menu that never opens on a hidden tab is the window, not the site.
+const hiddenWindowNote = (d) => (d?.pageVisibility === 'hidden'
+  ? ' The tab\'s window was hidden, and a minimized Chrome window takes no clicks: show the tab.'
+  : '');
+
+export const PROVIDER_ERRORS = Object.freeze({
+  mode_intent_unsupported: {
+    status: 400,
+    detail: (d) => `${d?.vendorId || 'This site'} has no mode intent "${d?.modeIntent || ''}"${Array.isArray(d?.supported) ? ` (supported: ${d.supported.join(', ')})` : ''}. No prompt was sent.`
+  },
+  image_generation_unsupported: {
+    status: 400,
+    detail: (d) => `${d?.vendorId || 'This site'} runs text queries only. No prompt was sent.`
+  },
+  image_download_unsupported: {
+    status: 400,
+    detail: (d) => (d?.generatesImages
+      ? `${d?.vendorId || 'This site'} saves its images during the image run (agentify_image_gen); its tab has no latest-image download.`
+      : `${d?.vendorId || 'This site'} does not generate images; its tab has no latest-image download.`)
+  },
+  image_tool_not_found: {
+    status: 409,
+    detail: (d) => `The page offered no image tool${d?.reason === 'tools_button_missing' ? ' (no tools button)' : ''}. No prompt was sent.`
+  },
+  image_tool_not_confirmed: {
+    status: 409,
+    detail: (d) => (d?.reason === 'tools_menu_not_opened'
+      ? `The tools menu did not open when clicked.${hiddenWindowNote(d)} No prompt was sent.`
+      : `The page did not show the image tool as on${d?.stage === 'before_send' ? ' when the prompt was ready to send' : ''}.${hiddenWindowNote(d)} No prompt was sent.`)
+  },
+  image_not_generated: {
+    status: 409,
+    imageDebug: true,
+    detail: (d) => `The provider answered with text and no image${d?.preview ? `: "${d.preview}"` : ''}. No image was saved.`
+  },
+  image_download_failed: {
+    status: 409,
+    imageDebug: true,
+    detail: (d) => {
+      const seconds = Math.round((d?.limitMs || 0) / 1000);
+      const cause = d?.reason === 'timeout'
+        ? `The full-size image did not arrive within ${seconds} s of clicking its download control.`
+        : d?.reason === 'capture_busy'
+          ? `Another tab's download held the browser's download folder for ${seconds} s, so the full-size image was not requested.`
+          : `The full-size image could not be saved (${d?.reason || 'unknown'}).`;
+      return `${cause} No image was saved as the run's output.`;
+    }
+  },
+  attachment_unreadable: {
+    status: 400,
+    attachment: true,
+    detail: (d) => `An attachment could not be read from disk${d?.file ? `: ${d.file}` : ''}. No prompt was sent.`
+  },
+  attachment_too_large: {
+    status: 400,
+    attachment: true,
+    detail: () => 'The attachments exceed the size limit. No prompt was sent.'
+  },
+  mode_intent_unavailable: {
+    status: 409,
+    detail: (d) => `The page did not confirm mode "${d?.modeIntent || ''}" (${d?.reason || 'unconfirmed'}).${hiddenWindowNote(d)} No prompt was sent.`
+  },
+  fresh_chat_unavailable: {
+    status: 409,
+    detail: (d) => (d?.reason === 'draft_attachments'
+      ? 'The new chat still held files from an earlier draft, and they could not be removed. No prompt was sent.'
+      : 'The provider did not open an empty chat. No prompt was sent.')
+  },
+  attachment_input_missing: {
+    status: 409,
+    attachment: true,
+    detail: () => 'No file input was found on the page. No prompt was sent.'
+  },
+  attachment_not_shown: {
+    status: 409,
+    attachment: true,
+    detail: (d) => `The page did not show exactly the attached files as uploaded${d?.stage === 'before_send' ? ' when the prompt was ready to send' : ''}. No prompt was sent.`
+  },
+  prompt_sent_early: {
+    status: 409,
+    detail: () => 'The page sent part of the prompt before typing finished; the chat holds an incomplete prompt.'
+  },
+  send_refused: {
+    status: 409,
+    detail: (d) => `${d?.stage === 'after_send' ? 'The provider took the prompt, then refused it' : 'The provider refused the send'}${d?.notice ? `: "${d.notice}"` : ''}. No answer was produced.`
+  },
+  send_unconfirmed: {
+    status: 409,
+    detail: () => 'Send was clicked, but the page showed no new user turn or stop control in time. The prompt may have reached the provider.'
+  },
+  click_target_missing: {
+    status: 409,
+    detail: () => 'A control the run needed had no size on the page. No prompt was sent.'
+  },
+  answer_capture_failed: {
+    status: 409,
+    detail: () => 'The answer finished but could not be read from the page.'
+  },
+  provider_response_error: {
+    status: 409,
+    detail: () => 'The provider showed an error in place of an answer.'
+  }
+});

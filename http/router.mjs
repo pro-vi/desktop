@@ -5,7 +5,7 @@ import { DOT_HTTP_ERROR_STATUS, parseDotRunFields } from '../chatgpt-recipient.m
 import { parseResponseDebug, parseResponseRecovery } from '../run-store.mjs';
 import { createProviderSlotLeases } from '../provider-slot-leases.mjs';
 import { catalogHttpStatusForErrorCode, transcriptHttpStatusForErrorCode } from '../library-http-errors.mjs';
-import { ONESHOT_ERRORS } from '../oneshot-engine.mjs';
+import { PROVIDER_ERRORS } from '../provider-errors.mjs';
 import { detectForbiddenSecret, sanitizeBrowserText } from '../privacy-projection.mjs';
 import { reconcileTimeoutDetail, stagingFailureFields } from './run-outcomes.mjs';
 
@@ -104,7 +104,7 @@ function mapErrorToHttp(error) {
   if (msg === 'invalid_vendor') return { code: 400, body: { error: 'invalid_vendor', data: error?.data || null } };
   if (msg === 'invalid_artifact_mode') return { code: 400, body: { error: 'invalid_artifact_mode', data: error?.data || null } };
   if (msg === 'model_intent_unsupported') return { code: 400, body: { error: 'model_intent_unsupported', data: error?.data || null } };
-  if (Object.hasOwn(ONESHOT_ERRORS, msg)) return { code: ONESHOT_ERRORS[msg].status, body: { error: msg, data: error?.data || null } };
+  if (Object.hasOwn(PROVIDER_ERRORS, msg)) return { code: PROVIDER_ERRORS[msg].status, body: { error: msg, data: error?.data || null } };
   if (msg === 'invalid_chatgpt_url') return { code: 400, body: { error: 'invalid_chatgpt_url', data: error?.data || null } };
   if (msg === 'chatgpt_location_conflict') return { code: 400, body: { error: 'chatgpt_location_conflict', data: error?.data || null } };
   if (msg === 'chat_url_unsupported_for_image') return { code: 400, body: { error: 'chat_url_unsupported_for_image' } };

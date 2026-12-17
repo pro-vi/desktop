@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 
 import { sameConversationIdentity, identityFromOwnedLocation } from '../../conversation-identity.mjs';
-import { ONESHOT_REQUIRED_ANCHORS, parseOneShotProfile } from '../../oneshot-profile.mjs';
+import { PROVIDER_REQUIRED_ANCHORS, parseProviderProfile } from '../profile-schema.mjs';
 import { readAttachments, readComposer, readLastUserText, readPageState, readSendButton } from '../../page-script.mjs';
 import { pickerError } from '../../picker-contract.mjs';
 import { sanitizeBrowserText } from '../../privacy-projection.mjs';
@@ -21,11 +21,11 @@ const KIMI_REFUSAL_NOTICES = Object.freeze([
 // Without these a query would go wrong silently, such as a draft's files going
 // out with the next prompt.
 const KIMI_REQUIRED_ANCHORS = Object.freeze([
-  ...ONESHOT_REQUIRED_ANCHORS, 'attachment-area', 'attachment-remove', 'blocking-notice', 'mode-trigger', 'mode-trigger-model', 'mode-trigger-effort'
+  ...PROVIDER_REQUIRED_ANCHORS, 'attachment-area', 'attachment-remove', 'blocking-notice', 'mode-trigger', 'mode-trigger-model', 'mode-trigger-effort'
 ]);
 const MAX_PAGE_NOTICES = 10;
 
-const kimiProfile = parseOneShotProfile(
+const kimiProfile = parseProviderProfile(
   JSON.parse(readFileSync(new URL('./profile.json', import.meta.url), 'utf8')),
   { vendorId: 'kimi', requiredAnchorIds: KIMI_REQUIRED_ANCHORS }
 );

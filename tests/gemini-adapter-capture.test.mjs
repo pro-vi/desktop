@@ -9,7 +9,7 @@ import { ProviderCore } from '../provider-core.mjs';
 import { createGeminiAdapter, geminiAdapter } from '../providers/gemini/adapter.mjs';
 import { createTailCaptureCache } from '../tail-capture-cache.mjs';
 import { normalizeLiveCaptureV2, parseNormalizedTranscriptV2 } from '../transcript-contract.mjs';
-import { createFakePage, el, FAST_TIMINGS as FAST } from './fixtures/oneshot-fake-dom.mjs';
+import { createFakePage, el, FAST_TIMINGS as FAST } from './fixtures/provider-fake-dom.mjs';
 
 const branch = (anchorId, kind) => geminiAdapter.profile.anchors.get(anchorId).branches.find((item) => item.kind === kind)?.selector;
 

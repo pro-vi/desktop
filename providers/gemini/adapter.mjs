@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 
-import { ONESHOT_REQUIRED_ANCHORS, parseOneShotProfile } from '../../oneshot-profile.mjs';
+import { PROVIDER_REQUIRED_ANCHORS, parseProviderProfile } from '../profile-schema.mjs';
 import {
   focusComposer,
   readAttachments,
@@ -25,7 +25,7 @@ const PROGRESS_LABELS = Object.freeze(['just a sec', 'thinking']);
 
 const PROFILE_URL = new URL('./profile.json', import.meta.url);
 // Without these an answer cannot be told from an old one, nor a model chosen.
-const REQUIRED_ANCHORS = Object.freeze([...ONESHOT_REQUIRED_ANCHORS, 'exchange', 'mode-trigger', 'mode-option']);
+const REQUIRED_ANCHORS = Object.freeze([...PROVIDER_REQUIRED_ANCHORS, 'exchange', 'mode-trigger', 'mode-option']);
 
 // The conversation's turns as the send and the wait need them: which
 // exchanges exist and, for the wait, the state of the newest answer.
@@ -75,7 +75,7 @@ function clickStopButton(a, h) {
 
 function loadProfile(raw) {
   if (typeof raw?.selectorsFor === 'function') return raw;
-  return parseOneShotProfile(raw ?? JSON.parse(readFileSync(PROFILE_URL, 'utf8')), {
+  return parseProviderProfile(raw ?? JSON.parse(readFileSync(PROFILE_URL, 'utf8')), {
     vendorId: 'gemini',
     requiredAnchorIds: REQUIRED_ANCHORS
   });

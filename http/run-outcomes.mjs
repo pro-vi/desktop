@@ -8,7 +8,7 @@ import {
   stampRunFailure,
   strongerSubmission
 } from '../run-failure.mjs';
-import { ONESHOT_ERRORS } from '../oneshot-engine.mjs';
+import { PROVIDER_ERRORS } from '../provider-errors.mjs';
 import { trimPreview } from './request-fields.mjs';
 
 // Turns a run's result or error into the outcome its record and tab show.
@@ -158,8 +158,8 @@ const errorOutcome = (error, op, failure) => {
       attachmentDebug: error?.attachmentDebug || detail || null
     };
   }
-  if (Object.hasOwn(ONESHOT_ERRORS, message)) {
-    const known = ONESHOT_ERRORS[message];
+  if (Object.hasOwn(PROVIDER_ERRORS, message)) {
+    const known = PROVIDER_ERRORS[message];
     return {
       ...base,
       status: 'error',

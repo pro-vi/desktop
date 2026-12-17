@@ -332,7 +332,7 @@ export function captureAnswer(a, h) {
     return source.index;
   };
   const citedSources = (node) => {
-    const stamped = node.getAttribute?.('data-provider-sources') || node.getAttribute?.('data-oneshot-sources');
+    const stamped = node.getAttribute?.('data-provider-sources');
     if (stamped) {
       try {
         return JSON.parse(stamped)

@@ -5,7 +5,7 @@ import { parseCompletionEvidence } from '../chatgpt-completion-evidence.mjs';
 import { assertArtifactFileReady, ensureRunArtifactsDir, registerArtifact } from '../artifact-store.mjs';
 import { assertWithin } from '../orchestrator/security.mjs';
 import { atomicWriteFile, atomicWriteJson } from '../fs-utils.mjs';
-import { normalizeToolUse, toolUseCounts } from '../oneshot-engine.mjs';
+import { normalizeToolUse, toolUseCounts } from '../provider-core.mjs';
 import { PROVIDER_DESCRIPTORS } from '../providers/descriptors.mjs';
 import { positiveIntOr, trimOrNull, trimPreview } from './request-fields.mjs';
 import { assertNoModeDowngrade, modeFieldsFromUsage, queryUsageForResult } from './answer-mode.mjs';

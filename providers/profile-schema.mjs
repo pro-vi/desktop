@@ -1,25 +1,24 @@
-// Page-element profile for a one-shot site: capabilities -> anchors -> branches,
-// a subset of the chatgpt-compatibility.json shape, plus each branch's source.
-// This parser reads only that subset. The ChatGPT profile's compatibility store, primitives and terminal
-// modes stay with the ChatGPT controller (ADR 0017).
+// Page-element profile schema for declarative provider adapters:
+// capabilities -> anchors -> branches, plus each branch's source provenance
+// (live-page, share-page, or guess).
 
-export const ONESHOT_PROFILE_SCHEMA_VERSION = 1;
+export const PROVIDER_PROFILE_SCHEMA_VERSION = 1;
 
 // Where a branch's selector came from, so a reader can tell a selector seen on
 // the signed-in page from one read off a public share page or written blind.
-export const ONESHOT_BRANCH_SOURCES = Object.freeze(['live-page', 'share-page', 'guess']);
+export const PROVIDER_BRANCH_SOURCES = Object.freeze(['live-page', 'share-page', 'guess']);
 
-// Anchors the engine cannot run a query without. Completion needs both a stop
-// control to watch and an idle signal to see. Every other anchor the engine
+// Anchors the core cannot run a query without. Completion needs both a stop
+// control to watch and an idle signal to see. Every other anchor the core
 // reads (citations, a sign-in marker, a refusal notice) is optional.
-export const ONESHOT_REQUIRED_ANCHORS = Object.freeze([
+export const PROVIDER_REQUIRED_ANCHORS = Object.freeze([
   'composer', 'send-button', 'stop-button', 'idle-signal', 'file-input', 'attachment-item', 'user-turn', 'assistant-turn', 'answer-body'
 ]);
 
 const BRANCH_KINDS = new Set(['canonical', 'legacy']);
 
 function profileError(reason, data = {}) {
-  const error = new Error('oneshot_profile_invalid');
+  const error = new Error('provider_profile_invalid');
   error.data = { reason, ...data };
   return error;
 }
@@ -28,9 +27,9 @@ function nonEmptyString(value) {
   return typeof value === 'string' && value.trim() ? value.trim() : null;
 }
 
-export function parseOneShotProfile(raw, { vendorId, requiredAnchorIds = [] } = {}) {
+export function parseProviderProfile(raw, { vendorId, requiredAnchorIds = [] } = {}) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw profileError('profile_not_object');
-  if (raw.schemaVersion !== ONESHOT_PROFILE_SCHEMA_VERSION) {
+  if (raw.schemaVersion !== PROVIDER_PROFILE_SCHEMA_VERSION) {
     throw profileError('schema_version_unsupported', { schemaVersion: raw.schemaVersion ?? null });
   }
   const profileVendorId = nonEmptyString(raw.vendorId);
@@ -51,7 +50,7 @@ export function parseOneShotProfile(raw, { vendorId, requiredAnchorIds = [] } = 
       const selector = nonEmptyString(branch?.selector);
       if (!branchId || !selector) throw profileError('branch_incomplete', { anchorId: id, branchId });
       if (!BRANCH_KINDS.has(branch.kind)) throw profileError('branch_kind_invalid', { anchorId: id, branchId, kind: branch.kind ?? null });
-      if (!ONESHOT_BRANCH_SOURCES.includes(branch.source)) {
+      if (!PROVIDER_BRANCH_SOURCES.includes(branch.source)) {
         throw profileError('branch_source_invalid', { anchorId: id, branchId, source: branch.source ?? null });
       }
       branches.push({ id: branchId, kind: branch.kind, source: branch.source, selector });

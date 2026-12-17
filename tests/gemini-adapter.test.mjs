@@ -5,11 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { ChromeCdpBrowserBackend } from '../chrome-cdp-backend.mjs';
-import { ONESHOT_REQUIRED_ANCHORS } from '../oneshot-profile.mjs';
+import { PROVIDER_REQUIRED_ANCHORS } from '../providers/profile-schema.mjs';
 import { ProviderCore, validateProviderAdapter } from '../provider-core.mjs';
 import { createGeminiAdapter, geminiAdapter, isNewAssistantTurn } from '../providers/gemini/adapter.mjs';
 import { GEMINI_MODE_INTENTS, geminiError } from '../providers/gemini/picker.mjs';
-import { createFakePage, el, FAST_TIMINGS as FAST } from './fixtures/oneshot-fake-dom.mjs';
+import { createFakePage, el, FAST_TIMINGS as FAST } from './fixtures/provider-fake-dom.mjs';
 
 const branch = (anchorId, kind) => geminiAdapter.profile.anchors.get(anchorId).branches.find((item) => item.kind === kind)?.selector;
 
@@ -261,7 +261,7 @@ const OLD = [
 ];
 
 test('gemini adapter: the profile has every required anchor, tries the React page first, and the adapter meets the core contract', () => {
-  for (const anchorId of ONESHOT_REQUIRED_ANCHORS) assert.ok(geminiAdapter.profile.selectorsFor(anchorId).length, anchorId);
+  for (const anchorId of PROVIDER_REQUIRED_ANCHORS) assert.ok(geminiAdapter.profile.selectorsFor(anchorId).length, anchorId);
   assert.equal(geminiAdapter.selectors.userTurn[0], 'section[data-test-id="user-query"]');
   assert.deepEqual(geminiAdapter.selectors.assistantTurn, ['section[data-test-id="model-response"]', 'model-response']);
   assert.equal(validateProviderAdapter(geminiAdapter), geminiAdapter);

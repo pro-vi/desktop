@@ -21,7 +21,7 @@ import {
   createProviderTranscriptCapturePort,
   createTranscriptSyncService
 } from '../transcript-sync.mjs';
-import { createFakePage, el, FAST_TIMINGS } from './fixtures/oneshot-fake-dom.mjs';
+import { createFakePage, el, FAST_TIMINGS } from './fixtures/provider-fake-dom.mjs';
 
 const VENDORS = [
   { id: 'chatgpt', name: 'ChatGPT', url: 'https://chatgpt.com/', status: 'supported' },

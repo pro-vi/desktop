@@ -8,7 +8,7 @@ import { ChromeCdpBrowserBackend } from '../chrome-cdp-backend.mjs';
 import { ProviderCore } from '../provider-core.mjs';
 import { geminiAdapter } from '../providers/gemini/adapter.mjs';
 import { geminiImageModelFromTurnText } from '../providers/gemini/images.mjs';
-import { createFakePage, el, FAST_TIMINGS as FAST } from './fixtures/oneshot-fake-dom.mjs';
+import { createFakePage, el, FAST_TIMINGS as FAST } from './fixtures/provider-fake-dom.mjs';
 
 const branch = (anchorId, kind) => geminiAdapter.profile.anchors.get(anchorId).branches.find((item) => item.kind === kind)?.selector;
 

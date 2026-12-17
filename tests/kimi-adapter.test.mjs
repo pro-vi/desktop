@@ -9,7 +9,7 @@ import { parsePickerRequest } from '../picker-contract.mjs';
 import { createKimiAdapter, evaluateKimiTurnProgression, kimiAdapter } from '../providers/kimi/adapter.mjs';
 import { hashTurnText } from '../providers/kimi/capture.mjs';
 import { KIMI_MODE_INTENTS } from '../providers/kimi/picker.mjs';
-import { createFakePage, el, FAST_TIMINGS } from './fixtures/oneshot-fake-dom.mjs';
+import { createFakePage, el, FAST_TIMINGS } from './fixtures/provider-fake-dom.mjs';
 
 const profile = JSON.parse(await fs.readFile(new URL('../providers/kimi/profile.json', import.meta.url), 'utf8'));
 const sel = (anchorId) => profile.anchors.find((anchor) => anchor.id === anchorId).branches[0].selector;

@@ -5,7 +5,7 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 
 import { startHttpApi } from '../http-api.mjs';
-import { ONESHOT_ERRORS } from '../oneshot-engine.mjs';
+import { PROVIDER_ERRORS } from '../provider-errors.mjs';
 import { createProviderTabOperationLeases } from '../provider-tab-operation-leases.mjs';
 
 const VENDORS = [
@@ -506,12 +506,12 @@ test('oneshot-http: the latest-image refusal says Gemini saved its images in the
   const geminiServer = await startWithGemini(t, { gemini });
   const geminiRefusal = await req({ port: geminiServer.port, method: 'POST', pth: '/download-images', body: { key: 'gemini-images' } });
   assert.equal(geminiRefusal.data.error, 'image_download_unsupported');
-  assert.equal(ONESHOT_ERRORS.image_download_unsupported.detail(geminiRefusal.data.data),
+  assert.equal(PROVIDER_ERRORS.image_download_unsupported.detail(geminiRefusal.data.data),
     'gemini saves its images during the image run (agentify_image_gen); its tab has no latest-image download.');
   const kimi = engineController(async () => assert.fail('no query expected'));
   const kimiServer = await startWithController(t, kimi);
   const kimiRefusal = await req({ port: kimiServer.port, method: 'POST', pth: '/download-images', body: { key: 'bench-kimi' } });
   assert.equal(kimiRefusal.data.error, 'image_download_unsupported');
-  assert.equal(ONESHOT_ERRORS.image_download_unsupported.detail(kimiRefusal.data.data),
+  assert.equal(PROVIDER_ERRORS.image_download_unsupported.detail(kimiRefusal.data.data),
     'kimi does not generate images; its tab has no latest-image download.');
 });

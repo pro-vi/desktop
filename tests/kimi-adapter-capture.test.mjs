@@ -10,7 +10,7 @@ import { createTailCaptureCache } from '../tail-capture-cache.mjs';
 import { parseNormalizedTranscriptV2 } from '../transcript-contract.mjs';
 import { kimiAdapter } from '../providers/kimi/adapter.mjs';
 import { createKimiCapture, describeFileCard } from '../providers/kimi/capture.mjs';
-import { createDocument, el, FAST_TIMINGS } from './fixtures/oneshot-fake-dom.mjs';
+import { createDocument, el, FAST_TIMINGS } from './fixtures/provider-fake-dom.mjs';
 
 const profile = JSON.parse(await fs.readFile(new URL('../providers/kimi/profile.json', import.meta.url), 'utf8'));
 const selectorsFor = (anchorId) => profile.anchors.find((anchor) => anchor.id === anchorId)?.branches.map((branch) => branch.selector) || [];

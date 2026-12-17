@@ -20,14 +20,15 @@ const code = (step, label, flags = {}) => Object.freeze({ step, label, ...flags 
 // show only when its attempt submitted nothing (runFailureText).
 const NOTHING_SENT = Object.freeze({ nothingSent: true });
 
-// Every code either producer (chatgpt-controller.mjs, oneshot-engine.mjs)
-// throws, and the codes a run meets in http-api.mjs while it is admitted or
-// finalized: its own, and those of the modules it calls there (the context
-// packer, the tab manager, the provider slots). A code's step is where it is
-// raised when nothing stamped a step on the error; the code that runs a step
-// stamps its own. Whether the provider received the prompt is never looked up
-// here: `send_not_triggered` means nothing was clicked in the one-shot engine
-// and a send gesture that was never acknowledged in the ChatGPT controller.
+// Every code either producer (chatgpt-controller.mjs, provider-core.mjs, and
+// providers/**) throws, and the codes a run meets in http-api.mjs while it is
+// admitted or finalized: its own, and those of the modules it calls there (the
+// context packer, the tab manager, the provider slots). A code's step is where
+// it is raised when nothing stamped a step on the error; the code that runs a
+// step stamps its own. Whether the provider received the prompt is never looked
+// up here: `send_not_triggered` means nothing was clicked in ProviderCore
+// adapters and a send gesture that was never acknowledged in the ChatGPT
+// controller.
 export const RUN_FAILURE_CODES = Object.freeze({
   // admission: the request, the tab, the provider slot, the packed context
   recipient_conflict: code('admission', 'Recipient conflict'),
@@ -44,9 +45,16 @@ export const RUN_FAILURE_CODES = Object.freeze({
   capability_unsupported: code('admission', 'Capability unsupported'),
   retry_submission_uncertain: code('admission', 'Retry blocked until prior send is verified'),
   privacy_projection_forbidden: code('capture', 'Sensitive provider data rejected'),
+  // Historical codes kept so saved run records written before the unified
+  // ProviderCore cutover parse without counting as unregistered_failure.
   oneshot_location_unsupported: code('admission', 'Location not supported'),
   oneshot_send_unsupported: code('admission', 'Send not supported'),
   oneshot_adapter_invalid: code('admission', 'Site adapter invalid'),
+  provider_adapter_invalid: code('admission', 'Provider adapter invalid'),
+  provider_adapter_not_registered: code('admission', 'Provider adapter missing'),
+  unsupported_provider: code('admission', 'Provider unsupported'),
+  tab_quarantined: code('admission', 'Tab quarantined'),
+  stale_attempt_ignored: code('wait', 'Stale attempt ignored'),
   image_generation_unsupported: code('admission', 'Image generation unsupported'),
   image_download_unsupported: code('admission', 'Image download unsupported'),
   image_output_dir_missing: code('admission', 'Image folder missing'),
