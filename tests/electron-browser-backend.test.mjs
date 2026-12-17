@@ -6,7 +6,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 
 import { ElectronBrowserBackend } from '../electron-browser-backend.mjs';
-import { isRetryableModeReadFailure } from '../chatgpt-response-mode.mjs';
+import { isRetryableModeReadFailure, readChatGptResponseMetadataFromPage } from '../providers/chatgpt/response-metadata.mjs';
 
 class MockBrowserWindow {
   constructor() {
@@ -206,7 +206,7 @@ test('electron-browser-backend: response metadata is scoped to the window and de
   }
   const backend = new ElectronBrowserBackend({ BrowserWindowClass: ResponseWindow });
   const { page } = await backend.createSession({ url: 'https://chatgpt.com/c/response' });
-  const evidence = await page.readResponseMode({ conversationUrl: 'https://chatgpt.com/c/response', providerMessageId: 'answer' });
+  const evidence = await readChatGptResponseMetadataFromPage(page, { conversationUrl: 'https://chatgpt.com/c/response', providerMessageId: 'answer' });
   assert.equal(evidence.modelSlug, 'gpt-5-6-pro');
   assert.equal(bodyReads, 1);
   assert.equal(listeners.size, 0);
@@ -227,7 +227,7 @@ test('electron-browser-backend: response metadata names a debugger that cannot a
   const backend = new ElectronBrowserBackend({ BrowserWindowClass: BusyWindow });
   const { page } = await backend.createSession({ url: 'https://chatgpt.com/c/response' });
   assert.deepEqual(
-    await page.readResponseMode({ conversationUrl: 'https://chatgpt.com/c/response', providerMessageId: 'answer' }),
+    await readChatGptResponseMetadataFromPage(page, { conversationUrl: 'https://chatgpt.com/c/response', providerMessageId: 'answer' }),
     { unavailable: 'debugger_unavailable' }
   );
   // The adapter names this reason and the reader module decides that it is read again.

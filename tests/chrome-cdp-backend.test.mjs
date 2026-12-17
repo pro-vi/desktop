@@ -5,6 +5,7 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 
 import { ChromeCdpBrowserBackend, ChromeCdpConnection, chromeSpawnOptions } from '../chrome-cdp-backend.mjs';
+import { readChatGptResponseMetadataFromPage } from '../providers/chatgpt/response-metadata.mjs';
 
 class MockWebSocket {
   constructor() {
@@ -141,7 +142,7 @@ test('chrome-cdp-backend: response metadata ignores other page sessions and remo
   backend.started = true;
   backend.client = client;
   const { page } = await backend.createSession({ url: 'https://chatgpt.com/c/response' });
-  const evidence = await page.readResponseMode({ conversationUrl: 'https://chatgpt.com/c/response', providerMessageId: 'answer' });
+  const evidence = await readChatGptResponseMetadataFromPage(page, { conversationUrl: 'https://chatgpt.com/c/response', providerMessageId: 'answer' });
   assert.equal(evidence.modelSlug, 'gpt-5-6-pro');
   assert.equal(bodyReads, 1);
   assert.ok([...listeners.values()].every((group) => group.length === 0));
