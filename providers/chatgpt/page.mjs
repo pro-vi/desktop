@@ -1,0 +1,679 @@
+import crypto from 'node:crypto';
+import { evaluateChatGptAnchor } from '../../chatgpt-compatibility-resolver.mjs';
+import { freshRunAttempt } from '../../run-failure.mjs';
+
+export const EVALUATION_TERMINATION_TIMEOUT_MS = 5_000;
+
+export function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+export function jitter(minMs, maxMs) {
+  const min = Math.max(0, Number(minMs) || 0);
+  const max = Math.max(min, Number(maxMs) || 0);
+  return Math.floor(min + Math.random() * (max - min + 1));
+}
+
+export function clipText(value, max = 240) {
+  const text = String(value || '').replace(/\s+/g, ' ').trim();
+  if (!text) return '';
+  if (text.length <= max) return text;
+  return `${text.slice(0, Math.max(0, max - 3))}...`;
+}
+
+export function chatSurfaceActivationError(surface, attempts = []) {
+  const error = new Error('chat_surface_activation_failed');
+  error.data = {
+    reason: surface?.reason || 'chat_surface_unconfirmed',
+    attempts,
+    state: surface || null,
+    hint: 'Agentify sends only in Chat. Use a Chat conversation or start a new one.'
+  };
+  return error;
+}
+
+function chatgptComposerSurface({ document, prompt, visible, isSelected }) {
+  const groups = Array.from(document.querySelectorAll('[aria-label="Composer mode"]'));
+  const group = groups.find(visible);
+  const choices = group
+    ? Array.from(group.querySelectorAll('button, [role="tab"], [role="switch"]')).filter(visible)
+    : [];
+  const name = (node) => String(node?.getAttribute?.('aria-label') || node?.textContent || '').trim().toLowerCase();
+  const chat = choices.find((node) => name(node) === 'chat');
+  const work = choices.find((node) => name(node) === 'work');
+  const selected = (node) => isSelected({
+    ariaPressed: node?.getAttribute?.('aria-pressed'),
+    ariaChecked: node?.getAttribute?.('aria-checked'),
+    ariaSelected: node?.getAttribute?.('aria-selected'),
+    dataState: node?.getAttribute?.('data-state')
+  });
+  const labels = ['aria-label', 'placeholder'].map((attribute) => String(prompt?.getAttribute?.(attribute) || '').trim());
+  const workComposer = labels.some((label) => /^work with chatgpt\b/i.test(label));
+  const chatComposer = labels.some((label) => /^(ask|message) chatgpt$|^ask anything$/i.test(label));
+  // As of ChatGPT web 2026-12-14 -> 2026-12-16 the composer has no Chat/Work
+  // group (`[aria-label="Composer mode"]`). The sidebar header names the mode
+  // instead ("Switch mode, current mode: ChatGPT", a menu of ChatGPT and
+  // Codex), and stays in the DOM even when the sidebar is collapsed. Under
+  // ChatGPT, Chat vs Work is determined by the 6-level Power slider: level 0
+  // (Instant, gpt-6-2) labels existing threads "Ask ChatGPT", levels 1-5
+  // (-wm work models: 6.2 Sol Medium/High, 6.3 Astra Light/Medium/Pro) label
+  // existing threads "Work with ChatGPT", and a new project chat labels its
+  // prompt "New chat in <project>". When the page has no Chat/Work group at
+  // all and its mode is ChatGPT, all three labels are valid ChatGPT surfaces;
+  // Codex or a legacy Work-only page without a ChatGPT header is still refused.
+  const modePrefix = 'Switch mode, current mode:';
+  const modeSwitches = Array.from(document.querySelectorAll(`button[aria-label^="${modePrefix}"]`));
+  const modeSwitch = modeSwitches.find(visible) || modeSwitches[0] || null;
+  const mode = (modeSwitch?.getAttribute?.('aria-label') || '').slice(modePrefix.length).trim().toLowerCase() || null;
+  const unifiedChatGpt = mode === 'chatgpt' && !groups.length;
+  const projectChatComposer = unifiedChatGpt && labels.some((label) => /^new chat in \S/i.test(label));
+  const unifiedWorkComposer = unifiedChatGpt && workComposer;
+  const seen = { mode, composerLabel: labels.find(Boolean) || null };
+  if (chat && work) {
+    const chatSelected = selected(chat);
+    const workSelected = selected(work);
+    if (!chatSelected && (workSelected || workComposer)) {
+      const r = chat.getBoundingClientRect();
+      return {
+        active: false, action: 'pointer_chat_surface', reason: 'chat_surface_switch_required',
+        rect: { x: r.x, y: r.y, w: r.width, h: r.height }, ...seen
+      };
+    }
+    if (chatSelected && !workSelected && !workComposer) {
+      return { active: true, action: 'none', reason: 'chat_surface_confirmed', surface: 'chat', ...seen };
+    }
+  } else if (unifiedWorkComposer) {
+    return { active: true, action: 'none', reason: 'chat_surface_confirmed', surface: 'work', ...seen };
+  } else if (workComposer || (!group && mode && mode !== 'chatgpt')) {
+    return { active: false, action: 'none', reason: 'chat_surface_required', ...seen };
+  } else if (!group && (chatComposer || projectChatComposer)) {
+    return { active: true, action: 'none', reason: 'chat_surface_confirmed', surface: 'chat', ...seen };
+  }
+  return { active: false, action: 'none', reason: 'chat_surface_unconfirmed', ...seen };
+}
+
+// ChatGPT web observed 2026-10-10 clips long user turns until Show more is
+// expanded. Read the expanded DOM; a preview is not a complete message.
+async function expandChatGptUserMessages(nodes) {
+  const buttons = nodes.flatMap((node) => Array.from(node.querySelectorAll?.('button[aria-expanded="false"]') || [])
+    .filter((button) => button.getAttribute('aria-expanded') === 'false' &&
+      String(button.textContent || '').trim().toLowerCase() === 'show more'));
+  if (!buttons.length) return { ok: true, expanded: false };
+  try {
+    for (const button of buttons) button.click();
+  } catch {
+    return { ok: false, expanded: false };
+  }
+  const deadline = performance.now() + 1_000;
+  while (buttons.some((button) => button.getAttribute('aria-expanded') !== 'true')) {
+    if (performance.now() >= deadline || nodes.some((node) => node.isConnected === false)) return { ok: false, expanded: false };
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  return { ok: nodes.every((node) => node.isConnected !== false), expanded: true };
+}
+
+export { chatgptComposerSurface, expandChatGptUserMessages };
+
+// Stop controls already visible before a send are recorded by element, and
+// later counted as this send's own only if they are new elements or carry a
+// different data-testid or aria-label. A count baseline cannot tell them
+// apart: as of the ChatGPT web app on 2026-11-18, a control matching the stop
+// selector is visible on project pages before the send and gone after the
+// route change to the new conversation, so a baseline of one hid the reply's
+// own stop control and Pro answers were saved mid-stream.
+const PRE_SEND_STOP_CONTROLS_KEY = '__agentifyPreSendStopControls';
+
+function stopControlState(node) {
+  return [node.getAttribute('data-testid') || '', node.getAttribute('aria-label') || ''].join('|');
+}
+
+// Page-script statement: record the visible stop controls in `stopNodes` under
+// `token` before the send.
+export function recordPreSendStopControlsScript(token) {
+  return `try {
+    const stopControlState = ${stopControlState.toString()};
+    const states = new WeakMap();
+    for (const n of stopNodes) states.set(n, stopControlState(n));
+    window[${JSON.stringify(PRE_SEND_STOP_CONTROLS_KEY)}] = { token: ${JSON.stringify(token)}, states };
+  } catch {}`;
+}
+
+// Page-script expression: how many visible stop controls in `stopNodes` were
+// not on the page before the send recorded under `token`. With no record for
+// that token (no token, or the document was replaced) every visible one
+// counts: a missing baseline may make the wait run long, but must not hide the
+// reply's own stop control and cut its answer.
+export function freshStopCountScript(token) {
+  if (!token) return 'stopNodes.length';
+  return `(() => {
+    const stopControlState = ${stopControlState.toString()};
+    const baseline = window[${JSON.stringify(PRE_SEND_STOP_CONTROLS_KEY)}];
+    const states = baseline && baseline.token === ${JSON.stringify(token)} ? baseline.states : null;
+    if (!states) return stopNodes.length;
+    return stopNodes.filter((n) => states.get(n) !== stopControlState(n)).length;
+  })()`;
+}
+
+export const HOST_DOM_COLLECTION_HELPERS_JS = String.raw`
+  const visible = (n) => {
+    if (!n) return false;
+    const r = n.getBoundingClientRect();
+    const style = window.getComputedStyle(n);
+    return r.width > 0 && r.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+  };
+  const uniq = (nodes) => {
+    const out = [];
+    const seen = new Set();
+    for (const n of nodes) {
+      if (!n || seen.has(n)) continue;
+      seen.add(n);
+      out.push(n);
+    }
+    return out;
+  };
+  const queryAll = (sel) => {
+    if (!sel) return [];
+    try {
+      return Array.from(document.querySelectorAll(sel));
+    } catch {
+      return [];
+    }
+  };
+`;
+
+// Builds one controller run attempt with progress emission, stop checks, and
+// submission evidence tracking from run-failure.mjs.
+export function createControllerRun({ kind, step = 'navigate', onProgress = null, recordSubmission = null } = {}) {
+  const run = {
+    kind,
+    requested: false,
+    requestedAt: null,
+    reason: null,
+    onProgress,
+    ...freshRunAttempt(step, recordSubmission),
+    async progress(patch) {
+      if (!run.onProgress || !patch || typeof patch !== 'object') return;
+      try {
+        await run.onProgress({ ...patch });
+      } catch {}
+    },
+    throwIfStopRequested() {
+      if (!run.requested) return;
+      const err = new Error('query_aborted');
+      err.data = {
+        reason: run.reason || 'user_stop',
+        requestedAt: run.requestedAt || null
+      };
+      throw err;
+    }
+  };
+  return run;
+}
+
+// Live view over a controller's currentRun when it is absent or a plain
+// object without progress/stop methods. Reads and writes step and submission
+// fields directly on the underlying run so send gestures never record onto a
+// copy.
+export function createLiveRunView(getRun, { progress, throwIfStopRequested }) {
+  let fallbackStep = null;
+  let fallbackSubmission = 'not-submitted';
+  let fallbackRecordedSubmission;
+  return {
+    get step() {
+      const current = getRun();
+      return current ? (current.step ?? null) : fallbackStep;
+    },
+    get requested() {
+      return !!getRun()?.requested;
+    },
+    set step(value) {
+      const current = getRun();
+      if (current) current.step = value;
+      else fallbackStep = value;
+    },
+    get submission() {
+      const current = getRun();
+      return current ? (current.submission ?? 'not-submitted') : fallbackSubmission;
+    },
+    set submission(value) {
+      const current = getRun();
+      if (current) current.submission = value;
+      else fallbackSubmission = value;
+    },
+    get recordSubmission() {
+      return getRun()?.recordSubmission;
+    },
+    get recordedSubmission() {
+      const current = getRun();
+      return current ? current.recordedSubmission : fallbackRecordedSubmission;
+    },
+    set recordedSubmission(value) {
+      const current = getRun();
+      if (current) current.recordedSubmission = value;
+      else fallbackRecordedSubmission = value;
+    },
+    progress,
+    throwIfStopRequested
+  };
+}
+
+// Wraps the browser page driven by one ChatGPT controller: script evaluation,
+// pointer and keyboard gestures, deadline guards, and compatibility checks.
+export class ChatGPTPage {
+  #controller;
+  #throwIfStopRequested;
+
+  constructor(controller, { throwIfStopRequested = () => {} } = {}) {
+    this.#controller = controller;
+    this.#throwIfStopRequested = throwIfStopRequested;
+    this.mouse = { x: 30, y: 30 };
+    this.compatibilityTerminalAttempts = new Map();
+  }
+
+  get selectors() {
+    return this.#controller.selectors;
+  }
+
+  get vendorId() {
+    return this.#controller.vendorId;
+  }
+
+  get recipient() {
+    return this.#controller.recipient;
+  }
+
+  get uiContract() {
+    return this.#controller.uiContract;
+  }
+
+  get onCompatibilityObservation() {
+    const fn = this.#controller.onCompatibilityObservation;
+    return typeof fn === 'function' ? fn : null;
+  }
+
+  get compatibilityBackend() {
+    return this.#controller.compatibilityBackend;
+  }
+
+  get captureHostTimeoutMs() {
+    return this.#controller.captureHostTimeoutMs;
+  }
+
+  get navigationTimeoutMs() {
+    return this.#controller.navigationTimeoutMs;
+  }
+
+  get responseSettlementTimeoutMs() {
+    return this.#controller.responseSettlementTimeoutMs;
+  }
+
+  get raw() {
+    return this.#controller.page;
+  }
+
+  transcriptDependencySelector(dependency, fallback = null) {
+    const mappedSelector = this.uiContract?.profile?.exemptions
+      ?.find((entry) => entry?.dependency === dependency)?.selector;
+    if (typeof mappedSelector === 'string' && mappedSelector.trim()) return mappedSelector;
+    return this.uiContract?.kind === 'chatgpt' ? null : fallback;
+  }
+
+  async eval(js, options) {
+    const page = this.raw;
+    return options !== undefined
+      ? await page.evaluate(js, options)
+      : await page.evaluate(js);
+  }
+
+  async evalCapture(js) {
+    return await this.raw.evaluate(js);
+  }
+
+  async evalDeepResearch(js) {
+    const page = this.raw;
+    if (typeof page?.evaluateDeepResearch !== 'function') return null;
+    return await page.evaluateDeepResearch(js);
+  }
+
+  async getUrl() {
+    return await this.raw.getUrl();
+  }
+
+  async navigate(url) {
+    const page = this.raw;
+    const navigation = Promise.resolve().then(async () => await page.navigate(url));
+    let timer = null;
+    const timeoutError = new Error('timeout_waiting_for_navigation');
+    timeoutError.data = { timeoutMs: this.navigationTimeoutMs };
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(timeoutError), this.navigationTimeoutMs);
+    });
+    try {
+      await Promise.race([navigation, deadline]);
+    } catch (error) {
+      if (error === timeoutError) this.#controller.quarantineExclusiveUntil(navigation);
+      throw error;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  }
+
+  async sendKey(key, { modifiers = [] } = {}) {
+    await this.raw.sendKey(key, { modifiers });
+  }
+
+  async trySendKey(key) {
+    await this.raw?.sendKey?.(key).catch(() => {});
+  }
+
+  async insertText(text) {
+    await this.raw.insertText(text);
+  }
+
+  async moveMouse(x, y) {
+    await this.raw.moveMouse(x, y);
+  }
+
+  async mouseDown(x, y, options) {
+    await this.raw.mouseDown(x, y, options);
+  }
+
+  async mouseUp(x, y, options) {
+    await this.raw.mouseUp(x, y, options);
+  }
+
+  async setFileInputFiles(files) {
+    await this.raw.setFileInputFiles(files);
+  }
+
+  async moveMouseTo(x, y, { throwIfStopRequested = null } = {}) {
+    const checkStop = typeof throwIfStopRequested === 'function'
+      ? throwIfStopRequested
+      : this.#throwIfStopRequested;
+    const from = { ...this.mouse };
+    const steps = Math.max(6, Math.min(22, Math.floor(Math.hypot(x - from.x, y - from.y) / 35)));
+    for (let i = 1; i <= steps; i++) {
+      checkStop();
+      const t = i / steps;
+      const nx = Math.round(from.x + (x - from.x) * t + jitter(-2, 2));
+      const ny = Math.round(from.y + (y - from.y) * t + jitter(-2, 2));
+      await this.raw.moveMouse(nx, ny);
+      await sleep(jitter(6, 18));
+      this.mouse = { x: nx, y: ny };
+    }
+  }
+
+  async clickAt(x, y, beforeInput = null, { throwIfStopRequested = null } = {}) {
+    await this.moveMouseTo(x, y, { throwIfStopRequested });
+    if (beforeInput) await beforeInput();
+    await this.raw.mouseDown(x, y, { button: 'left', clickCount: 1 });
+    try {
+      await sleep(jitter(20, 60));
+      if (beforeInput) await beforeInput();
+    } catch (error) {
+      // Release outside the viewport to cancel the pressed send button.
+      await this.raw.moveMouse(-1, -1);
+      this.mouse = { x: -1, y: -1 };
+      await this.raw.mouseUp(-1, -1, { button: 'left', clickCount: 1 });
+      throw error;
+    }
+    await this.raw.mouseUp(x, y, { button: 'left', clickCount: 1 });
+  }
+
+  async #settleCaptureTermination() {
+    const page = this.raw;
+    if (typeof page?.terminateEvaluation !== 'function') return;
+    let terminationTimeoutId = null;
+    try {
+      await Promise.race([
+        Promise.resolve().then(async () => await page.terminateEvaluation()).catch(() => false),
+        new Promise((resolve) => {
+          terminationTimeoutId = setTimeout(resolve, EVALUATION_TERMINATION_TIMEOUT_MS);
+        })
+      ]);
+    } finally {
+      if (terminationTimeoutId !== null) clearTimeout(terminationTimeoutId);
+    }
+  }
+
+  async runCaptureWithHostDeadline(operation) {
+    let timeoutId = null;
+    let expired = false;
+    let termination = Promise.resolve();
+    const running = Promise.resolve().then(operation);
+    const deadline = new Promise((_, reject) => {
+      timeoutId = setTimeout(() => {
+        expired = true;
+        this.#controller.quarantineExclusiveUntil(running);
+        termination = this.#settleCaptureTermination();
+        const error = new Error('conversation_capture_timeout');
+        error.code = 'conversation_capture_timeout';
+        reject(error);
+      }, this.captureHostTimeoutMs);
+    });
+    try {
+      const value = await Promise.race([running, deadline]);
+      if (expired) {
+        const error = new Error('conversation_capture_timeout');
+        error.code = 'conversation_capture_timeout';
+        throw error;
+      }
+      return value;
+    } catch (error) {
+      if (!expired) throw error;
+      running.catch(() => {});
+      await termination.catch(() => {});
+      const timeout = new Error('conversation_capture_timeout');
+      timeout.code = 'conversation_capture_timeout';
+      throw timeout;
+    } finally {
+      if (timeoutId !== null) clearTimeout(timeoutId);
+    }
+  }
+
+  async runResponseObservationWithDeadline(operation, timeoutMs, { terminateEvaluation = true } = {}) {
+    let timeoutId = null;
+    let expired = false;
+    let termination = Promise.resolve();
+    const running = Promise.resolve().then(operation);
+    const deadlineMs = Math.max(1, Math.floor(Number(timeoutMs) || 1));
+    const deadline = new Promise((_, reject) => {
+      timeoutId = setTimeout(() => {
+        expired = true;
+        this.#controller.quarantineExclusiveUntil(running);
+        if (terminateEvaluation) termination = this.#settleCaptureTermination();
+        const error = new Error('response_observation_deadline');
+        error.code = 'response_observation_deadline';
+        reject(error);
+      }, deadlineMs);
+    });
+    try {
+      const value = await Promise.race([running, deadline]);
+      if (expired) {
+        const error = new Error('response_observation_deadline');
+        error.code = 'response_observation_deadline';
+        throw error;
+      }
+      return value;
+    } catch (error) {
+      if (!expired) throw error;
+      running.catch(() => {});
+      await termination.catch(() => {});
+      await Promise.race([
+        running.catch(() => {}),
+        sleep(this.responseSettlementTimeoutMs)
+      ]);
+      const timeout = new Error('response_observation_deadline');
+      timeout.code = 'response_observation_deadline';
+      throw timeout;
+    } finally {
+      if (timeoutId !== null) clearTimeout(timeoutId);
+    }
+  }
+
+  async recordCompatibilityObservation(observation) {
+    if (this.recipient.kind === 'dot' && !String(observation?.capabilityId || '').startsWith('dot-')) {
+      return { accepted: false, reason: 'dot-capability-required' };
+    }
+    const observer = this.onCompatibilityObservation;
+    if (
+      this.vendorId !== 'chatgpt' ||
+      this.uiContract?.kind !== 'chatgpt' ||
+      !observer
+    ) {
+      return { accepted: false, reason: 'not-chatgpt' };
+    }
+    try {
+      const result = await observer.call(this.#controller, observation);
+      return { accepted: result?.accepted !== false, result: result || null };
+    } catch {
+      return { accepted: false, reason: 'observation-sink-failed' };
+    }
+  }
+
+  async finalizeCompatibilityTerminal(capabilityId, {
+    attemptId = null,
+    mode = null,
+    status = 'satisfied',
+    artifactCount = 0
+  } = {}) {
+    const pending = this.compatibilityTerminalAttempts.get(capabilityId);
+    if (!pending || (attemptId && pending.attemptId !== attemptId) || (mode && pending.mode !== mode)) {
+      return { accepted: false, reason: 'stale-terminal' };
+    }
+    const result = await this.recordCompatibilityObservation({
+      schemaVersion: 1,
+      observationId: crypto.randomUUID(),
+      attemptId: pending.attemptId,
+      observedAt: Date.now(),
+      contractHash: this.uiContract.profile.contractHash,
+      vendorId: 'chatgpt',
+      backend: this.compatibilityBackend,
+      capabilityId,
+      kind: 'terminal',
+      mode: pending.mode,
+      status,
+      artifactCount
+    });
+    if (result.accepted) this.compatibilityTerminalAttempts.delete(capabilityId);
+    return result;
+  }
+
+  async runCompatibilityCapability(capabilityId, operation, {
+    anchorId = null,
+    postcondition = () => true,
+    authoritativeTerminal = false,
+    mapResult = null,
+    // An anchor that only exists once the operation has produced it (the reply
+    // a response observation waits for) is resolved after the operation.
+    resolveAnchorAfterOperation = false
+  } = {}) {
+    if (typeof operation !== 'function') throw new Error('compatibility_operation_required');
+    const contract = this.uiContract;
+    if (
+      this.vendorId !== 'chatgpt' ||
+      contract?.kind !== 'chatgpt' ||
+      !this.onCompatibilityObservation
+    ) {
+      return await operation();
+    }
+    const capability = contract.profile.capabilities.find(({ id }) => id === capabilityId);
+    if (!capability) throw new Error(`unknown_chatgpt_capability:${capabilityId}`);
+    const selectedAnchorId = anchorId || capability.anchorIds[0];
+    const attemptId = crypto.randomUUID();
+    const common = () => ({
+      schemaVersion: 1,
+      observationId: crypto.randomUUID(),
+      attemptId,
+      observedAt: Date.now(),
+      contractHash: contract.profile.contractHash,
+      vendorId: 'chatgpt',
+      backend: this.compatibilityBackend
+    });
+    const resolveAnchor = async () => await evaluateChatGptAnchor({
+      page: this.raw,
+      uiContract: contract,
+      anchorId: selectedAnchorId
+    });
+    let resolution = resolveAnchorAfterOperation ? null : await resolveAnchor();
+    const emitResolution = async () => {
+      if (resolution.kind === 'apparatus') {
+        return await this.recordCompatibilityObservation({
+          ...common(),
+          kind: 'apparatus',
+          stage: resolution.stage,
+          verdict: 'incomplete',
+          reasonCode: resolution.reasonCode
+        });
+      }
+      if (resolution.status === 'resolved') {
+        return await this.recordCompatibilityObservation({
+          ...common(),
+          capabilityId,
+          kind: 'resolution',
+          anchorId: resolution.anchorId,
+          branchId: resolution.branchId,
+          branchKind: resolution.branchKind,
+          branchSource: resolution.branchSource,
+          selectorHash: resolution.selectorHash,
+          rolloutSignature: resolution.rolloutSignature
+        });
+      }
+      return null;
+    };
+    const emitCapability = async (status, reasonCode) =>
+      await this.recordCompatibilityObservation({
+        ...common(),
+        capabilityId,
+        kind: 'capability',
+        postconditionId: capability.postconditionId,
+        status,
+        reasonCode,
+        rolloutSignature: resolution.rolloutSignature || contract.profile.contractHash
+      });
+    const emitTerminal = async (status) =>
+      await this.recordCompatibilityObservation({
+        ...common(),
+        capabilityId,
+        kind: 'terminal',
+        mode: capability.terminalMode,
+        status,
+        artifactCount: 0
+      });
+
+    try {
+      const operationResult = await operation();
+      if (!resolution) resolution = await resolveAnchor();
+      const result = typeof mapResult === 'function'
+        ? await mapResult(operationResult, resolution)
+        : operationResult;
+      const behaviorPassed = !!(await postcondition(result));
+      const resolutionStatus = resolution.kind === 'resolution' ? resolution.healthStatus : null;
+      const status = !behaviorPassed || resolutionStatus === 'fail'
+        ? 'fail'
+        : resolutionStatus === 'degraded' ? 'degraded' : 'ok';
+      const reasonCode = !behaviorPassed
+        ? 'postcondition-failed'
+        : resolutionStatus === 'fail' ? 'anchor-postcondition-failed'
+          : resolutionStatus === 'degraded' ? 'legacy-branch' : 'postcondition-satisfied';
+      if (resolution.kind !== 'apparatus') await emitResolution();
+      await emitCapability(status, reasonCode);
+      if (resolution.kind === 'apparatus') await emitResolution();
+      if (authoritativeTerminal) await emitTerminal(behaviorPassed ? 'satisfied' : 'failed');
+      if (capability.terminalMode === 'receipt-backed' || capability.terminalMode === 'artifact-backed') {
+        this.compatibilityTerminalAttempts.set(capabilityId, { attemptId, mode: capability.terminalMode });
+      }
+      return result;
+    } catch (error) {
+      if (!resolution) resolution = await resolveAnchor();
+      if (resolution.kind !== 'apparatus') await emitResolution();
+      await emitCapability('fail', 'operation-failed');
+      if (resolution.kind === 'apparatus') await emitResolution();
+      if (authoritativeTerminal) await emitTerminal('failed');
+      if (capability.terminalMode === 'receipt-backed' || capability.terminalMode === 'artifact-backed') {
+        this.compatibilityTerminalAttempts.set(capabilityId, { attemptId, mode: capability.terminalMode });
+      }
+      throw error;
+    }
+  }
+}
