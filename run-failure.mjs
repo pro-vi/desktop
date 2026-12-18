@@ -1,4 +1,5 @@
 import { DOT_SUBMISSION_STATES } from './chatgpt-recipient.mjs';
+import { redactForbiddenSecrets } from './privacy-projection.mjs';
 import { isFailedRunStatus } from './run-lifecycle.mjs';
 
 // Why a run ended without success, in three parts: the step that failed, a
@@ -397,7 +398,7 @@ export function stampRunFailure(target, { step = null, submission = null } = {})
 }
 
 function originalCode(value) {
-  const text = String(value ?? '').replace(/\s+/g, ' ').trim();
+  const text = redactForbiddenSecrets(String(value ?? '')).replace(/\s+/g, ' ').trim();
   return text ? text.slice(0, 160) : null;
 }
 

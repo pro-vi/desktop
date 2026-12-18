@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import {
   canonicalIdentityKey,
   identityFromOwnedLocation,
@@ -21,14 +20,15 @@ import {
   normalizeLiveCaptureV2
 } from './transcript-contract.mjs';
 import {
+  matchesTurnRef,
   parseTranscriptQuery,
-  queryTranscript
+  queryTranscript,
+  selectTranscriptQueryFileKeys
 } from './transcript-query.mjs';
 import { createTailCaptureCache } from './tail-capture-cache.mjs';
 
 const DEFAULT_PROFILE_SCOPE_ID = 'profile-main';
 const DEFAULT_PENDING_WAIT_MS = 5_000;
-const DEFAULT_PENDING_POLL_MS = 25;
 
 function serviceError(code, data = undefined) {
   const err = new Error(code);
@@ -41,37 +41,19 @@ function isRecord(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    timer.unref?.();
-  });
-}
-
 function queryRequiresCompleteHistory(query) {
-  if (query.requiresCompleteHistory === true) return true;
-  if (query.refresh === 'full') return true;
-  if (query.mode === 'anchor') return true;
-  if (query.mode === 'turn' && typeof query.turnId === 'number') return true;
-  if (query.mode === 'page' && query.roles != null) return true;
-  if (query.mode === 'page' && query.cursor?.kind === 'snapshot') return true;
-  if (query.mode === 'page' && query.direction === 'forward' && query.tail == null && query.cursor == null) {
-    return true;
-  }
-  return false;
+  return (
+    query.requiresCompleteHistory === true ||
+    query.refresh === 'full' ||
+    query.cursor?.kind === 'snapshot'
+  );
 }
 
-async function buildLocalArtifactLookup(localArtifactIndex, turns) {
+async function buildLocalArtifactLookup(localArtifactIndex, keys) {
   if (!localArtifactIndex || typeof localArtifactIndex.lookupMany !== 'function') {
     return null;
   }
-  const keys = [];
-  for (const turn of Array.isArray(turns) ? turns : []) {
-    for (const file of [...(turn.attachments || []), ...(turn.artifacts || [])]) {
-      if (typeof file?.fileKey === 'string' && file.fileKey) keys.push(file.fileKey);
-    }
-  }
-  if (keys.length === 0) return null;
+  if (!Array.isArray(keys) || keys.length === 0) return null;
   const entries = await localArtifactIndex.lookupMany(keys);
   return (fileKey) => entries.get(fileKey) || null;
 }
@@ -134,7 +116,6 @@ export function createTranscriptQueryService({
   capturePort = null,
   resolveSource = null,
   pendingWaitMs = DEFAULT_PENDING_WAIT_MS,
-  pendingPollMs = DEFAULT_PENDING_POLL_MS,
   now = () => new Date().toISOString()
 } = {}) {
   if (!store || typeof store.findSource !== 'function' || typeof store.getGenerationState !== 'function') {
@@ -154,6 +135,17 @@ export function createTranscriptQueryService({
   // tab exclusivity to interactive user queries and tail reads.
   let activeInteractiveCount = 0;
   const interactiveWaiters = new Set();
+  const pendingMutationWaiters = new Map();
+  const mutationResolveEpoch = new Map();
+
+  function notifyMutationWaiters(identityKey) {
+    if (!identityKey) return;
+    mutationResolveEpoch.set(identityKey, (mutationResolveEpoch.get(identityKey) || 0) + 1);
+    const waiters = pendingMutationWaiters.get(identityKey);
+    if (!waiters || waiters.size === 0) return;
+    pendingMutationWaiters.delete(identityKey);
+    for (const wake of waiters) wake();
+  }
 
   function beginInteractiveWork() {
     activeInteractiveCount += 1;
@@ -193,23 +185,53 @@ export function createTranscriptQueryService({
   }
 
   async function waitForPendingMutation(identityKey, waitMs = pendingWaitMs) {
-    let genState = await store.getGenerationState(identityKey);
-    if (genState.mutationState !== 'pending_send') return genState;
-    const deadline = Date.now() + Math.max(0, Number(waitMs) || 0);
-    while (Date.now() < deadline) {
-      await sleep(Math.min(pendingPollMs, Math.max(1, deadline - Date.now())));
-      genState = await store.getGenerationState(identityKey);
+    const maxWaitMs = Math.max(0, Number(waitMs) || 0);
+    const deadline = Date.now() + maxWaitMs;
+    while (true) {
+      const epochBefore = mutationResolveEpoch.get(identityKey) || 0;
+      const genState = await store.getGenerationState(identityKey);
       if (genState.mutationState !== 'pending_send') return genState;
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) return genState;
+      if ((mutationResolveEpoch.get(identityKey) || 0) !== epochBefore) {
+        continue;
+      }
+      await new Promise((resolve) => {
+        let settled = false;
+        let bucket = pendingMutationWaiters.get(identityKey);
+        if (!bucket) {
+          bucket = new Set();
+          pendingMutationWaiters.set(identityKey, bucket);
+        }
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          bucket.delete(finish);
+          if (bucket.size === 0 && pendingMutationWaiters.get(identityKey) === bucket) {
+            pendingMutationWaiters.delete(identityKey);
+          }
+          resolve();
+        };
+        const timer = setTimeout(finish, remainingMs);
+        timer.unref?.();
+        bucket.add(finish);
+      });
     }
-    return genState;
   }
 
-  async function loadLatestOfflineSnapshot(identity, source) {
+  async function loadLatestOfflineSnapshot(identity, source, { preferLiveOnly = false } = {}) {
     const candidates = [];
-    if (source?.latestLiveSnapshot) candidates.push(source.latestLiveSnapshot);
-    if (imported && typeof imported.latestImportedSnapshot === 'function') {
+    const seenHashes = new Set();
+    const addCandidate = (ref) => {
+      if (!ref || seenHashes.has(ref.hash)) return;
+      seenHashes.add(ref.hash);
+      candidates.push(ref);
+    };
+    if (source?.latestLiveSnapshot) addCandidate(source.latestLiveSnapshot);
+    if ((!preferLiveOnly || candidates.length === 0) && imported && typeof imported.latestImportedSnapshot === 'function') {
       const importedRef = await imported.latestImportedSnapshot(identity).catch(() => null);
-      if (importedRef) candidates.push(importedRef);
+      if (importedRef) addCandidate(importedRef);
     }
     if (candidates.length === 0) return null;
     const loaded = [];
@@ -229,8 +251,7 @@ export function createTranscriptQueryService({
 
   async function queryFromLoadedSnapshot({ identity, ref, snapshot, query, source }) {
     const projected = projectSnapshotToQueryModel(snapshot);
-    const localArtifactLookup = await buildLocalArtifactLookup(localArtifactIndex, projected.turns);
-    const result = queryTranscript({
+    const queryInput = {
       sourceKind: 'snapshot',
       identity,
       snapshotHash: projected.snapshotHash,
@@ -239,9 +260,11 @@ export function createTranscriptQueryService({
       hasLaterInSource: false,
       turns: projected.turns,
       filesStateByTurn: projected.filesStateByTurn,
-      localArtifactLookup,
       query
-    });
+    };
+    const selectedFileKeys = selectTranscriptQueryFileKeys(queryInput);
+    const localArtifactLookup = await buildLocalArtifactLookup(localArtifactIndex, selectedFileKeys);
+    const result = queryTranscript({ ...queryInput, localArtifactLookup });
     const out = {
       ...result,
       identity,
@@ -255,8 +278,7 @@ export function createTranscriptQueryService({
   }
 
   async function queryFromTailEntry({ identity, entry, query, source }) {
-    const localArtifactLookup = await buildLocalArtifactLookup(localArtifactIndex, entry.turns);
-    const result = queryTranscript({
+    const queryInput = {
       sourceKind: 'live-window',
       identity,
       captureGeneration: entry.captureGeneration,
@@ -266,9 +288,11 @@ export function createTranscriptQueryService({
       hasLaterInSource: entry.hasLater,
       turns: entry.turns,
       filesStateByTurn: entry.filesStateByTurn,
-      localArtifactLookup,
       query
-    });
+    };
+    const selectedFileKeys = selectTranscriptQueryFileKeys(queryInput);
+    const localArtifactLookup = await buildLocalArtifactLookup(localArtifactIndex, selectedFileKeys);
+    const result = queryTranscript({ ...queryInput, localArtifactLookup });
     const out = {
       ...result,
       identity,
@@ -333,7 +357,7 @@ export function createTranscriptQueryService({
         ? captured.conversationUrl.trim()
         : expectedDocumentUrl;
 
-      // Re-verify C8 guards AFTER capture finishes (detects forget, send, or navigation).
+      // Re-verify lifetime, generation, and navigation guards after capture finishes.
       const postGenState = await store.getGenerationState(identityKey);
       if (postGenState.sourceLifetimeId !== startGenState.sourceLifetimeId) {
         throw serviceError('transcript_source_forgotten');
@@ -524,7 +548,7 @@ export function createTranscriptQueryService({
         return await queryFromLoadedSnapshot({ identity, ref: latest.ref, snapshot: latest.snapshot, query: parsedQuery, source });
       }
 
-      // Check C5 State 6 (pending_send) and State 7 (submission_uncertain).
+      // Wait for any in-flight mutation before checking whether offline state is fresh.
       const genState = await waitForPendingMutation(identityKey, rawRequest.pendingWaitMs ?? pendingWaitMs);
       if (genState.mutationState === 'pending_send') {
         if (!needsComplete && parsedQuery.refresh === 'auto') {
@@ -624,10 +648,9 @@ export function createTranscriptQueryService({
         });
       }
 
-      // `refresh: 'auto'`:
-      // State 3: Fresh committed complete snapshot serves both tail and full queries with zero browser work.
+      // Fresh committed complete snapshot serves both tail and full queries with zero browser work.
       if (snapshotIsFresh) {
-        const latest = await loadLatestOfflineSnapshot(identity, source);
+        const latest = await loadLatestOfflineSnapshot(identity, source, { preferLiveOnly: true });
         if (latest) {
           return await queryFromLoadedSnapshot({
             identity,
@@ -639,7 +662,7 @@ export function createTranscriptQueryService({
         }
       }
 
-      // State 2 & State 5: Fresh partial tail cache serves tail-eligible queries with zero browser work.
+      // Fresh partial tail cache serves tail-eligible queries with zero browser work.
       if (!needsComplete && freshnessVerified) {
         const cached = tailCache.get(identityKey, {
           currentGeneration: genState.mutationGeneration,
@@ -648,9 +671,7 @@ export function createTranscriptQueryService({
         });
         if (cached) {
           if (parsedQuery.mode === 'turn') {
-            const hasTurn = cached.turns.some((t) =>
-              t.turnId === parsedQuery.turnId || t.providerMessageId === parsedQuery.turnId
-            );
+            const hasTurn = cached.turns.some((t) => matchesTurnRef(t, parsedQuery.turnId));
             if (hasTurn) {
               return await queryFromTailEntry({ identity, entry: cached, query: parsedQuery, source });
             }
@@ -661,7 +682,7 @@ export function createTranscriptQueryService({
         }
       }
 
-      // States 1, 4, 7: Run live bounded tail or full capture depending on query requirements.
+      // Run live bounded tail or full capture depending on query requirements.
       const captureMode = needsComplete ? 'full' : 'tail';
       let captured = await executeGuardedCapture({
         mode: captureMode,
@@ -679,7 +700,7 @@ export function createTranscriptQueryService({
         captured.kind === 'tail' &&
         parsedQuery.mode === 'turn' &&
         typeof parsedQuery.turnId === 'string' &&
-        !captured.entry.turns.some((t) => t.turnId === parsedQuery.turnId || t.providerMessageId === parsedQuery.turnId)
+        !captured.entry.turns.some((t) => matchesTurnRef(t, parsedQuery.turnId))
       ) {
         const freshGen = await store.getGenerationState(identityKey);
         captured = await executeGuardedCapture({
@@ -729,11 +750,16 @@ export function createTranscriptQueryService({
       return state;
     },
     onMutationResolved: async (identityOrSourceId, nextState = 'idle') => {
-      return await store.resolveMutationState(identityOrSourceId, nextState);
+      const state = await store.resolveMutationState(identityOrSourceId, nextState);
+      notifyMutationWaiters(state.identityKey);
+      return state;
     },
     onSourceForgotten: (revokedLifetimeId, identityKey = null) => {
       if (revokedLifetimeId) tailCache.invalidateLifetime(revokedLifetimeId);
-      if (identityKey) tailCache.evict(identityKey);
+      if (identityKey) {
+        tailCache.evict(identityKey);
+        notifyMutationWaiters(identityKey);
+      }
     }
   });
 }

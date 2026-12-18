@@ -6,7 +6,7 @@ import { atomicWriteFile } from './fs-utils.mjs';
 import { assertNoForbiddenSecrets } from './privacy-projection.mjs';
 
 const INDEX_SCHEMA_VERSION = 1;
-const FILE_KEY_PATTERN = /^ca[12]_[a-f0-9]{64}$/;
+const FILE_KEY_PATTERN = /^ca2_[a-f0-9]{64}$/;
 const SHA256_PATTERN = /^[a-f0-9]{64}$/;
 
 function indexError(code, data = {}) {
@@ -82,6 +82,8 @@ export function createLocalArtifactIndex({ stateDir } = {}) {
   const dirPath = path.join(stateDir, 'transcript-library', 'local-artifacts');
   const indexPath = path.join(dirPath, 'index.json');
   let queue = Promise.resolve();
+  let cachedEntries = null;
+  let cachedStatSig = null;
 
   function enqueue(fn) {
     const next = queue.catch(() => {}).then(fn);
@@ -89,30 +91,75 @@ export function createLocalArtifactIndex({ stateDir } = {}) {
     return next;
   }
 
+  async function readStatSignature() {
+    try {
+      const stat = await fs.stat(indexPath, { bigint: true });
+      return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    } catch (error) {
+      if (error?.code === 'ENOENT') return 'missing';
+      throw error;
+    }
+  }
+
   async function loadEntries() {
+    const statSig = await readStatSignature();
+    if (cachedEntries !== null && cachedStatSig === statSig) {
+      return cachedEntries;
+    }
+    if (statSig === 'missing') {
+      cachedEntries = {};
+      cachedStatSig = 'missing';
+      return cachedEntries;
+    }
     let raw;
     try {
       raw = await fs.readFile(indexPath, 'utf8');
     } catch (error) {
-      if (error?.code === 'ENOENT') return {};
+      cachedEntries = null;
+      cachedStatSig = null;
+      if (error?.code === 'ENOENT') {
+        cachedEntries = {};
+        cachedStatSig = 'missing';
+        return cachedEntries;
+      }
       throw error;
     }
     let parsed;
     try {
       parsed = JSON.parse(raw);
     } catch {
+      cachedEntries = null;
+      cachedStatSig = null;
       throw indexError('local_artifact_index_corrupt');
     }
-    if (!parsed || typeof parsed !== 'object' || parsed.schemaVersion !== INDEX_SCHEMA_VERSION || !parsed.entries || typeof parsed.entries !== 'object') {
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      Array.isArray(parsed) ||
+      parsed.schemaVersion !== INDEX_SCHEMA_VERSION ||
+      !parsed.entries ||
+      typeof parsed.entries !== 'object' ||
+      Array.isArray(parsed.entries)
+    ) {
+      cachedEntries = null;
+      cachedStatSig = null;
       throw indexError('local_artifact_index_corrupt');
     }
     const entries = {};
-    for (const [key, value] of Object.entries(parsed.entries)) {
-      const normalized = normalizeRecord(value);
-      if (normalized.fileKey !== key) throw indexError('local_artifact_index_corrupt');
-      entries[key] = normalized;
+    try {
+      for (const [key, value] of Object.entries(parsed.entries)) {
+        const normalized = normalizeRecord(value);
+        if (normalized.fileKey !== key) throw indexError('local_artifact_index_corrupt');
+        entries[key] = normalized;
+      }
+    } catch (error) {
+      cachedEntries = null;
+      cachedStatSig = null;
+      throw error;
     }
-    return entries;
+    cachedEntries = entries;
+    cachedStatSig = await readStatSignature();
+    return cachedEntries;
   }
 
   async function saveEntries(entries) {
@@ -121,17 +168,36 @@ export function createLocalArtifactIndex({ stateDir } = {}) {
       schemaVersion: INDEX_SCHEMA_VERSION,
       entries
     };
-    await atomicWriteFile(indexPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
+    try {
+      await atomicWriteFile(indexPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
+      cachedEntries = entries;
+      cachedStatSig = await readStatSignature();
+    } catch (error) {
+      cachedEntries = null;
+      cachedStatSig = null;
+      throw error;
+    }
+  }
+
+  async function recordDownloads(inputs) {
+    if (!Array.isArray(inputs)) {
+      throw indexError('invalid_local_artifact_record', { field: 'records' });
+    }
+    const records = inputs.map((item) => normalizeRecord(item));
+    if (records.length === 0) return [];
+    return await enqueue(async () => {
+      const nextEntries = { ...(await loadEntries()) };
+      for (const record of records) {
+        nextEntries[record.fileKey] = record;
+      }
+      await saveEntries(nextEntries);
+      return records;
+    });
   }
 
   async function recordDownload(input) {
-    const record = normalizeRecord(input);
-    return await enqueue(async () => {
-      const entries = await loadEntries();
-      entries[record.fileKey] = record;
-      await saveEntries(entries);
-      return record;
-    });
+    const [record] = await recordDownloads([input]);
+    return record;
   }
 
   async function lookupByFileKey(fileKey) {
@@ -141,10 +207,17 @@ export function createLocalArtifactIndex({ stateDir } = {}) {
   }
 
   async function lookupMany(fileKeys) {
-    const entries = await loadEntries();
-    const out = new Map();
+    const validKeys = [];
     for (const key of Array.isArray(fileKeys) ? fileKeys : []) {
-      if (typeof key === 'string' && Object.hasOwn(entries, key)) {
+      if (typeof key === 'string' && FILE_KEY_PATTERN.test(key)) {
+        validKeys.push(key);
+      }
+    }
+    const out = new Map();
+    if (validKeys.length === 0) return out;
+    const entries = await loadEntries();
+    for (const key of validKeys) {
+      if (Object.hasOwn(entries, key)) {
         out.set(key, entries[key]);
       }
     }
@@ -154,15 +227,15 @@ export function createLocalArtifactIndex({ stateDir } = {}) {
   async function removeByIdentity(identity) {
     const targetKey = typeof identity === 'string' ? identity : canonicalIdentityKey(identity);
     return await enqueue(async () => {
-      const entries = await loadEntries();
+      const nextEntries = { ...(await loadEntries()) };
       let removed = 0;
-      for (const [key, rec] of Object.entries(entries)) {
+      for (const [key, rec] of Object.entries(nextEntries)) {
         if (rec.identityKey === targetKey) {
-          delete entries[key];
+          delete nextEntries[key];
           removed += 1;
         }
       }
-      if (removed > 0) await saveEntries(entries);
+      if (removed > 0) await saveEntries(nextEntries);
       return removed;
     });
   }
@@ -170,6 +243,7 @@ export function createLocalArtifactIndex({ stateDir } = {}) {
   return Object.freeze({
     indexPath,
     recordDownload,
+    recordDownloads,
     lookupByFileKey,
     lookupMany,
     removeByIdentity

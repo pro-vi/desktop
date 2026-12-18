@@ -620,6 +620,18 @@ export function projectChatGptBackendPages({
     }
   }
 
+  function appendUniqueArtifacts(target, candidates) {
+    const seenKeys = new Set(target.map((art) => normalizeAssetId(art.providerAssetId) || art.name));
+    for (const art of candidates) {
+      const dedupeKey = normalizeAssetId(art.providerAssetId) || art.name;
+      if (!seenKeys.has(dedupeKey)) {
+        seenKeys.add(dedupeKey);
+        target.push(art);
+      }
+    }
+    return target;
+  }
+
   // Stage 4 + Stage 5: Attach active-branch tool outputs to the exchange's last
   // visible assistant turn, OR synthesize ONE asset-only assistant turn ONLY
   // after complete exchange assembly when zero visible assistant text exists.
@@ -628,18 +640,11 @@ export function projectChatGptBackendPages({
     const assistantTurns = exchange.rawTurns.filter((t) => t.role === 'assistant');
     if (exchange.pendingArtifacts.length > 0) {
       if (assistantTurns.length > 0) {
-        const owner = assistantTurns.at(-1);
-        const existingIds = new Set(owner.artifacts.map((a) => normalizeAssetId(a.providerAssetId) || a.name));
-        for (const art of exchange.pendingArtifacts) {
-          const dedupeKey = normalizeAssetId(art.providerAssetId) || art.name;
-          if (!existingIds.has(dedupeKey)) {
-            existingIds.add(dedupeKey);
-            owner.artifacts.push(art);
-          }
-        }
+        appendUniqueArtifacts(assistantTurns.at(-1).artifacts, exchange.pendingArtifacts);
       } else {
+        const dedupedArtifacts = appendUniqueArtifacts([], exchange.pendingArtifacts);
         const synthNode = exchange.firstArtifactNode;
-        const label = exchange.pendingArtifacts.map((a) => a.name).join(', ');
+        const label = dedupedArtifacts.map((a) => a.name).join(', ');
         exchange.rawTurns.push({
           providerMessageId: synthNode ? synthNode.id : `${exchange.key}-artifact`,
           exchangeId: exchange.key,
@@ -649,7 +654,7 @@ export function projectChatGptBackendPages({
           text: `[Generated files: ${label}]`,
           modelMeta: synthNode ? modelMetaFromMessage(synthNode.message) : null,
           attachments: [],
-          artifacts: [...exchange.pendingArtifacts]
+          artifacts: dedupedArtifacts
         });
       }
     }

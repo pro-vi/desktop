@@ -9,8 +9,10 @@ import {
   hasExplicitPickerRequest,
   mergeResolvedLegacyAliases,
   normalizeOptionLabel,
-  parsePickerRequest
+  parsePickerRequest,
+  pickerError
 } from '../picker-contract.mjs';
+import { detectForbiddenSecret } from '../privacy-projection.mjs';
 
 test('parsePickerRequest preserves numeric 0 effort and explicit false fast flag', () => {
   const parsed = parsePickerRequest({
@@ -128,4 +130,37 @@ test('per-axis PickerVerification reports honest provenance and degradedFrom dri
   const degraded = degradedFromPickerVerification(verification);
   assert.deepEqual(Object.keys(degraded), ['effort']);
   assert.equal(degraded.effort.afterAnswer, 'standard');
+});
+
+test('pickerError strips sensitive and unlisted fields while keeping safe picker diagnostics without throwing', () => {
+  const err = pickerError('model_intent_unsupported', {
+    axis: 'model',
+    requested: 'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9',
+    candidates: [{ label: 'GPT-6.3 Astra', signedUrl: 'https://files.oaiusercontent.com/c?sig=secret' }],
+    supported: ['chat', 'work'],
+    availableOptions: {
+      models: [{ label: 'GPT-6.3 Astra', compatibleEfforts: [{ label: 'High', sliderIndex: 5 }] }]
+    },
+    signedUrl: 'https://files.oaiusercontent.com/file?sig=secret123',
+    cookie: '__Secure-1PSID=secret1234567890',
+    authorization: 'Bearer secret_token_1234567890',
+    rawHtml: '<button>secret</button>',
+    body: 'raw body',
+    unlistedKey: 'drop-me'
+  });
+
+  assert.equal(err.code, 'model_intent_unsupported');
+  assert.equal(detectForbiddenSecret(JSON.stringify(err.data)).forbidden, false);
+  assert.equal(err.data.axis, 'model');
+  assert.equal(err.data.requested, '[redacted-secret]');
+  assert.deepEqual(err.data.supported, ['chat', 'work']);
+  assert.equal(err.data.candidates[0].label, 'GPT-6.3 Astra');
+  assert.equal(err.data.candidates[0].signedUrl, undefined);
+  assert.equal(err.data.availableOptions.models[0].compatibleEfforts[0].sliderIndex, 5);
+  assert.equal(err.data.signedUrl, undefined);
+  assert.equal(err.data.cookie, undefined);
+  assert.equal(err.data.authorization, undefined);
+  assert.equal(err.data.rawHtml, undefined);
+  assert.equal(err.data.body, undefined);
+  assert.equal(err.data.unlistedKey, undefined);
 });

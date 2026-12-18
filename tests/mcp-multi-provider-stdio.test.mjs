@@ -9,7 +9,17 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
+import { identityFromOwnedLocation } from '../conversation-identity.mjs';
+import {
+  createPrivateLibraryBlobStore,
+  makeTranscriptSnapshot,
+  makeTranscriptSnapshotV2
+} from '../library-blob-store.mjs';
+import { conversationUrlForLocation, locationFromConversationUrl } from '../provider-location.mjs';
 import { writeState, writeToken } from '../state.mjs';
+import { normalizeLiveCapture, normalizeLiveCaptureV2 } from '../transcript-contract.mjs';
+import { createTranscriptReadService } from '../transcript-read.mjs';
+import { createTranscriptStore } from '../transcript-store.mjs';
 
 const repoDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const serverPath = path.join(repoDir, 'mcp-server.mjs');
@@ -216,4 +226,295 @@ test('mcp stdio core (16 tools) and library (12 tools) expose multi-provider que
   });
   assert.equal(errRes.isError, true);
   assert.doesNotMatch(JSON.stringify(errRes), /superSecret123456|sig=/);
+});
+
+test('mcp stdio library profile tracks, lists, syncs, and pages Gemini, Kimi, and v1/v2 ChatGPT transcripts with strict scope validation', async (t) => {
+  const libStateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-lib-'));
+  t.after(async () => { await fs.rm(libStateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); });
+
+  const blobs = createPrivateLibraryBlobStore({ stateDir: libStateDir });
+  const store = createTranscriptStore({ stateDir: libStateDir, blobs });
+  const readService = createTranscriptReadService({ sources: store, blobs });
+
+  const chatgptUrl = 'https://chatgpt.com/c/6941a0b1-1111-4222-8333-444455557777';
+  const geminiUrl = 'https://gemini.google.com/u/1/app/0123456789abcdef';
+  const kimiUrl = 'https://www.kimi.com/chat/d5119f544a4282b90a070001';
+
+  const urlByKey = {
+    'chatgpt-tab': chatgptUrl,
+    'gemini-tab': geminiUrl,
+    'kimi-tab': kimiUrl
+  };
+
+  function makeV1ChatGptSnapshot(url) {
+    const loc = locationFromConversationUrl(url);
+    const id = identityFromOwnedLocation('profile-main', loc);
+    const rawTurns = [
+      { ordinal: 0, providerMessageId: 'v1-u0', role: 'user', text: 'Legacy question' },
+      { ordinal: 1, providerMessageId: 'v1-a0', role: 'assistant', text: 'Legacy answer' }
+    ];
+    const capture = {
+      status: 'complete',
+      conversationUrl: url,
+      capturedAt: '2026-12-16T10:00:00.000Z',
+      rawTurns,
+      evidence: {
+        topBoundary: true,
+        bottomBoundary: true,
+        orderedWindowStitching: true,
+        scrollPasses: 1,
+        windowCount: 1,
+        messageCount: rawTurns.length,
+        providerIdCount: rawTurns.length,
+        byteCount: rawTurns.reduce((sum, turn) =>
+          sum + Buffer.byteLength(turn.role) + Buffer.byteLength(turn.text) + Buffer.byteLength(turn.providerMessageId), 0)
+      }
+    };
+    return makeTranscriptSnapshot({
+      identity: id,
+      normalizedTranscript: normalizeLiveCapture(capture),
+      origin: { kind: 'live-capture', conversationUrl: url, captureEvidence: capture.evidence },
+      capturedAt: capture.capturedAt
+    });
+  }
+
+  function makeV2Snapshot(url, label, capturedAt) {
+    const loc = locationFromConversationUrl(url);
+    const id = identityFromOwnedLocation('profile-main', loc);
+    const normalized = normalizeLiveCaptureV2({
+      identity: id,
+      rawTurns: [
+        {
+          providerMessageId: `${label}-u0`,
+          exchangeId: `${label}-ex0`,
+          role: 'user',
+          text: `${label} user prompt`,
+          attachments: [
+            { kind: 'file', name: `${label}.md`, mime: 'text/markdown', bytes: 64, providerAssetId: `${label}-att0`, provenance: 'backend', downloadStatus: 'downloadable' }
+          ]
+        },
+        {
+          providerMessageId: `${label}-a0`,
+          exchangeId: `${label}-ex0`,
+          parentTurnId: `provider:${label}-u0`,
+          role: 'assistant',
+          text: `${label} assistant reply`,
+          artifacts: [
+            { kind: 'image', name: `${label}.png`, mime: 'image/png', bytes: 256, width: 64, height: 64, providerAssetId: `${label}-art0`, provenance: 'backend', downloadStatus: 'downloadable' }
+          ]
+        }
+      ]
+    });
+    return makeTranscriptSnapshotV2({
+      identity: id,
+      normalizedTranscript: normalized,
+      origin: {
+        kind: 'live-capture',
+        conversationUrl: conversationUrlForLocation(loc),
+        captureEvidence: {
+          topBoundary: true,
+          bottomBoundary: true,
+          orderedWindowStitching: true,
+          scrollPasses: 0,
+          windowCount: 1,
+          messageCount: 2,
+          providerIdCount: 2,
+          byteCount: 128
+        }
+      },
+      capturedAt
+    });
+  }
+
+  let syncSnapshotForSource = new Map();
+  let tamperTrackOrigin = false;
+  let tamperGetConversationUrl = false;
+
+  const stub = await startStubDesktop(t, {
+    'POST /transcripts/track': async ({ body }) => {
+      const targetUrl = urlByKey[body.key];
+      const location = locationFromConversationUrl(targetUrl);
+      const identity = identityFromOwnedLocation(body.profileScopeId, location);
+      if (tamperTrackOrigin) {
+        const existing = await store.findSource(identity);
+        return {
+          status: 200,
+          body: {
+            ...existing,
+            state: 'tracked',
+            lastAttempt: null,
+            latestLiveSnapshot: null,
+            target: {
+              kind: 'owned-conversation',
+              location: { ...existing.target.location, origin: 'https://www.kimi.ai' }
+            }
+          }
+        };
+      }
+      const source = await store.register({
+        identity,
+        label: body.label,
+        tags: body.tags,
+        key: body.key,
+        target: { kind: 'owned-conversation', location }
+      });
+      return { status: 200, body: source };
+    },
+    'GET /transcripts/list': async () => ({
+      status: 200,
+      body: await store.list()
+    }),
+    'POST /transcripts/sync': async ({ body }) => {
+      const snap = syncSnapshotForSource.get(body.sourceId);
+      const ref = await blobs.putSnapshot(snap);
+      const attempt = await store.beginAttempt(body.sourceId);
+      const committed = await store.commitComplete(attempt.id, ref, snap.contentHash);
+      return { status: 200, body: committed };
+    },
+    'POST /transcripts/get': async ({ body }) => {
+      const page = await readService.get(body);
+      if (tamperGetConversationUrl) {
+        return {
+          status: 200,
+          body: { ...page, conversationUrl: 'https://gemini.google.com/u/0/app/0123456789abcdef' }
+        };
+      }
+      return { status: 200, body: page };
+    }
+  });
+
+  const libraryClient = await connectMcp(t, { stateDir: stub.stateDir, profile: 'library' });
+
+  // 1. Track ChatGPT, Gemini (/u/1), and Kimi (kimi.com) sources through MCP stdio.
+  const chatTrack = await libraryClient.callTool({
+    name: 'agentify_track_transcript',
+    arguments: { label: 'ChatGPT thread', tags: ['v1'], key: 'chatgpt-tab', profileScopeId: 'profile-main' }
+  });
+  assert.equal(chatTrack.isError || false, false);
+  const chatSourceId = chatTrack.structuredContent.id;
+  const chatIdentity = chatTrack.structuredContent.identity;
+
+  const gemTrack = await libraryClient.callTool({
+    name: 'agentify_track_transcript',
+    arguments: { label: 'Gemini acct-1 thread', tags: ['gemini'], key: 'gemini-tab', profileScopeId: 'profile-main' }
+  });
+  assert.equal(gemTrack.isError || false, false);
+  assert.equal(gemTrack.structuredContent.identity.provider, 'gemini');
+  assert.equal(gemTrack.structuredContent.identity.profileScopeId, 'profile-main:acct-1');
+  const gemSourceId = gemTrack.structuredContent.id;
+  const gemIdentity = gemTrack.structuredContent.identity;
+
+  const kimiTrack = await libraryClient.callTool({
+    name: 'agentify_track_transcript',
+    arguments: { label: 'Kimi com thread', tags: ['kimi'], key: 'kimi-tab', profileScopeId: 'profile-main' }
+  });
+  assert.equal(kimiTrack.isError || false, false);
+  assert.equal(kimiTrack.structuredContent.identity.provider, 'kimi');
+  assert.equal(kimiTrack.structuredContent.identity.profileScopeId, 'profile-main:kimi-com');
+  const kimiSourceId = kimiTrack.structuredContent.id;
+  const kimiIdentity = kimiTrack.structuredContent.identity;
+
+  // 2. List all three multi-provider sources together.
+  const listRes = await libraryClient.callTool({ name: 'agentify_list_transcripts', arguments: {} });
+  assert.equal(listRes.isError || false, false);
+  assert.equal(listRes.structuredContent.count, 3);
+  assert.deepEqual(
+    listRes.structuredContent.sources.map((s) => s.identity.provider).sort(),
+    ['chatgpt', 'gemini', 'kimi']
+  );
+
+  // 3. Sync and page a v1 ChatGPT snapshot, then sync a newer v2 ChatGPT snapshot and page it with cursor continuation.
+  const chatV1Snap = makeV1ChatGptSnapshot(chatgptUrl);
+  syncSnapshotForSource.set(chatSourceId, chatV1Snap);
+  const syncChatV1 = await libraryClient.callTool({
+    name: 'agentify_sync_transcript',
+    arguments: { sourceId: chatSourceId }
+  });
+  assert.equal(syncChatV1.isError || false, false);
+  assert.equal(syncChatV1.structuredContent.status, 'complete');
+
+  const getChatV1 = await libraryClient.callTool({
+    name: 'agentify_get_transcript',
+    arguments: { identity: chatIdentity }
+  });
+  assert.equal(getChatV1.isError || false, false);
+  assert.equal(getChatV1.structuredContent.normalizationVersion, 1);
+  assert.equal(getChatV1.structuredContent.structuredTurns.length, 2);
+
+  const chatV2Snap = makeV2Snapshot(chatgptUrl, 'chatgpt-v2', '2026-12-17T10:00:00.000Z');
+  syncSnapshotForSource.set(chatSourceId, chatV2Snap);
+  const syncChatV2 = await libraryClient.callTool({
+    name: 'agentify_sync_transcript',
+    arguments: { sourceId: chatSourceId }
+  });
+  assert.equal(syncChatV2.isError || false, false);
+  assert.equal(syncChatV2.structuredContent.status, 'complete');
+
+  const getChatV2Page1 = await libraryClient.callTool({
+    name: 'agentify_get_transcript',
+    arguments: { identity: chatIdentity, limit: 1 }
+  });
+  assert.equal(getChatV2Page1.isError || false, false);
+  assert.equal(getChatV2Page1.structuredContent.normalizationVersion, 2);
+  assert.equal(getChatV2Page1.structuredContent.structuredTurns.length, 1);
+  assert.deepEqual(
+    Object.keys(getChatV2Page1.structuredContent.structuredTurns[0]).sort(),
+    ['identity', 'ordinal', 'rawRole', 'role', 'text', 'turnId']
+  );
+  assert.ok(getChatV2Page1.structuredContent.nextCursor);
+
+  const getChatV2Page2 = await libraryClient.callTool({
+    name: 'agentify_get_transcript',
+    arguments: {
+      identity: chatIdentity,
+      snapshot: getChatV2Page1.structuredContent.snapshot,
+      cursor: getChatV2Page1.structuredContent.nextCursor,
+      limit: 1
+    }
+  });
+  assert.equal(getChatV2Page2.isError || false, false);
+  assert.equal(getChatV2Page2.structuredContent.normalizationVersion, 2);
+  assert.equal(getChatV2Page2.structuredContent.structuredTurns[0].text, 'chatgpt-v2 assistant reply');
+  assert.equal(getChatV2Page2.structuredContent.nextCursor, null);
+
+  // 4. Sync and page Gemini and Kimi v2 snapshots.
+  syncSnapshotForSource.set(gemSourceId, makeV2Snapshot(geminiUrl, 'gemini-v2', '2026-12-17T10:01:00.000Z'));
+  const syncGem = await libraryClient.callTool({ name: 'agentify_sync_transcript', arguments: { sourceId: gemSourceId } });
+  assert.equal(syncGem.isError || false, false);
+  assert.equal(syncGem.structuredContent.status, 'complete');
+
+  const getGem = await libraryClient.callTool({ name: 'agentify_get_transcript', arguments: { identity: gemIdentity } });
+  assert.equal(getGem.isError || false, false);
+  assert.equal(getGem.structuredContent.normalizationVersion, 2);
+  assert.equal(getGem.structuredContent.conversationUrl, geminiUrl);
+  assert.equal(getGem.structuredContent.structuredTurns.length, 2);
+
+  syncSnapshotForSource.set(kimiSourceId, makeV2Snapshot(kimiUrl, 'kimi-v2', '2026-12-17T10:02:00.000Z'));
+  const syncKimi = await libraryClient.callTool({ name: 'agentify_sync_transcript', arguments: { sourceId: kimiSourceId } });
+  assert.equal(syncKimi.isError || false, false);
+  assert.equal(syncKimi.structuredContent.status, 'complete');
+
+  const getKimi = await libraryClient.callTool({ name: 'agentify_get_transcript', arguments: { identity: kimiIdentity } });
+  assert.equal(getKimi.isError || false, false);
+  assert.equal(getKimi.structuredContent.normalizationVersion, 2);
+  assert.equal(getKimi.structuredContent.conversationUrl, kimiUrl);
+
+  // 5. Scope mismatch in track or page response fails closed in MCP validation.
+  tamperTrackOrigin = true;
+  const badTrack = await libraryClient.callTool({
+    name: 'agentify_track_transcript',
+    arguments: { label: 'Tampered Kimi', tags: [], key: 'kimi-tab', profileScopeId: 'profile-main' }
+  });
+  tamperTrackOrigin = false;
+  assert.equal(badTrack.isError, true);
+  assert.match(JSON.stringify(badTrack), /transcript_mcp_response_invalid/);
+
+  tamperGetConversationUrl = true;
+  const badGet = await libraryClient.callTool({
+    name: 'agentify_get_transcript',
+    arguments: { identity: gemIdentity }
+  });
+  tamperGetConversationUrl = false;
+  assert.equal(badGet.isError, true);
+  assert.match(JSON.stringify(badGet), /transcript_mcp_response_invalid/);
 });

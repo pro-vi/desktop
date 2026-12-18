@@ -16,7 +16,7 @@ export function pickerError(code, data = {}) {
   const err = new Error(code);
   err.code = code;
   const safeData = sanitizeErrorPayload({ code, message: code, data }).data;
-  err.data = { ...(data && typeof data === 'object' ? data : {}), ...(safeData || {}) };
+  err.data = safeData || {};
   assertNoForbiddenSecrets(err.data, { field: 'pickerError.data' });
   return err;
 }

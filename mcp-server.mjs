@@ -25,10 +25,10 @@ import {
   PROVIDER_CONVERSATION_ID_PATTERN,
   LIBRARY_LOCAL_ID_PATTERN,
   PROFILE_SCOPE_ID_PATTERN,
+  assertIdentityMatchesLocation,
   formatConversationIdentity,
   parseConversationIdentity,
   parseProfileScopeId,
-  providerConversationIdFromOwnedLocation,
   sameConversationIdentity
 } from './conversation-identity.mjs';
 import {
@@ -384,22 +384,16 @@ const transcriptAttemptSchema = z.object({
 const transcriptLocationSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('standalone-conversation'),
-    provider: z.enum(SUPPORTED_PROVIDER_IDS).optional(),
     conversationUrl: z.string().url(),
     sourceUrl: z.string().url().optional(),
-    accountScope: z.string().optional(),
-    host: z.string().optional(),
-    gemId: z.string().nullable().optional()
+    accountIndex: z.number().int().nonnegative().safe().optional(),
+    origin: z.string().url().optional()
   }).strict(),
   z.object({
     kind: z.literal('project-conversation'),
-    provider: z.enum(SUPPORTED_PROVIDER_IDS).optional(),
     projectUrl: z.string().url(),
     conversationUrl: z.string().url(),
-    sourceUrl: z.string().url().optional(),
-    accountScope: z.string().optional(),
-    host: z.string().optional(),
-    gemId: z.string().nullable().optional()
+    sourceUrl: z.string().url().optional()
   }).strict()
 ]);
 
@@ -474,7 +468,7 @@ const transcriptPageSchema = z.object({
   schemaVersion: z.literal(1),
   identity: transcriptIdentitySchema,
   snapshot: transcriptSnapshotRefSchema,
-  normalizationVersion: z.literal(1),
+  normalizationVersion: z.union([z.literal(1), z.literal(2)]),
   capturedAt: z.string().regex(TRANSCRIPT_ISO_DATE_TIME),
   startOrdinal: z.number().int().nonnegative().safe(),
   endOrdinal: z.number().int().positive().safe(),
@@ -699,16 +693,18 @@ function validateTranscriptAttempt(attempt) {
 function validateTranscriptSource(source) {
   try {
     const identity = parseConversationIdentity(source.identity);
-    const observed = locationFromConversationUrl(source.target.location.conversationUrl, {
-      sourceUrl: source.target.location.sourceUrl || null
-    });
     const expected = source.target.location;
+    const observed = locationFromConversationUrl(expected.conversationUrl, {
+      sourceUrl: expected.sourceUrl || null
+    });
+    assertIdentityMatchesLocation(identity, observed);
     if (
       observed.kind !== expected.kind ||
       observed.conversationUrl !== expected.conversationUrl ||
       (observed.projectUrl || null) !== (expected.projectUrl || null) ||
       (observed.sourceUrl || null) !== (expected.sourceUrl || null) ||
-      providerConversationIdFromOwnedLocation(observed) !== identity.providerConversationId
+      (observed.accountIndex ?? null) !== (expected.accountIndex ?? null) ||
+      (observed.origin ?? null) !== (expected.origin ?? null)
     ) {
       throw transcriptMcpError('transcript_mcp_response_invalid');
     }
@@ -874,9 +870,7 @@ function parseTranscriptPageResponse(value, request) {
   if (hasLiveSource) {
     try {
       const observed = locationFromConversationUrl(page.conversationUrl);
-      if (providerConversationIdFromOwnedLocation(observed) !== identity.providerConversationId) {
-        throw transcriptMcpError('transcript_mcp_response_invalid');
-      }
+      assertIdentityMatchesLocation(identity, observed);
     } catch {
       throw transcriptMcpError('transcript_mcp_response_invalid');
     }

@@ -26,6 +26,7 @@ export const TURN_FILES_STATES = Object.freeze([
 
 const PROVIDER_CONVERSATION_ID_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9_.:-]{0,511})$/;
 const ARTIFACT_KEY_V1_PATTERN = /^ca1_[a-f0-9]{64}$/;
+const ARTIFACT_KEY_V2_PATTERN = /^ca2_[a-f0-9]{64}$/;
 const ARTIFACT_KEY_ANY_PATTERN = /^ca[12]_[a-f0-9]{64}$/;
 const SHA256_PATTERN = /^[a-f0-9]{64}$/;
 const DOWNLOAD_FAILURE_REASONS = Object.freeze([
@@ -97,9 +98,13 @@ function parseName(value, field = 'name') {
   return value.trim();
 }
 
-export function parseArtifactKey(value, field = 'artifactKey', { allowV2 = true } = {}) {
-  const pattern = allowV2 ? ARTIFACT_KEY_ANY_PATTERN : ARTIFACT_KEY_V1_PATTERN;
-  if (typeof value !== 'string' || !pattern.test(value)) {
+export function parseArtifactKey(value, field = 'artifactKey', { allowV1 = true, allowV2 = true } = {}) {
+  const pattern = allowV1 && allowV2
+    ? ARTIFACT_KEY_ANY_PATTERN
+    : allowV2
+      ? ARTIFACT_KEY_V2_PATTERN
+      : ARTIFACT_KEY_V1_PATTERN;
+  if ((!allowV1 && !allowV2) || typeof value !== 'string' || !pattern.test(value)) {
     throw contractError('invalid_artifact_key', field);
   }
   return value;
@@ -187,8 +192,6 @@ export function createConversationFileKeyV2({
   return `ca2_${crypto.createHash('sha256').update(keyPayload).digest('hex')}`;
 }
 
-export const createConversationArtifactKeyV2 = createConversationFileKeyV2;
-
 const TURN_FILE_DESCRIPTOR_KEYS = Object.freeze([
   'fileKey',
   'ownership',
@@ -208,7 +211,7 @@ const TURN_FILE_DESCRIPTOR_KEYS = Object.freeze([
 export function parseTurnFileDescriptor(value, { expectedIdentity = null, expectedTurnId = null } = {}) {
   if (!isRecord(value)) throw contractError('expected_object', 'fileDescriptor');
   assertExactKeys(value, TURN_FILE_DESCRIPTOR_KEYS, 'fileDescriptor');
-  const fileKey = parseArtifactKey(value.fileKey, 'fileDescriptor.fileKey', { allowV2: true });
+  const fileKey = parseArtifactKey(value.fileKey, 'fileDescriptor.fileKey', { allowV1: false, allowV2: true });
   if (!TURN_FILE_OWNERSHIPS.includes(value.ownership)) {
     throw contractError('invalid_ownership', 'fileDescriptor.ownership');
   }
@@ -258,7 +261,7 @@ export function parseTurnFileDescriptor(value, { expectedIdentity = null, expect
   if (value.assetFingerprint !== expectedFingerprint) {
     throw contractError('contradictory_asset_fingerprint', 'fileDescriptor.assetFingerprint');
   }
-  if (expectedIdentity && expectedTurnId && fileKey.startsWith('ca2_')) {
+  if (expectedIdentity && expectedTurnId) {
     const expectedKey = createConversationFileKeyV2({
       identity: expectedIdentity,
       turnId: expectedTurnId,
@@ -522,7 +525,7 @@ function parseConversationArtifactProvenanceV2(value) {
     occurrenceWithinMessage,
     assetFingerprint: value.assetFingerprint
   });
-  if (parseArtifactKey(value.artifactKey, 'provenance.artifactKey', { allowV2: true }) !== expectedKey) {
+  if (parseArtifactKey(value.artifactKey, 'provenance.artifactKey', { allowV1: false, allowV2: true }) !== expectedKey) {
     throw contractError('contradictory_artifact_key', 'provenance.artifactKey');
   }
   const parsed = Object.freeze({

@@ -11,6 +11,7 @@ import {
   makeTranscriptSnapshotV2
 } from '../library-blob-store.mjs';
 import { conversationUrlForLocation, locationFromConversationUrl } from '../provider-location.mjs';
+import { createPrivateFileSystem } from '../private-filesystem.mjs';
 import { readProjects, writeProjects } from '../state.mjs';
 import { normalizeLiveCapture, normalizeLiveCaptureV2 } from '../transcript-contract.mjs';
 import { createTranscriptStore } from '../transcript-store.mjs';
@@ -316,4 +317,204 @@ test('mixed v1/v2 blobs, rollback-safe state.json schema, and legacy/vendor proj
   assert.equal(reloadedProjects['legacy-key'].conversationUrl, v1Url);
   assert.equal(reloadedProjects['gemini-key'].vendorId, 'gemini');
   assert.equal(reloadedProjects['gemini-key'].conversationUrl, 'https://gemini.google.com/u/1/app/0123456789abcdef');
+});
+
+test('corrupt, invalid UTF-8, unsupported, symlinked, and unreadable generations.json fail closed without resetting pending sends', async (t) => {
+  const stateDir = await tempDir(t, 'generations-fail-closed');
+  const blobs = createPrivateLibraryBlobStore({ stateDir });
+  const store = createTranscriptStore({ stateDir, blobs });
+  const url = 'https://gemini.google.com/u/1/app/fedcba9876543210';
+  const location = locationFromConversationUrl(url);
+  const identity = identityFromOwnedLocation('profile-main', location);
+
+  const source = await store.register({
+    identity,
+    label: 'Pending durability check',
+    tags: [],
+    key: 'pending-durability',
+    target: { kind: 'owned-conversation', location }
+  });
+  const started = await store.recordMutationStart(identity, { expectedDocumentUrl: url });
+  assert.equal(started.mutationGeneration, 1);
+  assert.equal(started.mutationState, 'pending_send');
+
+  const originalBytes = await fs.readFile(store.generationsPath);
+
+  // 1. Corrupt JSON fails closed without rewriting bytes.
+  const corruptJsonBytes = Buffer.from('{not-valid-json', 'utf8');
+  await fs.writeFile(store.generationsPath, corruptJsonBytes, { mode: 0o600 });
+  await fs.chmod(store.generationsPath, 0o600);
+  await assert.rejects(
+    () => createTranscriptStore({ stateDir, blobs }).load(),
+    /transcript_store_corrupt_state/
+  );
+  assert.deepEqual(await fs.readFile(store.generationsPath), corruptJsonBytes);
+
+  // 2. Invalid UTF-8 bytes fail closed without rewriting bytes.
+  const invalidUtf8Bytes = Buffer.from([0xff, 0xfe, 0x7b, 0x7d]);
+  await fs.writeFile(store.generationsPath, invalidUtf8Bytes, { mode: 0o600 });
+  await fs.chmod(store.generationsPath, 0o600);
+  await assert.rejects(
+    () => createTranscriptStore({ stateDir, blobs }).load(),
+    /transcript_store_corrupt_state/
+  );
+  assert.deepEqual(await fs.readFile(store.generationsPath), invalidUtf8Bytes);
+
+  // 3. Unsupported schemaVersion fails closed without rewriting bytes.
+  const unsupportedBytes = Buffer.from(JSON.stringify({
+    schemaVersion: 99,
+    byIdentity: {},
+    revokedLifetimes: []
+  }), 'utf8');
+  await fs.writeFile(store.generationsPath, unsupportedBytes, { mode: 0o600 });
+  await fs.chmod(store.generationsPath, 0o600);
+  await assert.rejects(
+    () => createTranscriptStore({ stateDir, blobs }).load(),
+    /transcript_store_schema_unsupported/
+  );
+  assert.deepEqual(await fs.readFile(store.generationsPath), unsupportedBytes);
+
+  // 4. Symlinked generations.json fails closed.
+  const decoyPath = path.join(stateDir, 'decoy-generations.json');
+  await fs.writeFile(decoyPath, originalBytes, { mode: 0o600 });
+  await fs.rm(store.generationsPath, { force: true });
+  await fs.symlink(decoyPath, store.generationsPath);
+  await assert.rejects(
+    () => createTranscriptStore({ stateDir, blobs }).load(),
+    /transcript_store_corrupt_state/
+  );
+
+  // 5. Restore valid bytes; transient EIO on generations.json fails with transcript_store_io and recovers on retry without resetting to idle.
+  await fs.rm(store.generationsPath, { force: true });
+  await fs.writeFile(store.generationsPath, originalBytes, { mode: 0o600 });
+  await fs.chmod(store.generationsPath, 0o600);
+
+  const baseFs = createPrivateFileSystem();
+  let failReadOnce = true;
+  const ioStore = createTranscriptStore({
+    stateDir,
+    blobs,
+    fileSystem: Object.freeze({
+      ...baseFs,
+      async readPrivateFile(targetPath, options) {
+        if (targetPath === store.generationsPath && failReadOnce) {
+          failReadOnce = false;
+          throw Object.assign(new Error('injected transient read failure'), { code: 'EIO' });
+        }
+        return await baseFs.readPrivateFile(targetPath, options);
+      }
+    })
+  });
+  await assert.rejects(() => ioStore.load(), /transcript_store_io/);
+  const recovered = await ioStore.getGenerationState(source.id);
+  assert.equal(recovered.mutationGeneration, 1);
+  assert.equal(recovered.mutationState, 'submission_uncertain');
+});
+
+test('generations.json replacement failures preserve in-memory state and uncertain recovery settles both metadata files', async (t) => {
+  const stateDir = await tempDir(t, 'generations-replace-failure');
+  const blobs = createPrivateLibraryBlobStore({ stateDir });
+  const baseFs = createPrivateFileSystem();
+  const settledPaths = [];
+  let nextGenReplaceFailure = null;
+
+  const fileSystem = Object.freeze({
+    ...baseFs,
+    async replaceFile(targetPath, bytes, options) {
+      if (targetPath === store.generationsPath && nextGenReplaceFailure) {
+        const failure = nextGenReplaceFailure;
+        nextGenReplaceFailure = null;
+        if (failure.applyBeforeThrow) {
+          await baseFs.replaceFile(targetPath, bytes, options);
+        }
+        const error = new Error(failure.message || 'injected generations replace failure');
+        error.code = failure.code;
+        throw error;
+      }
+      return await baseFs.replaceFile(targetPath, bytes, options);
+    },
+    async settleReplacement(targetPath, options) {
+      settledPaths.push(targetPath);
+      return await baseFs.settleReplacement(targetPath, options);
+    }
+  });
+
+  const store = createTranscriptStore({ stateDir, blobs, fileSystem });
+  const url = 'https://chatgpt.com/c/6941a0b1-1234-4567-89ab-000000000099';
+  const location = locationFromConversationUrl(url);
+  const identity = identityFromOwnedLocation('profile-main', location);
+
+  const source = await store.register({
+    identity,
+    label: 'Replace guard check',
+    tags: [],
+    key: 'replace-guard',
+    target: { kind: 'owned-conversation', location }
+  });
+  const initialGen = await store.getGenerationState(source.id);
+  assert.equal(initialGen.mutationGeneration, 0);
+  assert.equal(initialGen.mutationState, 'idle');
+
+  // 1. Pre-rename replacement failure on recordMutationStart rejects and does NOT mutate in-memory generationState.
+  nextGenReplaceFailure = { code: 'private_replace_not_applied', applyBeforeThrow: false };
+  await assert.rejects(
+    () => store.recordMutationStart(identity, { expectedDocumentUrl: url }),
+    /transcript_store_io/
+  );
+  const afterFailedStart = await store.getGenerationState(source.id);
+  assert.equal(afterFailedStart.mutationGeneration, 0);
+  assert.equal(afterFailedStart.mutationState, 'idle');
+
+  // 2. Replacement failure on generations.json during guarded commitComplete triggers uncertain recovery across both metadata files.
+  const snap = v2CaptureSnapshot({ url, text: 'Committed before sidecar failure' });
+  const ref = await blobs.putSnapshot(snap);
+  const attempt = await store.beginAttempt(source.id);
+  nextGenReplaceFailure = { code: 'EIO', applyBeforeThrow: false };
+  await assert.rejects(
+    () => store.commitComplete(attempt.id, ref, snap.contentHash, {
+      startGeneration: initialGen.mutationGeneration,
+      sourceLifetimeId: initialGen.sourceLifetimeId
+    }),
+    /transcript_store_io/
+  );
+
+  settledPaths.length = 0;
+  const visible = await store.getSource(source.id);
+  assert.equal(visible.state, 'complete');
+  assert.equal(visible.latestLiveSnapshot.hash, ref.hash);
+  assert.ok(settledPaths.includes(store.statePath));
+  assert.ok(settledPaths.includes(store.generationsPath));
+
+  // 3. Replacement failure on generations.json during forget recovers cleanly and revokes the forgotten lifetime.
+  const lifetimeBeforeForget = (await store.getGenerationState(source.id)).sourceLifetimeId;
+  nextGenReplaceFailure = { code: 'private_replace_uncertain', applyBeforeThrow: false };
+  await assert.rejects(
+    () => store.forget(source.id, { force: true }),
+    /transcript_store_io/
+  );
+
+  settledPaths.length = 0;
+  const remaining = await store.list();
+  assert.equal(remaining.length, 0);
+  assert.ok(settledPaths.includes(store.statePath));
+  assert.ok(settledPaths.includes(store.generationsPath));
+
+  const retracked = await store.register({
+    identity,
+    label: 'Retracked after sidecar failure',
+    tags: [],
+    key: 'replace-guard',
+    target: { kind: 'owned-conversation', location }
+  });
+  const newGen = await store.getGenerationState(retracked.id);
+  assert.notEqual(newGen.sourceLifetimeId, lifetimeBeforeForget);
+
+  const lateAttempt = await store.beginAttempt(retracked.id);
+  await assert.rejects(
+    () => store.commitComplete(lateAttempt.id, ref, snap.contentHash, {
+      startGeneration: newGen.mutationGeneration,
+      sourceLifetimeId: lifetimeBeforeForget
+    }),
+    /transcript_source_forgotten/
+  );
 });

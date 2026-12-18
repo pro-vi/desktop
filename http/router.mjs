@@ -6,7 +6,7 @@ import { parseResponseDebug, parseResponseRecovery } from '../run-store.mjs';
 import { createProviderSlotLeases } from '../provider-slot-leases.mjs';
 import { catalogHttpStatusForErrorCode, transcriptHttpStatusForErrorCode } from '../library-http-errors.mjs';
 import { PROVIDER_ERRORS } from '../provider-errors.mjs';
-import { detectForbiddenSecret, sanitizeBrowserText } from '../privacy-projection.mjs';
+import { redactForbiddenSecrets, sanitizeErrorPayload } from '../privacy-projection.mjs';
 import { reconcileTimeoutDetail, stagingFailureFields } from './run-outcomes.mjs';
 
 // The HTTP server every route runs behind (loopback and token checks, error
@@ -57,19 +57,9 @@ function authOk(req, token) {
   return hdr.slice('Bearer '.length).trim() === token;
 }
 
-function sanitizeErrorPayload(value) {
-  if (value === null || value === undefined) return value;
-  try {
-    const check = detectForbiddenSecret(value);
-    if (!check.forbidden) return value;
-  } catch {}
-  if (typeof value === 'string') return sanitizeBrowserText(value);
-  return { redacted: true, reason: 'privacy_projection_sanitized' };
-}
-
 function mapErrorToHttp(error) {
   const msg = String(error?.code || error?.message || '');
-  const safeData = sanitizeErrorPayload(error?.data || null);
+  const safeData = sanitizeErrorPayload(error).data ?? null;
   if (error?.code === 'invalid_conversation_artifact_contract') {
     return { code: 400, body: { error: 'invalid_conversation_artifact_contract', data: safeData } };
   }
@@ -101,23 +91,23 @@ function mapErrorToHttp(error) {
   }
   if (msg === 'body_too_large') return { code: 413, body: { error: 'body_too_large' } };
   if (msg === 'invalid_json') return { code: 400, body: { error: 'invalid_json' } };
-  if (msg === 'invalid_vendor') return { code: 400, body: { error: 'invalid_vendor', data: error?.data || null } };
-  if (msg === 'invalid_artifact_mode') return { code: 400, body: { error: 'invalid_artifact_mode', data: error?.data || null } };
-  if (msg === 'model_intent_unsupported') return { code: 400, body: { error: 'model_intent_unsupported', data: error?.data || null } };
-  if (Object.hasOwn(PROVIDER_ERRORS, msg)) return { code: PROVIDER_ERRORS[msg].status, body: { error: msg, data: error?.data || null } };
-  if (msg === 'invalid_chatgpt_url') return { code: 400, body: { error: 'invalid_chatgpt_url', data: error?.data || null } };
-  if (msg === 'chatgpt_location_conflict') return { code: 400, body: { error: 'chatgpt_location_conflict', data: error?.data || null } };
+  if (msg === 'invalid_vendor') return { code: 400, body: { error: 'invalid_vendor', data: safeData } };
+  if (msg === 'invalid_artifact_mode') return { code: 400, body: { error: 'invalid_artifact_mode', data: safeData } };
+  if (msg === 'model_intent_unsupported') return { code: 400, body: { error: 'model_intent_unsupported', data: safeData } };
+  if (Object.hasOwn(PROVIDER_ERRORS, msg)) return { code: PROVIDER_ERRORS[msg].status, body: { error: msg, data: safeData } };
+  if (msg === 'invalid_chatgpt_url') return { code: 400, body: { error: 'invalid_chatgpt_url', data: safeData } };
+  if (msg === 'chatgpt_location_conflict') return { code: 400, body: { error: 'chatgpt_location_conflict', data: safeData } };
   if (msg === 'chat_url_unsupported_for_image') return { code: 400, body: { error: 'chat_url_unsupported_for_image' } };
-  if (msg === 'relative_path_not_allowed') return { code: 400, body: { error: 'relative_path_not_allowed', data: error?.data || null } };
+  if (msg === 'relative_path_not_allowed') return { code: 400, body: { error: 'relative_path_not_allowed', data: safeData } };
   if (msg === 'missing_url') return { code: 400, body: { error: 'missing_url' } };
   if (msg === 'missing_prompt') return { code: 400, body: { error: 'missing_prompt' } };
   if (msg === 'invalid_run_id') return { code: 400, body: { error: 'invalid_run_id' } };
   if (msg === 'run_id_conflict') return { code: 409, body: { error: 'run_id_conflict' } };
-  if (msg === 'missing_attachment_path') return { code: 400, body: { error: 'missing_attachment_path', data: error?.data || null } };
-  if (msg === 'missing_context_path') return { code: 400, body: { error: 'missing_context_path', data: error?.data || null } };
+  if (msg === 'missing_attachment_path') return { code: 400, body: { error: 'missing_attachment_path', data: safeData } };
+  if (msg === 'missing_context_path') return { code: 400, body: { error: 'missing_context_path', data: safeData } };
   if (msg === 'missing_bundle_name') return { code: 400, body: { error: 'missing_bundle_name' } };
   if (msg === 'bundle_name_too_large') return { code: 400, body: { error: 'bundle_name_too_large' } };
-  if (msg === 'bundle_not_found') return { code: 404, body: { error: 'bundle_not_found', data: error?.data || null } };
+  if (msg === 'bundle_not_found') return { code: 404, body: { error: 'bundle_not_found', data: safeData } };
   if (msg === 'missing_watch_folder_path') return { code: 400, body: { error: 'missing_watch_folder_path' } };
   if (msg === 'missing_watch_folder_name') return { code: 400, body: { error: 'missing_watch_folder_name' } };
   if (msg === 'watch_folder_not_directory') return { code: 400, body: { error: 'watch_folder_not_directory' } };
@@ -125,71 +115,74 @@ function mapErrorToHttp(error) {
   if (msg === 'watch_folder_cannot_be_filesystem_root') return { code: 400, body: { error: 'watch_folder_cannot_be_filesystem_root' } };
   if (msg === 'watch_folder_not_found') return { code: 404, body: { error: 'watch_folder_not_found' } };
   if (msg === 'prompt_too_large') return { code: 400, body: { error: 'prompt_too_large' } };
-  if (msg === 'attachment_upload_failed') return { code: 409, body: { error: 'attachment_upload_failed', data: error?.data || null } };
-  if (msg === 'attachment_upload_stalled') return { code: 409, body: { error: 'attachment_upload_stalled', data: error?.data || null } };
-  if (msg === 'missing_staged_prompt') return { code: 409, body: { error: 'missing_staged_prompt', data: error?.data || null } };
-  if (msg === 'prompt_focus_failed') return { code: 409, body: { error: msg, data: error?.data || null } };
-  if (msg === 'prompt_staging_failed') return { code: 409, body: { error: msg, ...stagingFailureFields(error?.data), data: error?.data || null } };
-  if (msg === 'send_not_triggered') return { code: 409, body: { error: 'send_not_triggered', data: error?.data || null } };
-  if (msg === 'composer_submit_disabled') return { code: 409, body: { error: 'composer_submit_disabled', data: error?.data || null } };
-  if (msg === 'submission_not_recorded') return { code: 500, body: { error: 'submission_not_recorded', data: error?.data || null } };
-  if (msg === 'shared_chat_materialization_failed') return { code: 409, body: { error: 'shared_chat_materialization_failed', data: error?.data || null } };
+  if (msg === 'attachment_upload_failed') return { code: 409, body: { error: 'attachment_upload_failed', data: safeData } };
+  if (msg === 'attachment_upload_stalled') return { code: 409, body: { error: 'attachment_upload_stalled', data: safeData } };
+  if (msg === 'missing_staged_prompt') return { code: 409, body: { error: 'missing_staged_prompt', data: safeData } };
+  if (msg === 'prompt_focus_failed') return { code: 409, body: { error: msg, data: safeData } };
+  if (msg === 'prompt_staging_failed') return { code: 409, body: { error: msg, ...stagingFailureFields(safeData), data: safeData } };
+  if (msg === 'send_not_triggered') return { code: 409, body: { error: 'send_not_triggered', data: safeData } };
+  if (msg === 'composer_submit_disabled') return { code: 409, body: { error: 'composer_submit_disabled', data: safeData } };
+  if (msg === 'submission_not_recorded') return { code: 500, body: { error: 'submission_not_recorded', data: safeData } };
+  if (msg === 'shared_chat_materialization_failed') return { code: 409, body: { error: 'shared_chat_materialization_failed', data: safeData } };
   if (msg === 'conversation-not-live-bound') return { code: 409, body: { error: 'conversation-not-live-bound' } };
   if (msg === 'missing_tabId') return { code: 400, body: { error: 'missing_tabId' } };
   if (msg === 'missing_key') return { code: 400, body: { error: 'missing_key' } };
   if (msg === 'missing_run_id') return { code: 400, body: { error: 'missing_run_id' } };
   if (msg === 'run_not_found') return { code: 404, body: { error: 'run_not_found' } };
   if (msg === 'run_not_retryable') return { code: 409, body: { error: 'run_not_retryable' } };
-  if (msg === 'run_mode_recheck_unsupported' || msg === 'run_answer_identity_missing' || msg === 'run_metadata_unavailable') return { code: 409, body: { error: msg, data: error?.data || null } };
+  if (msg === 'run_mode_recheck_unsupported' || msg === 'run_answer_identity_missing' || msg === 'run_metadata_unavailable') return { code: 409, body: { error: msg, data: safeData } };
   if (msg === 'run_wait_unsupported') return { code: 409, body: { error: 'run_wait_unsupported' } };
-  if (msg === 'tab_busy') return { code: 409, body: { error: 'tab_busy', data: error?.data || null } };
+  if (msg === 'tab_busy') return { code: 409, body: { error: 'tab_busy', data: safeData } };
   if (msg === 'key_vendor_mismatch') return { code: 409, body: { error: 'key_vendor_mismatch' } };
   if (msg === 'tab_not_found') return { code: 404, body: { error: 'tab_not_found' } };
-  if (msg === 'selector_conflict') return { code: 400, body: { error: 'selector_conflict', data: error?.data || null } };
+  if (msg === 'selector_conflict') return { code: 400, body: { error: 'selector_conflict', data: safeData } };
   if (msg === 'tab_closed') return { code: 409, body: { error: 'tab_closed' } };
   if (msg === 'default_tab_protected') return { code: 409, body: { error: 'default_tab_protected' } };
   if (msg === 'max_tabs_reached') return { code: 409, body: { error: 'max_tabs_reached' } };
-  if (msg === 'rate_limited') return { code: 429, body: { error: 'rate_limited', ...(error?.data || {}) } };
-  if (msg === 'query_aborted') return { code: 409, body: { error: 'query_aborted', data: error?.data || null } };
-  if (msg === 'timeout_waiting_for_navigation') return { code: 408, body: { error: 'timeout_waiting_for_navigation', data: error?.data || null } };
-  if (msg === 'timeout_waiting_for_prompt') return { code: 408, body: { error: 'timeout_waiting_for_prompt', data: error?.data || null } };
-  if (msg === 'timeout_waiting_for_response') return { code: 408, body: { error: 'timeout_waiting_for_response', data: error?.data || null } };
+  if (msg === 'rate_limited') return { code: 429, body: { error: 'rate_limited', ...(safeData || {}) } };
+  if (msg === 'query_aborted') return { code: 409, body: { error: 'query_aborted', data: safeData } };
+  if (msg === 'timeout_waiting_for_navigation') return { code: 408, body: { error: 'timeout_waiting_for_navigation', data: safeData } };
+  if (msg === 'timeout_waiting_for_prompt') return { code: 408, body: { error: 'timeout_waiting_for_prompt', data: safeData } };
+  if (msg === 'timeout_waiting_for_response') return { code: 408, body: { error: 'timeout_waiting_for_response', data: safeData } };
   if (msg === 'response_reconcile_timeout') {
     const recovery = parseResponseRecovery(error?.data?.recovery);
+    const responseDebug = parseResponseDebug(error?.data?.responseDebug);
     return {
       code: 408,
       body: {
         error: 'response_reconcile_timeout',
         data: {
           label: 'Response reconciliation timed out',
-          detail: reconcileTimeoutDetail(parseResponseDebug(error?.data?.responseDebug)),
-          conversationUrl: String(error?.data?.conversationUrl || '').trim() || null,
-          responseDebug: parseResponseDebug(error?.data?.responseDebug),
+          detail: reconcileTimeoutDetail(responseDebug),
+          conversationUrl: String(safeData?.conversationUrl || '').trim() || null,
+          responseDebug,
           recovery
         }
       }
     };
   }
-  if (msg === 'artifacts_folder_open_failed') return { code: 500, body: { error: 'artifacts_folder_open_failed', data: error?.data || null } };
-  if (msg === 'artifact_save_failed') return { code: 500, body: { error: 'artifact_save_failed', data: error?.data || null } };
-  if (msg === 'research_requires_chatgpt') return { code: 409, body: { error: 'research_requires_chatgpt', data: error?.data || null } };
-  if (msg === 'research_mode_activation_failed') return { code: 409, body: { error: 'research_mode_activation_failed', data: error?.data || null } };
-  if (msg === 'mode_intent_activation_failed') return { code: 409, body: { error: 'mode_intent_activation_failed', data: error?.data || null } };
-  if (msg === 'chat_surface_activation_failed') return { code: 409, body: { error: 'chat_surface_activation_failed', data: error?.data || null } };
-  if (msg === 'project_unavailable' || msg === 'run_location_mismatch' || msg === 'read_location_mismatch') return { code: 409, body: { error: msg, data: error?.data || null } };
+  if (msg === 'artifacts_folder_open_failed') return { code: 500, body: { error: 'artifacts_folder_open_failed', data: safeData } };
+  if (msg === 'artifact_save_failed') return { code: 500, body: { error: 'artifact_save_failed', data: safeData } };
+  if (msg === 'research_requires_chatgpt') return { code: 409, body: { error: 'research_requires_chatgpt', data: safeData } };
+  if (msg === 'research_mode_activation_failed') return { code: 409, body: { error: 'research_mode_activation_failed', data: safeData } };
+  if (msg === 'mode_intent_activation_failed') return { code: 409, body: { error: 'mode_intent_activation_failed', data: safeData } };
+  if (msg === 'chat_surface_activation_failed') return { code: 409, body: { error: 'chat_surface_activation_failed', data: safeData } };
+  if (msg === 'project_unavailable' || msg === 'run_location_mismatch' || msg === 'read_location_mismatch') return { code: 409, body: { error: msg, data: safeData } };
   if (Object.hasOwn(DOT_HTTP_ERROR_STATUS, msg)) {
     const data = {};
     if (typeof error?.data?.runId === 'string') {
-      try { Object.assign(data, { runId: error.data.runId }, parseDotRunFields(error.data)); } catch {}
+      try { Object.assign(data, { runId: redactForbiddenSecrets(error.data.runId) }, parseDotRunFields(error.data)); } catch {}
     }
     if (msg === 'dot_binding_mismatch' && Array.isArray(error?.data?.mismatchedFields)) {
       data.mismatchedFields = error.data.mismatchedFields.filter((field) => ['conversationId', 'roomId', 'peerAeonId', 'accountKey', 'dotUrl'].includes(field));
     }
     if (msg === 'dot_binding_unconfirmed' && DOT_PAGE_FAILURE_REASONS.includes(error?.data?.reason)) data.reason = error.data.reason;
-    if (msg === 'dot_message_too_large' && typeof error?.data?.messageId === 'string' && Number.isSafeInteger(error?.data?.requiredChars)) Object.assign(data, { messageId: error.data.messageId, requiredChars: error.data.requiredChars });
+    if (msg === 'dot_message_too_large' && typeof error?.data?.messageId === 'string' && Number.isSafeInteger(error?.data?.requiredChars)) {
+      Object.assign(data, { messageId: redactForbiddenSecrets(error.data.messageId), requiredChars: error.data.requiredChars });
+    }
     return { code: DOT_HTTP_ERROR_STATUS[msg], body: { error: msg, ...(Object.keys(data).length ? { data } : {}) } };
   }
-  if (msg === 'model_intent_activation_failed') return { code: 409, body: { error: 'model_intent_activation_failed', data: error?.data || null } };
+  if (msg === 'model_intent_activation_failed') return { code: 409, body: { error: 'model_intent_activation_failed', data: safeData } };
   const transcript = transcriptHttpError(error);
   if (transcript.body.error !== 'internal_error') return transcript;
   const catalog = catalogHttpError(error);
@@ -313,15 +306,29 @@ export function createHttpRouter({ host, serverId, tokenRef, getGovernor, record
     } catch (error) {
       // A blocking run that failed carries its run id and failure record, so
       // the caller learns whether the prompt reached the provider.
-      const runFailure = error?.runFailure || {};
+      const rawRunFailure = error?.runFailure && typeof error.runFailure === 'object' ? error.runFailure : null;
+      const runFailure = rawRunFailure
+        ? {
+            ...rawRunFailure,
+            ...(rawRunFailure.failure && typeof rawRunFailure.failure === 'object'
+              ? {
+                  failure: {
+                    ...rawRunFailure.failure,
+                    ...(typeof rawRunFailure.failure.detail === 'string'
+                      ? { detail: redactForbiddenSecrets(rawRunFailure.failure.detail) }
+                      : {})
+                  }
+                }
+              : {})
+          }
+        : {};
       const mapped = mapErrorToHttp(error);
       if (mapped) return sendJson(res, mapped.code, { ...mapped.body, ...runFailure });
-      const rawMessage = error?.message || String(error);
-      const safeMessage = detectForbiddenSecret(rawMessage).forbidden ? sanitizeBrowserText(rawMessage) : rawMessage;
+      const sanitized = sanitizeErrorPayload(error);
       return sendJson(res, 500, {
         error: 'internal_error',
-        message: safeMessage,
-        data: sanitizeErrorPayload(error?.data || null),
+        message: sanitized.message,
+        data: sanitized.data ?? null,
         ...runFailure
       });
     }

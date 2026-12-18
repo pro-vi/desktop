@@ -123,6 +123,17 @@ function cursorStart(snapshot, cursor) {
   return index + 1;
 }
 
+function readPageTurn(turn) {
+  return Object.freeze({
+    turnId: turn.turnId,
+    ordinal: turn.ordinal,
+    identity: turn.identity,
+    role: turn.role,
+    rawRole: turn.rawRole,
+    text: turn.text
+  });
+}
+
 function transcriptPage(snapshot, start, limit, maxTextChars) {
   const limitEnd = Math.min(snapshot.turns.length, start + limit);
   let end = start;
@@ -235,7 +246,10 @@ export function createTranscriptReadService({
     const startOrdinal = cursorStart(selectedSnapshot, request.cursor);
     const page = transcriptPage(selectedSnapshot, startOrdinal, request.limit, maxPageTextChars);
     const endOrdinal = page.endOrdinal;
-    const structuredTurns = selectedSnapshot.turns.slice(startOrdinal, endOrdinal);
+    const rawTurns = selectedSnapshot.turns.slice(startOrdinal, endOrdinal);
+    const structuredTurns = selectedSnapshot.normalizationVersion === 1
+      ? rawTurns
+      : rawTurns.map(readPageTurn);
     const identityKey = formatConversationIdentity(request.identity);
     const citations = structuredTurns.map(({ turnId }) => ({
       identity: identityKey,

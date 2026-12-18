@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
+import * as privacyProjection from '../privacy-projection.mjs';
 import {
   assertNoForbiddenSecrets,
   detectForbiddenSecret,
@@ -104,4 +105,58 @@ test('privacy projection sanitizes error payloads and drops sensitive fields', (
   assert.equal(safe.data.availableOptions.models[0].signedUrl, undefined);
   assert.equal(safe.data.availableOptions.models[0].label, 'GPT-6.3 Astra');
   assert.equal(redactForbiddenSecrets('Bearer secret_token_123456789'), '[redacted-secret]');
+});
+
+test('privacy projection omits dead excluded-type export and allowlists typed error metadata while stripping unlisted or sensitive keys', () => {
+  assert.equal(Object.hasOwn(privacyProjection, 'INTERNAL_EXCLUDED_CONTENT_TYPES'), false);
+
+  const safe = sanitizeErrorPayload({
+    code: 'model_intent_unsupported',
+    message: 'rejected https://files.oaiusercontent.com/bad?sig=secret999',
+    data: {
+      vendorId: 'chatgpt',
+      axis: 'model',
+      requested: 'Bearer token_secret_1234567890',
+      supported: ['chat', 'work'],
+      candidates: [{ label: 'GPT-6.3 Astra', Cookie: '__Secure-1PSID=leak1234567890' }],
+      availableOptions: {
+        models: [
+          {
+            label: 'GPT-6.3 Astra',
+            compatibleEfforts: [{ label: 'High', sliderIndex: 5, download_url: 'https://files.oaiusercontent.com/a?sig=1' }]
+          }
+        ]
+      },
+      providerSlots: { chatgpt: { active: 1, limit: 2 } },
+      activeQuery: { runId: 'run-1', tabId: 'tab-1' },
+      firstDifference: { index: 4, expected: 'abc', staged: 'abd' },
+      retryAfterMs: 1500,
+      Cookie: 'session=abc1234567890',
+      Authorization: 'Bearer abc1234567890',
+      signedUrl: 'https://files.oaiusercontent.com/dl?sig=secret',
+      rawHtml: '<div>sensitive</div>',
+      body: 'raw upstream body',
+      unlistedSecretField: 'should-be-dropped'
+    }
+  });
+
+  assert.equal(detectForbiddenSecret(JSON.stringify(safe)).forbidden, false);
+  assert.equal(safe.data.vendorId, 'chatgpt');
+  assert.equal(safe.data.axis, 'model');
+  assert.equal(safe.data.requested, '[redacted-secret]');
+  assert.deepEqual(safe.data.supported, ['chat', 'work']);
+  assert.equal(safe.data.candidates[0].label, 'GPT-6.3 Astra');
+  assert.equal(safe.data.candidates[0].Cookie, undefined);
+  assert.equal(safe.data.availableOptions.models[0].compatibleEfforts[0].sliderIndex, 5);
+  assert.equal(safe.data.availableOptions.models[0].compatibleEfforts[0].download_url, undefined);
+  assert.deepEqual(safe.data.providerSlots, { chatgpt: { active: 1, limit: 2 } });
+  assert.deepEqual(safe.data.activeQuery, { runId: 'run-1', tabId: 'tab-1' });
+  assert.deepEqual(safe.data.firstDifference, { index: 4, expected: 'abc', staged: 'abd' });
+  assert.equal(safe.data.retryAfterMs, 1500);
+  assert.equal(safe.data.Cookie, undefined);
+  assert.equal(safe.data.Authorization, undefined);
+  assert.equal(safe.data.signedUrl, undefined);
+  assert.equal(safe.data.rawHtml, undefined);
+  assert.equal(safe.data.body, undefined);
+  assert.equal(safe.data.unlistedSecretField, undefined);
 });

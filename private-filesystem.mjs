@@ -190,6 +190,40 @@ export function createPrivateFileSystem({
     await syncDirectory(directoryPath);
   }
 
+  async function statPrivateFile(filePath, {
+    maxBytes = 64 * 1024 * 1024,
+    boundaryPath
+  } = {}) {
+    const limit = Number.isSafeInteger(maxBytes) && maxBytes > 0 ? maxBytes : 64 * 1024 * 1024;
+    const parentExists = await walkPrivateDirectories(path.dirname(filePath), {
+      boundaryPath,
+      create: false
+    });
+    if (!parentExists) {
+      const error = new Error('private_file_missing');
+      error.code = 'ENOENT';
+      throw error;
+    }
+    const stat = await operations.lstat(filePath, { bigint: true });
+    if (stat.isSymbolicLink()) throw privateFileError('private_file_symlink');
+    if (!stat.isFile()) throw privateFileError('private_path_not_file');
+    if (Number(stat.nlink ?? 1) !== 1) throw privateFileError('private_file_link_count');
+    if (process.platform !== 'win32' && (Number(stat.mode) & 0o777) !== PRIVATE_FILE_MODE) {
+      throw privateFileError('private_file_mode');
+    }
+    const size = Number(stat.size);
+    if (!Number.isSafeInteger(size) || size < 0 || size > limit) {
+      throw privateFileError('private_file_size_limit');
+    }
+    return Object.freeze({
+      dev: String(stat.dev ?? ''),
+      ino: String(stat.ino ?? ''),
+      size,
+      mtimeNs: String(stat.mtimeNs ?? stat.mtimeMs ?? ''),
+      ctimeNs: String(stat.ctimeNs ?? stat.ctimeMs ?? '')
+    });
+  }
+
   async function readPrivateFile(filePath, {
     maxBytes = 64 * 1024 * 1024,
     boundaryPath
@@ -317,6 +351,7 @@ export function createPrivateFileSystem({
     publishImmutable,
     replaceFile,
     settleReplacement,
+    statPrivateFile,
     readPrivateFile,
     settleImmutable,
     pathKind

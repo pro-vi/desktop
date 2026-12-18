@@ -16,13 +16,25 @@ import { assertServedLocation, conversationIdFromUrl } from '../conversation-loc
 import { getTabMeta, resolveTab, runExclusive } from '../tab-targets.mjs';
 import { parseBody, sendJson } from '../router.mjs';
 
+async function removeDownloadedFileWithin(rawPath, outDir) {
+  if (!rawPath) return;
+  try {
+    assertWithin({
+      filePath: path.resolve(rawPath),
+      allowedRoots: [path.resolve(outDir)]
+    });
+    await fs.rm(rawPath, { force: true }).catch(() => {});
+  } catch {}
+}
+
 async function registerConversationArtifactOutcome({
   stateDir,
   tabs,
   tabId,
   outDir,
   controllerOutcome,
-  localArtifactIndex = null
+  localArtifactIndex = null,
+  pendingIndexRecords = null
 }) {
   const artifactKey = String(controllerOutcome?.artifactKey || '');
   if (controllerOutcome?.status !== 'downloaded') {
@@ -52,8 +64,8 @@ async function registerConversationArtifactOutcome({
       source: null,
       meta: { conversationArtifact: provenance }
     });
-    if (localArtifactIndex && typeof localArtifactIndex.recordDownload === 'function' && provenance.schemaVersion === 2) {
-      await localArtifactIndex.recordDownload({
+    if (localArtifactIndex && provenance.schemaVersion === 2) {
+      const indexEntry = {
         fileKey: artifactKey,
         identity: {
           provider: provenance.provider,
@@ -70,7 +82,12 @@ async function registerConversationArtifactOutcome({
           : Number.isSafeInteger(ready?.stat?.size) ? ready.stat.size : null,
         sha256: typeof controllerOutcome.sha256 === 'string' ? controllerOutcome.sha256 : null,
         savedAt: record.savedAt
-      });
+      };
+      if (Array.isArray(pendingIndexRecords) && typeof localArtifactIndex.recordDownloads === 'function') {
+        pendingIndexRecords.push({ entry: indexEntry, rawPath, artifactKey });
+      } else if (typeof localArtifactIndex.recordDownload === 'function') {
+        await localArtifactIndex.recordDownload(indexEntry);
+      }
     }
     return parseConversationArtifactDownloadOutcome({
       status: 'saved',
@@ -86,15 +103,7 @@ async function registerConversationArtifactOutcome({
       provenance
     });
   } catch {
-    if (rawPath) {
-      try {
-        assertWithin({
-          filePath: path.resolve(rawPath),
-          allowedRoots: [path.resolve(outDir)]
-        });
-        await fs.rm(rawPath, { force: true }).catch(() => {});
-      } catch {}
-    }
+    await removeDownloadedFileWithin(rawPath, outDir);
     return parseConversationArtifactDownloadOutcome({
       status: 'download_failed',
       artifactKey,
@@ -410,10 +419,13 @@ export function createConversationRoutes({
             else outcomesByKey.set(artifactKey, controllerOutcome);
           }
           const outcomes = [];
+          const pendingIndexRecords = [];
           for (const artifactKey of downloadRequest.artifactKeys) {
             const controllerOutcome = duplicateKeys.has(artifactKey)
               ? null
               : outcomesByKey.get(artifactKey);
+            const outcomeIndex = outcomes.length;
+            const itemPending = [];
             try {
               outcomes.push(await registerConversationArtifactOutcome({
                 stateDir,
@@ -421,18 +433,40 @@ export function createConversationRoutes({
                 tabId,
                 outDir,
                 localArtifactIndex,
+                pendingIndexRecords: itemPending,
                 controllerOutcome: controllerOutcome || {
                   status: 'download_failed',
                   artifactKey,
                   reason: 'artifact_invalid'
                 }
               }));
+              for (const pending of itemPending) {
+                pendingIndexRecords.push({ ...pending, outcomeIndex });
+              }
             } catch {
               outcomes.push(parseConversationArtifactDownloadOutcome({
                 status: 'download_failed',
                 artifactKey,
                 reason: 'artifact_invalid'
               }));
+            }
+          }
+          if (pendingIndexRecords.length > 0 && localArtifactIndex && typeof localArtifactIndex.recordDownloads === 'function') {
+            try {
+              await localArtifactIndex.recordDownloads(pendingIndexRecords.map((item) => item.entry));
+            } catch {
+              for (const pending of pendingIndexRecords) {
+                try {
+                  await localArtifactIndex.recordDownload(pending.entry);
+                } catch {
+                  await removeDownloadedFileWithin(pending.rawPath, outDir);
+                  outcomes[pending.outcomeIndex] = parseConversationArtifactDownloadOutcome({
+                    status: 'download_failed',
+                    artifactKey: pending.artifactKey,
+                    reason: 'artifact_invalid'
+                  });
+                }
+              }
             }
           }
           const batch = parseConversationArtifactDownloadBatch({

@@ -5,17 +5,6 @@
 // filenames and visible prose or Markdown code blocks.
 
 export const VISIBLE_CONTENT_TYPES = Object.freeze(['text', 'multimodal_text', 'code_visible']);
-export const INTERNAL_EXCLUDED_CONTENT_TYPES = Object.freeze([
-  'thoughts',
-  'reasoning_recap',
-  'user_editable_context',
-  'model_editable_context',
-  'code',
-  'execution_output',
-  'system_error',
-  'tether_browsing_display',
-  'tether_quote'
-]);
 
 const FORBIDDEN_RULES = Object.freeze([
   {
@@ -120,7 +109,6 @@ export function isVisibleProviderContent({
   if (normalizedRole !== 'user' && normalizedRole !== 'assistant') return false;
   const normalizedType = String(contentType || '').trim().toLowerCase();
   if (!VISIBLE_CONTENT_TYPES.includes(normalizedType)) return false;
-  if (INTERNAL_EXCLUDED_CONTENT_TYPES.includes(normalizedType)) return false;
   return true;
 }
 
@@ -142,23 +130,57 @@ export function projectVisibleTurnContent({
   return trimmed.length > 0 ? trimmed : null;
 }
 
-const SAFE_ERROR_DATA_SCALAR_KEYS = Object.freeze([
-  'field', 'reason', 'provider', 'vendorId', 'tabId', 'status', 'code',
-  'failureStage', 'pageVisibility', 'expectedProvider', 'actualProvider',
+const SAFE_ERROR_DATA_KEYS = Object.freeze([
+  // Identity, location, scope, and provider routing
+  'provider', 'vendorId', 'vendor', 'urlProvider', 'tabId', 'key', 'tabKey', 'scope',
+  'profileScopeId', 'expectedProvider', 'actualProvider',
   'expectedAccountIndex', 'actualAccountIndex', 'expectedSuffix', 'actualSuffix',
-  'maxBytes', 'actualBytes', 'limit', 'timeoutMs', 'requested', 'axis'
+  'expectedIdentity', 'actualIdentity', 'expectedConversationId', 'actualConversationId',
+  'origin', 'pathname', 'url', 'conversationUrl', 'sourceUrl', 'projectUrl', 'servedUrl',
+  'targetUrl', 'currentUrl', 'expectedUrl', 'actualUrl', 'chatUrl',
+  'location', 'expectedLocation', 'actualLocation', 'supportedProviders', 'supportedVendors',
+  // Validation, contract, and file diagnostics
+  'field', 'fields', 'reason', 'status', 'code', 'kind', 'mode', 'name', 'target', 'retryable',
+  'capability', 'items', 'artifactKey',
+  'file', 'files', 'path', 'filePath', 'folderPath', 'outDir', 'input', 'metadataPath',
+  'fileKey', 'turnId', 'providerMessageId',
+  // Picker and model/mode/surface/fast intents
+  'axis', 'requested', 'expected', 'observed', 'supported', 'candidates', 'availableOptions',
+  'model', 'modelIntent', 'normalizedModelIntent', 'modeIntent', 'legacyModeIntent',
+  'effort', 'surface', 'fast',
+  'targetIntent', 'activeMode', 'impliedSurface', 'shown', 'modeVerification',
+  'modeIntentProvenance', 'modelIntentProvenance', 'generatesImages', 'imageModel',
+  // Run lifecycle, pacing, timeouts, staging, and browser UI diagnostics
+  'runId', 'stage', 'failureStage', 'phase', 'step', 'pageVisibility',
+  'blocked', 'blockedKind', 'submission', 'previousSubmission',
+  'activeQuery', 'providerSlots', 'retryAfterMs', 'legacyReason',
+  'timeoutMs', 'limitMs', 'durationMs', 'elapsedMs', 'waitedMs', 'maxBytes', 'actualBytes', 'maxChars', 'actualChars', 'limit',
+  'count', 'index', 'userTurns', 'assistantTurns', 'expectedChars', 'stagedChars', 'firstDifference',
+  'missing', 'extra', 'unexpected', 'draftAttachments', 'pendingText',
+  'detail', 'notice', 'preview', 'answerText', 'imagesShown', 'savedImages', 'recoveredBy',
+  'sendDebug', 'state', 'lastState', 'trigger', 'attempts',
+  'outputManifest', 'exportState', 'responseDebug', 'recovery'
+]);
+
+const SENSITIVE_NESTED_ERROR_KEYS = new Set([
+  'cookie', 'cookies', 'set-cookie', 'setcookie',
+  'authorization', 'auth', 'token', 'accesstoken', 'access_token', 'sessiontoken', 'session_token',
+  'headers', 'header', 'signedurl', 'signed_url', 'downloadurl', 'download_url',
+  'rawhtml', 'raw_html', 'body', 'secret', 'password', 'credentials'
 ]);
 
 function sanitizeSafeValue(value, depth = 0) {
-  if (value === null || value === undefined) return value ?? null;
-  if (typeof value === 'boolean' || typeof value === 'number') return value;
-  if (typeof value === 'string') return redactForbiddenSecrets(value).slice(0, 400);
-  if (depth >= 4) return null;
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'string') return redactForbiddenSecrets(value).slice(0, 2_000);
+  if (depth >= 6) return null;
   if (Array.isArray(value)) return value.slice(0, 50).map((item) => sanitizeSafeValue(item, depth + 1));
   if (typeof value === 'object') {
     const out = {};
     for (const [k, v] of Object.entries(value)) {
-      if (['cookie', 'cookies', 'authorization', 'token', 'headers', 'signedUrl', 'downloadUrl', 'rawHtml', 'body'].includes(k)) {
+      if (v === undefined) continue;
+      if (SENSITIVE_NESTED_ERROR_KEYS.has(k.toLowerCase()) || detectForbiddenSecret(k).forbidden) {
         continue;
       }
       out[k] = sanitizeSafeValue(v, depth + 1);
@@ -178,13 +200,10 @@ export function sanitizeErrorPayload(errorLike) {
   const message = redactForbiddenSecrets(rawMessage).replace(/[^\x20-\x7E\n]+/g, ' ').trim().slice(0, 400) || code;
   const data = {};
   if (errorLike?.data && typeof errorLike.data === 'object' && !Array.isArray(errorLike.data)) {
-    for (const key of SAFE_ERROR_DATA_SCALAR_KEYS) {
-      if (Object.hasOwn(errorLike.data, key)) {
+    for (const key of SAFE_ERROR_DATA_KEYS) {
+      if (Object.hasOwn(errorLike.data, key) && errorLike.data[key] !== undefined) {
         data[key] = sanitizeSafeValue(errorLike.data[key], 0);
       }
-    }
-    if (errorLike.data.availableOptions && typeof errorLike.data.availableOptions === 'object') {
-      data.availableOptions = sanitizeSafeValue(errorLike.data.availableOptions, 0);
     }
   }
   const result = Object.keys(data).length > 0 ? { code, message, data } : { code, message };

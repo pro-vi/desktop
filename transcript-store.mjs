@@ -48,6 +48,16 @@ export const TRANSCRIPT_SYNC_FAILURE_REASONS = Object.freeze([
 ]);
 
 const STATE_KEYS = Object.freeze(['schemaVersion', 'revision', 'sources', 'attempts', 'deletedSources']);
+const GENERATIONS_KEYS = Object.freeze(['schemaVersion', 'byIdentity', 'revokedLifetimes']);
+const GENERATION_ENTRY_KEYS = Object.freeze([
+  'sourceId',
+  'sourceLifetimeId',
+  'mutationGeneration',
+  'freshnessGeneration',
+  'lastFreshAt',
+  'mutationState',
+  'expectedDocumentUrl'
+]);
 const LEGACY_SOURCE_KEYS = Object.freeze([
   'schemaVersion', 'id', 'identity', 'label', 'tags', 'key', 'target', 'enabled',
   'latestLiveSnapshot', 'lastAttemptId', 'createdAt', 'updatedAt'
@@ -491,11 +501,26 @@ export function createTranscriptStore({
   const filePath = path.join(root, 'state.json');
   const generationsPath = path.join(root, 'generations.json');
   let durableState = emptyState();
+  let sourceById = new Map();
+  let sourceByIdentityKey = new Map();
+  let attemptById = new Map();
   let generationState = { schemaVersion: GENERATIONS_SCHEMA_VERSION, byIdentity: {}, revokedLifetimes: [] };
   let loadPromise = null;
   let reloadPromise = null;
   let queue = Promise.resolve();
   let writeUncertain = false;
+  let uncertainStateWrite = false;
+
+  function setDurableState(nextState) {
+    durableState = nextState;
+    sourceById = new Map();
+    sourceByIdentityKey = new Map();
+    for (const source of nextState.sources) {
+      sourceById.set(source.id, source);
+      sourceByIdentityKey.set(canonicalIdentityKey(source.identity), source);
+    }
+    attemptById = new Map(nextState.attempts.map((attempt) => [attempt.id, attempt]));
+  }
 
   function emptyGenerations() {
     return { schemaVersion: GENERATIONS_SCHEMA_VERSION, byIdentity: {}, revokedLifetimes: [] };
@@ -507,7 +532,7 @@ export function createTranscriptStore({
 
   function resolveIdentityKey(identityOrKey) {
     if (typeof identityOrKey === 'string') {
-      const source = durableState.sources.find((s) => s.id === identityOrKey);
+      const source = sourceById.get(identityOrKey);
       if (source) return canonicalIdentityKey(source.identity);
       if (identityOrKey.includes('/')) return identityOrKey;
       throw storeError('transcript_source_not_found');
@@ -515,8 +540,8 @@ export function createTranscriptStore({
     return canonicalIdentityKey(parseConversationIdentity(identityOrKey));
   }
 
-  function ensureGenEntry(identityKey, { sourceId = null, latestLiveSnapshot = null, updatedAt = null } = {}) {
-    let entry = generationState.byIdentity[identityKey];
+  function ensureGenEntryOn(targetGen, identityKey, { sourceId = null, latestLiveSnapshot = null, updatedAt = null } = {}) {
+    let entry = targetGen.byIdentity[identityKey];
     if (!entry) {
       entry = {
         sourceId,
@@ -527,7 +552,7 @@ export function createTranscriptStore({
         mutationState: 'idle',
         expectedDocumentUrl: null
       };
-      generationState.byIdentity[identityKey] = entry;
+      targetGen.byIdentity[identityKey] = entry;
       return entry;
     }
     if (sourceId !== null && entry.sourceId !== sourceId) {
@@ -535,8 +560,11 @@ export function createTranscriptStore({
       // Only a re-tracked source replacing a prior tracked source receives a
       // fresh lifetime id; an untracked ad-hoc entry being registered for the
       // first time preserves its lifetime so an in-flight capture can commit.
-      if (hadPreviousSource && entry.sourceLifetimeId && !generationState.revokedLifetimes.includes(entry.sourceLifetimeId)) {
-        generationState.revokedLifetimes.push(entry.sourceLifetimeId);
+      if (hadPreviousSource && entry.sourceLifetimeId && !targetGen.revokedLifetimes.includes(entry.sourceLifetimeId)) {
+        targetGen.revokedLifetimes.push(entry.sourceLifetimeId);
+        if (targetGen.revokedLifetimes.length > 1024) {
+          targetGen.revokedLifetimes = targetGen.revokedLifetimes.slice(-1024);
+        }
       }
       entry.sourceId = sourceId;
       if (hadPreviousSource) {
@@ -551,37 +579,75 @@ export function createTranscriptStore({
   }
 
   function parseGenerationsPayload(raw) {
-    if (!isRecord(raw) || raw.schemaVersion !== GENERATIONS_SCHEMA_VERSION || !isRecord(raw.byIdentity)) {
-      return emptyGenerations();
+    if (!isRecord(raw)) throw storeError('transcript_store_corrupt_state');
+    if (Number.isSafeInteger(raw.schemaVersion) && raw.schemaVersion !== GENERATIONS_SCHEMA_VERSION) {
+      throw storeError('transcript_store_schema_unsupported');
+    }
+    requireExact(raw, GENERATIONS_KEYS);
+    if (raw.schemaVersion !== GENERATIONS_SCHEMA_VERSION) {
+      throw storeError('transcript_store_corrupt_state');
+    }
+    if (!isRecord(raw.byIdentity) || !Array.isArray(raw.revokedLifetimes)) {
+      throw storeError('transcript_store_corrupt_state');
     }
     const byIdentity = {};
     for (const [identityKey, item] of Object.entries(raw.byIdentity)) {
-      if (!isRecord(item)) continue;
-      const mutationGeneration = Number.isSafeInteger(item.mutationGeneration) && item.mutationGeneration >= 0
-        ? item.mutationGeneration
-        : 0;
-      const rawMutationState = MUTATION_STATES.includes(item.mutationState) ? item.mutationState : 'idle';
+      if (typeof identityKey !== 'string' || !identityKey.trim()) {
+        throw storeError('transcript_store_corrupt_state');
+      }
+      requireExact(item, GENERATION_ENTRY_KEYS);
+      const sourceId = item.sourceId === null ? null : parseSafeId(item.sourceId);
+      if (typeof item.sourceLifetimeId !== 'string' || !item.sourceLifetimeId.trim()) {
+        throw storeError('transcript_store_corrupt_state');
+      }
+      if (!Number.isSafeInteger(item.mutationGeneration) || item.mutationGeneration < 0) {
+        throw storeError('transcript_store_corrupt_state');
+      }
+      if (
+        item.freshnessGeneration !== null &&
+        (!Number.isSafeInteger(item.freshnessGeneration) || item.freshnessGeneration < 0)
+      ) {
+        throw storeError('transcript_store_corrupt_state');
+      }
+      const lastFreshAt = item.lastFreshAt === null ? null : parseIsoDateTime(item.lastFreshAt);
+      if (!MUTATION_STATES.includes(item.mutationState)) {
+        throw storeError('transcript_store_corrupt_state');
+      }
+      if (
+        item.expectedDocumentUrl !== null &&
+        (typeof item.expectedDocumentUrl !== 'string' || !item.expectedDocumentUrl.trim())
+      ) {
+        throw storeError('transcript_store_corrupt_state');
+      }
       // Any send still marked pending across a process restart becomes
       // submission_uncertain so pre-restart snapshots are never served as fresh.
-      const mutationState = rawMutationState === 'pending_send' ? 'submission_uncertain' : rawMutationState;
+      const mutationState = item.mutationState === 'pending_send' ? 'submission_uncertain' : item.mutationState;
       byIdentity[identityKey] = {
-        sourceId: typeof item.sourceId === 'string' ? item.sourceId : null,
-        sourceLifetimeId: typeof item.sourceLifetimeId === 'string' && item.sourceLifetimeId.trim()
-          ? item.sourceLifetimeId
-          : newLifetimeId(),
-        mutationGeneration,
-        freshnessGeneration: Number.isSafeInteger(item.freshnessGeneration) && item.freshnessGeneration >= 0
-          ? item.freshnessGeneration
-          : null,
-        lastFreshAt: typeof item.lastFreshAt === 'string' ? item.lastFreshAt : null,
+        sourceId,
+        sourceLifetimeId: item.sourceLifetimeId,
+        mutationGeneration: item.mutationGeneration,
+        freshnessGeneration: item.freshnessGeneration,
+        lastFreshAt,
         mutationState,
-        expectedDocumentUrl: typeof item.expectedDocumentUrl === 'string' ? item.expectedDocumentUrl : null
+        expectedDocumentUrl: item.expectedDocumentUrl
       };
     }
-    const revokedLifetimes = Array.isArray(raw.revokedLifetimes)
-      ? [...new Set(raw.revokedLifetimes.filter((v) => typeof v === 'string' && v.trim()))].slice(-1024)
-      : [];
-    return { schemaVersion: GENERATIONS_SCHEMA_VERSION, byIdentity, revokedLifetimes };
+    const revokedLifetimes = [];
+    const seenRevoked = new Set();
+    for (const value of raw.revokedLifetimes) {
+      if (typeof value !== 'string' || !value.trim()) {
+        throw storeError('transcript_store_corrupt_state');
+      }
+      if (!seenRevoked.has(value)) {
+        seenRevoked.add(value);
+        revokedLifetimes.push(value);
+      }
+    }
+    return {
+      schemaVersion: GENERATIONS_SCHEMA_VERSION,
+      byIdentity,
+      revokedLifetimes: revokedLifetimes.slice(-1024)
+    };
   }
 
   function reconcileGenerationsWithState(loadedGen, state) {
@@ -625,31 +691,59 @@ export function createTranscriptStore({
   }
 
   async function loadGenerations(state) {
-    let kind = 'missing';
+    let kind;
     try {
       kind = await fileSystem.pathKind(generationsPath, { boundaryPath: stateDir });
-    } catch {
-      kind = 'missing';
+    } catch (error) {
+      if (typeof error?.code === 'string' && error.code.startsWith('private_')) {
+        throw storeError('transcript_store_corrupt_state');
+      }
+      throw storeError('transcript_store_io');
+    }
+    if (kind === 'missing') {
+      return reconcileGenerationsWithState(emptyGenerations(), state);
     }
     if (kind !== 'file') {
-      generationState = reconcileGenerationsWithState(emptyGenerations(), state);
-      return;
+      throw storeError('transcript_store_corrupt_state');
     }
+    let bytes;
     try {
-      const bytes = await fileSystem.readPrivateFile(generationsPath, {
+      bytes = await fileSystem.readPrivateFile(generationsPath, {
         maxBytes: maxStateBytes,
         boundaryPath: stateDir
       });
-      const raw = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
-      generationState = reconcileGenerationsWithState(parseGenerationsPayload(raw), state);
-    } catch {
-      generationState = reconcileGenerationsWithState(emptyGenerations(), state);
+    } catch (error) {
+      if (typeof error?.code === 'string' && error.code.startsWith('private_')) {
+        throw storeError('transcript_store_corrupt_state');
+      }
+      throw storeError('transcript_store_io');
     }
+    let raw;
+    try {
+      raw = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
+    } catch {
+      throw storeError('transcript_store_corrupt_state');
+    }
+    const parsed = parseGenerationsPayload(raw);
+    return reconcileGenerationsWithState(parsed, state);
   }
 
-  async function persistGenerations() {
-    const bytes = Buffer.from(`${JSON.stringify(generationState, null, 2)}\n`);
-    await fileSystem.replaceFile(generationsPath, bytes, { boundaryPath: stateDir });
+  async function persistGenerations(candidate, { forceUncertainOnFailure = false } = {}) {
+    const bytes = encodeState(candidate);
+    if (bytes.length > maxStateBytes) {
+      if (forceUncertainOnFailure) writeUncertain = true;
+      throw storeError('transcript_store_size_limit');
+    }
+    try {
+      await fileSystem.replaceFile(generationsPath, bytes, { boundaryPath: stateDir });
+    } catch (error) {
+      if (forceUncertainOnFailure || error?.code !== 'private_replace_not_applied') {
+        writeUncertain = true;
+      }
+      throw storeError('transcript_store_io');
+    }
+    generationState = candidate;
+    return candidate;
   }
 
   function publicGenerationState(identityKey, entry) {
@@ -665,17 +759,25 @@ export function createTranscriptStore({
     });
   }
 
-  function validateCommitGuard(guard, entry) {
-    if (!guard) return;
-    if (guard.completeness !== undefined && !deriveWindowComplete(guard.completeness)) {
+  function precheckCommitGuard(guard) {
+    if (guard?.completeness !== undefined && !deriveWindowComplete(guard.completeness)) {
       throw storeError('transcript_commit_incomplete_capture');
     }
-    if (guard.expectedDocumentUrl && guard.actualDocumentUrl && !sameConversationDocumentUrl(guard.expectedDocumentUrl, guard.actualDocumentUrl)) {
+    if (
+      guard?.expectedDocumentUrl &&
+      guard?.actualDocumentUrl &&
+      !sameConversationDocumentUrl(guard.expectedDocumentUrl, guard.actualDocumentUrl)
+    ) {
       throw storeError('conversation_navigation_changed');
     }
+  }
+
+  function validateCommitGuard(guard, entry, targetGen = generationState) {
+    if (!guard) return;
+    precheckCommitGuard(guard);
     if (guard.sourceLifetimeId !== undefined && guard.sourceLifetimeId !== null) {
       if (
-        generationState.revokedLifetimes.includes(guard.sourceLifetimeId) ||
+        targetGen.revokedLifetimes.includes(guard.sourceLifetimeId) ||
         entry.sourceLifetimeId !== guard.sourceLifetimeId
       ) {
         throw storeError('transcript_source_forgotten');
@@ -712,40 +814,53 @@ export function createTranscriptStore({
     try {
       kind = await fileSystem.pathKind(filePath, { boundaryPath: stateDir });
     } catch (error) {
-      throw storeError('transcript_store_io');
-    }
-    if (kind === 'missing') {
-      durableState = emptyState();
-      await loadGenerations(durableState);
-      return clone(durableState);
-    }
-    if (kind !== 'file') throw storeError('transcript_store_corrupt_state');
-    let bytes;
-    try {
-      bytes = await fileSystem.readPrivateFile(filePath, {
-        maxBytes: maxStateBytes,
-        boundaryPath: stateDir
-      });
-    } catch (error) {
       if (typeof error?.code === 'string' && error.code.startsWith('private_')) {
         throw storeError('transcript_store_corrupt_state');
       }
       throw storeError('transcript_store_io');
     }
-    let raw;
-    try {
-      raw = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
-    } catch {
-      throw storeError('transcript_store_corrupt_state');
+    let nextState;
+    if (kind === 'missing') {
+      nextState = emptyState();
+    } else {
+      if (kind !== 'file') throw storeError('transcript_store_corrupt_state');
+      let bytes;
+      try {
+        bytes = await fileSystem.readPrivateFile(filePath, {
+          maxBytes: maxStateBytes,
+          boundaryPath: stateDir
+        });
+      } catch (error) {
+        if (typeof error?.code === 'string' && error.code.startsWith('private_')) {
+          throw storeError('transcript_store_corrupt_state');
+        }
+        throw storeError('transcript_store_io');
+      }
+      let raw;
+      try {
+        raw = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
+      } catch {
+        throw storeError('transcript_store_corrupt_state');
+      }
+      try {
+        nextState = parseState(raw);
+      } catch (error) {
+        if (error?.code === 'transcript_store_schema_unsupported') throw error;
+        throw storeError('transcript_store_corrupt_state');
+      }
     }
-    try {
-      durableState = parseState(raw);
-    } catch (error) {
-      if (error?.code === 'transcript_store_schema_unsupported') throw error;
-      throw storeError('transcript_store_corrupt_state');
+    const nextGenerations = await loadGenerations(nextState);
+    setDurableState(nextState);
+    generationState = nextGenerations;
+    return durableState;
+  }
+
+  async function settleIfPresent(targetPath, { requirePresent = false } = {}) {
+    if (!requirePresent) {
+      const kind = await fileSystem.pathKind(targetPath, { boundaryPath: stateDir });
+      if (kind === 'missing') return;
     }
-    await loadGenerations(durableState);
-    return clone(durableState);
+    await fileSystem.settleReplacement(targetPath, { boundaryPath: stateDir });
   }
 
   async function reloadAfterUncertainWrite() {
@@ -753,10 +868,12 @@ export function createTranscriptStore({
       loadPromise = null;
       const reloading = (async () => {
         try {
-          await fileSystem.settleReplacement(filePath, { boundaryPath: stateDir });
+          await settleIfPresent(filePath, { requirePresent: uncertainStateWrite });
+          await settleIfPresent(generationsPath);
           const reloaded = await loadOnce();
           writeUncertain = false;
-          loadPromise = Promise.resolve(reloaded);
+          uncertainStateWrite = false;
+          loadPromise = Promise.resolve();
           return reloaded;
         } catch {
           loadPromise = null;
@@ -771,7 +888,7 @@ export function createTranscriptStore({
     return await reloadPromise;
   }
 
-  async function load() {
+  async function ensureLoaded() {
     if (writeUncertain || reloadPromise !== null) {
       await reloadAfterUncertainWrite();
     }
@@ -783,13 +900,17 @@ export function createTranscriptStore({
       });
       loadPromise = guarded;
     }
-    const loaded = await loadPromise;
-    return clone(loaded);
+    await loadPromise;
+    return durableState;
+  }
+
+  async function load() {
+    return clone(await ensureLoaded());
   }
 
   function enqueue(operation) {
     const next = queue.catch(() => {}).then(async () => {
-      await load();
+      await ensureLoaded();
       if (writeUncertain) throw storeError('transcript_store_reload_required');
       return await operation();
     });
@@ -810,62 +931,56 @@ export function createTranscriptStore({
     try {
       await fileSystem.replaceFile(filePath, bytes, { boundaryPath: stateDir });
     } catch (error) {
-      if (error?.code !== 'private_replace_not_applied') writeUncertain = true;
+      if (error?.code !== 'private_replace_not_applied') {
+        writeUncertain = true;
+        uncertainStateWrite = true;
+      }
       throw storeError('transcript_store_io');
     }
-    durableState = parsed;
+    setDurableState(parsed);
     return parsed;
-  }
-
-  function maps(state = durableState) {
-    return {
-      sources: new Map(state.sources.map((source) => [source.id, source])),
-      attempts: new Map(state.attempts.map((attempt) => [attempt.id, attempt]))
-    };
   }
 
   async function register(input) {
     return await enqueue(async () => {
       const now = nowIso();
       const source = parseRegisterInput(input, randomId, now);
-      if (durableState.sources.some(({ identity }) => sameConversationIdentity(identity, source.identity))) {
+      if (sourceByIdentityKey.has(canonicalIdentityKey(source.identity))) {
         throw storeError('transcript_source_exists');
       }
       if (durableState.sources.some(({ key }) => key === source.key)) throw storeError('transcript_source_key_exists');
-      const persisted = await persist({ ...clone(durableState), sources: [...durableState.sources, source] });
-      ensureGenEntry(canonicalIdentityKey(source.identity), {
+      await persist({ ...clone(durableState), sources: [...durableState.sources, source] });
+      const nextGen = clone(generationState);
+      ensureGenEntryOn(nextGen, canonicalIdentityKey(source.identity), {
         sourceId: source.id,
         latestLiveSnapshot: null,
         updatedAt: now
       });
-      await persistGenerations();
-      return publicSource(source, maps(persisted).attempts);
+      await persistGenerations(nextGen, { forceUncertainOnFailure: true });
+      return publicSource(sourceById.get(source.id), attemptById);
     });
   }
 
   async function list() {
-    await load();
-    const { attempts } = maps();
+    await ensureLoaded();
     return durableState.sources
       .slice()
       .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt) || left.id.localeCompare(right.id))
-      .map((source) => publicSource(source, attempts));
+      .map((source) => publicSource(source, attemptById));
   }
 
   async function getSource(sourceId) {
-    await load();
-    const { sources, attempts } = maps();
-    const source = sources.get(parseSafeId(sourceId));
+    await ensureLoaded();
+    const source = sourceById.get(parseSafeId(sourceId));
     if (!source) throw storeError('transcript_source_not_found');
-    return publicSource(source, attempts);
+    return publicSource(source, attemptById);
   }
 
   async function findSource(identity) {
-    await load();
+    await ensureLoaded();
     const parsedIdentity = parseConversationIdentity(identity);
-    const { attempts } = maps();
-    const source = durableState.sources.find((candidate) => sameConversationIdentity(candidate.identity, parsedIdentity));
-    return source ? publicSource(source, attempts) : null;
+    const source = sourceByIdentityKey.get(canonicalIdentityKey(parsedIdentity));
+    return source ? publicSource(source, attemptById) : null;
   }
 
   async function beginAttempt(sourceId, trigger = 'manual') {
@@ -897,165 +1012,141 @@ export function createTranscriptStore({
     });
   }
 
+  async function commitAttemptWithGuard({ attemptId, guard = null, updateGenerations = false, resolveCommit }) {
+    return await enqueue(async () => {
+      const id = parseSafeId(attemptId);
+      const attemptIndex = durableState.attempts.findIndex((attempt) => attempt.id === id);
+      if (attemptIndex < 0) {
+        if (guard?.sourceLifetimeId && generationState.revokedLifetimes.includes(guard.sourceLifetimeId)) {
+          throw storeError('transcript_source_forgotten');
+        }
+        throw storeError('transcript_attempt_not_found');
+      }
+      const attempt = durableState.attempts[attemptIndex];
+      const sourceIndex = durableState.sources.findIndex((source) => source.id === attempt.sourceId);
+      if (sourceIndex < 0) throw storeError('transcript_source_not_found');
+      const source = durableState.sources[sourceIndex];
+      const identityKey = canonicalIdentityKey(source.identity);
+      const nextGen = clone(generationState);
+      const genEntry = ensureGenEntryOn(nextGen, identityKey, {
+        sourceId: source.id,
+        latestLiveSnapshot: source.latestLiveSnapshot,
+        updatedAt: source.updatedAt
+      });
+      validateCommitGuard(guard, genEntry, nextGen);
+      const resolved = resolveCommit({ source, attempt });
+      if (resolved.replay) {
+        return resultFor(source, attempt, attemptById);
+      }
+      if (!source.enabled) throw storeError('transcript_source_disabled');
+      const now = nowIso();
+      const completeAttempt = {
+        ...attempt,
+        finishedAt: now,
+        outcome: { kind: 'complete', snapshot: resolved.effectiveRef, changed: resolved.changed }
+      };
+      const nextSource = {
+        ...source,
+        latestLiveSnapshot: resolved.effectiveRef,
+        lastAttemptId: attempt.id,
+        updatedAt: now
+      };
+      const sources = durableState.sources.slice();
+      const attempts = durableState.attempts.slice();
+      sources[sourceIndex] = nextSource;
+      attempts[attemptIndex] = completeAttempt;
+      await persist({ ...clone(durableState), sources, attempts });
+      if (updateGenerations) {
+        genEntry.freshnessGeneration = genEntry.mutationGeneration;
+        genEntry.lastFreshAt = now;
+        if (genEntry.mutationState === 'submission_uncertain') {
+          genEntry.mutationState = 'idle';
+        }
+        await persistGenerations(nextGen, { forceUncertainOnFailure: true });
+      }
+      return resultFor(sourceById.get(source.id), attemptById.get(attempt.id), attemptById);
+    });
+  }
+
   async function commitComplete(attemptId, snapshotValue, contentHash, guard = null) {
-    if (guard?.completeness !== undefined && !deriveWindowComplete(guard.completeness)) {
-      throw storeError('transcript_commit_incomplete_capture');
-    }
-    if (guard?.expectedDocumentUrl && guard?.actualDocumentUrl && !sameConversationDocumentUrl(guard.expectedDocumentUrl, guard.actualDocumentUrl)) {
-      throw storeError('conversation_navigation_changed');
-    }
+    precheckCommitGuard(guard);
     const snapshotRef = parseSnapshotRef(snapshotValue);
     if (snapshotRef.contentHash !== contentHash) throw storeError('transcript_snapshot_content_hash_mismatch');
     const snapshot = await blobs.getSnapshot(snapshotRef);
     if (snapshot.contentHash !== contentHash || snapshot.snapshotHash !== snapshotRef.hash) {
       throw storeError('transcript_snapshot_content_hash_mismatch');
     }
-    return await enqueue(async () => {
-      const id = parseSafeId(attemptId);
-      const attemptIndex = durableState.attempts.findIndex((attempt) => attempt.id === id);
-      if (attemptIndex < 0) {
-        if (guard?.sourceLifetimeId && generationState.revokedLifetimes.includes(guard.sourceLifetimeId)) {
-          throw storeError('transcript_source_forgotten');
+    return await commitAttemptWithGuard({
+      attemptId,
+      guard,
+      updateGenerations: Boolean(guard),
+      resolveCommit({ source, attempt }) {
+        if (!sameConversationIdentity(source.identity, snapshot.identity)) {
+          throw storeError('transcript_snapshot_identity_mismatch');
         }
-        throw storeError('transcript_attempt_not_found');
-      }
-      const attempt = durableState.attempts[attemptIndex];
-      const sourceIndex = durableState.sources.findIndex((source) => source.id === attempt.sourceId);
-      if (sourceIndex < 0) throw storeError('transcript_source_not_found');
-      const source = durableState.sources[sourceIndex];
-      const identityKey = canonicalIdentityKey(source.identity);
-      const genEntry = ensureGenEntry(identityKey, {
-        sourceId: source.id,
-        latestLiveSnapshot: source.latestLiveSnapshot,
-        updatedAt: source.updatedAt
-      });
-      validateCommitGuard(guard, genEntry);
-      if (!sameConversationIdentity(source.identity, snapshot.identity)) throw storeError('transcript_snapshot_identity_mismatch');
-      if (snapshot.origin.kind !== 'live-capture') throw storeError('transcript_snapshot_origin_mismatch');
-      if (attempt.outcome !== null) {
-        if (
-          attempt.outcome.kind === 'complete' &&
-          attempt.outcome.snapshot.contentHash === snapshotRef.contentHash &&
-          (attempt.outcome.snapshot.hash === snapshotRef.hash ||
-            (guard && guard.preserveExistingSnapshotOnSameContent !== false))
-        ) {
-          return resultFor(source, attempt, maps().attempts);
+        if (snapshot.origin.kind !== 'live-capture') {
+          throw storeError('transcript_snapshot_origin_mismatch');
         }
-        throw storeError('transcript_attempt_already_finished');
-      }
-      if (!source.enabled) throw storeError('transcript_source_disabled');
-      const now = nowIso();
-      const changed = source.latestLiveSnapshot?.contentHash !== contentHash;
-      const preserveExisting =
-        Boolean(guard) &&
-        guard.preserveExistingSnapshotOnSameContent !== false &&
-        !changed &&
-        source.latestLiveSnapshot !== null;
-      const effectiveRef = preserveExisting ? source.latestLiveSnapshot : snapshotRef;
-      const completeAttempt = {
-        ...attempt,
-        finishedAt: now,
-        outcome: { kind: 'complete', snapshot: effectiveRef, changed }
-      };
-      const nextSource = {
-        ...source,
-        latestLiveSnapshot: effectiveRef,
-        lastAttemptId: attempt.id,
-        updatedAt: now
-      };
-      const sources = durableState.sources.slice();
-      const attempts = durableState.attempts.slice();
-      sources[sourceIndex] = nextSource;
-      attempts[attemptIndex] = completeAttempt;
-      const persisted = await persist({ ...clone(durableState), sources, attempts });
-      if (guard) {
-        genEntry.freshnessGeneration = genEntry.mutationGeneration;
-        genEntry.lastFreshAt = now;
-        if (genEntry.mutationState === 'submission_uncertain') {
-          genEntry.mutationState = 'idle';
+        if (attempt.outcome !== null) {
+          if (
+            attempt.outcome.kind === 'complete' &&
+            attempt.outcome.snapshot.contentHash === snapshotRef.contentHash &&
+            (attempt.outcome.snapshot.hash === snapshotRef.hash ||
+              (guard && guard.preserveExistingSnapshotOnSameContent !== false))
+          ) {
+            return { replay: true };
+          }
+          throw storeError('transcript_attempt_already_finished');
         }
-        await persistGenerations();
+        const changed = source.latestLiveSnapshot?.contentHash !== contentHash;
+        const preserveExisting =
+          Boolean(guard) &&
+          guard.preserveExistingSnapshotOnSameContent !== false &&
+          !changed &&
+          source.latestLiveSnapshot !== null;
+        return {
+          replay: false,
+          effectiveRef: preserveExisting ? source.latestLiveSnapshot : snapshotRef,
+          changed
+        };
       }
-      const persistedMaps = maps(persisted);
-      return resultFor(persistedMaps.sources.get(source.id), persistedMaps.attempts.get(attempt.id), persistedMaps.attempts);
     });
   }
 
   async function commitUnchangedFreshness(attemptId, { contentHash, guard = {} } = {}) {
-    if (guard?.completeness !== undefined && !deriveWindowComplete(guard.completeness)) {
-      throw storeError('transcript_commit_incomplete_capture');
-    }
-    if (guard?.expectedDocumentUrl && guard?.actualDocumentUrl && !sameConversationDocumentUrl(guard.expectedDocumentUrl, guard.actualDocumentUrl)) {
-      throw storeError('conversation_navigation_changed');
-    }
-    return await enqueue(async () => {
-      const id = parseSafeId(attemptId);
-      const attemptIndex = durableState.attempts.findIndex((attempt) => attempt.id === id);
-      if (attemptIndex < 0) {
-        if (guard?.sourceLifetimeId && generationState.revokedLifetimes.includes(guard.sourceLifetimeId)) {
-          throw storeError('transcript_source_forgotten');
+    precheckCommitGuard(guard);
+    return await commitAttemptWithGuard({
+      attemptId,
+      guard,
+      updateGenerations: true,
+      resolveCommit({ source, attempt }) {
+        if (!source.latestLiveSnapshot || source.latestLiveSnapshot.contentHash !== contentHash) {
+          throw storeError('transcript_snapshot_content_hash_mismatch');
         }
-        throw storeError('transcript_attempt_not_found');
-      }
-      const attempt = durableState.attempts[attemptIndex];
-      const sourceIndex = durableState.sources.findIndex((source) => source.id === attempt.sourceId);
-      if (sourceIndex < 0) throw storeError('transcript_source_not_found');
-      const source = durableState.sources[sourceIndex];
-      const identityKey = canonicalIdentityKey(source.identity);
-      const genEntry = ensureGenEntry(identityKey, {
-        sourceId: source.id,
-        latestLiveSnapshot: source.latestLiveSnapshot,
-        updatedAt: source.updatedAt
-      });
-      validateCommitGuard(guard, genEntry);
-      if (!source.latestLiveSnapshot || source.latestLiveSnapshot.contentHash !== contentHash) {
-        throw storeError('transcript_snapshot_content_hash_mismatch');
-      }
-      if (attempt.outcome !== null) {
-        if (
-          attempt.outcome.kind === 'complete' &&
-          attempt.outcome.snapshot.contentHash === contentHash &&
-          attempt.outcome.changed === false
-        ) {
-          return resultFor(source, attempt, maps().attempts);
+        if (attempt.outcome !== null) {
+          if (
+            attempt.outcome.kind === 'complete' &&
+            attempt.outcome.snapshot.contentHash === contentHash &&
+            attempt.outcome.changed === false
+          ) {
+            return { replay: true };
+          }
+          throw storeError('transcript_attempt_already_finished');
         }
-        throw storeError('transcript_attempt_already_finished');
+        return {
+          replay: false,
+          effectiveRef: source.latestLiveSnapshot,
+          changed: false
+        };
       }
-      if (!source.enabled) throw storeError('transcript_source_disabled');
-      const now = nowIso();
-      const effectiveRef = source.latestLiveSnapshot;
-      const completeAttempt = {
-        ...attempt,
-        finishedAt: now,
-        outcome: { kind: 'complete', snapshot: effectiveRef, changed: false }
-      };
-      const nextSource = {
-        ...source,
-        latestLiveSnapshot: effectiveRef,
-        lastAttemptId: attempt.id,
-        updatedAt: now
-      };
-      const sources = durableState.sources.slice();
-      const attempts = durableState.attempts.slice();
-      sources[sourceIndex] = nextSource;
-      attempts[attemptIndex] = completeAttempt;
-      const persisted = await persist({ ...clone(durableState), sources, attempts });
-      genEntry.freshnessGeneration = genEntry.mutationGeneration;
-      genEntry.lastFreshAt = now;
-      if (genEntry.mutationState === 'submission_uncertain') {
-        genEntry.mutationState = 'idle';
-      }
-      await persistGenerations();
-      const persistedMaps = maps(persisted);
-      return resultFor(persistedMaps.sources.get(source.id), persistedMaps.attempts.get(attempt.id), persistedMaps.attempts);
     });
   }
 
   async function getGenerationState(identityOrSourceId) {
-    await load();
+    await ensureLoaded();
     const identityKey = resolveIdentityKey(identityOrSourceId);
-    const source = durableState.sources.find((s) => canonicalIdentityKey(s.identity) === identityKey) || null;
-    const entry = ensureGenEntry(identityKey, {
+    const source = sourceByIdentityKey.get(identityKey) || null;
+    const entry = ensureGenEntryOn(generationState, identityKey, {
       sourceId: source?.id || null,
       latestLiveSnapshot: source?.latestLiveSnapshot || null,
       updatedAt: source?.updatedAt || null
@@ -1066,8 +1157,9 @@ export function createTranscriptStore({
   async function recordMutationStart(identityOrSourceId, { expectedDocumentUrl = null } = {}) {
     return await enqueue(async () => {
       const identityKey = resolveIdentityKey(identityOrSourceId);
-      const source = durableState.sources.find((s) => canonicalIdentityKey(s.identity) === identityKey) || null;
-      const entry = ensureGenEntry(identityKey, {
+      const source = sourceByIdentityKey.get(identityKey) || null;
+      const nextGen = clone(generationState);
+      const entry = ensureGenEntryOn(nextGen, identityKey, {
         sourceId: source?.id || null,
         latestLiveSnapshot: source?.latestLiveSnapshot || null,
         updatedAt: source?.updatedAt || null
@@ -1077,7 +1169,7 @@ export function createTranscriptStore({
       entry.expectedDocumentUrl = typeof expectedDocumentUrl === 'string' && expectedDocumentUrl.trim()
         ? expectedDocumentUrl.trim()
         : null;
-      await persistGenerations();
+      await persistGenerations(nextGen);
       return publicGenerationState(identityKey, entry);
     });
   }
@@ -1088,14 +1180,15 @@ export function createTranscriptStore({
     }
     return await enqueue(async () => {
       const identityKey = resolveIdentityKey(identityOrSourceId);
-      const source = durableState.sources.find((s) => canonicalIdentityKey(s.identity) === identityKey) || null;
-      const entry = ensureGenEntry(identityKey, {
+      const source = sourceByIdentityKey.get(identityKey) || null;
+      const nextGen = clone(generationState);
+      const entry = ensureGenEntryOn(nextGen, identityKey, {
         sourceId: source?.id || null,
         latestLiveSnapshot: source?.latestLiveSnapshot || null,
         updatedAt: source?.updatedAt || null
       });
       entry.mutationState = nextState;
-      await persistGenerations();
+      await persistGenerations(nextGen);
       return publicGenerationState(identityKey, entry);
     });
   }
@@ -1117,7 +1210,7 @@ export function createTranscriptStore({
       if (sourceIndex < 0) throw storeError('transcript_source_not_found');
       const source = durableState.sources[sourceIndex];
       if (attempt.outcome !== null) {
-        if (JSON.stringify(attempt.outcome) === JSON.stringify(outcome)) return resultFor(source, attempt, maps().attempts);
+        if (JSON.stringify(attempt.outcome) === JSON.stringify(outcome)) return resultFor(source, attempt, attemptById);
         throw storeError('transcript_attempt_already_finished');
       }
       const now = nowIso();
@@ -1127,9 +1220,8 @@ export function createTranscriptStore({
       const attempts = durableState.attempts.slice();
       sources[sourceIndex] = nextSource;
       attempts[attemptIndex] = completeAttempt;
-      const persisted = await persist({ ...clone(durableState), sources, attempts });
-      const persistedMaps = maps(persisted);
-      return resultFor(persistedMaps.sources.get(source.id), persistedMaps.attempts.get(attempt.id), persistedMaps.attempts);
+      await persist({ ...clone(durableState), sources, attempts });
+      return resultFor(sourceById.get(source.id), attemptById.get(attempt.id), attemptById);
     });
   }
 
@@ -1161,11 +1253,11 @@ export function createTranscriptStore({
         throw storeError('transcript_sync_active');
       }
       const source = durableState.sources[sourceIndex];
-      if (source.enabled === enabled) return publicSource(source, maps().attempts);
+      if (source.enabled === enabled) return publicSource(source, attemptById);
       const sources = durableState.sources.slice();
       sources[sourceIndex] = { ...source, enabled, updatedAt: nowIso() };
-      const persisted = await persist({ ...clone(durableState), sources });
-      return publicSource(maps(persisted).sources.get(id), maps(persisted).attempts);
+      await persist({ ...clone(durableState), sources });
+      return publicSource(sourceById.get(id), attemptById);
     });
   }
 
@@ -1202,22 +1294,26 @@ export function createTranscriptStore({
         deletedSources: [...durableState.deletedSources, tombstone]
       });
       const identityKey = canonicalIdentityKey(source.identity);
-      const existingGen = generationState.byIdentity[identityKey];
+      const nextGen = clone(generationState);
+      const existingGen = nextGen.byIdentity[identityKey];
       const revokedLifetimeId = existingGen?.sourceLifetimeId || null;
-      if (revokedLifetimeId && !generationState.revokedLifetimes.includes(revokedLifetimeId)) {
-        generationState.revokedLifetimes.push(revokedLifetimeId);
+      if (revokedLifetimeId && !nextGen.revokedLifetimes.includes(revokedLifetimeId)) {
+        nextGen.revokedLifetimes.push(revokedLifetimeId);
+        if (nextGen.revokedLifetimes.length > 1024) {
+          nextGen.revokedLifetimes = nextGen.revokedLifetimes.slice(-1024);
+        }
       }
       if (existingGen) {
         existingGen.sourceId = null;
         existingGen.sourceLifetimeId = newLifetimeId();
       }
-      await persistGenerations();
+      await persistGenerations(nextGen, { forceUncertainOnFailure: true });
       return { sourceId: id, recoverable: true, recoveryLocation, forgottenAt, revokedLifetimeId };
     });
   }
 
   async function listDeleted() {
-    await load();
+    await ensureLoaded();
     return clone(durableState.deletedSources);
   }
 

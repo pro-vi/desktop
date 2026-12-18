@@ -9,6 +9,7 @@ import {
   strongerSubmission
 } from '../run-failure.mjs';
 import { PROVIDER_ERRORS } from '../provider-errors.mjs';
+import { redactForbiddenSecrets } from '../privacy-projection.mjs';
 import { trimPreview } from './request-fields.mjs';
 
 // Turns a run's result or error into the outcome its record and tab show.
@@ -460,7 +461,12 @@ export function createRunOutcomes({ runRecordForId }) {
   const outcomeFromError = (error, op) => {
     const failure = runFailureForError(error, op);
     const outcome = errorOutcome(error, op, failure);
-    return { ...outcome, ...runFailureText(failure, outcome) };
+    const text = runFailureText(failure, outcome);
+    return {
+      ...outcome,
+      ...text,
+      detail: typeof text.detail === 'string' ? redactForbiddenSecrets(text.detail) : text.detail
+    };
   };
 
   return { outcomeFromError };

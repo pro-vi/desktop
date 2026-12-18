@@ -737,6 +737,31 @@ export function normalizeLiveCaptureV2({ identity, rawTurns = [] } = {}) {
   });
 }
 
+function sameJsonValue(left, right) {
+  if (Object.is(left, right)) return true;
+  if (typeof left === 'number' && typeof right === 'number') {
+    return left === right;
+  }
+  if (Array.isArray(left) && Array.isArray(right)) {
+    if (left.length !== right.length) return false;
+    for (let index = 0; index < left.length; index += 1) {
+      if (!sameJsonValue(left[index], right[index])) return false;
+    }
+    return true;
+  }
+  if (isRecord(left) && isRecord(right)) {
+    const leftKeys = Object.keys(left);
+    const rightKeys = Object.keys(right);
+    if (leftKeys.length !== rightKeys.length) return false;
+    for (const key of leftKeys) {
+      if (!Object.hasOwn(right, key)) return false;
+      if (!sameJsonValue(left[key], right[key])) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
 export function parseTranscriptTurnV2(value, expectedOrdinal, { providerIds = new Set(), identity = null } = {}) {
   if (!isRecord(value)) throw contractError('expected_object', `turns.${expectedOrdinal}`);
   assertExactKeys(value, TURN_V2_KEYS, `turns.${expectedOrdinal}`);
@@ -788,7 +813,7 @@ export function parseTranscriptTurnV2(value, expectedOrdinal, { providerIds = ne
     artifacts
   });
   assertNoForbiddenSecrets(parsed, { field: `turns.${expectedOrdinal}`, errorCode: 'privacy_projection_forbidden' });
-  if (canonicalJson(parsed) !== canonicalJson(value)) {
+  if (!sameJsonValue(parsed, value)) {
     throw contractError('normalized_turn_mismatch', `turns.${expectedOrdinal}`);
   }
   return parsed;

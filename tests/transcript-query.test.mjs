@@ -1,14 +1,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 
 import { identityFromOwnedLocation } from '../conversation-identity.mjs';
-import { locationFromConversationUrl } from '../provider-location.mjs';
+import {
+  createPrivateLibraryBlobStore,
+  makeTranscriptSnapshotV2
+} from '../library-blob-store.mjs';
+import { createLocalArtifactIndex } from '../local-artifact-index.mjs';
+import { conversationUrlForLocation, locationFromConversationUrl } from '../provider-location.mjs';
+import { createTailCaptureCache } from '../tail-capture-cache.mjs';
 import { normalizeLiveCaptureV2 } from '../transcript-contract.mjs';
 import {
   TRANSCRIPT_QUERY_DEFAULT_AROUND,
   parseTranscriptQuery,
   queryTranscript
 } from '../transcript-query.mjs';
+import { createTranscriptQueryService } from '../transcript-query-service.mjs';
+import { createTranscriptStore } from '../transcript-store.mjs';
 
 function makeConversation(turnPairs = 6, { textPad = '' } = {}) {
   const location = locationFromConversationUrl('https://chatgpt.com/c/6941a0b1-cccc-4222-8333-444455556666');
@@ -272,4 +283,200 @@ test('maxResponseBytes enforces aggregate byte budget while preserving newest tu
   assert.equal(singleOversized.turns[0].textTruncated, true);
   assert.ok(singleOversized.turns[0].fullTextChars > 10_000);
   assert.ok(Buffer.byteLength(JSON.stringify(singleOversized), 'utf8') <= 2048);
+});
+
+test('budgeted before-anchor queries set hasEarlier without false hasLater and single-turn clipping preserves flags', () => {
+  const conv = makeConversation(5, { textPad: ` ${'z'.repeat(800)}` });
+  const beforeBudgeted = queryTranscript({
+    sourceKind: 'snapshot',
+    identity: conv.identity,
+    snapshotHash: conv.snapshotHash,
+    turns: conv.turns,
+    query: { anchorTurnId: 'provider:a-4', relation: 'before', limit: 8, maxResponseBytes: 3000 }
+  });
+  assert.equal(beforeBudgeted.truncatedByBytes, true);
+  assert.ok(Buffer.byteLength(JSON.stringify(beforeBudgeted), 'utf8') <= 3000);
+  assert.equal(beforeBudgeted.hasEarlier, true);
+  assert.equal(beforeBudgeted.hasLater, false);
+  // Must retain turns closest to the anchor rather than dropping the tail end.
+  assert.equal(beforeBudgeted.turns.at(-1).turnId, 'provider:u-4');
+
+  const hugeConv = makeConversation(1, { textPad: ` ${'y'.repeat(6000)}` });
+  const clippedFinalTurn = queryTranscript({
+    sourceKind: 'snapshot',
+    identity: hugeConv.identity,
+    snapshotHash: hugeConv.snapshotHash,
+    turns: hugeConv.turns,
+    query: { turnId: 'a-0', includeReply: false, maxResponseBytes: 1500 }
+  });
+  assert.equal(clippedFinalTurn.turns.length, 1);
+  assert.equal(clippedFinalTurn.truncatedByBytes, true);
+  assert.equal(clippedFinalTurn.turns[0].textTruncated, true);
+  assert.equal(clippedFinalTurn.hasEarlier, true);
+  assert.equal(clippedFinalTurn.hasLater, false);
+  assert.ok(Buffer.byteLength(JSON.stringify(clippedFinalTurn), 'utf8') <= 1500);
+});
+
+test('transcript query service hits tail cache by bare providerMessageId, exposes capturedAt, skips local index when includeFiles is false, and wakes on mutation resolve', async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-tq-service-'));
+  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+
+  const blobs = createPrivateLibraryBlobStore({ stateDir });
+  const rawStore = createTranscriptStore({ stateDir, blobs });
+  const rawLocalIndex = createLocalArtifactIndex({ stateDir });
+  const tailCache = createTailCaptureCache();
+
+  let getGenerationStateCalls = 0;
+  let callsAtTailCaptureStart = null;
+  let lookupManyCalls = 0;
+  let importedSnapshotCalls = 0;
+  let tailCalls = 0;
+  let fullCalls = 0;
+
+  const store = {
+    ...rawStore,
+    async getGenerationState(identityOrSourceId) {
+      getGenerationStateCalls += 1;
+      return await rawStore.getGenerationState(identityOrSourceId);
+    }
+  };
+  const localArtifactIndex = {
+    ...rawLocalIndex,
+    async lookupMany(keys) {
+      lookupManyCalls += 1;
+      return await rawLocalIndex.lookupMany(keys);
+    }
+  };
+
+  const snapUrl = 'https://chatgpt.com/c/6941a0b1-dddd-4222-8333-444455550001';
+  const snapLoc = locationFromConversationUrl(snapUrl);
+  const snapIdentity = identityFromOwnedLocation('profile-main', snapLoc);
+  const snapCapturedAt = '2026-12-17T11:22:33.000Z';
+  const normalizedSnap = normalizeLiveCaptureV2({
+    identity: snapIdentity,
+    rawTurns: [
+      {
+        providerMessageId: 'snap-u0',
+        exchangeId: 'snap-ex0',
+        role: 'user',
+        text: 'Analyze file',
+        attachments: [{ kind: 'file', name: 'spec.md', mime: 'text/markdown', bytes: 120, providerAssetId: 'f-spec', provenance: 'backend', downloadStatus: 'downloadable' }]
+      },
+      {
+        providerMessageId: 'snap-a0',
+        exchangeId: 'snap-ex0',
+        role: 'assistant',
+        text: 'Analysis complete'
+      }
+    ]
+  });
+  const snapshot = makeTranscriptSnapshotV2({
+    identity: snapIdentity,
+    normalizedTranscript: normalizedSnap,
+    origin: {
+      kind: 'live-capture',
+      conversationUrl: conversationUrlForLocation(snapLoc),
+      captureEvidence: {
+        topBoundary: true,
+        bottomBoundary: true,
+        orderedWindowStitching: true,
+        scrollPasses: 0,
+        windowCount: 1,
+        messageCount: 2,
+        providerIdCount: 2,
+        byteCount: 128
+      }
+    },
+    capturedAt: snapCapturedAt
+  });
+  const source = await rawStore.register({
+    identity: snapIdentity,
+    label: 'Fresh snapshot source',
+    tags: [],
+    key: 'fresh-snap',
+    target: { kind: 'owned-conversation', location: snapLoc }
+  });
+  const ref = await blobs.putSnapshot(snapshot);
+  const attempt = await rawStore.beginAttempt(source.id);
+  const initGen = await rawStore.getGenerationState(source.id);
+  await rawStore.commitComplete(attempt.id, ref, snapshot.contentHash, {
+    startGeneration: initGen.mutationGeneration,
+    sourceLifetimeId: initGen.sourceLifetimeId
+  });
+
+  const tailUrl = 'https://chatgpt.com/c/6941a0b1-dddd-4222-8333-444455550002';
+  const service = createTranscriptQueryService({
+    store,
+    blobs,
+    tailCache,
+    localArtifactIndex,
+    imported: {
+      latestImportedSnapshot: async () => {
+        importedSnapshotCalls += 1;
+        return null;
+      }
+    },
+    capturePort: {
+      captureTail: async ({ location }) => {
+        tailCalls += 1;
+        callsAtTailCaptureStart = getGenerationStateCalls;
+        return {
+          captureSource: 'backend',
+          conversationUrl: conversationUrlForLocation(location) || tailUrl,
+          completeness: {
+            topBoundaryVerified: false,
+            bottomBoundaryVerified: true,
+            branchVerified: true,
+            continuityVerified: true,
+            byteBudgetExceeded: false,
+            paginationMetadataValid: true
+          },
+          hasEarlier: true,
+          hasLater: false,
+          turns: [
+            { providerMessageId: 'u-tail', exchangeId: 'ex-tail', role: 'user', text: 'Latest question' },
+            { providerMessageId: 'a-tail', exchangeId: 'ex-tail', role: 'assistant', text: 'Latest answer' }
+          ]
+        };
+      },
+      captureFull: async () => {
+        fullCalls += 1;
+        throw new Error('unexpected_full_capture');
+      }
+    }
+  });
+
+  // 1. Fresh snapshot query exposes capturedAt, skips archive import lookup, and skips localArtifactIndex when includeFiles is false.
+  const snapRes = await service.query({ chatUrl: snapUrl, limit: 2, includeFiles: false });
+  assert.equal(snapRes.sourceKind, 'snapshot');
+  assert.equal(snapRes.capturedAt, snapCapturedAt);
+  assert.equal(importedSnapshotCalls, 0);
+  assert.equal(lookupManyCalls, 0);
+
+  // 2. Bare providerMessageId lookup hits cached partial tail window without escalating to full capture.
+  const populated = await service.query({ chatUrl: tailUrl, tail: 2 });
+  assert.equal(populated.sourceKind, 'live-window');
+  assert.equal(tailCalls, 1);
+  assert.equal(fullCalls, 0);
+
+  const byBareId = await service.query({ chatUrl: tailUrl, turnId: 'u-tail', includeReply: true });
+  assert.equal(byBareId.sourceKind, 'live-window');
+  assert.equal(tailCalls, 1);
+  assert.equal(fullCalls, 0);
+  assert.deepEqual(byBareId.turns.map((turn) => turn.turnId), ['provider:u-tail', 'provider:a-tail']);
+
+  // 3. Pending mutation wait wakes immediately when onMutationResolved fires instead of polling.
+  await service.onMutationStart(snapIdentity, { expectedDocumentUrl: snapUrl });
+  getGenerationStateCalls = 0;
+  callsAtTailCaptureStart = null;
+  const startedAt = Date.now();
+  const pendingQuery = service.query({ chatUrl: snapUrl, tail: 1, pendingWaitMs: 5_000 });
+  setTimeout(() => {
+    service.onMutationResolved(snapIdentity, 'idle').catch(() => {});
+  }, 60);
+  const afterWake = await pendingQuery;
+  const elapsedMs = Date.now() - startedAt;
+  assert.ok(elapsedMs < 1_000, `expected prompt wake after mutation resolve, took ${elapsedMs}ms`);
+  assert.equal(callsAtTailCaptureStart, 2);
+  assert.equal(afterWake.turns.length, 1);
 });

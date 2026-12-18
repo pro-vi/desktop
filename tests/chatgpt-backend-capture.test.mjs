@@ -559,3 +559,64 @@ test('captureChatGptConversationV2 uses page.raw.captureNetworkJson and reads do
   assert.equal(domFallback.turns.length, 2);
   assert.equal(detectForbiddenSecret(domFallback.turns[1].text).forbidden, false);
 });
+
+test('asset-only exchange deduplicates identical pending artifacts emitted across tool and silent assistant nodes', () => {
+  const payload = {
+    conversation_id: CONV_ID,
+    page_info: { has_previous_page: false, has_next_page: false },
+    messages: [
+      {
+        id: 'u-gen',
+        parent_id: null,
+        author: { role: 'user' },
+        content: { content_type: 'text', parts: ['Generate two charts'] },
+        metadata: { turn_exchange_id: 'ex-dedupe' }
+      },
+      {
+        id: 'tool-gen',
+        parent_id: 'u-gen',
+        author: { role: 'tool' },
+        content: {
+          content_type: 'multimodal_text',
+          parts: [
+            { content_type: 'image_asset_pointer', asset_pointer: 'sediment://file_dup_1', width: 1024, height: 1024, metadata: { name: 'chart-a.png' } },
+            { content_type: 'image_asset_pointer', asset_pointer: 'sediment://file_unique_2', width: 800, height: 600, metadata: { name: 'chart-b.png' } }
+          ]
+        },
+        metadata: { turn_exchange_id: 'ex-dedupe' }
+      },
+      {
+        id: 'asst-silent',
+        parent_id: 'tool-gen',
+        author: { role: 'assistant' },
+        content: {
+          content_type: 'multimodal_text',
+          parts: [
+            { content_type: 'image_asset_pointer', asset_pointer: 'file_dup_1', width: 1024, height: 1024, metadata: { name: 'chart-a.png' } }
+          ]
+        },
+        metadata: {
+          turn_exchange_id: 'ex-dedupe',
+          attachments: [
+            { id: 'file_dup_1', name: 'chart-a.png', mime_type: 'image/png', width: 1024, height: 1024 }
+          ]
+        }
+      }
+    ]
+  };
+  const projected = projectChatGptBackendPages({
+    pages: [payload],
+    identity: IDENTITY,
+    expectedConversationId: CONV_ID
+  });
+  assert.equal(projected.ok, true);
+  assert.equal(projected.complete, true);
+  assert.equal(projected.turns.length, 2);
+  assert.equal(projected.turns[1].role, 'assistant');
+  assert.equal(projected.turns[1].artifacts.length, 2);
+  assert.deepEqual(
+    projected.turns[1].artifacts.map((artifact) => artifact.name),
+    ['chart-a.png', 'chart-b.png']
+  );
+  assert.equal(projected.turns[1].text, '[Generated files: chart-a.png, chart-b.png]');
+});

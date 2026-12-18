@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
+import * as artifactContract from '../conversation-artifact-contract.mjs';
 import {
   computeAssetFingerprint,
   createConversationFileKeyV2,
@@ -381,4 +382,138 @@ test('v1 blobs verify original bytes and hashes unchanged before query projectio
   assert.equal(queried.turns.length, 2);
   assert.equal(queried.turns[0].filesState, 'enumeration_unverified');
   assert.deepEqual(queried.turns[0].attachments, []);
+});
+
+test('v2 surfaces enforce strict ca2 keys, local artifact index batches and refreshes on external disk changes, and blob cache preserves tamper detection', async (t) => {
+  assert.equal(Object.hasOwn(artifactContract, 'createConversationArtifactKeyV2'), false);
+
+  const stateDir = await tempDir(t, 'strict-ca2-and-cache');
+  const blobs = createPrivateLibraryBlobStore({ stateDir });
+  const localIndex = createLocalArtifactIndex({ stateDir });
+  const fixture = makeProviderFixture('https://chatgpt.com/c/6941a0b1-eeee-4222-8333-444455556666');
+
+  const validDesc = createTurnFileDescriptor({
+    identity: fixture.identity,
+    turnId: 'provider:msg-asst-1',
+    ownership: 'assistant-artifact',
+    kind: 'image',
+    name: 'chart.png',
+    mime: 'image/png',
+    bytes: 1024,
+    providerAssetId: 'file_1',
+    occurrenceWithinMessage: 0,
+    provenance: 'backend',
+    downloadStatus: 'downloadable'
+  });
+
+  // 1. parseTurnFileDescriptor rejects ca1 keys and forged ca2 keys when identity/turnId are provided.
+  assert.throws(
+    () => parseTurnFileDescriptor(
+      { ...validDesc, fileKey: `ca1_${'a'.repeat(64)}` },
+      { expectedIdentity: fixture.identity, expectedTurnId: 'provider:msg-asst-1' }
+    ),
+    /invalid_artifact_key/
+  );
+  assert.throws(
+    () => parseTurnFileDescriptor(
+      { ...validDesc, fileKey: `ca2_${'f'.repeat(64)}` },
+      { expectedIdentity: fixture.identity, expectedTurnId: 'provider:msg-asst-1' }
+    ),
+    /contradictory_artifact_key/
+  );
+
+  // 2. localArtifactIndex rejects ca1 keys, supports batched recordDownloads, and refreshes RAM cache after external disk edits.
+  await assert.rejects(
+    () => localIndex.recordDownload({
+      fileKey: `ca1_${'b'.repeat(64)}`,
+      identity: fixture.identity,
+      localArtifactId: 'art_legacy',
+      path: path.join(stateDir, 'downloads', 'legacy.bin'),
+      name: 'legacy.bin',
+      kind: 'file',
+      mime: 'application/octet-stream',
+      bytes: 12,
+      sha256: 'c'.repeat(64)
+    }),
+    (err) => err?.code === 'invalid_local_artifact_record' && err?.data?.field === 'fileKey'
+  );
+
+  const secondDesc = createTurnFileDescriptor({
+    identity: fixture.identity,
+    turnId: 'provider:msg-asst-1',
+    ownership: 'assistant-artifact',
+    kind: 'file',
+    name: 'data.csv',
+    mime: 'text/csv',
+    bytes: 256,
+    providerAssetId: 'file_2',
+    occurrenceWithinMessage: 1,
+    provenance: 'backend',
+    downloadStatus: 'downloadable'
+  });
+  const savedBatch = await localIndex.recordDownloads([
+    {
+      fileKey: validDesc.fileKey,
+      identity: fixture.identity,
+      localArtifactId: 'art_batch_1',
+      path: path.join(stateDir, 'downloads', 'chart.png'),
+      name: 'chart.png',
+      kind: 'image',
+      mime: 'image/png',
+      bytes: 1024,
+      sha256: '1'.repeat(64)
+    },
+    {
+      fileKey: secondDesc.fileKey,
+      identity: fixture.identity,
+      localArtifactId: 'art_batch_2',
+      path: path.join(stateDir, 'downloads', 'data.csv'),
+      name: 'data.csv',
+      kind: 'file',
+      mime: 'text/csv',
+      bytes: 256,
+      sha256: '2'.repeat(64)
+    }
+  ]);
+  assert.equal(savedBatch.length, 2);
+  const lookedUp = await localIndex.lookupMany([validDesc.fileKey, secondDesc.fileKey]);
+  assert.equal(lookedUp.get(validDesc.fileKey)?.localArtifactId, 'art_batch_1');
+  assert.equal(lookedUp.get(secondDesc.fileKey)?.localArtifactId, 'art_batch_2');
+
+  // External writer mutates index.json; existing localIndex instance observes the change without stale cache.
+  const externalIndex = createLocalArtifactIndex({ stateDir });
+  await externalIndex.recordDownload({
+    fileKey: validDesc.fileKey,
+    identity: fixture.identity,
+    localArtifactId: 'art_external_override',
+    path: path.join(stateDir, 'downloads', 'chart-v2.png'),
+    name: 'chart-v2.png',
+    kind: 'image',
+    mime: 'image/png',
+    bytes: 2048,
+    sha256: '3'.repeat(64)
+  });
+  const refreshed = await localIndex.lookupByFileKey(validDesc.fileKey);
+  assert.equal(refreshed?.localArtifactId, 'art_external_override');
+  assert.equal(refreshed?.name, 'chart-v2.png');
+
+  // 3. Blob store caches verified snapshots and still detects on-disk tampering.
+  const snapshot = makeTranscriptSnapshotV2({
+    identity: fixture.identity,
+    normalizedTranscript: fixture.normalized,
+    origin: fixture.origin,
+    observation: fixture.observation,
+    capturedAt: '2026-12-17T10:01:00.000Z'
+  });
+  const ref = await blobs.putSnapshot(snapshot);
+  const read1 = await blobs.getSnapshot(ref);
+  const read2 = await blobs.getSnapshot(ref);
+  assert.strictEqual(read1, read2);
+
+  const blobPath = blobs.pathFor(ref);
+  const tamperedBytes = Buffer.from(await fs.readFile(blobPath));
+  tamperedBytes[tamperedBytes.length - 1] = tamperedBytes[tamperedBytes.length - 1] === 0x7d ? 0x20 : 0x7d;
+  await fs.chmod(blobPath, 0o600);
+  await fs.writeFile(blobPath, tamperedBytes, { mode: 0o600 });
+  await assert.rejects(() => blobs.getSnapshot(ref), /library_blob_corrupt/);
 });

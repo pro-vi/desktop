@@ -24,6 +24,8 @@ import {
 export const LIBRARY_BLOB_SCHEMA_VERSION = 1;
 export const LIBRARY_BLOB_SCHEMA_VERSION_V2 = 2;
 export const DEFAULT_LIBRARY_MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024;
+const DEFAULT_SNAPSHOT_CACHE_MAX_ENTRIES = 32;
+const DEFAULT_SNAPSHOT_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 
 const SNAPSHOT_KEYS = Object.freeze([
   'schemaVersion',
@@ -380,7 +382,7 @@ function parseTranscriptSnapshotV2(value, { hashBytes = defaultHashBytes } = {})
     turns: normalized.turns,
     characterCount: normalized.characterCount
   };
-  assertNoForbiddenSecrets(parsed, { field: 'snapshot', errorCode: 'privacy_projection_forbidden' });
+  assertNoForbiddenSecrets({ identity, origin }, { field: 'snapshot', errorCode: 'privacy_projection_forbidden' });
   const snapshotHash = checkedHash(hashBytes, Buffer.from(canonicalJson(snapshotPayloadV2(parsed))));
   if (value.snapshotHash !== snapshotHash) throw blobError('library_blob_snapshot_hash_mismatch');
   return Object.freeze({ ...parsed, snapshotHash });
@@ -435,6 +437,7 @@ export function makeTranscriptSnapshotV2({
   const parsedIdentity = parseConversationIdentity(identity);
   const normalized = parseNormalizedTranscriptV2(normalizedTranscript, { identity: parsedIdentity });
   const parsedOrigin = parseOrigin(origin);
+  verifyOriginAgainstNormalized(parsedOrigin, parsedIdentity, normalized);
   const parsedObservation = parseObservationV2(observation || {
     captureSource: parsedOrigin.kind === 'live-capture' ? 'dom' : 'archive',
     completeness: {
@@ -455,6 +458,10 @@ export function makeTranscriptSnapshotV2({
     turns: normalized.turns,
     requireComplete: parsedOrigin.kind === 'live-capture'
   });
+  assertNoForbiddenSecrets({ identity: parsedIdentity, origin: parsedOrigin }, {
+    field: 'snapshot',
+    errorCode: 'privacy_projection_forbidden'
+  });
   const parsed = {
     schemaVersion: LIBRARY_BLOB_SCHEMA_VERSION_V2,
     identity: parsedIdentity,
@@ -467,7 +474,7 @@ export function makeTranscriptSnapshotV2({
     characterCount: normalized.characterCount
   };
   const snapshotHash = checkedHash(hashBytes, Buffer.from(canonicalJson(snapshotPayloadV2(parsed))));
-  return parseTranscriptSnapshotV2({ ...parsed, snapshotHash }, { hashBytes });
+  return Object.freeze({ ...parsed, snapshotHash });
 }
 
 export function makeTranscriptSnapshot({ identity, normalizedTranscript, origin, observation, capturedAt }, {
@@ -506,6 +513,7 @@ export function projectSnapshotToQueryModel(snapshot) {
       coverage: 'complete',
       snapshotHash: snapshot.snapshotHash,
       contentHash: snapshot.contentHash,
+      capturedAt: snapshot.capturedAt,
       turns: snapshot.turns,
       filesStateByTurn: snapshot.observation.filesStateByTurn,
       observation: snapshot.observation
@@ -533,6 +541,7 @@ export function projectSnapshotToQueryModel(snapshot) {
     coverage: 'complete',
     snapshotHash: snapshot.snapshotHash,
     contentHash: snapshot.contentHash,
+    capturedAt: snapshot.capturedAt,
     turns: projectedTurns,
     filesStateByTurn: Object.freeze({}),
     observation: null
@@ -559,11 +568,58 @@ export function createPrivateLibraryBlobStore({
   fileSystem = privateFileSystem,
   hashBytes = defaultHashBytes,
   maxRawBytes = 64 * 1024 * 1024,
-  maxSnapshotBytes = DEFAULT_LIBRARY_MAX_SNAPSHOT_BYTES
+  maxSnapshotBytes = DEFAULT_LIBRARY_MAX_SNAPSHOT_BYTES,
+  maxCacheEntries = DEFAULT_SNAPSHOT_CACHE_MAX_ENTRIES,
+  maxCacheBytes = DEFAULT_SNAPSHOT_CACHE_MAX_BYTES
 } = {}) {
   if (typeof stateDir !== 'string' || !path.isAbsolute(stateDir)) throw blobError('library_blob_state_dir_required');
   const root = path.join(stateDir, 'transcript-library', 'blobs');
   const queues = new Map();
+  const snapshotCache = new Map();
+  let snapshotCacheBytes = 0;
+  const cacheEntriesLimit = Number.isSafeInteger(maxCacheEntries) && maxCacheEntries > 0 ? maxCacheEntries : 0;
+  const cacheBytesLimit = Number.isSafeInteger(maxCacheBytes) && maxCacheBytes > 0 ? maxCacheBytes : 0;
+
+  function sameStatSignature(left, right) {
+    return !!left && !!right &&
+      left.dev === right.dev &&
+      left.ino === right.ino &&
+      left.size === right.size &&
+      left.mtimeNs === right.mtimeNs &&
+      left.ctimeNs === right.ctimeNs;
+  }
+
+  function evictSnapshotCache(hash) {
+    const existing = snapshotCache.get(hash);
+    if (!existing) return;
+    snapshotCache.delete(hash);
+    snapshotCacheBytes = Math.max(0, snapshotCacheBytes - existing.byteLength);
+  }
+
+  function touchSnapshotCache(hash, entry) {
+    snapshotCache.delete(hash);
+    snapshotCache.set(hash, entry);
+  }
+
+  function rememberSnapshotCache(ref, snapshot, stat) {
+    if (!stat || cacheEntriesLimit < 1 || cacheBytesLimit < 1 || ref.byteLength > cacheBytesLimit) return;
+    evictSnapshotCache(ref.hash);
+    while (
+      snapshotCache.size >= cacheEntriesLimit ||
+      (snapshotCacheBytes + ref.byteLength) > cacheBytesLimit
+    ) {
+      const oldestKey = snapshotCache.keys().next().value;
+      if (!oldestKey) break;
+      evictSnapshotCache(oldestKey);
+    }
+    snapshotCache.set(ref.hash, Object.freeze({
+      snapshot,
+      byteLength: ref.byteLength,
+      contentHash: ref.contentHash,
+      stat
+    }));
+    snapshotCacheBytes += ref.byteLength;
+  }
 
   function filePathFor(kind, hash) {
     const extension = kind === 'raw' ? '.blob' : '.json';
@@ -637,6 +693,12 @@ export function createPrivateLibraryBlobStore({
     }
     const canonicalBytes = Buffer.from(canonicalJson(snapshot));
     if (!canonicalBytes.equals(bytes)) throw blobError('library_blob_corrupt');
+    if (typeof fileSystem.statPrivateFile === 'function') {
+      try {
+        const stat = await fileSystem.statPrivateFile(filePath, { maxBytes: maxSnapshotBytes, boundaryPath: stateDir });
+        if (stat.size === ref.byteLength) rememberSnapshotCache(ref, snapshot, stat);
+      } catch {}
+    }
     return snapshot;
   }
 
@@ -700,7 +762,7 @@ export function createPrivateLibraryBlobStore({
       contentHash: snapshot.contentHash,
       byteLength: bytes.length
     });
-    return await publish('snapshot', ref, bytes, async (existing) => {
+    const publishedRef = await publish('snapshot', ref, bytes, async (existing) => {
       let parsed;
       try {
         parsed = parseTranscriptSnapshot(JSON.parse(existing.toString('utf8')), { hashBytes });
@@ -712,6 +774,14 @@ export function createPrivateLibraryBlobStore({
         throw blobError('library_blob_corrupt');
       }
     });
+    if (typeof fileSystem.statPrivateFile === 'function') {
+      try {
+        const filePath = filePathFor('snapshot', publishedRef.hash);
+        const stat = await fileSystem.statPrivateFile(filePath, { maxBytes: maxSnapshotBytes, boundaryPath: stateDir });
+        if (stat.size === publishedRef.byteLength) rememberSnapshotCache(publishedRef, snapshot, stat);
+      } catch {}
+    }
+    return publishedRef;
   }
 
   return Object.freeze({
@@ -727,7 +797,25 @@ export function createPrivateLibraryBlobStore({
     async getSnapshot(value) {
       const ref = parseSnapshotRef(value);
       await ensureLayout();
-      return await readSnapshotAt(filePathFor('snapshot', ref.hash), ref);
+      const filePath = filePathFor('snapshot', ref.hash);
+      const cached = snapshotCache.get(ref.hash);
+      if (cached && typeof fileSystem.statPrivateFile === 'function') {
+        if (cached.byteLength === ref.byteLength && cached.contentHash === ref.contentHash) {
+          let stat;
+          try {
+            stat = await fileSystem.statPrivateFile(filePath, { maxBytes: maxSnapshotBytes, boundaryPath: stateDir });
+          } catch (error) {
+            evictSnapshotCache(ref.hash);
+            throw mapIoError(error);
+          }
+          if (sameStatSignature(cached.stat, stat) && stat.size === ref.byteLength) {
+            touchSnapshotCache(ref.hash, cached);
+            return cached.snapshot;
+          }
+          evictSnapshotCache(ref.hash);
+        }
+      }
+      return await readSnapshotAt(filePath, ref);
     },
     pathFor(value) {
       const ref = value?.kind === 'raw' ? parseRawRecordRef(value) : parseSnapshotRef(value);

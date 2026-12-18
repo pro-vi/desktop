@@ -18,6 +18,8 @@ import { startHttpApi } from '../http-api.mjs';
 import { createPrivateLibraryBlobStore } from '../library-blob-store.mjs';
 import { createLocalArtifactIndex } from '../local-artifact-index.mjs';
 import { conversationUrlForLocation, locationFromConversationUrl } from '../provider-location.mjs';
+import { pickerError } from '../picker-contract.mjs';
+import { detectForbiddenSecret } from '../privacy-projection.mjs';
 import { createProviderTabOperationLeases } from '../provider-tab-operation-leases.mjs';
 import { createTailCaptureCache } from '../tail-capture-cache.mjs';
 import { createTranscriptQueryService } from '../transcript-query-service.mjs';
@@ -454,4 +456,103 @@ test('http-multi-provider: Gemini /u/0 vs /u/1 and Kimi kimi.ai vs kimi.com isol
   assert.equal(qU1After.status, 200);
   assert.equal(qU1After.data.snapshotHash, snapshotHashBefore);
   assert.equal(qU1After.data.turns[1].artifacts[0].localDownload?.path, dl.data.outcomes[0].artifact.path);
+});
+
+test('http-multi-provider: picker, provider, and internal errors sanitize secrets and drop sensitive fields across HTTP responses', async (t) => {
+  let mode = 'picker';
+  const chatgpt = stubController('chatgpt', {
+    url: 'https://chatgpt.com/c/11111111-2222-4333-8444-555555555555',
+    query: async () => {
+      if (mode === 'picker') {
+        throw pickerError('model_intent_unsupported', {
+          vendorId: 'chatgpt',
+          axis: 'model',
+          requested: 'GPT-99',
+          candidates: [{ label: 'GPT-6.3 Astra' }],
+          availableOptions: {
+            models: [{ label: 'GPT-6.3 Astra', signedUrl: 'https://files.oaiusercontent.com/bad?sig=secret111' }]
+          },
+          signedUrl: 'https://files.oaiusercontent.com/file?sig=secret111',
+          cookie: '__Secure-1PSID=secretcookie123456',
+          authorization: 'Bearer secret_picker_token_123456'
+        });
+      }
+      if (mode === 'provider') {
+        const err = new Error('mode_intent_unavailable');
+        err.data = {
+          vendorId: 'chatgpt',
+          modeIntent: 'extended-pro',
+          reason: 'menu_failed https://files.oaiusercontent.com/x?sig=secret222',
+          notice: 'Authorization: Bearer secret_provider_token_123456',
+          signedUrl: 'https://files.oaiusercontent.com/file?sig=secret222',
+          cookie: '__Secure-next-auth.session-token=secretcookie222',
+          authorization: 'Bearer secret_provider_token_123456',
+          rawHtml: '<div>leaked</div>'
+        };
+        throw err;
+      }
+      const err = new Error('upstream boom Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9');
+      err.data = {
+        reason: 'upstream_failure',
+        signedUrl: 'https://files.oaiusercontent.com/file?sig=secret333',
+        cookie: '__Secure-1PSID=secretcookie333'
+      };
+      throw err;
+    }
+  });
+
+  const { port } = await startMultiProviderServer(t, {
+    controllersByVendor: {
+      chatgpt,
+      gemini: stubController('gemini'),
+      kimi: stubController('kimi')
+    }
+  });
+
+  // 1. Picker refusal preserves HTTP 400 and allowlisted metadata while stripping secrets.
+  const testChatUrl = 'https://chatgpt.com/c/11111111-2222-4333-8444-555555555555';
+  mode = 'picker';
+  const pickerRes = await httpJson({
+    port,
+    pth: '/query',
+    body: { vendorId: 'chatgpt', key: 'default', chatUrl: testChatUrl, prompt: 'test picker error', modelIntent: 'GPT-99' }
+  });
+  assert.equal(pickerRes.status, 400);
+  assert.equal(pickerRes.data.error, 'model_intent_unsupported');
+  assert.equal(detectForbiddenSecret(JSON.stringify(pickerRes.data)).forbidden, false);
+  assert.equal(pickerRes.data.data.candidates[0].label, 'GPT-6.3 Astra');
+  assert.equal(pickerRes.data.data.availableOptions.models[0].label, 'GPT-6.3 Astra');
+  assert.equal(pickerRes.data.data.availableOptions.models[0].signedUrl, undefined);
+  assert.equal(pickerRes.data.data.signedUrl, undefined);
+  assert.equal(pickerRes.data.data.cookie, undefined);
+  assert.equal(pickerRes.data.data.authorization, undefined);
+
+  // 2. Provider refusal preserves HTTP 409 and safe fields while stripping secrets and rawHtml.
+  mode = 'provider';
+  const providerRes = await httpJson({
+    port,
+    pth: '/query',
+    body: { vendorId: 'chatgpt', key: 'default', chatUrl: testChatUrl, prompt: 'test provider error' }
+  });
+  assert.equal(providerRes.status, 409);
+  assert.equal(providerRes.data.error, 'mode_intent_unavailable');
+  assert.equal(detectForbiddenSecret(JSON.stringify(providerRes.data)).forbidden, false);
+  assert.equal(providerRes.data.data.vendorId, 'chatgpt');
+  assert.equal(providerRes.data.data.signedUrl, undefined);
+  assert.equal(providerRes.data.data.cookie, undefined);
+  assert.equal(providerRes.data.data.authorization, undefined);
+  assert.equal(providerRes.data.data.rawHtml, undefined);
+  assert.doesNotMatch(JSON.stringify(providerRes.data), /secret222|secret_provider_token_123456|secretcookie222/);
+
+  // 3. Unmapped internal error preserves HTTP 500 and redacts message secrets.
+  mode = 'internal';
+  const internalRes = await httpJson({
+    port,
+    pth: '/query',
+    body: { vendorId: 'chatgpt', key: 'default', chatUrl: testChatUrl, prompt: 'test internal error' }
+  });
+  assert.equal(internalRes.status, 500);
+  assert.equal(internalRes.data.error, 'internal_error');
+  assert.equal(detectForbiddenSecret(JSON.stringify(internalRes.data)).forbidden, false);
+  assert.doesNotMatch(JSON.stringify(internalRes.data), /eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9|secret333|secretcookie333/);
 });

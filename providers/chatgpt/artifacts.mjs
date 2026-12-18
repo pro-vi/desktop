@@ -87,10 +87,10 @@ function collectTurnDescriptors(turns = []) {
   return { byFileKey, byTurnSlot };
 }
 
-// Revalidates a requested `ca2_` (or legacy `ca1_`) descriptor against current
-// live conversation turns BEFORE triggering any browser download. If an asset
-// at the same turn/slot changed its `assetFingerprint` (same-position file
-// replacement), fails closed with `conversation_changed`.
+// Revalidates a requested `ca2_` descriptor against current live conversation
+// turns BEFORE triggering any browser download. If an asset at the same
+// turn/slot changed its `assetFingerprint` (same-position file replacement),
+// fails closed with `conversation_changed`.
 export function revalidateChatGptFileDescriptor({
   requestedKey,
   expectedDescriptor = null,
@@ -98,7 +98,7 @@ export function revalidateChatGptFileDescriptor({
   liveIdentity = null,
   liveTurns = []
 } = {}) {
-  const key = parseArtifactKey(requestedKey, 'artifactKey', { allowV2: true });
+  const key = parseArtifactKey(requestedKey, 'artifactKey', { allowV1: false, allowV2: true });
   const parsedExpectedIdentity = parseConversationIdentity(expectedIdentity);
   if (liveIdentity && !sameConversationIdentity(parsedExpectedIdentity, parseConversationIdentity(liveIdentity))) {
     throw artifactError('conversation_scope_mismatch', {
@@ -157,9 +157,10 @@ export async function downloadChatGptConversationFiles({
   const liveTurns = Array.isArray(live?.turns) ? live.turns : [];
   const liveIdentity = live?.identity || parsedIdentity;
   const results = [];
+  const pendingIndexRecords = [];
 
   for (const rawKey of artifactKeys) {
-    const key = parseArtifactKey(rawKey, 'artifactKey', { allowV2: true });
+    const key = parseArtifactKey(rawKey, 'artifactKey', { allowV1: false, allowV2: true });
     const expectedDesc = expectedDescriptorsByKey?.[key] || null;
     try {
       const matched = revalidateChatGptFileDescriptor({
@@ -194,19 +195,17 @@ export async function downloadChatGptConversationFiles({
       const bytesBuf = await fs.readFile(downloaded.path);
       const sha256 = crypto.createHash('sha256').update(bytesBuf).digest('hex');
       const localArtifactId = downloaded.localArtifactId || `art_${crypto.randomBytes(8).toString('hex')}`;
-      if (localArtifactIndex && typeof localArtifactIndex.recordDownload === 'function') {
-        await localArtifactIndex.recordDownload({
-          fileKey: key,
-          identity: parsedIdentity,
-          localArtifactId,
-          path: downloaded.path,
-          name: matched.descriptor.name,
-          kind: matched.descriptor.kind,
-          mime: matched.descriptor.mime,
-          bytes: bytesBuf.length,
-          sha256
-        });
-      }
+      pendingIndexRecords.push({
+        fileKey: key,
+        identity: parsedIdentity,
+        localArtifactId,
+        path: downloaded.path,
+        name: matched.descriptor.name,
+        kind: matched.descriptor.kind,
+        mime: matched.descriptor.mime,
+        bytes: bytesBuf.length,
+        sha256
+      });
       results.push({
         fileKey: key,
         turnId: matched.turnId,
@@ -225,6 +224,16 @@ export async function downloadChatGptConversationFiles({
         status: 'failed',
         reason: error?.code || error?.message || 'download_failed'
       });
+    }
+  }
+
+  if (pendingIndexRecords.length > 0 && localArtifactIndex) {
+    if (typeof localArtifactIndex.recordDownloads === 'function') {
+      await localArtifactIndex.recordDownloads(pendingIndexRecords);
+    } else if (typeof localArtifactIndex.recordDownload === 'function') {
+      for (const record of pendingIndexRecords) {
+        await localArtifactIndex.recordDownload(record);
+      }
     }
   }
 
