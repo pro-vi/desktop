@@ -1,6 +1,5 @@
 import { createAxisVerification, normalizeOptionLabel, pickerError } from '../../picker-contract.mjs';
 import { redactForbiddenSecrets, redactStrings } from '../../privacy-projection.mjs';
-import { waitFor as coreWaitFor } from '../../provider-core.mjs';
 import { selectorsFromProfile } from '../profile-schema.mjs';
 
 // Gemini's picker lists options by purpose, with a model name under each, and the
@@ -27,10 +26,6 @@ const CANVAS_LABEL = /^canvas$/i;
 const AFTER_ANSWER_MENU = 'mode-picker-menu-after-answer';
 const AFTER_ANSWER_TRIGGER = 'mode-picker-trigger-after-answer';
 
-export function geminiSelectors(profile) {
-  return selectorsFromProfile(profile);
-}
-
 // Error data can quote the page, so no secret address or token in it survives.
 export function geminiError(code, data = {}) {
   return pickerError(code, redactStrings({ vendorId: 'gemini', ...data }, (text) => redactForbiddenSecrets(text)));
@@ -43,9 +38,7 @@ export function hiddenPageData(state) {
 }
 
 export function waitFor(ctx, read, accept, options) {
-  return typeof ctx?.waitFor === 'function'
-    ? ctx.waitFor(read, accept, options)
-    : coreWaitFor(ctx, read, accept, options);
+  return ctx.waitFor(read, accept, options);
 }
 
 // Everything the composer's two menus show: the mode picker with its Thinking
@@ -161,7 +154,7 @@ export async function openGeminiToolsMenu(ctx, selectors) {
   });
 }
 
-export function createGeminiPicker({ profile, selectors = geminiSelectors(profile) }) {
+export function createGeminiPicker({ profile, selectors = selectorsFromProfile(profile) }) {
   const read = (ctx) => readMenus(ctx, selectors);
   const close = (ctx) => closeGeminiMenus(ctx, selectors);
 

@@ -11,6 +11,7 @@ import {
   normalizeOptionLabel,
   pickerError
 } from '../../picker-contract.mjs';
+import { clipText, sleep } from './page.mjs';
 import { modeIntentForResponseModeEvidence } from './response-metadata.mjs';
 
 export const CHATGPT_POWER_SLIDER_STEPS = Object.freeze([
@@ -22,13 +23,6 @@ export const CHATGPT_POWER_SLIDER_STEPS = Object.freeze([
   Object.freeze({ sliderIndex: 5, optionId: 'step-5', label: 'Pro', modelLabel: '6.3 Astra', effortToken: 'pro', impliedSurface: 'work', supportsFast: true })
 ]);
 
-function clipText(value, max = 240) {
-  const text = String(value || '').replace(/\s+/g, ' ').trim();
-  if (!text) return '';
-  if (text.length <= max) return text;
-  return `${text.slice(0, Math.max(0, max - 3))}...`;
-}
-
 function normToken(value) {
   return normalizeOptionLabel(value).toLowerCase().replace(/[^a-z0-9.]+/g, ' ').trim();
 }
@@ -36,7 +30,7 @@ function normToken(value) {
 export function isChatGptWorkOnlyModelLabel(label) {
   const norm = normCompact(label);
   if (!norm) return false;
-  return norm.includes('63astra') || norm.includes('astra') || norm.endsWith('wm');
+  return inferImpliedSurface(label) === 'work' || norm.endsWith('wm');
 }
 
 function normCompact(value) {
@@ -611,10 +605,6 @@ export function readChatGptTwoViewPickerDom(a, h) {
   };
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 async function waitForPickerState(read, predicate, { timeoutMs = 1_500, pollMs = 60 } = {}) {
   let state = await read();
   if (predicate(state)) return state;
@@ -683,7 +673,7 @@ async function openOlderModelsSubmenu(page, read, olderTrigger, beforeCount, { t
   await page.moveMouse(cx, cy);
   let state = await waitForPickerState(read, opened, { timeoutMs: Math.min(timeoutMs, 550), pollMs: 50 });
   if (opened(state)) return state;
-  // Unfocused/hidden Electron windows may not fire Radix hover timers from OS-level mouseMove;
+  // Unfocused/hidden Electron windows (as of Electron 39.6.0) may not fire Radix hover timers from OS-level mouseMove;
   // focus the SubTrigger and dispatch pointerenter/pointermove + ArrowRight directly.
   await page.evaluate(pageScript(readChatGptTwoViewPickerDom, { focusOlderTrigger: true })).catch(() => {});
   state = await waitForPickerState(read, opened, { timeoutMs: Math.min(timeoutMs, 450), pollMs: 50 });
@@ -1090,7 +1080,13 @@ export async function applyChatGptTwoViewPicker(page, {
       : null;
     const hasFastControl = Boolean(reread?.fastToggle);
     const observedFast = hasFastControl ? reread.fastToggle.checked : false;
-    const observedSurface = observedStep?.impliedSurface || plan.targetSurface || null;
+    const triggerSurface = inferImpliedSurface(reread?.trigger?.text || '');
+    const observedSurface =
+      observedStep?.impliedSurface ||
+      (reread?.slider && (reread.slider.max ?? 5) < 5 ? 'work' : null) ||
+      (triggerSurface !== 'unknown' ? triggerSurface : null) ||
+      plan.targetSurface ||
+      null;
 
     if (plan.targetStep && observedSlider !== plan.targetStep.sliderIndex) {
       throw pickerError('picker_confirmation_failed', {
@@ -1108,10 +1104,10 @@ export async function applyChatGptTwoViewPicker(page, {
         availableOptions
       });
     }
-    if (pickerIntent?.surface && observedSurface && observedSurface !== pickerIntent.surface) {
+    if (plan.targetSurface && observedSurface && observedSurface !== plan.targetSurface) {
       throw pickerError('surface_incompatible_with_model', {
         axis: 'surface',
-        expected: pickerIntent.surface,
+        expected: plan.targetSurface,
         observed: observedSurface,
         availableOptions
       });
@@ -1260,62 +1256,51 @@ export function buildChatGptPickerVerification({
 
 // Pure provenance builders translating unified picker confirmations into the
 // mode/model provenance records consumed by run progress and HTTP finalization.
-export function buildModeIntentProvenance({ confirmation = null, activation = null, modeIntent = null, stage = 'before_send' } = {}) {
-  const requestedIntent = normalizeChatGptModeIntent(modeIntent || activation?.targetIntent, { fallback: null });
-  if (!requestedIntent && !activation?.targetIntent) return null;
-  const confirmed = Boolean(confirmation ? confirmation.confirmed : activation?.active);
+export function buildModeIntentProvenance({ confirmation = null, modeIntent = null, stage = 'before_send' } = {}) {
+  const requestedIntent = normalizeChatGptModeIntent(modeIntent, { fallback: null });
+  if (!requestedIntent) return null;
+  const confirmed = Boolean(confirmation?.confirmed);
   const activeIntent = confirmation
     ? (confirmation.sliderIndex === 0 ? 'instant'
       : normToken(confirmation.effort) === 'pro' ? 'extended-pro'
       : normToken(confirmation.effort) === 'medium' || normToken(confirmation.effort) === 'thinking' ? 'thinking'
       : requestedIntent)
-    : (activation?.activeIntent ? String(activation.activeIntent) : null);
-  const at = new Date().toISOString();
-  return {
-    requestedIntent,
-    targetIntent: requestedIntent || (activation?.targetIntent ? String(activation.targetIntent) : null),
-    activeIntent,
-    confirmed,
-    reason: confirmation
-      ? (confirmed ? 'two_view_picker_confirmed' : 'picker_confirmation_failed')
-      : (clipText(activation?.reason || '', 160) || null),
-    label: confirmation
-      ? clipText([confirmation.model, confirmation.effort].filter(Boolean).join(' '), 160) || null
-      : (clipText(activation?.label || '', 160) || null),
-    clicked: confirmation ? true : (Array.isArray(activation?.attempts) && activation.attempts.length > 0),
-    attempts: Array.isArray(activation?.attempts) ? activation.attempts.map((item) => ({ ...item })) : [],
-    evidenceKind: confirmation ? 'two-view-picker' : (activation?.evidenceKind ? String(activation.evidenceKind) : null),
-    powerMin: Number.isInteger(activation?.powerMin) ? activation.powerMin : (confirmation && Number.isInteger(confirmation.sliderIndex) ? 0 : null),
-    powerMax: Number.isInteger(activation?.powerMax) ? activation.powerMax : (confirmation && Number.isInteger(confirmation.sliderIndex) ? 5 : null),
-    powerIndex: Number.isInteger(confirmation?.sliderIndex) ? confirmation.sliderIndex : (Number.isInteger(activation?.powerIndex) ? activation.powerIndex : null),
-    targetPowerIndex: Number.isInteger(confirmation?.sliderIndex) ? confirmation.sliderIndex : (Number.isInteger(activation?.targetPowerIndex) ? activation.targetPowerIndex : null),
-    stage,
-    ...(confirmed ? { confirmedAt: at } : { failedAt: at })
-  };
-}
-
-export function buildModelIntentProvenance({ confirmation = null, activation = null, modelIntent = null, stage = 'before_prompt' } = {}) {
-  const raw = modelIntent || activation?.targetIntent;
-  const requestedIntent = typeof raw === 'string' && raw.trim() ? raw.trim() : null;
-  if (!requestedIntent) return null;
-  const confirmed = Boolean(confirmation ? confirmation.confirmed : activation?.active);
-  const activeIntent = confirmation
-    ? (confirmation.model || requestedIntent)
-    : (activation?.activeIntent ? String(activation.activeIntent) : null);
+    : null;
   const at = new Date().toISOString();
   return {
     requestedIntent,
     targetIntent: requestedIntent,
     activeIntent,
     confirmed,
-    reason: confirmation
-      ? (confirmed ? 'two_view_picker_confirmed' : 'picker_confirmation_failed')
-      : (clipText(activation?.reason || '', 160) || null),
-    label: confirmation
-      ? clipText(confirmation.model || requestedIntent, 160) || null
-      : (clipText(activation?.label || '', 160) || null),
-    clicked: confirmation ? true : (Array.isArray(activation?.attempts) && activation.attempts.length > 0),
-    attempts: Array.isArray(activation?.attempts) ? activation.attempts.map((item) => ({ ...item })) : [],
+    reason: confirmation ? (confirmed ? 'two_view_picker_confirmed' : 'picker_confirmation_failed') : null,
+    label: confirmation ? clipText([confirmation.model, confirmation.effort].filter(Boolean).join(' '), 160) || null : null,
+    clicked: Boolean(confirmation),
+    attempts: [],
+    evidenceKind: confirmation ? 'two-view-picker' : null,
+    powerMin: confirmation && Number.isInteger(confirmation.sliderIndex) ? 0 : null,
+    powerMax: confirmation && Number.isInteger(confirmation.sliderIndex) ? 5 : null,
+    powerIndex: Number.isInteger(confirmation?.sliderIndex) ? confirmation.sliderIndex : null,
+    targetPowerIndex: Number.isInteger(confirmation?.sliderIndex) ? confirmation.sliderIndex : null,
+    stage,
+    ...(confirmed ? { confirmedAt: at } : { failedAt: at })
+  };
+}
+
+export function buildModelIntentProvenance({ confirmation = null, modelIntent = null, stage = 'before_prompt' } = {}) {
+  const requestedIntent = typeof modelIntent === 'string' && modelIntent.trim() ? modelIntent.trim() : null;
+  if (!requestedIntent) return null;
+  const confirmed = Boolean(confirmation?.confirmed);
+  const activeIntent = confirmation ? (confirmation.model || requestedIntent) : null;
+  const at = new Date().toISOString();
+  return {
+    requestedIntent,
+    targetIntent: requestedIntent,
+    activeIntent,
+    confirmed,
+    reason: confirmation ? (confirmed ? 'two_view_picker_confirmed' : 'picker_confirmation_failed') : null,
+    label: confirmation ? clipText(confirmation.model || requestedIntent, 160) || null : null,
+    clicked: Boolean(confirmation),
+    attempts: [],
     stage,
     ...(confirmed ? { confirmedAt: at } : { failedAt: at })
   };

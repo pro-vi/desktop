@@ -1055,3 +1055,188 @@ test('http-multi-provider: single picker ingress handles nested pickerIntent, re
   assert.equal(optionsRes.status, 200, JSON.stringify(optionsRes.data));
   assert.ok(events.indexOf('hold:end') < events.indexOf('options:start'));
 });
+
+test('http-multi-provider: chatUrl infers vendorId before resolveTab and rejects explicit conflicts without creating or navigating tabs', async (t) => {
+  const gemUrl = 'https://gemini.google.com/u/1/app/0123456789abcdef';
+  const kimiUrl = 'https://www.kimi.ai/chat/d5119f544a4282b90a070001';
+  const sampleKey = `ca2_${'a'.repeat(64)}`;
+
+  const navCalls = [];
+  const ensureCalls = [];
+  const wrapNav = (vendorId, ctrl) => ({
+    ...ctrl,
+    prepareChatEntry: async (args) => {
+      navCalls.push({ vendorId, chatUrl: args?.chatUrl || null });
+      return await ctrl.prepareChatEntry(args);
+    },
+    navigate: async (url) => {
+      navCalls.push({ vendorId, chatUrl: url });
+      return await ctrl.navigate(url);
+    }
+  });
+
+  const chatgpt = wrapNav('chatgpt', stubController('chatgpt', { url: 'https://chatgpt.com/c/11111111-2222-4333-8444-555555555555' }));
+  const gemini = wrapNav('gemini', stubController('gemini', { url: gemUrl }));
+  const kimi = wrapNav('kimi', stubController('kimi', { url: kimiUrl }));
+
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-multi-chaturl-'));
+  let server = null;
+  t.after(async () => {
+    if (server) {
+      if (server.listening) {
+        const closed = new Promise((resolve) => server.close(resolve));
+        server.closeAllConnections?.();
+        await closed;
+      } else {
+        server.closeAllConnections?.();
+      }
+      await server.flushToolUsage?.();
+    }
+    await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+
+  const controllersByVendor = { chatgpt, gemini, kimi };
+  const tabRows = [
+    { id: 'tab-chatgpt', key: 'default', vendorId: 'chatgpt', vendorName: 'ChatGPT' },
+    { id: 'tab-gemini', key: 'vendor:gemini', vendorId: 'gemini', vendorName: 'Gemini' },
+    { id: 'tab-kimi', key: 'vendor:kimi', vendorId: 'kimi', vendorName: 'Kimi' }
+  ];
+  const tabs = {
+    listTabs: () => tabRows,
+    ensureTab: async (opts) => {
+      ensureCalls.push(opts);
+      const found = tabRows.find((r) => (opts?.key && r.key === opts.key) || (opts?.vendorId && r.vendorId === opts.vendorId));
+      return found ? found.id : 'tab-chatgpt';
+    },
+    createTab: async (opts) => {
+      ensureCalls.push({ create: true, ...opts });
+      return 'tab-chatgpt';
+    },
+    closeTab: async () => true,
+    getControllerById: (id) => {
+      const row = tabRows.find((r) => r.id === id);
+      return row ? controllersByVendor[row.vendorId] : null;
+    }
+  };
+
+  server = await startHttpApi({
+    providerTabOperations: createProviderTabOperationLeases(),
+    port: 0,
+    token: 'secret',
+    tabs,
+    vendors: VENDORS,
+    defaultTabId: 'tab-chatgpt',
+    serverId: 'sid-chaturl-infer',
+    stateDir,
+    getStatus: async ({ tabId }) => ({ ok: true, tabId, blocked: false, promptVisible: true, tabs: tabRows })
+  });
+  const port = server.address().port;
+
+  // 1. Gemini and Kimi chatUrl without explicit model/vendorId route to the matching provider across all 3 endpoints.
+  for (const [vendorId, chatUrl, ctrl] of [['gemini', gemUrl, gemini], ['kimi', kimiUrl, kimi]]) {
+    const optsRes = await httpJson({ port, pth: '/provider-options', body: { chatUrl } });
+    assert.equal(optsRes.status, 200, JSON.stringify(optsRes.data));
+    assert.equal(optsRes.data.vendorId, vendorId);
+    assert.equal(ctrl.calls.options.length, 1);
+
+    const readRes = await httpJson({ port, pth: '/read-conversation', body: { chatUrl } });
+    assert.equal(readRes.status, 200, JSON.stringify(readRes.data));
+    assert.equal(readRes.data.tabId, `tab-${vendorId}`);
+    assert.equal(ctrl.calls.readConversation.length, 1);
+
+    const dlRes = await httpJson({ port, pth: '/conversation-artifacts/download', body: { chatUrl, artifactKeys: [sampleKey] } });
+    assert.equal(dlRes.status, 200, JSON.stringify(dlRes.data));
+    assert.equal(dlRes.data.tabId, `tab-${vendorId}`);
+    assert.equal(ctrl.calls.download.length, 1);
+  }
+  assert.equal(chatgpt.calls.options.length, 0);
+  assert.equal(chatgpt.calls.readConversation.length, 0);
+  assert.equal(chatgpt.calls.download.length, 0);
+
+  // 2. Conflicting model, vendorId, or tabId fails closed with HTTP 400 BEFORE creating or navigating any tab.
+  const navBefore = navCalls.length;
+  const ensureBefore = ensureCalls.length;
+  const conflictBodies = [
+    { chatUrl: gemUrl, model: 'chatgpt' },
+    { chatUrl: kimiUrl, model: 'gemini' },
+    { chatUrl: gemUrl, vendorId: 'kimi' },
+    { chatUrl: kimiUrl, tabId: 'tab-chatgpt' }
+  ];
+  for (const conflictBody of conflictBodies) {
+    for (const [pth, extra] of [
+      ['/provider-options', {}],
+      ['/read-conversation', {}],
+      ['/conversation-artifacts/download', { artifactKeys: [sampleKey] }]
+    ]) {
+      const res = await httpJson({ port, pth, body: { ...conflictBody, ...extra } });
+      assert.equal(res.status, 400, `${pth} ${JSON.stringify(conflictBody)} => ${JSON.stringify(res.data)}`);
+      assert.equal(res.data.error, 'invalid_provider_url');
+    }
+  }
+  assert.equal(navCalls.length, navBefore, 'conflicting chatUrl must never navigate a tab');
+  assert.equal(ensureCalls.length, ensureBefore, 'conflicting chatUrl must never create or ensure a tab');
+});
+
+test('http-multi-provider: response_reconcile_timeout redacts secrets in both HTTP 408 response and persisted run record', async (t) => {
+  const bearerLeak = 'Bearer super_secret_reconcile_token_987654321';
+  const signedLeak = 'https://files.oaiusercontent.com/file-leak123?se=2026-12-18&sig=SECRET_SIG_TOKEN';
+  const chatUrl = 'https://chatgpt.com/c/12345678-1234-4321-8123-1234567890cc';
+
+  const chatgpt = stubController('chatgpt', {
+    url: chatUrl,
+    query: async ({ recordSubmission }) => {
+      await recordSubmission?.('submitted');
+      const err = new Error('response_reconcile_timeout');
+      err.data = {
+        conversationUrl: chatUrl,
+        responseDebug: {
+          version: 1,
+          softDeadlineMs: 1000,
+          reconcileGraceMs: 2000,
+          hardDeadlineMs: 3000,
+          elapsedMs: 3001,
+          count: 1,
+          pageTextChanged: true,
+          preSendPageTextChars: 10,
+          pageTextChars: 50,
+          renderReloads: 1,
+          renderReloadFailure: `reload failed with ${bearerLeak} fetching ${signedLeak}`
+        },
+        recovery: {
+          status: 'error',
+          reason: 'reload_failed'
+        }
+      };
+      throw err;
+    }
+  });
+
+  const { port } = await startMultiProviderServer(t, {
+    controllersByVendor: {
+      chatgpt,
+      gemini: stubController('gemini'),
+      kimi: stubController('kimi')
+    }
+  });
+
+  const queryRes = await httpJson({
+    port,
+    pth: '/query',
+    body: { vendorId: 'chatgpt', key: 'default', chatUrl, prompt: 'trigger reconcile timeout' }
+  });
+  assert.equal(queryRes.status, 408, JSON.stringify(queryRes.data));
+  assert.equal(queryRes.data.error, 'response_reconcile_timeout');
+  assert.equal(detectForbiddenSecret(JSON.stringify(queryRes.data)).forbidden, false);
+  assert.match(queryRes.data.data?.responseDebug?.renderReloadFailure || '', /\[redacted-secret\]/);
+
+  const runId = queryRes.data.runId;
+  assert.ok(runId);
+  const runRes = await httpJson({
+    port,
+    pth: '/runs/get',
+    body: { runId }
+  });
+  assert.equal(runRes.status, 200, JSON.stringify(runRes.data));
+  assert.equal(detectForbiddenSecret(JSON.stringify(runRes.data)).forbidden, false);
+  assert.match(runRes.data.run?.responseDebug?.renderReloadFailure || '', /\[redacted-secret\]/);
+});

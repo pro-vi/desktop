@@ -32,6 +32,21 @@ export function chatSurfaceActivationError(surface, attempts = []) {
   return error;
 }
 
+function modeOptionLooksSelected({ ariaChecked, ariaSelected, ariaPressed, ariaCurrent, dataState } = {}) {
+  const truthy = (value) => String(value ?? '').trim().toLowerCase() === 'true';
+  const current = String(ariaCurrent ?? '').trim().toLowerCase();
+  const state = String(dataState ?? '').trim().toLowerCase();
+  return (
+    truthy(ariaChecked) ||
+    truthy(ariaSelected) ||
+    truthy(ariaPressed) ||
+    (current.length > 0 && current !== 'false') ||
+    state === 'checked' ||
+    state === 'active' ||
+    state === 'on'
+  );
+}
+
 function chatgptComposerSurface({ document, prompt, visible, isSelected }) {
   const groups = Array.from(document.querySelectorAll('[aria-label="Composer mode"]'));
   const group = groups.find(visible);
@@ -112,7 +127,7 @@ async function expandChatGptUserMessages(nodes) {
   return { ok: nodes.every((node) => node.isConnected !== false), expanded: true };
 }
 
-export { chatgptComposerSurface, expandChatGptUserMessages };
+export { chatgptComposerSurface, expandChatGptUserMessages, modeOptionLooksSelected };
 
 // Stop controls already visible before a send are recorded by element, and
 // later counted as this send's own only if they are new elements or carry a

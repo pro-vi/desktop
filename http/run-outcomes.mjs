@@ -9,7 +9,7 @@ import {
   strongerSubmission
 } from '../run-failure.mjs';
 import { PROVIDER_ERRORS } from '../provider-errors.mjs';
-import { redactForbiddenSecrets } from '../privacy-projection.mjs';
+import { redactForbiddenSecrets, sanitizeErrorPayload } from '../privacy-projection.mjs';
 import { trimOrNull, trimPreview } from './request-fields.mjs';
 
 // Turns a run's result or error into the outcome its record and tab show.
@@ -61,7 +61,10 @@ export const noteProviderReturned = (op) => stampRunFailure(op, { step: 'finaliz
 
 const errorOutcome = (error, op, failure) => {
   const message = String(error?.message || 'error');
-  const detail = error?.data || null;
+  const detail = sanitizeErrorPayload(error).data ?? null;
+  const safeAttachmentDebug = error?.attachmentDebug
+    ? (sanitizeErrorPayload({ code: 'attachment_debug', data: { state: error.attachmentDebug } }).data?.state ?? null)
+    : null;
   const base = {
     source: op?.source || 'http',
     kind: op?.kind || 'query',
@@ -70,7 +73,7 @@ const errorOutcome = (error, op, failure) => {
     failure,
     // The code's registered label; a branch below that names its own wins.
     label: runFailureLabel(failure),
-    ...(error?.attachmentDebug ? { attachmentDebug: error.attachmentDebug } : {})
+    ...(safeAttachmentDebug ? { attachmentDebug: safeAttachmentDebug } : {})
   };
   if (message === 'query_aborted') {
     return {
@@ -148,7 +151,7 @@ const errorOutcome = (error, op, failure) => {
       detail: detail?.reason === 'renderer_exception'
         ? 'The attachment could not be prepared in the browser before send.'
         : detail?.detail ? `The provider rejected the attachment: ${detail.detail}` : 'The provider rejected the attachment before send.',
-      attachmentDebug: error?.attachmentDebug || detail || null
+      attachmentDebug: safeAttachmentDebug || detail || null
     };
   }
   if (message === 'attachment_upload_stalled') {
@@ -156,7 +159,7 @@ const errorOutcome = (error, op, failure) => {
       ...base,
       status: 'error',
       detail: detail?.pendingText ? `Attachment never finished uploading: ${detail.pendingText}` : 'Attachment never finished uploading.',
-      attachmentDebug: error?.attachmentDebug || detail || null
+      attachmentDebug: safeAttachmentDebug || detail || null
     };
   }
   if (Object.hasOwn(PROVIDER_ERRORS, message)) {

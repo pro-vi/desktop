@@ -17,7 +17,6 @@ import { createTailCaptureCache } from '../tail-capture-cache.mjs';
 import { createTranscriptQueryService } from '../transcript-query-service.mjs';
 import { createTranscriptStore } from '../transcript-store.mjs';
 import {
-  createChatGptTranscriptCapture,
   createProviderTranscriptCapturePort,
   createTranscriptSyncService
 } from '../transcript-sync.mjs';
@@ -58,7 +57,7 @@ async function closeServerAndRemoveState(server, stateDir) {
   await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }
 
-function buildGeminiMockPage() {
+function buildGeminiMockPage({ chatUrl = 'https://gemini.google.com/u/1/app/1111222233334444' } = {}) {
   const options = [
     { id: 'bard-mode-option-1d44b34bcaa1c04d', label: 'Auto', sublabel: 'Adapts to your needs', short: 'Auto' },
     { id: 'bard-mode-option-797f3d0293f288ad', label: 'Deeper analysis', sublabel: '4 Neon', short: 'Neon' }
@@ -218,7 +217,7 @@ function buildGeminiMockPage() {
             hasImage: nextIdx === 1
           });
           if (!/\/app\/[a-f0-9]{16}/.test(page.url)) {
-            page.url = 'https://gemini.google.com/u/1/app/1111222233334444';
+            page.url = chatUrl;
           }
         }
       }));
@@ -267,7 +266,7 @@ function buildGeminiMockPage() {
   return { page, state };
 }
 
-function buildKimiMockPage() {
+function buildKimiMockPage({ initialUrl = 'https://www.kimi.com/', chatUrl = 'https://www.kimi.com/chat/d5119f544a4282b90a070077' } = {}) {
   const models = [
     { label: 'K3.1 Pro', key: 'k3d1-agent' },
     { label: 'Instant', key: 'k28-instant' }
@@ -283,14 +282,17 @@ function buildKimiMockPage() {
   let page;
   page = createFakePage({
     state,
-    url: 'https://www.kimi.com/',
+    url: initialUrl,
     render: () => {
       const rows = [];
       for (const turn of state.turns) {
         if (turn.role === 'user') {
           rows.push(el('div', {
             matches: [kimiSel('user-turn')],
-            children: [el('div', { text: turn.text })]
+            children: [
+              ...(turn.files || []).map((file) => el('div', { matches: [kimiSel('turn-attachment-item')], text: file })),
+              el('div', { text: turn.text })
+            ]
           }));
         } else {
           rows.push(el('div', {
@@ -318,7 +320,7 @@ function buildKimiMockPage() {
           state.turns.push({ role: 'user', text: prompt });
           state.turns.push({ role: 'assistant', text: `Kimi (${state.model} / ${state.effort}): ${prompt}` });
           if (!/\/chat\//.test(page.url)) {
-            page.url = 'https://www.kimi.com/chat/d5119f544a4282b90a070077';
+            page.url = chatUrl;
           }
         }
       }));
@@ -431,7 +433,7 @@ test('http-real-stack-integration: real HTTP -> createProviderControllerFactory 
   const transcriptSync = createTranscriptSyncService({
     store: transcriptStore,
     blobs,
-    capture: createChatGptTranscriptCapture({ tabs, providerTabOperations }),
+    capture: capturePort,
     providerTabOperations
   });
   transcriptQuery = createTranscriptQueryService({
@@ -826,4 +828,148 @@ test('http-real-stack-integration: real ProviderCore continuation increments mut
   assert.equal(gemSnap.turns.length, 6);
   assert.equal(kimiSnap.schemaVersion, 2);
   assert.equal(kimiSnap.turns.length, 2);
+});
+
+test('http-real-stack-integration: Gemini and Kimi sync and /transcripts/query with files under non-default profileScopeId', async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-real-stack-scoped-files-'));
+
+  const gemChatUrl = 'https://gemini.google.com/app/2222333344445555';
+  const kimiChatUrl = 'https://www.kimi.ai/chat/d5119f544a4282b90a070088';
+  const geminiMock = buildGeminiMockPage({ chatUrl: gemChatUrl });
+  const kimiMock = buildKimiMockPage({ initialUrl: 'https://www.kimi.ai/', chatUrl: kimiChatUrl });
+  const chatgptPage = createFakePage({ state: { visibilityState: 'visible', composerText: '' }, url: 'https://chatgpt.com/', render: () => [] });
+
+  geminiMock.page.url = gemChatUrl;
+  geminiMock.state.exchanges.push({
+    id: '0000000000000001',
+    prompt: 'Draw quarterly chart',
+    answer: 'Here is the chart.',
+    hasImage: true
+  });
+  kimiMock.page.url = kimiChatUrl;
+  kimiMock.state.turns.push(
+    { role: 'user', text: 'Inspect spec.pdf', files: ['spec.pdf PDF 10 KB'] },
+    { role: 'assistant', text: 'Spec looks solid.' }
+  );
+
+  const browserBackend = {
+    createSession: async ({ vendorId, onClosed }) => {
+      const page = vendorId === 'gemini' ? geminiMock.page : vendorId === 'kimi' ? kimiMock.page : chatgptPage;
+      return {
+        page,
+        presenter: { show: () => {}, minimize: () => {}, focus: () => {}, isMinimized: () => false },
+        close: async () => { onClosed?.(); }
+      };
+    }
+  };
+
+  const tabs = new TabManager({
+    browserBackend,
+    maxTabs: 8,
+    createController: createProviderControllerFactory({
+      stateDir,
+      serverId: 'sid-real-stack-scoped',
+      timings: FAST_TIMINGS
+    })
+  });
+
+  const blobs = createPrivateLibraryBlobStore({ stateDir });
+  const transcriptStore = createTranscriptStore({ stateDir, blobs });
+  await transcriptStore.load();
+  const tailCache = createTailCaptureCache();
+  const localArtifactIndex = createLocalArtifactIndex({ stateDir });
+  const providerTabOperations = createProviderTabOperationLeases();
+
+  const capturePort = createProviderTranscriptCapturePort({ tabs, providerTabOperations });
+  const transcriptSync = createTranscriptSyncService({
+    store: transcriptStore,
+    blobs,
+    capture: capturePort,
+    providerTabOperations,
+    tailCache,
+    localArtifactIndex
+  });
+  const transcriptQuery = createTranscriptQueryService({
+    store: transcriptStore,
+    blobs,
+    tailCache,
+    localArtifactIndex,
+    capturePort,
+    resolveSource: transcriptSync.resolveSource
+  });
+
+  const defaultTabId = await tabs.createTab({
+    key: 'default',
+    name: 'default',
+    url: 'https://chatgpt.com/',
+    protectedTab: true,
+    vendorId: 'chatgpt',
+    vendorName: 'ChatGPT'
+  });
+
+  const server = await startHttpApi({
+    providerTabOperations,
+    port: 0,
+    token: 'secret',
+    tabs,
+    vendors: VENDORS,
+    defaultTabId,
+    serverId: 'sid-real-stack-scoped',
+    stateDir,
+    transcriptSync,
+    transcriptQuery,
+    localArtifactIndex,
+    getSettings: async () => ({
+      maxInflightQueries: 4,
+      maxQueriesPerMinute: 120,
+      minTabGapMs: 0,
+      minGlobalGapMs: 0,
+      showTabsByDefault: false
+    }),
+    getStatus: async ({ tabId }) => ({ ok: true, tabId, blocked: false, promptVisible: true, tabs: tabs.listTabs() })
+  });
+  t.after(() => closeServerAndRemoveState(server, stateDir));
+  const port = server.address().port;
+
+  const gemResolved = await transcriptSync.resolveSource({
+    key: 'gem-work',
+    profileScopeId: 'profile-work:acct-0',
+    location: { kind: 'standalone-conversation', conversationUrl: gemChatUrl, accountIndex: 0 }
+  });
+  const kimiResolved = await transcriptSync.resolveSource({
+    key: 'kimi-work',
+    profileScopeId: 'profile-work:kimi-ai',
+    location: { kind: 'standalone-conversation', conversationUrl: kimiChatUrl, origin: 'https://www.kimi.ai' }
+  });
+  assert.equal(gemResolved.status, 'resolved');
+  assert.equal(gemResolved.source.identity.profileScopeId, 'profile-work:acct-0');
+  assert.equal(kimiResolved.status, 'resolved');
+  assert.equal(kimiResolved.source.identity.profileScopeId, 'profile-work:kimi-ai');
+
+  // Sync both providers under non-default profile scopes with live file descriptors.
+  const gemSynced = await transcriptSync.sync(gemResolved.source.id);
+  const kimiSynced = await transcriptSync.sync(kimiResolved.source.id);
+  assert.equal(gemSynced.status, 'complete', JSON.stringify(gemSynced));
+  assert.equal(kimiSynced.status, 'complete', JSON.stringify(kimiSynced));
+
+  // Query both via HTTP /transcripts/query (fresh capture + offline) with non-default profileScopeId.
+  const gemQuery = await httpJson({
+    port,
+    pth: '/transcripts/query',
+    body: { chatUrl: gemChatUrl, profileScopeId: 'profile-work:acct-0', refresh: 'full', includeFiles: true }
+  });
+  assert.equal(gemQuery.status, 200, JSON.stringify(gemQuery.data));
+  assert.equal(gemQuery.data.identityKey, 'gemini/profile-work:acct-0/2222333344445555');
+  assert.equal(gemQuery.data.turns.length, 2);
+  assert.ok(gemQuery.data.turns[1].artifacts[0]?.fileKey?.startsWith('ca2_'));
+
+  const kimiQuery = await httpJson({
+    port,
+    pth: '/transcripts/query',
+    body: { chatUrl: kimiChatUrl, profileScopeId: 'profile-work:kimi-ai', refresh: 'full', includeFiles: true }
+  });
+  assert.equal(kimiQuery.status, 200, JSON.stringify(kimiQuery.data));
+  assert.equal(kimiQuery.data.identityKey, 'kimi/profile-work:kimi-ai/d5119f544a4282b90a070088');
+  assert.equal(kimiQuery.data.turns.length, 2);
+  assert.ok(kimiQuery.data.turns[0].attachments[0]?.fileKey?.startsWith('ca2_'));
 });

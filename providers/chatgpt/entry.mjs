@@ -4,9 +4,9 @@ import {
   chatSurfaceActivationError,
   chatgptComposerSurface,
   clipText,
+  modeOptionLooksSelected,
   sleep
 } from './page.mjs';
-import { CHATGPT_MODE_PICKER_PRIMITIVES_JS } from '../../chatgpt-ui-primitives.mjs';
 
 function blockedTitle(kind) {
   if (kind === 'login') return 'Needs sign-in';
@@ -113,10 +113,10 @@ export async function detectChallenge(page) {
       const prompt = findChatGptPrompt();
 
       const rawPromptVisible = !!prompt;
-      ${CHATGPT_MODE_PICKER_PRIMITIVES_JS}
+      ${modeOptionLooksSelected.toString()}
       ${chatgptComposerSurface.toString()}
       const chatSurface = location.hostname === 'chatgpt.com'
-        ? chatgptComposerSurface({ document, prompt, visible, isSelected: modePickerPrimitives.modeOptionLooksSelected })
+        ? chatgptComposerSurface({ document, prompt, visible, isSelected: modeOptionLooksSelected })
         : null;
 
       const sendVisible = (() => {

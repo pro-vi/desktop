@@ -13,6 +13,7 @@ import {
   pickerError
 } from '../picker-contract.mjs';
 import { detectForbiddenSecret } from '../privacy-projection.mjs';
+import { modeOptionLooksSelected } from '../providers/chatgpt/page.mjs';
 
 test('parsePickerRequest preserves numeric 0 effort and explicit false fast flag', () => {
   const parsed = parsePickerRequest({
@@ -183,4 +184,16 @@ test('pickerError strips sensitive and unlisted fields while keeping safe picker
   assert.equal(err.data.rawHtml, undefined);
   assert.equal(err.data.body, undefined);
   assert.equal(err.data.unlistedKey, undefined);
+});
+
+test('modeOptionLooksSelected recognizes standard ARIA and data-state selection markers', () => {
+  assert.equal(modeOptionLooksSelected({ ariaChecked: 'true' }), true);
+  assert.equal(modeOptionLooksSelected({ ariaSelected: 'TRUE' }), true);
+  assert.equal(modeOptionLooksSelected({ ariaPressed: 'true' }), true);
+  assert.equal(modeOptionLooksSelected({ ariaCurrent: 'page' }), true);
+  assert.equal(modeOptionLooksSelected({ dataState: 'checked' }), true);
+  assert.equal(modeOptionLooksSelected({ dataState: 'active' }), true);
+  assert.equal(modeOptionLooksSelected({ dataState: 'on' }), true);
+  assert.equal(modeOptionLooksSelected({ ariaChecked: 'false', ariaCurrent: 'false', dataState: 'off' }), false);
+  assert.equal(modeOptionLooksSelected({}), false);
 });

@@ -7,6 +7,7 @@ import {
   applyChatGptTwoViewPicker,
   buildChatGptPickerVerification,
   discoverChatGptProviderOptions,
+  isChatGptWorkOnlyModelLabel,
   resolveChatGptPickerPlan,
   resolveLegacyAliases
 } from '../providers/chatgpt/picker.mjs';
@@ -704,4 +705,65 @@ test('floating thread composer nested in pointer-events: none wrapper stays acti
   };
   const state = vm.runInNewContext(pageScript(readChatGptTwoViewPickerDom, {}), sandbox);
   assert.equal(state.trigger?.text, '6.2 Sol High');
+});
+
+test('post-mutation surface guard enforces plan.targetSurface even on unmerged legacy modeIntent', async () => {
+  // Unmerged legacy modeIntent ('instant' -> plan.targetSurface = 'chat', targetStep = 0)
+  // while the page refuses to switch back from a 3-step Work-only model (GPT-6.1 Terra)
+  // so sliderIndex stays at 0 ('Light', Work surface).
+  let menuOpen = false;
+  let view = 1;
+  const page = {
+    async getUrl() { return 'https://chatgpt.com/'; },
+    async evaluate() {
+      return {
+        url: 'https://chatgpt.com/',
+        activeMode: 'chatgpt',
+        trigger: { text: 'GPT-6.1 Terra', reasoningAttr: 'standard', rect: { x: 40, y: 40, w: 120, h: 28 } },
+        menuOpen,
+        slider: menuOpen && view === 1
+          ? { min: 0, max: 2, value: 0, statusText: 'Light, 1 of 3.', rect: { x: 100, y: 200, w: 200, h: 28 }, thumbRect: { x: 100, y: 200, w: 24, h: 24 } }
+          : null,
+        fastToggle: null,
+        viewToggle: menuOpen ? { text: view === 1 ? 'Select model' : 'Back', rect: { x: 100, y: 150, w: 120, h: 28 } } : null,
+        olderTrigger: null,
+        modelItems: menuOpen && view === 2
+          ? [
+              { rawLabel: 'Default', selected: false, disabled: false, group: 'primary', optionId: 'default', impliedSurface: null, supportsFast: null, rect: { x: 100, y: 200, w: 160, h: 28 } },
+              { rawLabel: 'GPT-6.1 Terra', selected: true, disabled: false, group: 'primary', optionId: 'terra', impliedSurface: 'work', supportsFast: false, rect: { x: 100, y: 236, w: 160, h: 28 } }
+            ]
+          : []
+      };
+    },
+    async moveMouse() {},
+    async mouseDown(x, y) {
+      if (x >= 40 && x <= 160 && y >= 40 && y <= 68) { menuOpen = !menuOpen; view = 1; }
+      else if (menuOpen && x >= 100 && x <= 220 && y >= 150 && y <= 178) { view = view === 1 ? 2 : 1; }
+      else if (menuOpen && view === 2 && x >= 100 && x <= 260 && y >= 200 && y <= 228) {
+        // Simulate page silently ignoring Default click while closing/returning to View 1 still on GPT-6.1 Terra.
+        view = 1;
+      }
+    },
+    async mouseUp() {},
+    async sendKey(key) { if (key === 'Escape') { menuOpen = false; view = 1; } }
+  };
+
+  const unmergedIntent = parsePickerRequest({ modeIntent: 'instant' });
+  assert.equal(unmergedIntent.surface, null);
+  await assert.rejects(
+    () => applyChatGptTwoViewPicker(page, { pickerIntent: unmergedIntent, waitMs: 400 }),
+    (error) => error?.code === 'surface_incompatible_with_model' &&
+      error?.data?.axis === 'surface' &&
+      error?.data?.expected === 'chat' &&
+      error?.data?.observed === 'work'
+  );
+});
+
+test('isChatGptWorkOnlyModelLabel covers Terra, Luna, Astra, and -wm slugs via shared surface inference', () => {
+  for (const workLabel of ['GPT-6.1 Terra', '6 Luna', 'GPT-6.3 Astra', '6.2 Astra', 'gpt-6-2-thinking-wm']) {
+    assert.equal(isChatGptWorkOnlyModelLabel(workLabel), true, workLabel);
+  }
+  for (const nonWorkLabel of ['Default', '6.2 Sol', 'GPT-5.4', 'GPT-5.2 Pro', '', null]) {
+    assert.equal(isChatGptWorkOnlyModelLabel(nonWorkLabel), false, String(nonWorkLabel));
+  }
 });

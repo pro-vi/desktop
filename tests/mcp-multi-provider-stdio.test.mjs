@@ -533,3 +533,48 @@ test('mcp stdio library profile tracks, lists, syncs, and pages Gemini, Kimi, an
   assert.equal(badGet.isError, true);
   assert.match(JSON.stringify(badGet), /transcript_mcp_response_invalid/);
 });
+
+test('mcp stdio core forwards optional profileScopeId on agentify_download_conversation_artifacts', async (t) => {
+  const sampleKey = `ca2_${'a'.repeat(64)}`;
+  const stub = await startStubDesktop(t, {
+    'POST /conversation-artifacts/download': async ({ body }) => ({
+      status: 200,
+      body: {
+        ok: true,
+        tabId: 'tab-gem',
+        requestedCount: 1,
+        savedCount: 1,
+        outcomes: [{
+          status: 'saved',
+          artifactKey: sampleKey,
+          artifact: {
+            id: 'art-scoped-1',
+            path: '/tmp/chart.png',
+            name: 'chart.png',
+            mime: 'image/png',
+            kind: 'image',
+            savedAt: '2026-12-17T10:00:00.000Z'
+          }
+        }],
+        echoedProfileScopeId: body.profileScopeId || null
+      }
+    })
+  });
+
+  const coreClient = await connectMcp(t, { stateDir: stub.stateDir, profile: 'core', clients: stub.clients });
+  const res = await coreClient.callTool({
+    name: 'agentify_download_conversation_artifacts',
+    arguments: {
+      model: 'gemini',
+      chatUrl: 'https://gemini.google.com/app/0123456789abcdef',
+      profileScopeId: 'profile-work:acct-0',
+      artifactKeys: [sampleKey]
+    }
+  });
+  assert.equal(res.isError || false, false, JSON.stringify(res));
+  const downloadCall = stub.received.find((entry) => entry.path === '/conversation-artifacts/download');
+  assert.ok(downloadCall);
+  assert.equal(downloadCall.body.profileScopeId, 'profile-work:acct-0');
+  assert.deepEqual(downloadCall.body.artifactKeys, [sampleKey]);
+  assert.equal(res.structuredContent.savedCount, 1);
+});

@@ -12,14 +12,18 @@ import { writeProjects } from '../state.mjs';
 import { identityFromOwnedLocation } from '../conversation-identity.mjs';
 import { locationFromConversationUrl } from '../providers/chatgpt/location.mjs';
 import { createPrivateLibraryBlobStore } from '../library-blob-store.mjs';
+import { createLocalArtifactIndex } from '../local-artifact-index.mjs';
 import { createProviderTabOperationLeases } from '../provider-tab-operation-leases.mjs';
 import { createTranscriptStore } from '../transcript-store.mjs';
 import { createRunStore } from '../run-store.mjs';
 import {
-  createChatGptTranscriptCapture,
+  createProviderTranscriptCapturePort,
   createTranscriptSyncService
 } from '../transcript-sync.mjs';
-import { createConversationArtifactDescriptor } from '../conversation-artifact-contract.mjs';
+import {
+  createConversationArtifactDescriptor,
+  createTurnFileDescriptor
+} from '../conversation-artifact-contract.mjs';
 import { freshRunAttempt, recordSendGesture } from '../run-failure.mjs';
 
 async function req({ port, token, method, pth, body, headers = {} }) {
@@ -1813,7 +1817,7 @@ test('http-api: post-query sync keeps its key reserved after releasing the provi
   const transcriptSync = createTranscriptSyncService({
     store,
     blobs,
-    capture: createChatGptTranscriptCapture({ tabs, providerTabOperations }),
+    capture: createProviderTranscriptCapturePort({ tabs, providerTabOperations }),
     providerTabOperations
   });
   await transcriptSync.track({
@@ -1937,7 +1941,7 @@ test('http-api: post-query sync re-enters shared tab ownership and publishes a r
   const transcriptSync = createTranscriptSyncService({
     store,
     blobs,
-    capture: createChatGptTranscriptCapture({ tabs, providerTabOperations }),
+    capture: createProviderTranscriptCapturePort({ tabs, providerTabOperations }),
     providerTabOperations
   });
   const source = await transcriptSync.track({
@@ -11391,4 +11395,155 @@ test('http-api: a run cut off by a restart recovers the submission its record sa
       assert.deepEqual(saved.failure, run.failure);
     });
   }
+});
+
+test('http-api: conversation-artifacts/download rolls back fresh downloads and restores prior index entries on registerArtifact failure', async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-art-rollback-'));
+  let server = null;
+  t.after(() => closeServerAndRemoveState(server, stateDir));
+
+  const convId = '6941a0b1-aaaa-4222-8333-444455556666';
+  const convUrl = `https://chatgpt.com/c/${convId}`;
+  const identity = identityFromOwnedLocation('profile-main', locationFromConversationUrl(convUrl));
+  const localArtifactIndex = createLocalArtifactIndex({ stateDir });
+
+  const makeDesc = (name, assetId, occurrence) => createTurnFileDescriptor({
+    identity,
+    turnId: 'provider:msg-a1',
+    ownership: 'assistant-artifact',
+    kind: 'file',
+    name,
+    mime: 'text/plain',
+    bytes: 12,
+    providerAssetId: assetId,
+    occurrenceWithinMessage: occurrence,
+    provenance: 'backend',
+    downloadStatus: 'downloadable'
+  });
+
+  const freshDesc = makeDesc('fresh.txt', 'file_fresh_1', 0);
+  const redownloadDesc = makeDesc('report.txt', 'file_redownload_1', 1);
+
+  let downloadSeq = 0;
+  const writtenPaths = [];
+  const controller = {
+    runExclusive: async (fn) => await fn(),
+    prepareChatEntry: async () => ({ url: convUrl }),
+    getUrl: async () => convUrl,
+    downloadConversationArtifacts: async ({ artifactKeys, outDir }) => {
+      const outcomes = [];
+      for (const artifactKey of artifactKeys) {
+        downloadSeq += 1;
+        const desc = artifactKey === freshDesc.fileKey ? freshDesc : redownloadDesc;
+        const filePath = path.join(outDir, `dl-${downloadSeq}-${desc.name}`);
+        await fs.writeFile(filePath, `payload-${downloadSeq}`, 'utf8');
+        writtenPaths.push(filePath);
+        outcomes.push({
+          status: 'downloaded',
+          artifactKey,
+          filePath,
+          originalName: desc.name,
+          mime: desc.mime,
+          bytes: Buffer.byteLength(`payload-${downloadSeq}`),
+          sha256: crypto.createHash('sha256').update(`payload-${downloadSeq}`).digest('hex'),
+          provenance: {
+            schemaVersion: 2,
+            artifactKey,
+            conversationUrl: convUrl,
+            provider: identity.provider,
+            profileScopeId: identity.profileScopeId,
+            providerConversationId: identity.providerConversationId,
+            turnId: 'provider:msg-a1',
+            providerMessageId: 'msg-a1',
+            providerTurnIndex: 1,
+            ownership: desc.ownership,
+            occurrenceWithinMessage: desc.occurrenceWithinMessage,
+            assetFingerprint: desc.assetFingerprint,
+            name: desc.name,
+            kind: desc.kind
+          }
+        });
+      }
+      return outcomes;
+    }
+  };
+
+  const tabRows = [{ id: 't-art', key: 'art-key', vendorId: 'chatgpt', vendorName: 'ChatGPT' }];
+  const tabs = {
+    listTabs: () => tabRows,
+    ensureTab: async () => 't-art',
+    createTab: async () => 't-art',
+    closeTab: async () => true,
+    getControllerById: () => controller
+  };
+
+  server = await startHttpApi({
+    providerTabOperations: createProviderTabOperationLeases(),
+    port: 0,
+    token: 'secret',
+    tabs,
+    defaultTabId: 't-art',
+    vendors: [{ id: 'chatgpt', name: 'ChatGPT', url: 'https://chatgpt.com/' }],
+    serverId: 'sid-art-rollback',
+    stateDir,
+    localArtifactIndex,
+    getStatus: async () => ({ ok: true })
+  });
+  const port = server.address().port;
+
+  // 1. Seed a valid initial download for redownloadDesc.
+  const seeded = await req({
+    port,
+    token: 'secret',
+    method: 'POST',
+    pth: '/conversation-artifacts/download',
+    body: { key: 'art-key', chatUrl: convUrl, artifactKeys: [redownloadDesc.fileKey] }
+  });
+  assert.equal(seeded.res.status, 200, JSON.stringify(seeded.data));
+  assert.equal(seeded.data.savedCount, 1);
+  const priorIndexed = await localArtifactIndex.lookupByFileKey(redownloadDesc.fileKey);
+  assert.ok(priorIndexed);
+  const priorPath = priorIndexed.path;
+  await assert.doesNotReject(() => fs.access(priorPath));
+
+  // 2. Inject registerArtifact failure (artifacts/index.jsonl append fails) for BOTH a fresh key and a re-download key.
+  const origAppendFile = fs.appendFile;
+  const artifactsIndexFile = path.join(stateDir, 'artifacts', 'index.jsonl');
+  t.mock.method(fs, 'appendFile', async (filePath, ...rest) => {
+    if (filePath === artifactsIndexFile) {
+      throw new Error('simulated_artifact_store_failure');
+    }
+    return await origAppendFile(filePath, ...rest);
+  });
+
+  const failedBatch = await req({
+    port,
+    token: 'secret',
+    method: 'POST',
+    pth: '/conversation-artifacts/download',
+    body: {
+      key: 'art-key',
+      chatUrl: convUrl,
+      artifactKeys: [freshDesc.fileKey, redownloadDesc.fileKey]
+    }
+  });
+  assert.equal(failedBatch.res.status, 200, JSON.stringify(failedBatch.data));
+  assert.equal(failedBatch.data.savedCount, 0);
+  assert.deepEqual(
+    failedBatch.data.outcomes.map((o) => [o.artifactKey, o.status]),
+    [
+      [freshDesc.fileKey, 'download_failed'],
+      [redownloadDesc.fileKey, 'download_failed']
+    ]
+  );
+
+  // Fresh key was removed from localArtifactIndex and its newly downloaded file was unlinked.
+  assert.equal(await localArtifactIndex.lookupByFileKey(freshDesc.fileKey), null);
+  await assert.rejects(() => fs.access(writtenPaths[1]), /ENOENT/);
+
+  // Re-download key restored its prior valid localArtifactIndex entry and kept the prior file on disk while unlinking the failed new file.
+  const restored = await localArtifactIndex.lookupByFileKey(redownloadDesc.fileKey);
+  assert.deepEqual(restored, priorIndexed);
+  await assert.doesNotReject(() => fs.access(priorPath));
+  await assert.rejects(() => fs.access(writtenPaths[2]), /ENOENT/);
 });

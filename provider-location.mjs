@@ -4,21 +4,7 @@ import {
   getProviderDescriptor,
   isSupportedProviderId
 } from './providers/descriptors.mjs';
-import {
-  chatKeyFromCanonicalUrl,
-  hasExactKeys,
-  parseHttpsProviderUrl,
-  requireConversationUrl,
-  validateProviderConversationId
-} from './providers/location-helpers.mjs';
-
-export {
-  chatKeyFromCanonicalUrl,
-  hasExactKeys,
-  parseHttpsProviderUrl,
-  requireConversationUrl,
-  validateProviderConversationId
-};
+import { chatKeyFromCanonicalUrl } from './providers/location-helpers.mjs';
 
 function locationError(code, data = {}) {
   const error = new Error(code);

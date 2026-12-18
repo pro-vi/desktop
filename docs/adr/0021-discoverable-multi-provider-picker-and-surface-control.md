@@ -21,7 +21,7 @@ Replace static model whitelists with a **live-discoverable, conditionally aware 
 
 ### 1. Unified wire parser and orthogonal axes
 
-One shared parser (`parsePickerRequest` in `picker-contract.mjs`) serves HTTP, MCP, stored keys, and retries. On the wire (`POST /query`, `agentify_query`, `POST /send`), top-level `model` stays the existing vendor/tab selector hint (`"chatgpt" | "gemini" | "kimi"`) for backward compatibility. Callers express picker selection via top-level `modelIntent`, `effort`, `surface`, `fast` (and/or legacy `modeIntent`, or an equivalent nested `pickerIntent` object, rejecting contradictory combinations with HTTP 400 `picker_intent_conflict`):
+One shared parser (`parsePickerRequest` in `picker-contract.mjs`) serves HTTP, MCP, stored keys, and retries. On the wire (`POST /query`, `agentify_query`), top-level `model` stays the existing vendor/tab selector hint (`"chatgpt" | "gemini" | "kimi"`) for backward compatibility. Callers express picker selection via top-level `modelIntent`, `effort`, `surface`, `fast` (and/or legacy `modeIntent`, or an equivalent nested `pickerIntent` object, rejecting contradictory combinations with HTTP 400 `picker_intent_conflict`):
 
 - **`model` (wire: `modelIntent`):** target model label, purpose label, slug, or menu key matched live after normalizing whitespace/case and stripping transient badges (such as `"Leaving on …"` or icon ligature text).
 - **`effort`:** `string | number` — normalized reasoning/power effort (`ChatGPT`: `"instant" | "light" | "medium" | "high" | "pro"` or explicit slider step `0..5`, preserving numeric `0` without falsy coercion; `Gemini Ultra`: `"low" | "medium" | "high"`; `Kimi`: `"standard" | "high"`).
@@ -54,9 +54,9 @@ Add a read-only discovery endpoint (`POST /provider-options`) and `core`-profile
 - **Post-answer (per-axis provenance—never conflating UI confirmation with backend metadata):**
   Run records store a structured per-axis `pickerVerification` object (`{ model, effort, surface, fast }`), where each axis independently records `{ requested, confirmedBeforeSend, afterAnswer, status: 'observed' | 'composer_confirmed' | 'unverified' | 'mismatch', source }`:
   - **ChatGPT:** `model`, `effort`, and `surface` (`-wm` vs non-`-wm`) verify from `/backend-api/conversations/<id>` (`status: 'observed'`, `source: 'response_metadata'`, repeated up to `MODE_READ_LIMIT` per ADR 0018), mapping live-observed `-wm` `thinking_effort` values (`ultra` → `Pro`, `extended` → `High`, `standard`/`medium` → `Medium`, `min` → `Light`) while leaving unprobed/unknown effort strings `'unverified'`. **`fast`** is reported as `composer_confirmed` (never inferred as backend-observed unless response metadata exposes a verified fast field).
-  - **Gemini:** `model` and `effort` (`Thinking level`) verify from reopened Base UI menu + trigger `aria-label` (`status: 'composer_confirmed'`, `source: 'composer_after_answer'`), ignoring quota notices in sublabels.
+  - **Gemini:** `model` and `effort` (`Thinking level`) verify from reopened Base UI menu + trigger `aria-label` (`status: 'composer_confirmed'`, `source: 'mode-picker-menu-after-answer'` / `'mode-picker-trigger-after-answer'`), ignoring quota notices in sublabels.
   - **Kimi:** Both `model` (`span.name`) and `effort` (`span.current-effort`) verify visibly after answer (`status: 'composer_confirmed'`, `source: 'composer_after_answer'`), reporting `degradedFrom` if either drifted.
-  - Legacy top-level run fields (`modeUsed`, `modelUsed`, `effortUsed`, `surfaceUsed`, `fastUsed`, `modeVerification`, `degradedFrom`) are derived deterministically from `pickerVerification`.
+  - Legacy top-level run fields (`modeUsed`, `modelUsed`, `modeVerification`, `degradedFrom`) are derived deterministically from `pickerVerification`.
 
 ## Rationale
 
@@ -83,7 +83,7 @@ Negative:
 ## References
 
 - `picker-contract.mjs`, `providers/chatgpt/picker.mjs`, `providers/gemini/picker.mjs`, `providers/kimi/picker.mjs`
-- `chatgpt-mode-intent.mjs`, `chatgpt-response-mode.mjs`, `chatgpt-ui-primitives.mjs`, `mcp-server.mjs`, `mcp-tool-profile.mjs`
+- `chatgpt-mode-intent.mjs`, `chatgpt-response-mode.mjs`, `mcp-server.mjs`, `mcp-tool-profile.mjs`
 - Superseded ADR: `docs/adr/0005-pin-only-the-chatgpt-intelligence-axis.md`
 - Related ADRs: ADR 0004, ADR 0018, ADR 0020
 - Live evidence: `docs/probes/2026-12-16-chatgpt-work-chat-and-anchors.md`, `docs/probes/2026-12-17-multi-provider-live-verification.md`

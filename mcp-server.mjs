@@ -1041,7 +1041,7 @@ registerTool(
       projectUrl: z.string().optional().describe('ChatGPT Project URL (e.g., https://chatgpt.com/g/g-p-{id}/project). Routes conversations into the project.'),
       modeIntent: z.string().optional().describe('Legacy reasoning/mode alias (ChatGPT: extended-pro, thinking, instant, none; Gemini: fast, thinking, pro, deeper, code; Kimi: instant, k2.8-preview, k3, k3.1-pro). Prefer explicit modelIntent/effort/surface/fast discovered via agentify_provider_options for exact control.'),
       modelIntent: z.string().optional().describe('Explicit provider UI model label for this query (discovered live via agentify_provider_options across ChatGPT, Gemini, and Kimi). Fails closed before sending if unavailable or unconfirmed.'),
-      effort: z.union([z.string(), z.number().int().min(0).max(20)]).optional().describe('Explicit thinking/power effort level or zero-based slider index (e.g. 0 for Instant, "High", "Light", "Pro", "Minimal", "Medium"). Fails closed if ambiguous or incompatible with the chosen model.'),
+      effort: z.union([z.string(), z.number().int().min(0).max(20)]).optional().describe('Explicit thinking/power effort level or zero-based slider index (e.g. 0 for Instant, "High", "Light", "Pro", "Medium", "Low" on Gemini, or "Standard" on Kimi). Fails closed if ambiguous or incompatible with the chosen model.'),
       surface: z.enum(['chat', 'work']).optional().describe('ChatGPT workspace surface pin ("chat" or "work"). Fails closed if incompatible with the selected model or Deep Research.'),
       fast: z.boolean().optional().describe('Explicit ChatGPT Fast checkbox toggle (true or false). Passing fast=true fails closed on models/providers without a Fast control; fast=false is allowed as a no-op with unverified/no_fast_control provenance.'),
       bundleName: z.string().optional().describe('Named context bundle to merge into this query before sending.'),
@@ -1428,13 +1428,14 @@ registerTool(
       tabId: z.string().optional().describe('Tab/session id to use.'),
       key: z.string().optional().describe('Stable tab key; creates a tab if missing.'),
       chatUrl: z.string().optional().describe('Canonical conversation URL containing the inventoried files.'),
+      profileScopeId: z.string().optional().describe('Optional profile scope id (for example "profile-work:acct-0") for non-default profile downloads.'),
       artifactKeys: z.array(z.string()).describe('Stable fileKey/artifactKey values (ca2_ or ca1_) returned by agentify_query_transcript or agentify_read_conversation.'),
       maxFiles: z.number().optional().describe('Maximum selected files to process. Default 6, maximum 50.'),
       maxBytesPerFile: z.number().optional().describe('Maximum bytes allowed for each file. Default 100 MiB, maximum 1 GiB.'),
       timeoutMs: z.number().optional().describe('Per-file download timeout in milliseconds. Default 20000, maximum 120000.')
     }
   },
-  async ({ model, tabId, key, chatUrl, artifactKeys, maxFiles, maxBytesPerFile, timeoutMs }) => {
+  async ({ model, tabId, key, chatUrl, profileScopeId, artifactKeys, maxFiles, maxBytesPerFile, timeoutMs }) => {
     const conn = await getConn();
     const data = await requestJson({
       ...conn,
@@ -1445,6 +1446,7 @@ registerTool(
         tabId,
         key,
         chatUrl,
+        ...(profileScopeId ? { profileScopeId } : {}),
         artifactKeys,
         maxFiles: maxFiles || 6,
         maxBytesPerFile: maxBytesPerFile || 100 * 1024 * 1024,
@@ -2006,7 +2008,7 @@ registerTool(
       timeoutMs: z.number().optional().describe('Maximum time to wait for the retried run.'),
       fireAndForget: z.boolean().optional().describe('Queue the retry and return immediately.'),
       show: z.boolean().optional().describe('Show the tab window before retrying.'),
-      modeIntent: z.string().optional().describe('Mode for this retry. ChatGPT: extended-pro, thinking, instant, or none to skip selection; a value naming no ChatGPT mode is refused with mode_intent_unsupported and nothing is sent. Gemini and Kimi take the mode names their queries take. Omit to replay the recorded mode (a run recorded with none is replayed at its key\'s saved mode).')
+      modeIntent: z.string().optional().describe('Mode for this retry. ChatGPT: extended-pro, thinking, instant, or none to skip selection; a value naming no ChatGPT mode is refused with mode_intent_unsupported and nothing is sent. Gemini and Kimi take the mode names their queries take. Omit to replay the recorded picker intent, including modeIntent: "none" opt-out (only legacy runs recorded before pickerIntent fall back to the key\'s saved mode).')
     }
   },
   async ({ runId, timeoutMs, fireAndForget, show, modeIntent }) => {

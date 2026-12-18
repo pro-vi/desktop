@@ -10,8 +10,7 @@ import {
 } from '../provider-location.mjs';
 import {
   formatConversationIdentity,
-  identityFromOwnedLocation,
-  providerConversationIdFromOwnedLocation
+  identityFromOwnedLocation
 } from '../conversation-identity.mjs';
 
 // Conversation and project URLs, and the location saved for each key.
@@ -49,14 +48,6 @@ function extractProjectUrl(value) {
     return /\/project\/?$/.test(parsed.pathname) ? parsed.toString() : null;
   } catch {
     return /\/project\/?$/.test(text) ? text : null;
-  }
-}
-
-export function conversationIdFromUrl(value) {
-  try {
-    return providerConversationIdFromOwnedLocation(locationFromConversationUrl(value));
-  } catch {
-    return null;
   }
 }
 

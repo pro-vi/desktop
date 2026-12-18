@@ -816,3 +816,168 @@ test('captureChatGptConversationV2 wires default authenticated in-page paginatio
   assert.equal(fallback.fallbackReason, 'older_page_fetch_failed');
   assert.equal(fallback.complete, true);
 });
+
+test('captureChatGptConversationV2 in-page older-page fetcher handles AbortError timeout, hostTimeoutMs, and response_body_too_large DOM fallback', async () => {
+  const newerPayload = {
+    conversation_id: CONV_ID,
+    page_info: { has_previous_page: true, previous_cursor: 'cur-page-1' },
+    messages: [
+      { id: 'u2', parent_id: 'a1', author: { role: 'user' }, content: { content_type: 'text', parts: ['Newer Q'] }, metadata: {} },
+      { id: 'a2', parent_id: 'u2', author: { role: 'assistant' }, content: { content_type: 'text', parts: ['Newer A'] }, metadata: {} }
+    ]
+  };
+
+  function makeDomFallbackPage(evaluate) {
+    let domFallbackUsed = false;
+    const page = {
+      raw: {
+        getUrl: async () => CONV_URL,
+        captureNetworkJson: async () => ({ ok: true, status: 200, byteLength: 256, body: newerPayload }),
+        evaluate
+      },
+      getUrl: async () => CONV_URL,
+      selectors: {},
+      transcriptDependencySelector: () => '[data-message-author-role]',
+      eval: async () => ({ status: 'served', visibleTurnCount: 2 }),
+      evalCapture: async () => {
+        domFallbackUsed = true;
+        const rawTurns = [
+          { ordinal: 0, providerMessageId: 'u1', role: 'user', text: 'DOM Older Q' },
+          { ordinal: 1, providerMessageId: 'a1', role: 'assistant', text: 'DOM Older A' }
+        ];
+        return {
+          status: 'complete',
+          conversationUrl: CONV_URL,
+          capturedAt: '2026-12-17T12:00:00.000Z',
+          rawTurns,
+          evidence: {
+            topBoundary: true,
+            bottomBoundary: true,
+            orderedWindowStitching: true,
+            scrollPasses: 1,
+            windowCount: 1,
+            messageCount: 2,
+            providerIdCount: 2,
+            byteCount: rawTurns.reduce((sum, t) => sum + Buffer.byteLength(t.role) + Buffer.byteLength(t.text) + Buffer.byteLength(t.providerMessageId), 0)
+          }
+        };
+      },
+      runCaptureWithHostDeadline: async (op) => await op(),
+      runCompatibilityCapability: async (_cap, fn) => await fn()
+    };
+    return { page, wasDomFallbackUsed: () => domFallbackUsed };
+  }
+
+  // 1a. In-page AbortController fires AbortError at timeoutMs and falls back cleanly to DOM capture.
+  let abortSignalsObserved = 0;
+  const abortCase = makeDomFallbackPage(async (script) => vm.runInNewContext(script, {
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    TextEncoder,
+    encodeURIComponent,
+    fetch: (url, init = {}) => {
+      if (url === '/api/auth/session') {
+        return Promise.resolve({ ok: true, json: async () => ({ accessToken: 'tok-abort' }) });
+      }
+      return new Promise((_resolve, reject) => {
+        const onAbort = () => {
+          abortSignalsObserved += 1;
+          reject(Object.assign(new Error('The operation was aborted'), { name: 'AbortError' }));
+        };
+        if (init.signal?.aborted) onAbort();
+        else init.signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    }
+  }));
+  const abortStart = Date.now();
+  const abortResult = await captureChatGptConversationV2(abortCase.page, {
+    mode: 'full',
+    identity: IDENTITY,
+    timeoutMs: 240,
+    firstMessageWaitMs: 0
+  });
+  assert.equal(abortSignalsObserved, 1);
+  assert.ok(Date.now() - abortStart < 2_000);
+  assert.equal(abortCase.wasDomFallbackUsed(), true);
+  assert.equal(abortResult.captureSource, 'dom');
+  assert.equal(abortResult.fallbackReason, 'older_page_fetch_failed');
+  assert.equal(abortResult.complete, true);
+
+  // 1b. AbortError while fetching /api/auth/session exits immediately without issuing the conversation request.
+  let conversationFetchCalled = false;
+  const sessionAbortCase = makeDomFallbackPage(async (script) => vm.runInNewContext(script, {
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    TextEncoder,
+    encodeURIComponent,
+    fetch: async (url) => {
+      if (url === '/api/auth/session') {
+        throw Object.assign(new Error('The operation was aborted'), { name: 'AbortError' });
+      }
+      conversationFetchCalled = true;
+      return { ok: true, status: 200, headers: new Map(), text: async () => '{}' };
+    }
+  }));
+  const sessionAbortResult = await captureChatGptConversationV2(sessionAbortCase.page, {
+    mode: 'full',
+    identity: IDENTITY,
+    timeoutMs: 240,
+    firstMessageWaitMs: 0
+  });
+  assert.equal(conversationFetchCalled, false);
+  assert.equal(sessionAbortCase.wasDomFallbackUsed(), true);
+  assert.equal(sessionAbortResult.captureSource, 'dom');
+  assert.equal(sessionAbortResult.fallbackReason, 'older_page_fetch_failed');
+  assert.equal(sessionAbortResult.complete, true);
+
+  // 2. Wedged page.evaluate is bounded by hostTimeoutMs and still falls back cleanly to DOM capture.
+  let evaluateCalled = false;
+  const hostTimeoutCase = makeDomFallbackPage(() => {
+    evaluateCalled = true;
+    return new Promise(() => {});
+  });
+  const hostStart = Date.now();
+  const hostTimeoutResult = await captureChatGptConversationV2(hostTimeoutCase.page, {
+    mode: 'full',
+    identity: IDENTITY,
+    timeoutMs: 40,
+    firstMessageWaitMs: 0
+  });
+  assert.equal(evaluateCalled, true);
+  assert.ok(Date.now() - hostStart < 1_000);
+  assert.equal(hostTimeoutCase.wasDomFallbackUsed(), true);
+  assert.equal(hostTimeoutResult.captureSource, 'dom');
+  assert.equal(hostTimeoutResult.fallbackReason, 'older_page_fetch_failed');
+  assert.equal(hostTimeoutResult.complete, true);
+
+  // 3. Oversized older page returns response_body_too_large and triggers DOM fallback with that exact reason.
+  const oversizeCase = makeDomFallbackPage(async (script) => vm.runInNewContext(script, {
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    TextEncoder,
+    encodeURIComponent,
+    fetch: async (url) => {
+      if (url === '/api/auth/session') {
+        return { ok: true, json: async () => ({ accessToken: 'tok-oversize' }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map([['content-length', String(20 * 1024 * 1024)]]),
+        text: async () => '{}'
+      };
+    }
+  }));
+  const oversizeResult = await captureChatGptConversationV2(oversizeCase.page, {
+    mode: 'full',
+    identity: IDENTITY,
+    firstMessageWaitMs: 0
+  });
+  assert.equal(oversizeCase.wasDomFallbackUsed(), true);
+  assert.equal(oversizeResult.captureSource, 'dom');
+  assert.equal(oversizeResult.fallbackReason, 'response_body_too_large');
+  assert.equal(oversizeResult.complete, true);
+});

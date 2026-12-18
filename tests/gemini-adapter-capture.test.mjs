@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { makeTranscriptSnapshotV2 } from '../library-blob-store.mjs';
-import { ProviderCore } from '../provider-core.mjs';
+import { ProviderCore, waitFor } from '../provider-core.mjs';
 import { createGeminiAdapter, geminiAdapter } from '../providers/gemini/adapter.mjs';
 import { createTailCaptureCache } from '../tail-capture-cache.mjs';
 import { normalizeLiveCaptureV2, parseNormalizedTranscriptV2 } from '../transcript-contract.mjs';
@@ -227,7 +227,7 @@ function answerOf({ page, core }, exchangeId, options = {}) {
 }
 
 function contextFor(page, core) {
-  return {
+  const ctx = {
     core, page, timings: core.timings, profileNamespace: 'profile-main',
     evalScript: (fn, args) => core.evalScript(fn, args),
     clickRect: (rect) => core.clickRect(rect),
@@ -235,6 +235,8 @@ function contextFor(page, core) {
     throwIfStopRequested: () => {},
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms))
   };
+  ctx.waitFor = (read, accept, options) => waitFor(ctx, read, accept, options);
+  return ctx;
 }
 
 // Reading a transcript clicks nothing and presses no key.
@@ -661,4 +663,28 @@ test('gemini download: each file of a batch has its own outcome, and a sent file
   assert.deepEqual(outcomes.map((outcome) => outcome.status), ['unsupported', 'downloaded', 'conversation_changed']);
   assert.equal(outcomes[1].filePath, path.join(outDir, 'Gemini_Generated_Image_x.jpeg'));
   assert.equal(outcomes[1].provenance.assetFingerprint, turns[1].artifacts[0].assetFingerprint);
+});
+
+test('gemini download: artifact capture and download succeed under a non-default profileScopeId', async () => {
+  const workUrl = 'https://gemini.google.com/app/0123456789abcdef';
+  const workScope = 'profile-work:acct-0';
+  const chat = makeConversation({
+    url: workUrl,
+    exchanges: [{ id: id(1), prompt: 'Draw chart.', answer: '', images: [{ width: 2720, height: 1530 }] }]
+  });
+  const captured = await chat.core.captureConversation({ mode: 'full', profileScopeId: workScope });
+  const imageFile = captured.turns[1].artifacts[0];
+  assert.ok(imageFile?.fileKey?.startsWith('ca2_'));
+
+  const outDir = await fs.mkdtemp(path.join(root, 'out-work-'));
+  const outcomes = await chat.core.downloadConversationArtifacts({
+    artifactKeys: [imageFile.fileKey],
+    profileScopeId: workScope,
+    outDir
+  });
+  assert.equal(outcomes.length, 1);
+  assert.equal(outcomes[0].status, 'downloaded');
+  assert.equal(outcomes[0].provenance.profileScopeId, workScope);
+  assert.equal(outcomes[0].provenance.conversationUrl, workUrl);
+  assert.equal(outcomes[0].provenance.assetFingerprint, imageFile.assetFingerprint);
 });

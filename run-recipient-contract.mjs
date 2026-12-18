@@ -1,3 +1,5 @@
+import { redactForbiddenSecrets } from './privacy-projection.mjs';
+
 // Provider-neutral run recipient, Dot record, and mode-read limit contracts
 // shared by run-store.mjs without importing vendor-specific chatgpt-* modules.
 
@@ -12,7 +14,9 @@ export const MODE_READ_LIMIT = 3;
 // The browser's own words for a read step that threw, kept so a run record can
 // say why the read failed: printable ASCII of bounded length, or null.
 export function modeReadFailureDetail(text) {
-  return typeof text === 'string' ? text.replace(/[^\x20-\x7E]+/g, ' ').trim().slice(0, 200) || null : null;
+  return typeof text === 'string'
+    ? redactForbiddenSecrets(text).replace(/[^\x20-\x7E]+/g, ' ').trim().slice(0, 200) || null
+    : null;
 }
 
 function invalid(code) {

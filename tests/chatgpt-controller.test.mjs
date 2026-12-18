@@ -12618,3 +12618,138 @@ test('chatgpt-controller: an acknowledged send saves submitted', async () => {
     Date.now = realNow;
   }
 });
+
+test('chatgpt-controller: research fails closed with tab_busy on a quarantined tab and is reentrant inside runExclusive', async () => {
+  let evals = 0;
+  const page = {
+    async evaluate(js) {
+      evals += 1;
+      if (String(js || '').includes('const hasTurnstile')) return readyState();
+      throw new Error('unexpected_eval');
+    },
+    async getUrl() { return 'https://chatgpt.com/'; },
+    async navigate() {}
+  };
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  // 1. Quarantined tab refuses research() with tab_busy before evaluating the page.
+  let settleQuarantine;
+  const pending = new Promise((resolve) => { settleQuarantine = resolve; });
+  controller.quarantineExclusiveUntil(pending);
+  await assert.rejects(
+    controller.research({ prompt: 'Investigate quarantine behavior.', outDir: os.tmpdir() }),
+    (error) => error?.code === 'tab_busy'
+  );
+  assert.equal(evals, 0);
+
+  settleQuarantine();
+  await pending;
+  await new Promise((resolve) => setImmediate(resolve));
+
+  // 2. Calling research() inside runExclusive() does not deadlock (reentrant AsyncLocalStorage lock).
+  await assert.rejects(
+    controller.runExclusive(async () => await controller.research({
+      prompt: 'Reentrant research check.',
+      surface: 'work',
+      outDir: os.tmpdir()
+    })),
+    (error) => error?.code === 'surface_incompatible_with_model'
+  );
+  assert.ok(evals > 0);
+});
+
+test('chatgpt-controller: query merges legacy modeIntent aliases so non-work Chat slug reports surface mismatch', async () => {
+  const realNow = Date.now;
+  let fakeNow = 17_000_000;
+  Date.now = () => { fakeNow += 500; return fakeNow; };
+  let menuOpen = false;
+  try {
+    const page = {
+      async navigate() {},
+      async evaluate(js) {
+        const text = String(js || '');
+        if (text.includes('const hasTurnstile')) return readyState();
+        if (text.includes('olderTriggerNode')) {
+          return {
+            url: 'https://chatgpt.com/',
+            activeMode: 'chatgpt',
+            trigger: { text: '6.3 Astra Pro', reasoningAttr: 'ultra', rect: { x: 40, y: 40, w: 100, h: 28 } },
+            menuOpen,
+            slider: menuOpen
+              ? { min: 0, max: 5, value: 5, statusText: 'Pro, 6 of 6.', rect: { x: 100, y: 200, w: 250, h: 28 }, thumbRect: { x: 336, y: 200, w: 28, h: 28 } }
+              : null,
+            fastToggle: menuOpen ? { checked: false, rect: { x: 100, y: 240, w: 120, h: 24 } } : null,
+            viewToggle: null,
+            olderTrigger: null,
+            modelItems: []
+          };
+        }
+        if (text.includes('missing_prompt_textarea')) return { ok: true, rect: { x: 10, y: 10, w: 240, h: 48 } };
+        if (text.includes('already_generating')) return { ok: true, rect: { x: 320, y: 320, w: 30, h: 30 }, host: 'chatgpt.com', promptLen: 5 };
+        if (text.includes('return { count: nodes.length')) return { count: 0, lastText: '', pageText: '' };
+        if (text.includes('promptLen')) return { stopVisible: false, sendDisabled: true, promptLen: 0 };
+        if (text.includes('fallbackMainText')) {
+          return {
+            stop: false,
+            stopCount: 0,
+            sendEnabled: true,
+            sendFound: true,
+            txt: 'Answered on Chat slug despite Work mode intent.',
+            count: 1,
+            providerMessageId: 'msg-surface-mismatch-1',
+            usedFallback: false,
+            hasError: false,
+            hasContinue: false,
+            hasRegenerate: false,
+            isThinking: false,
+            imageCandidateCount: 0,
+            pageText: 'Answered on Chat slug despite Work mode intent.',
+            currentUrl: 'https://chatgpt.com/c/11111111-2222-4333-8444-555555555555'
+          };
+        }
+        if (text.includes('const codes = Array.from')) return { codeBlocks: [] };
+        if (text.includes('[data-message-author-role="user"]')) return 'probe';
+        throw new Error(`unexpected_eval:${text.slice(0, 80)}`);
+      },
+      async getUrl() { return 'https://chatgpt.com/c/11111111-2222-4333-8444-555555555555'; },
+      async sendKey(key) { if (key === 'Escape') menuOpen = false; },
+      async insertText() {},
+      async moveMouse() {},
+      async mouseDown(x, y) {
+        if (x >= 40 && x <= 140 && y >= 40 && y <= 68) menuOpen = !menuOpen;
+      },
+      async mouseUp() {},
+      async setFileInputFiles() {}
+    };
+    const controller = new ChatGPTController({
+      vendorId: 'chatgpt',
+      page,
+      selectors: {
+        promptTextarea: '#prompt-textarea',
+        sendButton: 'button[data-testid="send-button"]',
+        stopButton: 'button[data-testid="stop-button"]',
+        assistantMessage: '[data-message-author-role="assistant"]'
+      }
+    });
+    controller.readAnswerMode = async () => ({
+      responseModeEvidence: {
+        source: 'response_metadata',
+        conversationId: '11111111-2222-4333-8444-555555555555',
+        providerMessageId: 'msg-surface-mismatch-1',
+        modelSlug: 'gpt-6-2-instant',
+        resolvedModelSlug: 'gpt-6-2-instant',
+        thinkingEffort: 'none'
+      },
+      unverifiedReason: null,
+      modeReadFailures: null
+    });
+
+    const result = await controller.query({ prompt: 'probe', modeIntent: 'extended-pro', timeoutMs: 20_000 });
+    assert.equal(result.meta.confirmedPicker?.surface, 'work');
+    assert.equal(result.meta.pickerVerification?.surface?.requested, 'work');
+    assert.equal(result.meta.pickerVerification?.surface?.afterAnswer, 'chat');
+    assert.equal(result.meta.pickerVerification?.surface?.status, 'mismatch');
+  } finally {
+    Date.now = realNow;
+  }
+});

@@ -741,10 +741,6 @@ function resolvedByteLength(entry) {
     const measured = Number(entry.byteLength);
     if (Number.isFinite(measured) && measured >= 0) return measured;
   }
-  if (entry?.bytes !== null && entry?.bytes !== undefined && entry?.bytes !== '') {
-    const legacy = Number(entry.bytes);
-    if (Number.isFinite(legacy) && legacy > 0) return legacy;
-  }
   return Buffer.byteLength(JSON.stringify(entry.body), 'utf8');
 }
 

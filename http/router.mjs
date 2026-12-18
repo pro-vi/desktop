@@ -132,7 +132,7 @@ function mapErrorToHttp(error) {
   if (msg === 'run_not_retryable') return { code: 409, body: { error: 'run_not_retryable' } };
   if (msg === 'run_mode_recheck_unsupported' || msg === 'run_answer_identity_missing' || msg === 'run_metadata_unavailable') return { code: 409, body: { error: msg, data: safeData } };
   if (msg === 'run_wait_unsupported') return { code: 409, body: { error: 'run_wait_unsupported' } };
-  if (msg === 'tab_busy') return { code: 409, body: { error: 'tab_busy', data: safeData } };
+  if (msg === 'tab_busy' || msg === 'tab_quarantined') return { code: 409, body: { error: msg, data: safeData } };
   if (msg === 'key_vendor_mismatch') return { code: 409, body: { error: 'key_vendor_mismatch' } };
   if (msg === 'tab_not_found') return { code: 404, body: { error: 'tab_not_found' } };
   if (msg === 'selector_conflict') return { code: 400, body: { error: 'selector_conflict', data: safeData } };
@@ -145,8 +145,8 @@ function mapErrorToHttp(error) {
   if (msg === 'timeout_waiting_for_prompt') return { code: 408, body: { error: 'timeout_waiting_for_prompt', data: safeData } };
   if (msg === 'timeout_waiting_for_response') return { code: 408, body: { error: 'timeout_waiting_for_response', data: safeData } };
   if (msg === 'response_reconcile_timeout') {
-    const recovery = parseResponseRecovery(error?.data?.recovery);
-    const responseDebug = parseResponseDebug(error?.data?.responseDebug);
+    const recovery = parseResponseRecovery(safeData?.recovery);
+    const responseDebug = parseResponseDebug(safeData?.responseDebug);
     return {
       code: 408,
       body: {

@@ -12,7 +12,6 @@ import { createPrivateLibraryBlobStore } from '../library-blob-store.mjs';
 import { createLocalArtifactIndex } from '../local-artifact-index.mjs';
 import { createTailCaptureCache } from '../tail-capture-cache.mjs';
 import {
-  createChatGptTranscriptCapture,
   createProviderTranscriptCapturePort,
   createTranscriptSyncService
 } from '../transcript-sync.mjs';
@@ -108,7 +107,7 @@ test('transcript factories require a shared provider tab operation authority', a
     getControllerById: () => null
   };
   assert.throws(
-    () => createChatGptTranscriptCapture({ tabs }),
+    () => createProviderTranscriptCapturePort({ tabs }),
     (error) => (
       error?.code === 'transcript_tab_operations_required' &&
       error?.message === 'transcript_tab_operations_required'
@@ -159,7 +158,7 @@ test('transcript capture port: recreation, navigation, and capture share one exc
       return controller;
     }
   };
-  const port = createChatGptTranscriptCapture({
+  const port = createProviderTranscriptCapturePort({
     tabs,
     providerTabOperations: createProviderTabOperationLeases(),
     maxCaptureBytes: 123_456,
@@ -188,7 +187,14 @@ test('transcript capture port: recreation, navigation, and capture share one exc
     chatUrl: 'https://chatgpt.com/c/sync-thread',
     timeoutMs: 12_000
   });
-  assert.deepEqual(events[4][1], { maxCaptureBytes: 123_456 });
+  assert.deepEqual(events[4][1], {
+    mode: 'full',
+    v2: true,
+    preferBackend: true,
+    identity: input.identity,
+    maxCaptureBytes: 123_456,
+    alreadyExclusive: true
+  });
 });
 
 test('transcript capture port: shared tab ownership rejects capture before navigation', async () => {
@@ -210,7 +216,7 @@ test('transcript capture port: shared tab ownership rejects capture before navig
       throw new Error('controller must not be resolved while the tab is busy');
     }
   };
-  const port = createChatGptTranscriptCapture({ tabs, providerTabOperations });
+  const port = createProviderTranscriptCapturePort({ tabs, providerTabOperations });
   const input = trackInput();
 
   await assert.rejects(
@@ -237,7 +243,7 @@ test('transcript capture port: a served route with another exact identity fails 
     }
   };
   const input = trackInput();
-  const port = createChatGptTranscriptCapture({
+  const port = createProviderTranscriptCapturePort({
     tabs,
     providerTabOperations: createProviderTabOperationLeases()
   });
@@ -259,7 +265,7 @@ test('transcript capture port: raw Electron load failures become a safe navigati
     }
   };
   const input = trackInput();
-  const port = createChatGptTranscriptCapture({
+  const port = createProviderTranscriptCapturePort({
     tabs,
     providerTabOperations: createProviderTabOperationLeases()
   });
@@ -292,7 +298,7 @@ test('transcript capture port: a tab destroyed after controller resolution remai
     }
   };
   const input = trackInput();
-  const port = createChatGptTranscriptCapture({
+  const port = createProviderTranscriptCapturePort({
     tabs,
     providerTabOperations: createProviderTabOperationLeases()
   });

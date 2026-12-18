@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { parseProfileScopeId } from '../conversation-identity.mjs';
 import {
   CHATGPT_MODE_INTENTS,
   isChatGptModeIntentOptOut,
@@ -64,15 +65,16 @@ export function normalizeVendorToken(value) {
 }
 
 // The mode a retry is asked to use instead of the run's own; undefined when
-// none is named. For ChatGPT, none skips selection as on a query, and a value
-// naming no ChatGPT mode is refused before anything is reserved, with the code
-// a non-ChatGPT provider gives a mode it does not offer. Other vendors take their own
-// mode names, lowercased as their queries take them.
+// none is named. Opt-out tokens ('none', 'off', 'skip') skip selection for
+// every vendor. For ChatGPT, a value naming no ChatGPT mode is refused before
+// anything is reserved, with the code a non-ChatGPT provider gives a mode it
+// does not offer. Other vendors take their own mode names, lowercased as their
+// queries take them.
 export function retryModeIntentOverride(value, { vendorId = null } = {}) {
   const token = trimOrNull(value);
   if (!token) return undefined;
-  if (vendorId && normalizeVendorToken(vendorId) !== 'chatgpt') return token.toLowerCase();
   if (isChatGptModeIntentOptOut(token)) return null;
+  if (vendorId && normalizeVendorToken(vendorId) !== 'chatgpt') return token.toLowerCase();
   const intent = normalizeChatGptModeIntent(token, { fallback: null });
   if (intent) return intent;
   const err = new Error('mode_intent_unsupported');
@@ -82,6 +84,11 @@ export function retryModeIntentOverride(value, { vendorId = null } = {}) {
 
 export function trimOrNull(value) {
   return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+export function resolveOptionalProfileScope(value) {
+  const trimmed = trimOrNull(value);
+  return trimmed ? parseProfileScopeId(trimmed) : null;
 }
 
 // A caller may choose its query's run id, so it can still find the run when

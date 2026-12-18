@@ -517,3 +517,120 @@ test('v2 surfaces enforce strict ca2 keys, local artifact index batches and refr
   await fs.writeFile(blobPath, tamperedBytes, { mode: 0o600 });
   await assert.rejects(() => blobs.getSnapshot(ref), /library_blob_corrupt/);
 });
+
+test('localArtifactIndex serializes concurrent readers and writers, guards cache against overlapping external writes, and supports removeByFileKey', async (t) => {
+  const stateDir = await tempDir(t, 'local-index-concurrency');
+  const localIndex = createLocalArtifactIndex({ stateDir });
+  const externalIndex = createLocalArtifactIndex({ stateDir });
+  const fixture = makeProviderFixture('https://chatgpt.com/c/6941a0b1-ffff-4222-8333-444455556666');
+
+  const descA = createTurnFileDescriptor({
+    identity: fixture.identity,
+    turnId: 'provider:msg-asst-1',
+    ownership: 'assistant-artifact',
+    kind: 'image',
+    name: 'a.png',
+    mime: 'image/png',
+    bytes: 512,
+    providerAssetId: 'file_a',
+    occurrenceWithinMessage: 0,
+    provenance: 'backend',
+    downloadStatus: 'downloadable'
+  });
+  const descB = createTurnFileDescriptor({
+    identity: fixture.identity,
+    turnId: 'provider:msg-asst-1',
+    ownership: 'assistant-artifact',
+    kind: 'file',
+    name: 'b.csv',
+    mime: 'text/csv',
+    bytes: 256,
+    providerAssetId: 'file_b',
+    occurrenceWithinMessage: 1,
+    provenance: 'backend',
+    downloadStatus: 'downloadable'
+  });
+
+  await localIndex.recordDownload({
+    fileKey: descA.fileKey,
+    identity: fixture.identity,
+    localArtifactId: 'art_a_v1',
+    path: path.join(stateDir, 'downloads', 'a-v1.png'),
+    name: 'a-v1.png',
+    kind: 'image',
+    mime: 'image/png',
+    bytes: 512,
+    sha256: '1'.repeat(64)
+  });
+
+  // 1. Interleaved concurrent reads and writes on the same instance never lose updates or return stale cached entries.
+  const ops = [];
+  for (let i = 0; i < 6; i += 1) {
+    ops.push(localIndex.lookupByFileKey(descA.fileKey));
+    ops.push(localIndex.recordDownload({
+      fileKey: descA.fileKey,
+      identity: fixture.identity,
+      localArtifactId: `art_a_v${i + 2}`,
+      path: path.join(stateDir, 'downloads', `a-v${i + 2}.png`),
+      name: `a-v${i + 2}.png`,
+      kind: 'image',
+      mime: 'image/png',
+      bytes: 512 + i,
+      sha256: String(i + 2).repeat(64)
+    }));
+    ops.push(localIndex.lookupMany([descA.fileKey, descB.fileKey]));
+  }
+  await Promise.all(ops);
+  assert.equal((await localIndex.lookupByFileKey(descA.fileKey))?.localArtifactId, 'art_a_v7');
+
+  // 2. If an external writer updates index.json while localIndex is mid-read, localIndex does NOT cache the stale snapshot under the new stat signature.
+  const freshReader = createLocalArtifactIndex({ stateDir });
+  const origReadFile = fs.readFile;
+  let injectedExternalWrite = false;
+  t.mock.method(fs, 'readFile', async (filePath, ...rest) => {
+    const content = await origReadFile(filePath, ...rest);
+    if (!injectedExternalWrite && filePath === freshReader.indexPath) {
+      injectedExternalWrite = true;
+      await externalIndex.recordDownload({
+        fileKey: descA.fileKey,
+        identity: fixture.identity,
+        localArtifactId: 'art_a_external_mid_read',
+        path: path.join(stateDir, 'downloads', 'a-ext.png'),
+        name: 'a-ext.png',
+        kind: 'image',
+        mime: 'image/png',
+        bytes: 999,
+        sha256: '9'.repeat(64)
+      });
+    }
+    return content;
+  });
+  await freshReader.lookupByFileKey(descA.fileKey);
+  assert.equal(injectedExternalWrite, true);
+  // Subsequent lookup must observe the newer external write rather than stale RAM cache.
+  const afterMidReadWrite = await freshReader.lookupByFileKey(descA.fileKey);
+  assert.equal(afterMidReadWrite?.localArtifactId, 'art_a_external_mid_read');
+
+  // 3. Direct removeByFileKey removes only the targeted entry, persists to disk, and returns false on absent/invalid keys.
+  await localIndex.recordDownload({
+    fileKey: descB.fileKey,
+    identity: fixture.identity,
+    localArtifactId: 'art_b_1',
+    path: path.join(stateDir, 'downloads', 'b.csv'),
+    name: 'b.csv',
+    kind: 'file',
+    mime: 'text/csv',
+    bytes: 256,
+    sha256: 'a'.repeat(64)
+  });
+  assert.equal(await localIndex.removeByFileKey('not-a-valid-key'), false);
+  assert.equal(await localIndex.removeByFileKey(`ca2_${'0'.repeat(64)}`), false);
+  assert.equal(await localIndex.removeByFileKey(descA.fileKey), true);
+  assert.equal(await localIndex.removeByFileKey(descA.fileKey), false);
+  assert.equal(await localIndex.lookupByFileKey(descA.fileKey), null);
+  assert.equal((await localIndex.lookupByFileKey(descB.fileKey))?.localArtifactId, 'art_b_1');
+
+  const reloaded = createLocalArtifactIndex({ stateDir });
+  assert.equal(await reloaded.lookupByFileKey(descA.fileKey), null);
+  assert.equal((await reloaded.lookupByFileKey(descB.fileKey))?.localArtifactId, 'art_b_1');
+});

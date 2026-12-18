@@ -364,7 +364,7 @@ export function createGeminiCapture({ profile, selectors, images }) {
   const sentFilesKnown = (profile.anchors.get('turn-attachment-item')?.branches || [])
     .some((branch) => branch.source !== 'guess');
 
-  async function readConversationIdentity(ctx) {
+  async function readConversationIdentity(ctx, options = {}) {
     const url = await ctx.page.getUrl();
     let location;
     try {
@@ -372,7 +372,8 @@ export function createGeminiCapture({ profile, selectors, images }) {
     } catch {
       throw geminiError('not_canonical', { reason: 'conversation_url_required' });
     }
-    return { identity: identityFromOwnedLocation(ctx.profileNamespace, location), documentUrl: location.conversationUrl };
+    const effectiveProfileScopeId = options?.identity?.profileScopeId || options?.profileScopeId || ctx.profileNamespace;
+    return { identity: identityFromOwnedLocation(effectiveProfileScopeId, location), documentUrl: location.conversationUrl };
   }
 
   // Scrolls to the top until no older turn loads for the stable window: the
@@ -565,9 +566,15 @@ export function createGeminiCapture({ profile, selectors, images }) {
     tailTurns = DEFAULT_TAIL_TURNS,
     maxCaptureBytes = null,
     expandHistoricalInteractive = false,
-    timeoutMs = HISTORY_TIMEOUT_MS
+    timeoutMs = HISTORY_TIMEOUT_MS,
+    identity: requestedIdentity = null,
+    profileScopeId = null
   } = {}) {
-    const { identity, documentUrl } = await readConversationIdentity(ctx);
+    const effectiveProfileScopeId = requestedIdentity?.profileScopeId || profileScopeId || ctx.profileNamespace;
+    const { identity, documentUrl } = await readConversationIdentity(ctx, {
+      identity: requestedIdentity,
+      profileScopeId: effectiveProfileScopeId
+    });
     const outline = () => readOutline(ctx);
     // A page that just loaded can show its turns before their text.
     const shown = await waitFor(ctx, outline, (value) => value.hasMessage, { timeoutMs: ctx.timings.controlMs });
@@ -602,7 +609,10 @@ export function createGeminiCapture({ profile, selectors, images }) {
       await history?.restore().catch(() => {});
     }
 
-    const after = await readConversationIdentity(ctx).catch(() => null);
+    const after = await readConversationIdentity(ctx, {
+      identity,
+      profileScopeId: effectiveProfileScopeId
+    }).catch(() => null);
     if (!after || !sameConversationIdentity(identity, after.identity)) {
       throw geminiError('conversation_navigation_changed', { reason: 'conversation_changed_during_capture' });
     }
@@ -704,14 +714,32 @@ export function createGeminiCapture({ profile, selectors, images }) {
   // Finds the recorded file in the conversation as it is now, which is read
   // again unless the caller just read it. Anything that no longer matches what
   // the key was made from is refused.
-  async function findLiveFile(ctx, { artifactKey, turnId = null, descriptor = null, identity: expectedIdentity = null, conversation = null }) {
-    const { identity, documentUrl } = await readConversationIdentity(ctx).catch(() => {
+  async function findLiveFile(ctx, {
+    artifactKey,
+    turnId = null,
+    descriptor = null,
+    identity: expectedIdentity = null,
+    profileScopeId = null,
+    conversation = null
+  }) {
+    const effectiveProfileScopeId = expectedIdentity?.profileScopeId || profileScopeId || ctx.profileNamespace;
+    const { identity, documentUrl } = await readConversationIdentity(ctx, {
+      identity: expectedIdentity,
+      profileScopeId: effectiveProfileScopeId
+    }).catch((error) => {
+      if (error?.code === 'conversation_scope_mismatch') {
+        throw changed('conversation_identity_mismatch', { artifactKey });
+      }
       throw changed('conversation_not_open', { artifactKey });
     });
     if (expectedIdentity && !sameConversationIdentity(expectedIdentity, identity)) {
       throw changed('conversation_identity_mismatch', { artifactKey });
     }
-    const { turns } = conversation || await captureConversation(ctx, { mode: 'full' });
+    const { turns } = conversation || await captureConversation(ctx, {
+      mode: 'full',
+      identity: expectedIdentity,
+      profileScopeId: effectiveProfileScopeId
+    });
     const owner = turns.find((turn) => (turnId ? turn.turnId === turnId : [...turn.attachments, ...turn.artifacts].some((file) => file.fileKey === artifactKey)));
     if (!owner) throw changed(turnId ? 'owning_turn_missing' : 'artifact_key_not_live', { artifactKey, turnId });
     if (owner.attachments.some((file) => file.fileKey === artifactKey)) {
@@ -740,7 +768,7 @@ export function createGeminiCapture({ profile, selectors, images }) {
       timeoutMs: timeoutMs || undefined,
       maxBytes: maxBytes || undefined,
       verify: async (target) => {
-        const now = await readConversationIdentity(ctx).catch(() => null);
+        const now = await readConversationIdentity(ctx, { identity }).catch(() => null);
         if (!now || !sameConversationIdentity(now.identity, identity)) throw changed('conversation_identity_mismatch', { artifactKey });
         if ((target.width || null) !== live.width || (target.height || null) !== live.height) {
           throw changed('asset_fingerprint_changed', { artifactKey, turnId: owner.turnId });
@@ -777,11 +805,17 @@ export function createGeminiCapture({ profile, selectors, images }) {
     maxFiles = 6,
     maxBytesPerFile,
     timeoutMs,
-    identity = null
+    identity = null,
+    profileScopeId = null
   } = {}) {
     const keys = [...new Set(Array.from(artifactKeys, String))].slice(0, Math.max(0, Number(maxFiles) || 0));
     if (!keys.length) return [];
-    const conversation = await captureConversation(ctx, { mode: 'full' }).catch(() => null);
+    const effectiveProfileScopeId = identity?.profileScopeId || profileScopeId || ctx.profileNamespace;
+    const conversation = await captureConversation(ctx, {
+      mode: 'full',
+      identity,
+      profileScopeId: effectiveProfileScopeId
+    }).catch(() => null);
     const outcomes = [];
     for (const artifactKey of keys) {
       ctx.throwIfStopRequested();
@@ -790,7 +824,15 @@ export function createGeminiCapture({ profile, selectors, images }) {
         continue;
       }
       try {
-        const saved = await downloadConversationArtifact(ctx, { artifactKey, identity, conversation, outDir, timeoutMs, maxBytes: maxBytesPerFile });
+        const saved = await downloadConversationArtifact(ctx, {
+          artifactKey,
+          identity,
+          profileScopeId: effectiveProfileScopeId,
+          conversation,
+          outDir,
+          timeoutMs,
+          maxBytes: maxBytesPerFile
+        });
         outcomes.push({
           status: 'downloaded',
           artifactKey,

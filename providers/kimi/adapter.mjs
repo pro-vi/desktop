@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 
 import { sameConversationIdentity, identityFromOwnedLocation } from '../../conversation-identity.mjs';
-import { PROVIDER_REQUIRED_ANCHORS, parseProviderProfile, selectorsFromProfile } from '../profile-schema.mjs';
+import { PROVIDER_REQUIRED_ANCHORS, parseProviderProfile } from '../profile-schema.mjs';
 import { readAttachments, readComposer, readLastUserText, readPageState, readSendButton } from '../../page-script.mjs';
 import { sanitizeBrowserText } from '../../privacy-projection.mjs';
 import { compareStagedPrompt, matchAttachments, promptDeliveryFor } from '../../provider-core.mjs';
@@ -106,11 +106,7 @@ const sequenceOf = (read) => ({
 const refusalIn = (notice) => (notice && KIMI_REFUSAL_NOTICES.some((pattern) => pattern.test(notice)) ? sanitizeBrowserText(notice) : null);
 
 export function createKimiAdapter({ profile = kimiProfile } = {}) {
-  const selectors = profile?.anchors instanceof Map
-    ? selectorsFromProfile(profile, {
-        sendDisabled: [...profile.selectorsFor('send-disabled'), ...profile.selectorsFor('stop-button')]
-      })
-    : Object.freeze({ ...kimiPageSelectors(profile), ...kimiPickerSelectors(profile) });
+  const selectors = Object.freeze({ ...kimiPageSelectors(profile), ...kimiPickerSelectors(profile) });
   const picker = createKimiPicker({ profile, selectors });
   const capture = createKimiCapture({ profile, selectors });
 
@@ -153,7 +149,10 @@ export function createKimiAdapter({ profile = kimiProfile } = {}) {
   // still, before anything is sent.
   async function readBaseline(ctx) {
     const inConversation = conversationAt(await ctx.page.getUrl()) !== null;
-    let previous = null;
+    const first = await capture.readTurns(ctx);
+    let previous = JSON.stringify(sequenceOf(first).turns);
+    ctx.throwIfStopRequested?.();
+    await ctx.sleep(Math.min(250, ctx.timings.pollMs));
     const read = await waitUntil(ctx, async () => {
       const next = await capture.readTurns(ctx);
       const key = JSON.stringify(sequenceOf(next).turns);
@@ -182,7 +181,10 @@ export function createKimiAdapter({ profile = kimiProfile } = {}) {
     requireSend(await waitUntil(ctx, () => readSend(ctx), usableSend, ctx.timings.sendEnableMs));
     const identity = ctx.submission?.scopedIdentity;
     const location = conversationAt(await ctx.page.getUrl());
-    if (identity && !(location && sameConversationIdentity(identityFromOwnedLocation(ctx.profileNamespace, location), identity))) {
+    if (
+      identity &&
+      !(location && sameConversationIdentity(identityFromOwnedLocation(identity.profileScopeId || ctx.profileNamespace, location), identity))
+    ) {
       throw kimiError('conversation_scope_mismatch', { reason: 'page_left_the_conversation' });
     }
     const staged = await ctx.evalScript(readComposer, selectors);

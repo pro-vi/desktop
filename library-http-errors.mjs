@@ -41,6 +41,7 @@ const TRANSCRIPT_HTTP_STATUS_BY_ERROR_CODE = createStatusMap([
     'conversation_scope_mismatch',
     'owned_conversation_required',
     'tab_busy',
+    'tab_quarantined',
     'tab_closed',
     'transcript_source_disabled',
     'transcript_source_exists',
@@ -137,6 +138,7 @@ const CATALOG_HTTP_STATUS_BY_ERROR_CODE = createStatusMap([
     'catalog_route_identity_mismatch',
     'catalog_verification_identity_mismatch',
     'tab_busy',
+    'tab_quarantined',
     'export_grant_moved'
   ]],
   [413, ['body_too_large']],

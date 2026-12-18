@@ -6,7 +6,7 @@ import path from 'node:path';
 
 import { ChromeCdpBrowserBackend } from '../chrome-cdp-backend.mjs';
 import { PROVIDER_REQUIRED_ANCHORS } from '../providers/profile-schema.mjs';
-import { ProviderCore, validateProviderAdapter } from '../provider-core.mjs';
+import { ProviderCore, validateProviderAdapter, waitFor } from '../provider-core.mjs';
 import { createGeminiAdapter, geminiAdapter, isNewAssistantTurn } from '../providers/gemini/adapter.mjs';
 import { GEMINI_MODE_INTENTS, geminiError } from '../providers/gemini/picker.mjs';
 import { createFakePage, el, FAST_TIMINGS as FAST } from './fixtures/provider-fake-dom.mjs';
@@ -422,7 +422,7 @@ test('gemini adapter: the Work surface, Fast and Deep Research are refused befor
 
 function contextFor(page) {
   const core = coreFor(page);
-  return {
+  const ctx = {
     core, page, timings: core.timings, profileNamespace: 'profile-main',
     evalScript: (fn, args) => core.evalScript(fn, args),
     clickRect: (rect) => core.clickRect(rect),
@@ -430,6 +430,8 @@ function contextFor(page) {
     throwIfStopRequested: () => {},
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms))
   };
+  ctx.waitFor = (read, accept, options) => waitFor(ctx, read, accept, options);
+  return ctx;
 }
 
 test('gemini adapter: a quota notice in the model line is not a downgrade', async () => {

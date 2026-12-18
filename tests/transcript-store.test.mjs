@@ -843,3 +843,282 @@ test('transcript store: every write reserves room to terminalize accepted open a
   assert.equal((await restarted.getSource(source.id)).state, 'interrupted');
   assert.ok((await fs.stat(restarted.statePath)).size <= byteLimit);
 });
+
+test('transcript store: corrupt, unsupported, symlink, and oversized generations.json fail closed on load', async (t) => {
+  const stateDir = await tempState(t, 'generations-fail-closed');
+  const blobs = createPrivateLibraryBlobStore({ stateDir });
+  const initial = createTranscriptStore({ stateDir, blobs, clock: clockAt(), randomId: ids('gen-closed') });
+  const source = await initial.register(sourceInput());
+  await initial.recordMutationStart(source.id);
+  const validBytes = await fs.readFile(initial.generationsPath);
+  const valid = JSON.parse(validBytes.toString('utf8'));
+
+  // 1. Corrupt JSON bytes fail closed without rewriting.
+  const brokenJson = Buffer.from('{"schemaVersion":1, broken');
+  await fs.writeFile(initial.generationsPath, brokenJson, { mode: 0o600 });
+  await assert.rejects(
+    () => createTranscriptStore({ stateDir, blobs }).load(),
+    /transcript_store_corrupt_state/
+  );
+  assert.deepEqual(await fs.readFile(initial.generationsPath), brokenJson);
+
+  // 2. Unexpected schema fields fail closed without rewriting.
+  const unexpectedField = Buffer.from(JSON.stringify({ ...valid, extra: true }));
+  await fs.writeFile(initial.generationsPath, unexpectedField, { mode: 0o600 });
+  await assert.rejects(
+    () => createTranscriptStore({ stateDir, blobs }).load(),
+    /transcript_store_corrupt_state/
+  );
+  assert.deepEqual(await fs.readFile(initial.generationsPath), unexpectedField);
+
+  // 3. Unsupported schemaVersion fails closed with transcript_store_schema_unsupported.
+  const unsupportedVersion = Buffer.from(JSON.stringify({ ...valid, schemaVersion: 99 }));
+  await fs.writeFile(initial.generationsPath, unsupportedVersion, { mode: 0o600 });
+  await assert.rejects(
+    () => createTranscriptStore({ stateDir, blobs }).load(),
+    /transcript_store_schema_unsupported/
+  );
+  assert.deepEqual(await fs.readFile(initial.generationsPath), unsupportedVersion);
+
+  // 4. Oversized generations.json fails closed when exceeding maxStateBytes while state.json fits.
+  const stateSize = (await fs.stat(initial.statePath)).size;
+  const maxStateBytes = Math.max(stateSize + 256, 1_024);
+  const oversized = Buffer.from(`${JSON.stringify(valid)}${' '.repeat(maxStateBytes + 64)}`);
+  await fs.writeFile(initial.generationsPath, oversized, { mode: 0o600 });
+  await assert.rejects(
+    () => createTranscriptStore({ stateDir, blobs, maxStateBytes }).load(),
+    /transcript_store_corrupt_state/
+  );
+
+  // 5. Symlink generations.json fails closed.
+  await fs.unlink(initial.generationsPath);
+  const outsideTarget = path.join(path.dirname(initial.generationsPath), 'outside-generations.json');
+  await fs.writeFile(outsideTarget, validBytes, { mode: 0o600 });
+  await fs.symlink(outsideTarget, initial.generationsPath);
+  await assert.rejects(
+    () => createTranscriptStore({ stateDir, blobs }).load(),
+    /transcript_store_corrupt_state/
+  );
+});
+
+test('transcript store: persistGenerations failure latches writeUncertain, requires reload, and recovers via settleIfPresent', async (t) => {
+  const stateDir = await tempState(t, 'generations-uncertain');
+  const blobs = createPrivateLibraryBlobStore({ stateDir });
+  const baseFileSystem = createPrivateFileSystem();
+  let failGenerationsReplace = false;
+  let failGenerationsSettleOnce = false;
+  const settledPaths = [];
+  let store;
+
+  const fileSystem = Object.freeze({
+    ...baseFileSystem,
+    async replaceFile(targetPath, bytes, options) {
+      if (failGenerationsReplace && targetPath === store.generationsPath) {
+        failGenerationsReplace = false;
+        const error = new Error('injected uncertain generations write');
+        error.code = 'private_replace_uncertain';
+        throw error;
+      }
+      return await baseFileSystem.replaceFile(targetPath, bytes, options);
+    },
+    async settleReplacement(targetPath, options) {
+      settledPaths.push(targetPath);
+      if (failGenerationsSettleOnce && targetPath === store.generationsPath) {
+        failGenerationsSettleOnce = false;
+        throw Object.assign(new Error('injected generations settle failure'), { code: 'EIO' });
+      }
+      return await baseFileSystem.settleReplacement(targetPath, options);
+    }
+  });
+
+  store = createTranscriptStore({
+    stateDir,
+    blobs,
+    fileSystem,
+    clock: clockAt(),
+    randomId: ids('gen-uncertain')
+  });
+  const source = await store.register(sourceInput());
+  await store.recordMutationStart(source.id);
+
+  failGenerationsReplace = true;
+  failGenerationsSettleOnce = true;
+  await assert.rejects(
+    () => store.resolveMutationState(source.id, 'idle'),
+    /transcript_store_io/
+  );
+
+  // While reload settlement fails, callers receive transcript_store_reload_required.
+  await assert.rejects(
+    () => store.getGenerationState(source.id),
+    /transcript_store_reload_required/
+  );
+  assert.equal(settledPaths.includes(store.generationsPath), true);
+
+  // Once settlement succeeds, reload settles generations.json and reconciles durable state cleanly.
+  const reloaded = await store.getGenerationState(source.id);
+  assert.equal(reloaded.mutationGeneration, 1);
+  assert.equal(reloaded.mutationState, 'submission_uncertain');
+
+  const resolved = await store.resolveMutationState(source.id, 'idle');
+  assert.equal(resolved.mutationState, 'idle');
+});
+
+test('transcript store: split-write failure in commitComplete and forget latches reload and reconciles state with generations', async (t) => {
+  // 1. commitComplete split-write: state.json commits while generations.json fails.
+  {
+    const stateDir = await tempState(t, 'split-commit');
+    const blobs = createPrivateLibraryBlobStore({ stateDir });
+    const baseFileSystem = createPrivateFileSystem();
+    let failGenerationsReplace = false;
+    let failSettleOnce = false;
+    const settledPaths = [];
+    let store;
+
+    const fileSystem = Object.freeze({
+      ...baseFileSystem,
+      async replaceFile(targetPath, bytes, options) {
+        if (failGenerationsReplace && targetPath === store.generationsPath) {
+          failGenerationsReplace = false;
+          const error = new Error('injected split-write generations failure');
+          error.code = 'private_replace_not_applied';
+          throw error;
+        }
+        return await baseFileSystem.replaceFile(targetPath, bytes, options);
+      },
+      async settleReplacement(targetPath, options) {
+        settledPaths.push(targetPath);
+        if (failSettleOnce && targetPath === store.generationsPath) {
+          failSettleOnce = false;
+          throw Object.assign(new Error('transient reload settle error'), { code: 'EIO' });
+        }
+        return await baseFileSystem.settleReplacement(targetPath, options);
+      }
+    });
+
+    store = createTranscriptStore({
+      stateDir,
+      blobs,
+      fileSystem,
+      clock: clockAt(),
+      randomId: ids('split-commit')
+    });
+    const source = await store.register(sourceInput());
+    await store.recordMutationStart(source.id);
+    const genBefore = await store.resolveMutationState(source.id, 'idle');
+    const attempt = await store.beginAttempt(source.id);
+    const snapshot = snapshotFor();
+    const ref = await blobs.putSnapshot(snapshot);
+    const guard = {
+      startGeneration: genBefore.mutationGeneration,
+      sourceLifetimeId: genBefore.sourceLifetimeId
+    };
+
+    failGenerationsReplace = true;
+    failSettleOnce = true;
+    await assert.rejects(
+      () => store.commitComplete(attempt.id, ref, snapshot.contentHash, guard),
+      /transcript_store_io/
+    );
+
+    // forceUncertainOnFailure latches writeUncertain even on private_replace_not_applied.
+    await assert.rejects(
+      () => store.getSource(source.id),
+      /transcript_store_reload_required/
+    );
+
+    const recoveredSource = await store.getSource(source.id);
+    assert.equal(recoveredSource.latestLiveSnapshot.hash, ref.hash);
+    assert.equal(settledPaths.includes(store.generationsPath), true);
+    const recoveredGen = await store.getGenerationState(source.id);
+    assert.equal(recoveredGen.mutationGeneration, 1);
+    assert.equal(recoveredGen.freshnessGeneration, null);
+
+    // Replaying the committed attempt succeeds idempotently after reconciliation.
+    const replayed = await store.commitComplete(attempt.id, ref, snapshot.contentHash, guard);
+    assert.equal(replayed.status, 'complete');
+    assert.equal(replayed.source.latestLiveSnapshot.hash, ref.hash);
+  }
+
+  // 2. forget split-write: state.json forgets source while generations.json fails.
+  {
+    const stateDir = await tempState(t, 'split-forget');
+    const blobs = createPrivateLibraryBlobStore({ stateDir });
+    const baseFileSystem = createPrivateFileSystem();
+    let failGenerationsReplace = false;
+    const settledPaths = [];
+    let store;
+
+    const fileSystem = Object.freeze({
+      ...baseFileSystem,
+      async replaceFile(targetPath, bytes, options) {
+        if (failGenerationsReplace && targetPath === store.generationsPath) {
+          failGenerationsReplace = false;
+          const error = new Error('injected split-write forget failure');
+          error.code = 'private_replace_not_applied';
+          throw error;
+        }
+        return await baseFileSystem.replaceFile(targetPath, bytes, options);
+      },
+      async settleReplacement(targetPath, options) {
+        settledPaths.push(targetPath);
+        return await baseFileSystem.settleReplacement(targetPath, options);
+      }
+    });
+
+    store = createTranscriptStore({
+      stateDir,
+      blobs,
+      fileSystem,
+      clock: clockAt(),
+      randomId: ids('split-forget')
+    });
+    const source = await store.register(sourceInput());
+    await store.recordMutationStart(source.id);
+    const genBefore = await store.resolveMutationState(source.id, 'idle');
+
+    failGenerationsReplace = true;
+    await assert.rejects(
+      () => store.forget(source.id),
+      /transcript_store_io/
+    );
+
+    assert.deepEqual(await store.list(), []);
+    assert.equal(settledPaths.includes(store.generationsPath), true);
+    const deleted = await store.listDeleted();
+    assert.equal(deleted.length, 1);
+    assert.equal(deleted[0].source.id, source.id);
+
+    const reconciledGen = await store.getGenerationState(source.identity);
+    assert.equal(reconciledGen.sourceId, null);
+    assert.notEqual(reconciledGen.sourceLifetimeId, genBefore.sourceLifetimeId);
+
+    const restarted = createTranscriptStore({ stateDir, blobs });
+    assert.deepEqual(await restarted.list(), []);
+    const restartedGen = await restarted.getGenerationState(source.identity);
+    assert.equal(restartedGen.sourceId, null);
+    assert.notEqual(restartedGen.sourceLifetimeId, genBefore.sourceLifetimeId);
+  }
+});
+
+test('transcript store: pending_send reloads as submission_uncertain across restart', async (t) => {
+  const stateDir = await tempState(t, 'pending-send-restart');
+  const blobs = createPrivateLibraryBlobStore({ stateDir });
+  const initial = createTranscriptStore({ stateDir, blobs, clock: clockAt(), randomId: ids('pending-restart') });
+  const source = await initial.register(sourceInput());
+  const expectedDocumentUrl = 'https://chatgpt.com/c/state-thread';
+  const liveGen = await initial.recordMutationStart(source.id, { expectedDocumentUrl });
+
+  assert.equal(liveGen.mutationState, 'pending_send');
+  assert.equal(liveGen.mutationGeneration, 1);
+  assert.equal(liveGen.expectedDocumentUrl, expectedDocumentUrl);
+
+  const onDisk = JSON.parse(await fs.readFile(initial.generationsPath, 'utf8'));
+  assert.equal(onDisk.byIdentity[liveGen.identityKey].mutationState, 'pending_send');
+
+  const restarted = createTranscriptStore({ stateDir, blobs });
+  const reloadedGen = await restarted.getGenerationState(source.id);
+  assert.equal(reloadedGen.mutationState, 'submission_uncertain');
+  assert.equal(reloadedGen.mutationGeneration, 1);
+  assert.equal(reloadedGen.expectedDocumentUrl, expectedDocumentUrl);
+});

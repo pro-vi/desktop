@@ -5,7 +5,7 @@ import { hasExplicitPickerRequest, parsePickerRequest } from '../picker-contract
 import { ensureRunArtifactsDir } from '../artifact-store.mjs';
 import { getBundle } from '../bundle-store.mjs';
 import { CONTEXT_LIMIT_CAPS, prepareQueryContext } from '../context-packer.mjs';
-import { identityFromOwnedLocation, parseProfileScopeId } from '../conversation-identity.mjs';
+import { identityFromOwnedLocation } from '../conversation-identity.mjs';
 import { locationFromConversationUrl } from '../provider-location.mjs';
 import {
   legacySubmissionFromStage,
@@ -16,6 +16,7 @@ import {
   normalizeAbsolutePathList,
   normalizeVendorToken,
   positiveIntOr,
+  resolveOptionalProfileScope,
   retryModeIntentOverride,
   trimOrNull,
   trimPreview
@@ -239,6 +240,7 @@ export const logicalResearchRequest = ({
   tabId: body?.tabId ? String(body.tabId).trim() : null,
   vendorId: 'chatgpt',
   projectUrl: String(projectUrl || '').trim() || null,
+  ...(trimOrNull(body?.profileScopeId) ? { profileScopeId: trimOrNull(body.profileScopeId) } : {}),
   modeIntent: normalizeChatGptModeIntent(modeIntent, { fallback: null }),
   modelIntent: trimOrNull(modelIntent)
 });
@@ -314,11 +316,6 @@ function resolveErrorSubmission(error, runRecord = null) {
   ].filter((value) => value === 'not-submitted' || value === 'unknown' || value === 'submitted');
   if (!candidates.length) return 'unknown';
   return strongerSubmission(...candidates);
-}
-
-export function resolveOptionalProfileScope(value) {
-  const trimmed = trimOrNull(value);
-  return trimmed ? parseProfileScopeId(trimmed) : null;
 }
 
 export async function withSubmissionMutationTracking({
@@ -628,11 +625,9 @@ export function createQueryRun({
           projectUrl
         });
       });
-      // ChatGPTController.research owns its mutex for activation, send, response,
-      // and export. Calling it from inside runExclusive deadlocks the non-reentrant
-      // mutex. The provider-tab operation lease remains held across both sections,
-      // so another public operation cannot change the tab between navigation and
-      // research acquisition.
+      // ChatGPTController.research enters its own runExclusive section, and
+      // the provider-tab operation lease remains held across navigation and
+      // research so no other public operation can touch the tab in between.
       assertProviderSendAllowed(op.id);
       const liveResearchUrl =
         existingConversationUrl ||
@@ -765,26 +760,27 @@ export function createQueryRun({
           modeIntent: original.modeIntent || original.logicalRequest?.modeIntent || null
         });
     const hasStoredExplicitPicker = storedPickerIntent.optOut || hasExplicitPickerRequest(storedPickerIntent);
-    const retryModeIntent = modeIntentOverride !== undefined
+    const hasModeOverride = modeIntentOverride !== undefined;
+    const retryModeIntent = hasModeOverride
       ? modeIntentOverride
       : hasStoredExplicitPicker
         ? (original.modeIntent || original.logicalRequest?.modeIntent || storedPickerIntent.legacyModeIntent || null)
         : (original.modeIntent || original.logicalRequest?.modeIntent || savedMeta?.modeIntent || null);
     const retryOptedOut = modeIntentOverride === null;
-    const originalModelIntent = retryOptedOut
+    const originalModelIntent = hasModeOverride
       ? null
       : (original.modelIntent || original.logicalRequest?.modelIntent || storedPickerIntent.model || null);
     const retryPickerIntent = retryOptedOut
       ? parsePickerRequest({ modeIntent: 'none' })
-      : parsePickerRequest({
-          modelIntent: originalModelIntent,
-          effort: storedPickerIntent.effort,
-          surface: storedPickerIntent.surface,
-          fast: storedPickerIntent.fast,
-          modeIntent: modeIntentOverride !== undefined
-            ? retryModeIntent
-            : (storedPickerIntent.optOut ? 'none' : retryModeIntent)
-        });
+      : hasModeOverride
+        ? parsePickerRequest({ modeIntent: retryModeIntent })
+        : parsePickerRequest({
+            modelIntent: originalModelIntent,
+            effort: storedPickerIntent.effort,
+            surface: storedPickerIntent.surface,
+            fast: storedPickerIntent.fast,
+            modeIntent: storedPickerIntent.optOut ? 'none' : retryModeIntent
+          });
     const replay = original.materializedReplay || null;
     if (!replay?.prompt) throw new Error('run_not_retryable');
     const nextKind = String(original.kind || replay.kind || 'query').trim() || 'query';
@@ -845,9 +841,9 @@ export function createQueryRun({
           modeIntent: retryModeIntent,
           modelIntent: originalModelIntent,
           pickerIntent: retryPickerIntent,
-          ...(retryPickerIntent.effort !== null ? { effort: retryPickerIntent.effort } : (retryOptedOut ? { effort: null } : {})),
-          ...(retryPickerIntent.surface !== null ? { surface: retryPickerIntent.surface } : (retryOptedOut ? { surface: null } : {})),
-          ...(retryPickerIntent.fast !== null ? { fast: retryPickerIntent.fast } : (retryOptedOut ? { fast: null } : {}))
+          ...(retryPickerIntent.effort !== null ? { effort: retryPickerIntent.effort } : (hasModeOverride ? { effort: null } : {})),
+          ...(retryPickerIntent.surface !== null ? { surface: retryPickerIntent.surface } : (hasModeOverride ? { surface: null } : {})),
+          ...(retryPickerIntent.fast !== null ? { fast: retryPickerIntent.fast } : (hasModeOverride ? { fast: null } : {}))
         },
         show
       });
@@ -898,9 +894,9 @@ export function createQueryRun({
           modeIntent: retryModeIntent,
           modelIntent: originalModelIntent,
           pickerIntent: retryPickerIntent,
-          ...(retryPickerIntent.effort !== null ? { effort: retryPickerIntent.effort } : (retryOptedOut ? { effort: null } : {})),
-          ...(retryPickerIntent.surface !== null ? { surface: retryPickerIntent.surface } : (retryOptedOut ? { surface: null } : {})),
-          ...(retryPickerIntent.fast !== null ? { fast: retryPickerIntent.fast } : (retryOptedOut ? { fast: null } : {}))
+          ...(retryPickerIntent.effort !== null ? { effort: retryPickerIntent.effort } : (hasModeOverride ? { effort: null } : {})),
+          ...(retryPickerIntent.surface !== null ? { surface: retryPickerIntent.surface } : (hasModeOverride ? { surface: null } : {})),
+          ...(retryPickerIntent.fast !== null ? { fast: retryPickerIntent.fast } : (hasModeOverride ? { fast: null } : {}))
         },
         materializedReplay: {
           kind: nextKind,

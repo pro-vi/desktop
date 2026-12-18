@@ -16,17 +16,13 @@ export const KIMI_MODE_INTENTS = Object.freeze({
 const CHAT_SURFACE = Object.freeze({ id: 'chat', label: 'Chat', active: true, supported: true });
 const SUBMENU_LIST = Object.freeze({ more: 'moreOptions', effort: 'effortOptions' });
 
-const KIMI_PICKER_FALLBACK_ANCHORS = Object.freeze([
+const KIMI_PICKER_ANCHORS = Object.freeze([
   'mode-trigger', 'mode-trigger-model', 'mode-trigger-effort', 'mode-option',
   'mode-option-label', 'mode-more', 'mode-more-option', 'mode-effort-item', 'mode-effort-option'
 ]);
 
 export function kimiPickerSelectors(profile) {
-  return selectorsFromProfile(
-    profile,
-    {},
-    profile?.anchors instanceof Map ? {} : { anchorIds: KIMI_PICKER_FALLBACK_ANCHORS }
-  );
+  return selectorsFromProfile(profile, {}, { anchorIds: KIMI_PICKER_ANCHORS });
 }
 
 // --- Functions below that take (a, h) run inside the page. ---

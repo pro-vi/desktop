@@ -14,11 +14,12 @@ import {
 } from './conversation-identity.mjs';
 import {
   downloadChatGptConversationFiles,
-  downloadChatGptFileViaPage
+  downloadChatGptFileViaPage,
+  removeOwnedDownloadFile
 } from './providers/chatgpt/artifacts.mjs';
 import { modeIntentForResponseModeEvidence } from './providers/chatgpt/response-metadata.mjs';
 import { ProviderCore } from './provider-core.mjs';
-import { hasExplicitPickerRequest, parsePickerRequest, pickerError } from './picker-contract.mjs';
+import { hasExplicitPickerRequest, mergeResolvedLegacyAliases, parsePickerRequest, pickerError } from './picker-contract.mjs';
 import { createChatGptAdapter } from './providers/chatgpt/adapter.mjs';
 import {
   applyChatGptTwoViewPicker,
@@ -93,15 +94,6 @@ export {
   freshStopCountScript,
   recordPreSendStopControlsScript
 };
-
-async function removeOwnedDownloadFile(outDir, filePath) {
-  const root = path.resolve(String(outDir || ''));
-  const candidate = path.resolve(String(filePath || ''));
-  const relative = path.relative(root, candidate);
-  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return false;
-  await fs.rm(candidate, { force: true }).catch(() => {});
-  return true;
-}
 
 function buildResearchMeta({ activated = false, error = null, tabId = null, conversationUrl = null, debug = null } = {}) {
   return {
@@ -880,7 +872,7 @@ export class ChatGPTController {
             timeoutMs
           });
           return saved?.ok
-            ? { path: saved.path, mime: saved.mime }
+            ? { path: saved.path, mime: saved.mime, bytes: saved.bytes, sha256: saved.sha256 }
             : {
                 reason: saved?.reason || 'download_unavailable',
                 ...(saved?.maxBytes ? { maxBytes: saved.maxBytes } : {})
@@ -1229,7 +1221,7 @@ export class ChatGPTController {
     if (requestedRecipient.kind === 'dot') throw new Error('dot_binding_unconfirmed');
     if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('missing_prompt');
     if (prompt.length > 200_000) throw new Error('prompt_too_large');
-    const parsedPickerIntent = parsePickerRequest({
+    const rawPickerIntent = parsePickerRequest({
       modelIntent,
       effort,
       surface,
@@ -1237,7 +1229,8 @@ export class ChatGPTController {
       modeIntent,
       ...(pickerIntent ? { pickerIntent } : {})
     });
-    resolveLegacyAliases(parsedPickerIntent);
+    const aliasPatch = resolveLegacyAliases(rawPickerIntent);
+    const parsedPickerIntent = mergeResolvedLegacyAliases(rawPickerIntent, aliasPatch);
     const run = createControllerRun({ kind: 'query', step: 'navigate', onProgress, recordSubmission });
     this.currentRun = run;
     try {
@@ -1873,20 +1866,9 @@ export class ChatGPTController {
     }
 
     if (!downloadedFile?.path && downloadPromise) {
-      let downloadTimer = null;
-      try {
-        downloadedFile = await Promise.race([
-          downloadPromise,
-          new Promise((resolve) => {
-            downloadTimer = setTimeout(() => resolve(null), Math.max(250, timeoutMs - Math.max(0, Date.now() - start)));
-            downloadTimer.unref?.();
-          })
-        ]);
-      } catch {
-        downloadedFile = null;
-      } finally {
-        if (downloadTimer !== null) clearTimeout(downloadTimer);
-      }
+      downloadedFile = await this.#awaitImmediateResearchDownload(downloadPromise, {
+        waitMs: Math.max(250, timeoutMs - Math.max(0, Date.now() - start))
+      }).catch(() => null);
     }
 
     const domItems = await this.#getLastAssistantDownloadsImpl({ maxFiles }).catch(() => []);
@@ -1915,7 +1897,7 @@ export class ChatGPTController {
     const effectiveTimeoutMs = Number.isFinite(requestedTimeoutMs) && requestedTimeoutMs > 0
       ? Math.max(Math.floor(requestedTimeoutMs), 60 * 60_000)
       : 60 * 60_000;
-    return await this.mutex.run(async () => {
+    return await this.runExclusive(async () => {
       const run = createControllerRun({ kind: 'research', step: 'navigate', onProgress, recordSubmission });
       this.currentRun = run;
       let researchMeta = buildResearchMeta();

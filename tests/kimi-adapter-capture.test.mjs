@@ -4,16 +4,26 @@ import fs from 'node:fs/promises';
 import vm from 'node:vm';
 
 import { pageScript } from '../page-script.mjs';
-import { ProviderCore } from '../provider-core.mjs';
+import { ProviderCore, waitFor } from '../provider-core.mjs';
 import { makeTranscriptSnapshot } from '../library-blob-store.mjs';
 import { createTailCaptureCache } from '../tail-capture-cache.mjs';
 import { parseNormalizedTranscriptV2 } from '../transcript-contract.mjs';
 import { kimiAdapter } from '../providers/kimi/adapter.mjs';
-import { createKimiCapture, describeFileCard, stitchWindows, suffixPrefixOverlap } from '../providers/kimi/capture.mjs';
+import {
+  createKimiCapture,
+  describeFileCard,
+  hashTurnText,
+  kimiPageSelectors,
+  stitchWindows,
+  suffixPrefixOverlap
+} from '../providers/kimi/capture.mjs';
+import { kimiPickerSelectors } from '../providers/kimi/picker.mjs';
+import { parseProviderProfile } from '../providers/profile-schema.mjs';
 import { createDocument, el, FAST_TIMINGS } from './fixtures/provider-fake-dom.mjs';
 
 const profile = JSON.parse(await fs.readFile(new URL('../providers/kimi/profile.json', import.meta.url), 'utf8'));
-const selectorsFor = (anchorId) => profile.anchors.find((anchor) => anchor.id === anchorId)?.branches.map((branch) => branch.selector) || [];
+const parsedKimiProfile = parseProviderProfile(profile, { vendorId: 'kimi' });
+const selectorsFor = (anchorId) => parsedKimiProfile.selectorsFor(anchorId);
 const sel = (anchorId) => selectorsFor(anchorId)[0];
 
 const CHAT = 'https://www.kimi.ai/chat/d5119f544a4282b90a070001';
@@ -312,7 +322,8 @@ function finishedAnswer({ flow = [], panelOpens = true } = {}) {
     },
     clickRect: async (rect) => [...rects.values()].find((entry) => entry.rect.y === rect.y).act()
   };
-  return { read: () => createKimiCapture({ profile: { selectorsFor } }).captureAnswer(ctx) };
+  ctx.waitFor = (read, accept, options) => waitFor(ctx, read, accept, options);
+  return { read: () => createKimiCapture({ profile: parsedKimiProfile }).captureAnswer(ctx) };
 }
 
 test('the finished answer opens its tool steps; one that cannot be read is unread, not absent', async () => {
@@ -387,7 +398,8 @@ test('readTurns strips nested excluded elements in a single pass without per-anc
       window: { getComputedStyle: () => ({ visibility: 'visible', display: 'block', overflowY: 'visible' }) }
     })))
   };
-  const read = await createKimiCapture({ profile: { selectorsFor } }).readTurns(ctx);
+  ctx.waitFor = (read, accept, options) => waitFor(ctx, read, accept, options);
+  const read = await createKimiCapture({ profile: parsedKimiProfile }).readTurns(ctx);
   assert.equal(innerQuerySelectorCalls, 0);
   assert.deepEqual(read.turns.map((turn) => [turn.role, turn.text]), [
     ['user', 'Prompt body'],
@@ -425,4 +437,33 @@ test('stitchWindows joins overlapping windows in linear time and flags ambiguous
   assert.equal(large.turns.length, 600);
   assert.equal(large.turns[0].text, 'turn-0');
   assert.equal(large.turns[599].text, 'turn-599');
+});
+
+test('kimiPageSelectors and kimiPickerSelectors stay disjoint so merging never strips stop-button from sendDisabled, and hashTurnText bounds large inputs', () => {
+  const parsedProfile = parseProviderProfile(profile, { vendorId: 'kimi' });
+  const pageSel = kimiPageSelectors(parsedProfile);
+  const pickerSel = kimiPickerSelectors(parsedProfile);
+
+  assert.equal(Object.hasOwn(pickerSel, 'sendDisabled'), false);
+  const merged = { ...pageSel, ...pickerSel };
+  assert.deepEqual(merged.sendDisabled, [
+    ...parsedProfile.selectorsFor('send-disabled'),
+    ...parsedProfile.selectorsFor('stop-button')
+  ]);
+  assert.deepEqual(kimiAdapter.selectors.sendDisabled, merged.sendDisabled);
+
+  // Oversized turn strings (> 32,768 chars) still hash deterministically without poisoning the LRU cache.
+  const hugeText = 'k'.repeat(40_000);
+  const hugeDigestA = hashTurnText(hugeText);
+  const hugeDigestB = hashTurnText(hugeText);
+  assert.equal(hugeDigestA.length, 64);
+  assert.equal(hugeDigestA, hugeDigestB);
+
+  // Large volume of mid-sized strings stays bounded under total char cap while preserving exact digests.
+  const midA = `entry-0-${'x'.repeat(20_000)}`;
+  const midDigestA = hashTurnText(midA);
+  for (let i = 1; i <= 260; i += 1) {
+    assert.equal(hashTurnText(`entry-${i}-${'x'.repeat(20_000)}`).length, 64);
+  }
+  assert.equal(hashTurnText(midA), midDigestA);
 });

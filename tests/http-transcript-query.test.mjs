@@ -6,17 +6,27 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { startHttpApi } from '../http-api.mjs';
+import {
+  catalogHttpStatusForErrorCode,
+  transcriptHttpStatusForErrorCode
+} from '../library-http-errors.mjs';
 import { createPrivateLibraryBlobStore } from '../library-blob-store.mjs';
 import { createTranscriptStore } from '../transcript-store.mjs';
 import { createTailCaptureCache } from '../tail-capture-cache.mjs';
 import { createLocalArtifactIndex } from '../local-artifact-index.mjs';
 import { createTranscriptQueryService } from '../transcript-query-service.mjs';
-import { createTranscriptSyncService } from '../transcript-sync.mjs';
+import {
+  createProviderTranscriptCapturePort,
+  createTranscriptSyncService
+} from '../transcript-sync.mjs';
 import { createProviderTabOperationLeases } from '../provider-tab-operation-leases.mjs';
 import { pickerError } from '../picker-contract.mjs';
+import { ProviderCore } from '../provider-core.mjs';
+import { kimiAdapter } from '../providers/kimi/adapter.mjs';
 import { formatConversationIdentity, identityFromOwnedLocation } from '../conversation-identity.mjs';
 import { locationFromConversationUrl } from '../provider-location.mjs';
 import { createTurnFileDescriptor } from '../conversation-artifact-contract.mjs';
+import { normalizeLiveCaptureV2 } from '../transcript-contract.mjs';
 
 function httpRequest({ port, token = 'secret', method = 'POST', pth, body }) {
   return new Promise((resolve, reject) => {
@@ -147,6 +157,17 @@ async function createQueryHarness(t, {
   });
 
   const leases = createProviderTabOperationLeases();
+  const transcriptSync = createTranscriptSyncService({
+    store,
+    blobs,
+    capture: { captureOwnedSource: async () => { throw new Error('unused'); } },
+    providerTabOperations: leases,
+    tailCache,
+    localArtifactIndex,
+    onSourceForgotten: ({ revokedLifetimeId, identityKey: forgottenKey }) => {
+      transcriptQuery.onSourceForgotten(revokedLifetimeId, forgottenKey);
+    }
+  });
   let listOptionsCalls = 0;
   const fakeController = {
     runExclusive: async (fn) => await fn(),
@@ -180,10 +201,7 @@ async function createQueryHarness(t, {
     serverId: 'test-srv',
     stateDir: dir,
     getSettings: async () => ({}),
-    transcriptSync: {
-      list: async () => await store.list(),
-      forget: async (id) => await store.forget(id, { force: true })
-    },
+    transcriptSync,
     transcriptRead: { get: async () => ({}) },
     transcriptQuery,
     providerTabOperations: leases
@@ -1094,4 +1112,496 @@ test('http-transcript-query: submission-gated HTTP mutation lifecycle, non-Dot r
   assert.equal(forgetRes.status, 200);
   assert.equal(Object.hasOwn(forgetRes.data, 'revokedLifetimeId'), false);
   assert.equal(await localArtifactIndex.lookupByFileKey(testFile.fileKey), null);
+});
+
+test('http-transcript-query: quarantined ProviderCore tab returns HTTP 409 tab_quarantined across provider-options, navigate, and transcripts/query', async (t) => {
+  assert.equal(transcriptHttpStatusForErrorCode('tab_quarantined'), 409);
+  assert.equal(catalogHttpStatusForErrorCode('tab_quarantined'), 409);
+
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-tq-quarantine-'));
+  let server = null;
+  t.after(async () => { await closeServerAndRemoveDir(server, dir); });
+
+  const kimiUrl = 'https://www.kimi.ai/chat/d5119f544a4282b90a070099';
+  const blobs = createPrivateLibraryBlobStore({ stateDir: dir });
+  const store = createTranscriptStore({ stateDir: dir, blobs });
+  await store.load();
+  const tailCache = createTailCaptureCache();
+  const localArtifactIndex = createLocalArtifactIndex({ stateDir: dir });
+  const leases = createProviderTabOperationLeases();
+
+  const kimiCore = new ProviderCore({
+    tabId: 'tab-kimi-q',
+    adapter: kimiAdapter,
+    page: {
+      getUrl: async () => kimiUrl,
+      navigate: async () => {},
+      evaluate: async () => ({})
+    }
+  });
+  kimiCore.quarantine('navigation_timeout');
+
+  const tabRows = [
+    { id: 'tab-kimi-q', key: 'kimi-q', vendorId: 'kimi', vendorName: 'Kimi', url: kimiUrl }
+  ];
+  const tabs = {
+    listTabs: () => tabRows,
+    getControllerById: () => kimiCore,
+    ensureTab: async () => 'tab-kimi-q'
+  };
+
+  const capturePort = createProviderTranscriptCapturePort({ tabs, providerTabOperations: leases });
+  const transcriptQuery = createTranscriptQueryService({
+    store,
+    blobs,
+    tailCache,
+    localArtifactIndex,
+    capturePort
+  });
+
+  server = await startHttpApi({
+    port: 0,
+    token: 'secret',
+    tabs,
+    defaultTabId: 'tab-kimi-q',
+    vendors: [{ id: 'kimi', name: 'Kimi', url: 'https://www.kimi.ai/' }],
+    serverId: 'test-quarantine-srv',
+    stateDir: dir,
+    transcriptQuery,
+    localArtifactIndex,
+    providerTabOperations: leases
+  });
+  const { port } = server.address();
+
+  const optsRes = await httpRequest({
+    port,
+    pth: '/provider-options',
+    body: { vendorId: 'kimi', key: 'kimi-q' }
+  });
+  assert.equal(optsRes.status, 409, JSON.stringify(optsRes.data));
+  assert.equal(optsRes.data.error, 'tab_quarantined');
+
+  const navRes = await httpRequest({
+    port,
+    pth: '/navigate',
+    body: { vendorId: 'kimi', key: 'kimi-q', url: kimiUrl }
+  });
+  assert.equal(navRes.status, 409, JSON.stringify(navRes.data));
+  assert.equal(navRes.data.error, 'tab_quarantined');
+
+  const queryRes = await httpRequest({
+    port,
+    pth: '/transcripts/query',
+    body: { chatUrl: kimiUrl, key: 'kimi-q', refresh: 'full' }
+  });
+  assert.equal(queryRes.status, 409, JSON.stringify(queryRes.data));
+  assert.equal(queryRes.data.error, 'tab_quarantined');
+});
+
+test('http-transcript-query: unified V2 capture snapshot builder handles backend-api, normalizedTranscript, filtered DOM evidence, and sparse metadata', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-tq-unified-v2-'));
+  let server = null;
+  t.after(async () => { await closeServerAndRemoveDir(server, dir); });
+
+  const chatUrl = 'https://chatgpt.com/c/77777777-8888-4999-8aaa-bbbbbbbbbbbb';
+  const kimiUrl = 'https://www.kimi.ai/chat/d5119f544a4282b90a0700aa';
+  const tailUrl = 'https://chatgpt.com/c/88888888-9999-4aaa-8bbb-cccccccccccc';
+  const chatLoc = locationFromConversationUrl(chatUrl);
+  const kimiLoc = locationFromConversationUrl(kimiUrl);
+  const chatIdentity = identityFromOwnedLocation('profile-main', chatLoc);
+  const kimiIdentity = identityFromOwnedLocation('profile-main', kimiLoc);
+
+  const blobs = createPrivateLibraryBlobStore({ stateDir: dir });
+  const store = createTranscriptStore({ stateDir: dir, blobs });
+  await store.load();
+  const tailCache = createTailCaptureCache();
+  const localArtifactIndex = createLocalArtifactIndex({ stateDir: dir });
+  const leases = createProviderTabOperationLeases();
+
+  const chatSource = await store.register({
+    label: 'Filtered DOM + Backend API',
+    tags: [],
+    key: 'chat-v2-u',
+    identity: chatIdentity,
+    target: { kind: 'owned-conversation', location: chatLoc }
+  });
+  const kimiSource = await store.register({
+    label: 'Kimi Pre-Normalized',
+    tags: [],
+    key: 'kimi-v2-u',
+    identity: kimiIdentity,
+    target: { kind: 'owned-conversation', location: kimiLoc }
+  });
+
+  const preNormalizedKimi = normalizeLiveCaptureV2({
+    identity: kimiIdentity,
+    rawTurns: [
+      { role: 'user', text: 'Kimi scoped prompt' },
+      { role: 'assistant', text: 'Kimi pre-normalized reply' }
+    ]
+  });
+
+  const transcriptQuery = createTranscriptQueryService({
+    store,
+    blobs,
+    tailCache,
+    localArtifactIndex,
+    capturePort: {
+      captureFull: async ({ identity }) => {
+        if (identity.provider === 'kimi') {
+          return {
+            complete: true,
+            captureSource: 'dom',
+            conversationUrl: kimiUrl,
+            normalizedTranscript: preNormalizedKimi
+          };
+        }
+        return {
+          complete: true,
+          captureSource: 'backend-api',
+          conversationUrl: chatUrl,
+          rawTurns: [
+            { providerMessageId: 'm-1', role: 'user', text: 'Visible user prompt' },
+            { providerMessageId: 'm-2', role: 'assistant', text: 'Visible assistant reply' }
+          ],
+          evidence: {
+            topBoundary: true,
+            bottomBoundary: true,
+            orderedWindowStitching: true,
+            scrollPasses: 2,
+            windowCount: 3,
+            messageCount: 5,
+            providerIdCount: 4,
+            byteCount: 999
+          },
+          completeness: {
+            topBoundaryVerified: true,
+            bottomBoundaryVerified: true,
+            branchVerified: true,
+            continuityVerified: true,
+            byteBudgetExceeded: false,
+            paginationMetadataValid: true
+          },
+          filesStateByTurn: {
+            'provider:m-1': 'verified_empty',
+            'provider:filtered-out': 'observed'
+          }
+        };
+      },
+      captureTail: async () => ({
+        complete: false,
+        captureSource: 'backend-api',
+        conversationUrl: tailUrl,
+        completeness: {
+          topBoundaryVerified: false,
+          bottomBoundaryVerified: true,
+          branchVerified: true,
+          continuityVerified: true,
+          byteBudgetExceeded: false,
+          paginationMetadataValid: true
+        },
+        hasEarlier: true,
+        rawTurns: [
+          { providerMessageId: 't-1', role: 'user', text: 'Tail question' },
+          { providerMessageId: 't-2', role: 'assistant', text: 'Tail answer' }
+        ],
+        filesStateByTurn: {
+          'provider:t-1': 'verified_empty',
+          'provider:stale-extra': 'observed'
+        }
+      })
+    }
+  });
+
+  server = await startHttpApi({
+    port: 0,
+    token: 'secret',
+    tabs: { listTabs: () => [], getControllerById: () => null },
+    defaultTabId: 'tab-unused',
+    serverId: 'test-unified-v2',
+    stateDir: dir,
+    transcriptQuery,
+    localArtifactIndex,
+    providerTabOperations: leases
+  });
+  const { port } = server.address();
+
+  const chatRes = await httpRequest({
+    port,
+    pth: '/transcripts/query',
+    body: { chatUrl, refresh: 'full' }
+  });
+  assert.equal(chatRes.status, 200, JSON.stringify(chatRes.data));
+  assert.equal(chatRes.data.coverage, 'complete');
+  assert.equal(chatRes.data.turns.length, 2);
+
+  const updatedChatSource = await store.getSource(chatSource.id);
+  const chatSnap = await blobs.getSnapshot(updatedChatSource.latestLiveSnapshot);
+  assert.equal(chatSnap.observation.captureSource, 'backend');
+  assert.equal(chatSnap.origin.captureEvidence.messageCount, 2);
+  assert.equal(chatSnap.origin.captureEvidence.providerIdCount, 2);
+  assert.equal(chatSnap.origin.captureEvidence.scrollPasses, 2);
+  assert.equal(chatSnap.origin.captureEvidence.windowCount, 3);
+  assert.deepEqual(Object.keys(chatSnap.observation.filesStateByTurn).sort(), ['provider:m-1', 'provider:m-2']);
+  assert.equal(chatSnap.observation.filesStateByTurn['provider:m-2'], 'verified_empty');
+
+  const kimiRes = await httpRequest({
+    port,
+    pth: '/transcripts/query',
+    body: { chatUrl: kimiUrl, refresh: 'full' }
+  });
+  assert.equal(kimiRes.status, 200, JSON.stringify(kimiRes.data));
+  assert.equal(kimiRes.data.coverage, 'complete');
+  assert.deepEqual(kimiRes.data.turns.map((turn) => turn.text), ['Kimi scoped prompt', 'Kimi pre-normalized reply']);
+  const updatedKimiSource = await store.getSource(kimiSource.id);
+  const kimiSnap = await blobs.getSnapshot(updatedKimiSource.latestLiveSnapshot);
+  assert.equal(kimiSnap.contentHash, preNormalizedKimi.contentHash);
+
+  const tailRes = await httpRequest({
+    port,
+    pth: '/transcripts/query',
+    body: { chatUrl: tailUrl, tail: 2 }
+  });
+  assert.equal(tailRes.status, 200, JSON.stringify(tailRes.data));
+  assert.equal(tailRes.data.coverage, 'tail-only');
+  assert.equal(tailRes.data.turns.length, 2);
+  const tailIdentity = identityFromOwnedLocation('profile-main', locationFromConversationUrl(tailUrl));
+  const cachedTail = tailCache.get(tailIdentity, { currentGeneration: 0, sourceLifetimeId: null, mutationState: 'idle' });
+  assert.equal(cachedTail?.captureSource, 'backend');
+  assert.deepEqual(Object.keys(cachedTail?.filesStateByTurn || {}).sort(), ['provider:t-1', 'provider:t-2']);
+});
+
+test('http-transcript-query: scoped research retry preserves profileScopeId and retry modeIntent overrides clear conflicting picker axes across providers', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-tq-retry-modes-'));
+  let server = null;
+  t.after(async () => { await closeServerAndRemoveDir(server, dir); });
+
+  const chatUrl = 'https://chatgpt.com/c/99999999-aaaa-4bbb-8ccc-dddddddddddd';
+  const gemUrl = 'https://gemini.google.com/u/0/app/aaaa1111bbbb2222';
+  const kimiUrl = 'https://www.kimi.ai/chat/d5119f544a4282b90a0700bb';
+  const chatLoc = locationFromConversationUrl(chatUrl);
+  const workChatIdentity = identityFromOwnedLocation('profile-work', chatLoc);
+  const mainChatIdentity = identityFromOwnedLocation('profile-main', chatLoc);
+
+  const blobs = createPrivateLibraryBlobStore({ stateDir: dir });
+  const store = createTranscriptStore({ stateDir: dir, blobs });
+  await store.load();
+  const tailCache = createTailCaptureCache();
+  const localArtifactIndex = createLocalArtifactIndex({ stateDir: dir });
+  const leases = createProviderTabOperationLeases();
+
+  await store.register({
+    label: 'Work Research Thread',
+    tags: [],
+    key: 'chat-retry',
+    identity: workChatIdentity,
+    target: { kind: 'owned-conversation', location: chatLoc }
+  });
+
+  const transcriptQuery = createTranscriptQueryService({
+    store,
+    blobs,
+    tailCache,
+    localArtifactIndex
+  });
+
+  const calls = { chat: [], gemini: [], kimi: [] };
+  const makeStub = (vendorId, url, bucket) => ({
+    runExclusive: async (fn) => await fn(),
+    navigate: async () => {},
+    getUrl: async () => url,
+    prepareChatEntry: async () => ({ url }),
+    query: async (args) => {
+      bucket.push(args);
+      await args.recordSubmission?.('submitted');
+      return {
+        text: `${vendorId} ok`,
+        meta: {
+          vendorId,
+          conversationUrl: url,
+          completionEvidence: { source: 'assistant-node', observedAt: Date.now() },
+          plainText: `${vendorId} ok`,
+          sources: []
+        }
+      };
+    },
+    research: async ({ outDir, recordSubmission }) => {
+      await recordSubmission?.('submitted');
+      const mdPath = path.join(outDir, 'scoped-report.md');
+      await fs.writeFile(mdPath, '# Scoped Research\n\nBody.', 'utf8');
+      return {
+        text: '# Scoped Research\n\nBody.',
+        meta: { completionEvidence: { source: 'deep-research-report', observedAt: Date.now() } },
+        research: { files: [{ path: mdPath, name: 'scoped-report.md', mime: 'text/markdown' }] },
+        researchMeta: { activation: { activated: true, conversationUrl: chatUrl } }
+      };
+    }
+  });
+
+  const controllers = {
+    'tab-chat': makeStub('chatgpt', chatUrl, calls.chat),
+    'tab-gem': makeStub('gemini', gemUrl, calls.gemini),
+    'tab-kimi': makeStub('kimi', kimiUrl, calls.kimi)
+  };
+  const tabRows = [
+    { id: 'tab-chat', key: 'chat-retry', vendorId: 'chatgpt', vendorName: 'ChatGPT' },
+    { id: 'tab-gem', key: 'gem-retry', vendorId: 'gemini', vendorName: 'Gemini' },
+    { id: 'tab-kimi', key: 'kimi-retry', vendorId: 'kimi', vendorName: 'Kimi' }
+  ];
+  const tabs = {
+    listTabs: () => tabRows,
+    getControllerById: (id) => controllers[id] || null,
+    ensureTab: async ({ key, vendorId }) => (
+      tabRows.find((r) => (key && r.key === key) || (vendorId && r.vendorId === vendorId))?.id || 'tab-chat'
+    )
+  };
+
+  server = await startHttpApi({
+    port: 0,
+    token: 'secret',
+    tabs,
+    defaultTabId: 'tab-chat',
+    vendors: [
+      { id: 'chatgpt', name: 'ChatGPT', url: 'https://chatgpt.com/' },
+      { id: 'gemini', name: 'Gemini', url: 'https://gemini.google.com/' },
+      { id: 'kimi', name: 'Kimi', url: 'https://www.kimi.ai/' }
+    ],
+    serverId: 'test-retry-modes',
+    stateDir: dir,
+    getSettings: async () => ({
+      maxInflightQueries: 4,
+      maxQueriesPerMinute: 120,
+      minTabGapMs: 0,
+      minGlobalGapMs: 0
+    }),
+    transcriptQuery,
+    localArtifactIndex,
+    providerTabOperations: leases
+  });
+  const { port } = server.address();
+
+  const waitRunTerminal = async (runId) => {
+    let afterRevision = 0;
+    for (let i = 0; i < 40; i += 1) {
+      const waited = await httpRequest({
+        port,
+        pth: '/runs/wait',
+        body: { runId, afterRevision, waitTimeoutMs: 5000 }
+      });
+      if (waited.status === 200) return waited.data.run;
+      assert.equal(waited.status, 202);
+      afterRevision = waited.data?.run?.revision ?? afterRevision + 1;
+    }
+    throw new Error('wait_run_timeout');
+  };
+
+  // 1. Scoped research persists profileScopeId and preserves it on retry.
+  const researchRes = await httpRequest({
+    port,
+    pth: '/research',
+    body: { key: 'chat-retry', prompt: 'Scoped research pass', profileScopeId: 'profile-work' }
+  });
+  assert.equal(researchRes.status, 202, JSON.stringify(researchRes.data));
+  const finishedResearch = await waitRunTerminal(researchRes.data.runId);
+  assert.equal(finishedResearch.status, 'success');
+  assert.equal(finishedResearch.logicalRequest?.profileScopeId, 'profile-work');
+  assert.equal((await store.getGenerationState(workChatIdentity)).mutationGeneration, 1);
+  assert.equal((await store.getGenerationState(mainChatIdentity)).mutationGeneration, 0);
+
+  const retriedResearch = await httpRequest({
+    port,
+    pth: '/runs/retry',
+    body: { runId: researchRes.data.runId }
+  });
+  assert.equal(retriedResearch.status, 200, JSON.stringify(retriedResearch.data));
+  const retriedResearchRec = await httpRequest({
+    port,
+    pth: '/runs/get',
+    body: { runId: retriedResearch.data.runId }
+  });
+  assert.equal(retriedResearchRec.data.run.logicalRequest?.profileScopeId, 'profile-work');
+  assert.equal((await store.getGenerationState(workChatIdentity)).mutationGeneration, 2);
+  assert.equal((await store.getGenerationState(mainChatIdentity)).mutationGeneration, 0);
+
+  // 2. ChatGPT { effort: 'high', surface: 'work' } retried with modeIntent: 'instant' clears conflicting axes.
+  const chatOriginal = await httpRequest({
+    port,
+    pth: '/query',
+    body: { vendorId: 'chatgpt', key: 'chat-retry', chatUrl, prompt: 'work prompt', effort: 'high', surface: 'work' }
+  });
+  assert.equal(chatOriginal.status, 200, JSON.stringify(chatOriginal.data));
+
+  const chatRetryInstant = await httpRequest({
+    port,
+    pth: '/runs/retry',
+    body: { runId: chatOriginal.data.runId, modeIntent: 'instant' }
+  });
+  assert.equal(chatRetryInstant.status, 200, JSON.stringify(chatRetryInstant.data));
+  const chatRetryCall = calls.chat.at(-1);
+  assert.equal(chatRetryCall.modeIntent, 'instant');
+  assert.equal(chatRetryCall.modelIntent, null);
+  assert.equal(chatRetryCall.effort, undefined);
+  assert.equal(chatRetryCall.surface, undefined);
+  assert.equal(chatRetryCall.pickerIntent?.legacyModeIntent, 'instant');
+  assert.equal(chatRetryCall.pickerIntent?.effort, null);
+  assert.equal(chatRetryCall.pickerIntent?.surface, null);
+
+  // 3. Gemini { modelIntent: 'Detailed research' } retried with modeIntent: 'fast' replaces modelIntent cleanly.
+  const gemOriginal = await httpRequest({
+    port,
+    pth: '/query',
+    body: { vendorId: 'gemini', key: 'gem-retry', chatUrl: gemUrl, prompt: 'gem prompt', modelIntent: 'Detailed research' }
+  });
+  assert.equal(gemOriginal.status, 200, JSON.stringify(gemOriginal.data));
+
+  const gemRetryFast = await httpRequest({
+    port,
+    pth: '/runs/retry',
+    body: { runId: gemOriginal.data.runId, modeIntent: 'fast' }
+  });
+  assert.equal(gemRetryFast.status, 200, JSON.stringify(gemRetryFast.data));
+  const gemFastCall = calls.gemini.at(-1);
+  assert.equal(gemFastCall.modeIntent, 'fast');
+  assert.equal(gemFastCall.modelIntent, null);
+  assert.equal(gemFastCall.pickerIntent?.legacyModeIntent, 'fast');
+  assert.equal(gemFastCall.pickerIntent?.model, null);
+
+  // 4. Gemini and Kimi explicit-axis runs retried with modeIntent: 'none' opt out cleanly instead of sending literal 'none'.
+  const gemAxisRun = await httpRequest({
+    port,
+    pth: '/query',
+    body: { vendorId: 'gemini', key: 'gem-retry', chatUrl: gemUrl, prompt: 'gem axis', modelIntent: 'Deeper analysis', effort: 'Medium' }
+  });
+  assert.equal(gemAxisRun.status, 200, JSON.stringify(gemAxisRun.data));
+  const gemOptOut = await httpRequest({
+    port,
+    pth: '/runs/retry',
+    body: { runId: gemAxisRun.data.runId, modeIntent: 'none' }
+  });
+  assert.equal(gemOptOut.status, 200, JSON.stringify(gemOptOut.data));
+  const gemOptOutCall = calls.gemini.at(-1);
+  assert.equal(gemOptOutCall.modeIntent, null);
+  assert.equal(gemOptOutCall.modelIntent, null);
+  assert.equal(gemOptOutCall.pickerIntent?.optOut, true);
+  assert.equal(gemOptOutCall.pickerIntent?.model, null);
+  assert.equal(gemOptOutCall.pickerIntent?.effort, null);
+
+  const kimiAxisRun = await httpRequest({
+    port,
+    pth: '/query',
+    body: { vendorId: 'kimi', key: 'kimi-retry', chatUrl: kimiUrl, prompt: 'kimi axis', modelIntent: 'K3.1 Pro', effort: 'High' }
+  });
+  assert.equal(kimiAxisRun.status, 200, JSON.stringify(kimiAxisRun.data));
+  const kimiOptOut = await httpRequest({
+    port,
+    pth: '/runs/retry',
+    body: { runId: kimiAxisRun.data.runId, modeIntent: 'none' }
+  });
+  assert.equal(kimiOptOut.status, 200, JSON.stringify(kimiOptOut.data));
+  const kimiOptOutCall = calls.kimi.at(-1);
+  assert.equal(kimiOptOutCall.modeIntent, null);
+  assert.equal(kimiOptOutCall.modelIntent, null);
+  assert.equal(kimiOptOutCall.pickerIntent?.optOut, true);
+  assert.equal(kimiOptOutCall.pickerIntent?.model, null);
+  assert.equal(kimiOptOutCall.pickerIntent?.effort, null);
 });

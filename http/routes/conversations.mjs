@@ -2,7 +2,6 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { parseEntryTarget } from '../../provider-location.mjs';
-import { parseProfileScopeId } from '../../conversation-identity.mjs';
 import {
   parseConversationArtifactDownloadBatch,
   parseConversationArtifactDownloadOutcome,
@@ -12,9 +11,14 @@ import {
 import { assertArtifactFileReady, ensureArtifactsDir, registerArtifact } from '../../artifact-store.mjs';
 import { assertWithin } from '../../orchestrator/security.mjs';
 import { atomicWriteFile } from '../../fs-utils.mjs';
-import { getTabIdFromUrl, positiveIntOr, requestSourceForBody } from '../request-fields.mjs';
+import {
+  getTabIdFromUrl,
+  positiveIntOr,
+  requestSourceForBody,
+  resolveOptionalProfileScope
+} from '../request-fields.mjs';
 import { assertServedLocation, scopedConversationKeyFromUrl } from '../conversation-locations.mjs';
-import { getTabMeta, resolveTab, runExclusive } from '../tab-targets.mjs';
+import { getTabMeta, resolveBodyWithChatUrlVendor, resolveTab, runExclusive } from '../tab-targets.mjs';
 import { parseBody, sendJson } from '../router.mjs';
 
 async function removeDownloadedFileWithin(rawPath, outDir) {
@@ -110,7 +114,8 @@ async function finalizePreparedArtifactOutcome({
   outDir,
   prepared,
   localArtifactIndex = null,
-  indexedInLocalStore = false
+  indexedInLocalStore = false,
+  priorIndexEntry = null
 }) {
   try {
     const record = await registerArtifact({
@@ -141,10 +146,23 @@ async function finalizePreparedArtifactOutcome({
       provenance: prepared.provenance
     });
   } catch {
-    if (indexedInLocalStore && typeof localArtifactIndex?.removeByFileKey === 'function') {
-      await localArtifactIndex.removeByFileKey(prepared.artifactKey).catch(() => {});
+    if (indexedInLocalStore && localArtifactIndex) {
+      if (priorIndexEntry && typeof localArtifactIndex.recordDownload === 'function') {
+        await localArtifactIndex.recordDownload(priorIndexEntry).catch(() => {});
+      } else if (priorIndexEntry && typeof localArtifactIndex.recordDownloads === 'function') {
+        await localArtifactIndex.recordDownloads([priorIndexEntry]).catch(() => {});
+      } else if (typeof localArtifactIndex.removeByFileKey === 'function') {
+        await localArtifactIndex.removeByFileKey(prepared.artifactKey).catch(() => {});
+      }
     }
-    await removeDownloadedFileWithin(prepared.rawPath, outDir);
+    const samePriorFile = Boolean(
+      priorIndexEntry?.path &&
+      (path.resolve(prepared.rawPath) === path.resolve(priorIndexEntry.path) ||
+        path.resolve(prepared.resolvedFilePath) === path.resolve(priorIndexEntry.path))
+    );
+    if (!samePriorFile) {
+      await removeDownloadedFileWithin(prepared.rawPath, outDir);
+    }
     return parseConversationArtifactDownloadOutcome({
       status: 'download_failed',
       artifactKey: prepared.artifactKey,
@@ -289,30 +307,36 @@ export function createConversationRoutes({
     'POST /read-conversation': async ({ req, res, url, governor }) => {
       await projectsReady;
       const body = await parseBody(req);
-      await assertChatTarget(body, url);
       const maxChars = positiveIntOr(body.maxChars, 200_000, 1_000_000);
       // Entry by URL stays read-only: prepareChatEntry validates the target and
       // navigates, and never touches the composer or submit path, so capturing a
-      // supplied conversation cannot append a turn to it. Parse before resolving
-      // a tab so an unusable URL fails without creating one.
+      // supplied conversation cannot append a turn to it. Parse and resolve the
+      // vendor before resolving a tab so an unusable or mismatched URL fails
+      // without creating or navigating a tab.
       const entryTarget = body.chatUrl ? parseEntryTarget(body.chatUrl) : null;
-      const requestedProfileScopeId = typeof body.profileScopeId === 'string' && body.profileScopeId.trim()
-        ? parseProfileScopeId(body.profileScopeId.trim())
-        : null;
-      const { scope, scopes: initialScopes } = requestOperationScopes(body, { requestUrl: url });
+      const effectiveBody = resolveBodyWithChatUrlVendor({
+        body,
+        url,
+        tabs,
+        defaultTabId,
+        vendors,
+        entryTarget
+      });
+      await assertChatTarget(effectiveBody, url);
+      const { scope, scopes: initialScopes } = requestOperationScopes(effectiveBody, { requestUrl: url });
       const op = {
         id: crypto.randomUUID(),
         kind: 'read-conversation',
         tabId: null,
         startedAt: Date.now(),
-        source: requestSourceForBody(body),
+        source: requestSourceForBody(effectiveBody),
         phase: 'resolving_tab',
         scope
       };
       const heldScopes = new Set();
       reserveOperationScopes({ heldScopes, scopes: initialScopes, operation: op });
       try {
-        const tabId = await resolveTab({ tabs, defaultTabId, body, url, showTabsByDefault: governor.showTabsByDefault, createIfMissing: true, vendors });
+        const tabId = await resolveTab({ tabs, defaultTabId, body: effectiveBody, url, showTabsByDefault: governor.showTabsByDefault, createIfMissing: true, vendors });
         assertTabNotBusy(tabId);
         reserveOperationScopes({ heldScopes, scopes: scopesForListedTab(tabId), operation: op, tabId });
         const controller = tabs.getControllerById(tabId);
@@ -412,16 +436,22 @@ export function createConversationRoutes({
         timeoutMs: positiveIntOr(body.timeoutMs, 20_000, 120_000)
       });
       const entryTarget = body.chatUrl ? parseEntryTarget(body.chatUrl) : null;
-      const requestedProfileScopeId = typeof body.profileScopeId === 'string' && body.profileScopeId.trim()
-        ? parseProfileScopeId(body.profileScopeId.trim())
-        : null;
-      const { scope, scopes: initialScopes } = requestOperationScopes(body, { requestUrl: url });
+      const effectiveBody = resolveBodyWithChatUrlVendor({
+        body,
+        url,
+        tabs,
+        defaultTabId,
+        vendors,
+        entryTarget
+      });
+      const requestedProfileScopeId = resolveOptionalProfileScope(body.profileScopeId);
+      const { scope, scopes: initialScopes } = requestOperationScopes(effectiveBody, { requestUrl: url });
       const op = {
         id: crypto.randomUUID(),
         kind: 'conversation-artifact-download',
         tabId: null,
         startedAt: Date.now(),
-        source: requestSourceForBody(body),
+        source: requestSourceForBody(effectiveBody),
         phase: 'resolving_tab',
         scope
       };
@@ -431,7 +461,7 @@ export function createConversationRoutes({
         const tabId = await resolveTab({
           tabs,
           defaultTabId,
-          body,
+          body: effectiveBody,
           url,
           showTabsByDefault: governor.showTabsByDefault,
           createIfMissing: true,
@@ -497,42 +527,49 @@ export function createConversationRoutes({
               });
             }
           }
-          // Commit localArtifactIndex BEFORE registerArtifact so an index
-          // failure never leaves an orphaned artifact-store record on disk.
+          // Snapshot prior localArtifactIndex entries before batch write so
+          // rolling back a failed registerArtifact on re-download restores the
+          // prior valid entry instead of deleting it. Commit localArtifactIndex
+          // BEFORE registerArtifact so an index failure never leaves an
+          // orphaned artifact-store record on disk.
           const indexedOutcomeIndices = new Set();
           const failedIndexOutcomeIndices = new Set();
           const indexableItems = localArtifactIndex
             ? stagedItems.filter((item) => item.prepared.indexEntry !== null)
             : [];
+          const priorIndexEntries = indexableItems.length > 0 && typeof localArtifactIndex?.lookupMany === 'function'
+            ? await localArtifactIndex.lookupMany(indexableItems.map((item) => item.prepared.artifactKey)).catch(() => new Map())
+            : new Map();
           if (indexableItems.length > 0) {
+            let batchRecorded = false;
             if (typeof localArtifactIndex.recordDownloads === 'function') {
               try {
                 await localArtifactIndex.recordDownloads(indexableItems.map((item) => item.prepared.indexEntry));
                 for (const item of indexableItems) indexedOutcomeIndices.add(item.outcomeIndex);
-              } catch {
-                for (const item of indexableItems) {
+                batchRecorded = true;
+              } catch {}
+            }
+            if (!batchRecorded) {
+              for (const item of indexableItems) {
+                let recorded = false;
+                if (typeof localArtifactIndex.recordDownload === 'function') {
                   try {
                     await localArtifactIndex.recordDownload(item.prepared.indexEntry);
                     indexedOutcomeIndices.add(item.outcomeIndex);
-                  } catch {
-                    failedIndexOutcomeIndices.add(item.outcomeIndex);
-                    await removeDownloadedFileWithin(item.prepared.rawPath, outDir);
-                    outcomes[item.outcomeIndex] = parseConversationArtifactDownloadOutcome({
-                      status: 'download_failed',
-                      artifactKey: item.prepared.artifactKey,
-                      reason: 'artifact_invalid'
-                    });
-                  }
+                    recorded = true;
+                  } catch {}
                 }
-              }
-            } else if (typeof localArtifactIndex.recordDownload === 'function') {
-              for (const item of indexableItems) {
-                try {
-                  await localArtifactIndex.recordDownload(item.prepared.indexEntry);
-                  indexedOutcomeIndices.add(item.outcomeIndex);
-                } catch {
+                if (!recorded) {
                   failedIndexOutcomeIndices.add(item.outcomeIndex);
-                  await removeDownloadedFileWithin(item.prepared.rawPath, outDir);
+                  const prior = priorIndexEntries.get(item.prepared.artifactKey) || null;
+                  const samePriorFile = Boolean(
+                    prior?.path &&
+                    (path.resolve(item.prepared.rawPath) === path.resolve(prior.path) ||
+                      path.resolve(item.prepared.resolvedFilePath) === path.resolve(prior.path))
+                  );
+                  if (!samePriorFile) {
+                    await removeDownloadedFileWithin(item.prepared.rawPath, outDir);
+                  }
                   outcomes[item.outcomeIndex] = parseConversationArtifactDownloadOutcome({
                     status: 'download_failed',
                     artifactKey: item.prepared.artifactKey,
@@ -550,7 +587,8 @@ export function createConversationRoutes({
               outDir,
               prepared: item.prepared,
               localArtifactIndex,
-              indexedInLocalStore: indexedOutcomeIndices.has(item.outcomeIndex)
+              indexedInLocalStore: indexedOutcomeIndices.has(item.outcomeIndex),
+              priorIndexEntry: priorIndexEntries.get(item.prepared.artifactKey) || null
             });
           }
           const batch = parseConversationArtifactDownloadBatch({

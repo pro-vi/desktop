@@ -60,7 +60,7 @@ function artifactError(code, data = {}) {
   return err;
 }
 
-async function removeOwnedDownloadFile(outDir, filePath) {
+export async function removeOwnedDownloadFile(outDir, filePath) {
   const root = path.resolve(String(outDir || ''));
   const candidate = path.resolve(String(filePath || ''));
   const relative = path.relative(root, candidate);
@@ -230,8 +230,18 @@ export async function downloadChatGptConversationFiles({
         });
         continue;
       }
-      const bytesBuf = await fs.readFile(downloaded.path);
-      const sha256 = crypto.createHash('sha256').update(bytesBuf).digest('hex');
+      const hasPrecomputedHash =
+        Number.isSafeInteger(downloaded.bytes) &&
+        downloaded.bytes >= 0 &&
+        typeof downloaded.sha256 === 'string' &&
+        /^[a-f0-9]{64}$/.test(downloaded.sha256);
+      let fileBytes = downloaded.bytes;
+      let sha256 = downloaded.sha256;
+      if (!hasPrecomputedHash) {
+        const bytesBuf = await fs.readFile(downloaded.path);
+        fileBytes = bytesBuf.length;
+        sha256 = crypto.createHash('sha256').update(bytesBuf).digest('hex');
+      }
       const localArtifactId = downloaded.localArtifactId || `art_${crypto.randomBytes(8).toString('hex')}`;
       const resolvedMime = downloaded.mime || matched.descriptor.mime || null;
       const providerMessageId = matched.turnId.startsWith('provider:')
@@ -262,7 +272,7 @@ export async function downloadChatGptConversationFiles({
         name: matched.descriptor.name,
         kind: matched.descriptor.kind,
         mime: resolvedMime,
-        bytes: bytesBuf.length,
+        bytes: fileBytes,
         sha256
       });
       results.push({
@@ -275,7 +285,7 @@ export async function downloadChatGptConversationFiles({
         status: 'saved',
         localArtifactId,
         path: downloaded.path,
-        bytes: bytesBuf.length,
+        bytes: fileBytes,
         sha256,
         provenance
       });
@@ -289,12 +299,26 @@ export async function downloadChatGptConversationFiles({
   }
 
   if (pendingIndexRecords.length > 0 && localArtifactIndex) {
-    if (typeof localArtifactIndex.recordDownloads === 'function') {
-      await localArtifactIndex.recordDownloads(pendingIndexRecords);
-    } else if (typeof localArtifactIndex.recordDownload === 'function') {
-      for (const record of pendingIndexRecords) {
-        await localArtifactIndex.recordDownload(record);
+    const recordedKeys = [];
+    try {
+      if (typeof localArtifactIndex.recordDownloads === 'function') {
+        await localArtifactIndex.recordDownloads(pendingIndexRecords);
+      } else if (typeof localArtifactIndex.recordDownload === 'function') {
+        for (const record of pendingIndexRecords) {
+          await localArtifactIndex.recordDownload(record);
+          recordedKeys.push(record.fileKey);
+        }
       }
+    } catch (error) {
+      if (typeof localArtifactIndex.removeByFileKey === 'function') {
+        for (const key of recordedKeys) {
+          await localArtifactIndex.removeByFileKey(key).catch(() => {});
+        }
+      }
+      for (const record of pendingIndexRecords) {
+        await removeOwnedDownloadFile(outDir, record.path);
+      }
+      throw error;
     }
   }
 

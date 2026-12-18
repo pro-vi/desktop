@@ -11,15 +11,19 @@ import {
   sameConversationDocumentUrl
 } from './provider-location.mjs';
 import {
-  makeTranscriptSnapshotV2,
   parseSnapshotRef,
   projectSnapshotToQueryModel
 } from './library-blob-store.mjs';
 import { assertNoForbiddenSecrets } from './privacy-projection.mjs';
 import {
-  deriveWindowComplete,
-  normalizeLiveCaptureV2
+  deriveWindowComplete
 } from './transcript-contract.mjs';
+import {
+  buildFilesStateByTurn,
+  buildLiveCaptureSnapshotV2,
+  extractNormalizedLiveCaptureV2,
+  normalizeObservationCaptureSource
+} from './transcript-sync.mjs';
 import {
   matchesTurnRef,
   parseTranscriptQuery,
@@ -84,21 +88,16 @@ function captureHasTurns(capture) {
   if (capture?.normalized && Array.isArray(capture.normalized.turns) && capture.normalized.turns.length > 0) {
     return true;
   }
+  if (
+    capture?.normalizedTranscript &&
+    Array.isArray(capture.normalizedTranscript.turns) &&
+    capture.normalizedTranscript.turns.length > 0
+  ) {
+    return true;
+  }
   if (Array.isArray(capture?.turns) && capture.turns.length > 0) return true;
   if (Array.isArray(capture?.rawTurns) && capture.rawTurns.length > 0) return true;
   return false;
-}
-
-function extractNormalizedFromCapture(capture, identity) {
-  if (capture?.normalized && Array.isArray(capture.normalized.turns)) {
-    return capture.normalized;
-  }
-  const rawTurns = Array.isArray(capture?.turns)
-    ? capture.turns
-    : Array.isArray(capture?.rawTurns)
-      ? capture.rawTurns
-      : [];
-  return normalizeLiveCaptureV2({ identity, rawTurns });
 }
 
 function deriveCaptureComplete(capture) {
@@ -355,9 +354,10 @@ export function createTranscriptQueryService({
       }
       assertNoForbiddenSecrets(captured, { field: 'transcriptQuery.liveCapture' });
 
-      const actualDocumentUrl = typeof captured.conversationUrl === 'string' && captured.conversationUrl.trim()
-        ? captured.conversationUrl.trim()
-        : expectedDocumentUrl;
+      const actualDocumentUrl =
+        (typeof captured.conversationUrl === 'string' && captured.conversationUrl.trim() ? captured.conversationUrl.trim() : null) ||
+        (typeof captured.documentUrl === 'string' && captured.documentUrl.trim() ? captured.documentUrl.trim() : null) ||
+        expectedDocumentUrl;
 
       // Re-verify lifetime, generation, and navigation guards after capture finishes.
       const postGenState = await store.getGenerationState(identityKey);
@@ -378,17 +378,7 @@ export function createTranscriptQueryService({
       if (!rawCandidateTurns) {
         throw serviceError('transcript_capture_incomplete');
       }
-      const normalized = extractNormalizedFromCapture(captured, identity);
       const isComplete = deriveCaptureComplete(captured);
-      const capturedAt = typeof captured.capturedAt === 'string' && captured.capturedAt.trim()
-        ? captured.capturedAt.trim()
-        : now();
-      const filesStateByTurn = captured.filesStateByTurn || Object.fromEntries(
-        normalized.turns.map((turn) => [
-          turn.turnId,
-          (turn.attachments.length > 0 || turn.artifacts.length > 0) ? 'observed' : 'verified_empty'
-        ])
-      );
 
       if (isComplete) {
         let activeSource = source;
@@ -403,41 +393,10 @@ export function createTranscriptQueryService({
             activeSource = resolved.source;
           }
         }
-        const completeness = captured.completeness || {
-          topBoundaryVerified: true,
-          bottomBoundaryVerified: true,
-          branchVerified: true,
-          continuityVerified: true,
-          byteBudgetExceeded: false,
-          paginationMetadataValid: true
-        };
-        const providerIdCount = normalized.turns.filter((t) => t?.identity?.kind === 'provider').length;
-        const captureEvidence = captured.evidence || {
-          topBoundary: Boolean(completeness.topBoundaryVerified),
-          bottomBoundary: Boolean(completeness.bottomBoundaryVerified),
-          orderedWindowStitching: Boolean(completeness.continuityVerified),
-          scrollPasses: 0,
-          windowCount: 1,
-          messageCount: normalized.turns.length,
-          providerIdCount,
-          byteCount: Math.max(0, Number(normalized.characterCount) || 0)
-        };
-        const snapshot = makeTranscriptSnapshotV2({
+        const { snapshot, completeness } = buildLiveCaptureSnapshotV2(captured, {
           identity,
-          normalizedTranscript: normalized,
-          origin: {
-            kind: 'live-capture',
-            conversationUrl: actualDocumentUrl || expectedDocumentUrl,
-            captureEvidence
-          },
-          observation: {
-            captureSource: captured.captureSource || 'dom',
-            completeness,
-            filesStateByTurn,
-            sources: captured.sources || { state: 'none', reason: null },
-            toolUse: captured.toolUse || { state: 'none', reason: null }
-          },
-          capturedAt
+          expectedDocumentUrl: actualDocumentUrl || expectedDocumentUrl,
+          now
         });
 
         let committedRef = null;
@@ -483,6 +442,11 @@ export function createTranscriptQueryService({
 
       // Partial tail window: NEVER commit to immutable blob store; conditionally
       // cache in TailCaptureCache only when generation, lifetime, and idle state match.
+      const normalized = extractNormalizedLiveCaptureV2(captured, identity);
+      const capturedAt = typeof captured.capturedAt === 'string' && captured.capturedAt.trim()
+        ? captured.capturedAt.trim()
+        : now();
+      const filesStateByTurn = buildFilesStateByTurn(normalized, captured.filesStateByTurn);
       const latestGen = await store.getGenerationState(identityKey);
       const cached = tailCache.set({
         identity: identityKey,
@@ -496,7 +460,7 @@ export function createTranscriptQueryService({
         hasEarlier: captured.hasEarlier !== undefined ? Boolean(captured.hasEarlier) : true,
         hasLater: Boolean(captured.hasLater),
         filesStateByTurn,
-        captureSource: captured.captureSource || 'dom',
+        captureSource: normalizeObservationCaptureSource(captured.captureSource),
         capturedAt
       });
       if (!cached.stored) {

@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
-import { ProviderCore, validateProviderAdapter } from '../provider-core.mjs';
+import { ProviderCore, validateProviderAdapter, waitFor } from '../provider-core.mjs';
 import { parsePickerRequest } from '../picker-contract.mjs';
 import { createKimiAdapter, evaluateKimiTurnProgression, kimiAdapter } from '../providers/kimi/adapter.mjs';
 import { hashTurnText } from '../providers/kimi/capture.mjs';
@@ -441,14 +441,19 @@ test('a picker that changes while the prompt is typed, or as Send is read, stops
 });
 
 test('the Work surface, a Fast setting, research and images are rejected before the prompt or any file is touched', async () => {
-  const context = (page) => ({
-    page,
-    timings: FAST_TIMINGS,
-    evalScript: (fn, args) => new ProviderCore({ page, adapter: kimiAdapter }).evalScript(fn, args),
-    clickRect: (rect) => new ProviderCore({ page, adapter: kimiAdapter }).clickRect(rect),
-    throwIfStopRequested: () => {},
-    sleep: async () => {}
-  });
+  const context = (page) => {
+    const core = new ProviderCore({ page, adapter: kimiAdapter });
+    const ctx = {
+      page,
+      timings: FAST_TIMINGS,
+      evalScript: (fn, args) => core.evalScript(fn, args),
+      clickRect: (rect) => core.clickRect(rect),
+      throwIfStopRequested: () => {},
+      sleep: async () => {}
+    };
+    ctx.waitFor = (read, accept, options) => waitFor(ctx, read, accept, options);
+    return ctx;
+  };
   const cases = [
     [{ surface: 'work' }, {}, 'surface_incompatible_with_model'],
     [{ fast: true }, {}, 'fast_toggle_unsupported'],
@@ -864,17 +869,67 @@ test('earlier turns disappearing completely before Send stops dispatch', async (
   clearedPage.url = 'https://www.kimi.ai/';
   clearedState.composerText = 'ping';
   clearedState.turns = [];
+  const clearedCtx = {
+    page: clearedPage,
+    timings: FAST_TIMINGS,
+    profileNamespace: 'profile-main',
+    submission: { scopedIdentity: null },
+    evalScript: (fn, args) => clearedCore.evalScript(fn, args),
+    throwIfStopRequested: () => {},
+    sleep: async () => {}
+  };
+  clearedCtx.waitFor = (read, accept, options) => waitFor(clearedCtx, read, accept, options);
   await assert.rejects(
-    kimiAdapter.composer.awaitSendReady({
-      page: clearedPage,
-      timings: FAST_TIMINGS,
-      profileNamespace: 'profile-main',
-      submission: { scopedIdentity: null },
-      evalScript: (fn, args) => clearedCore.evalScript(fn, args),
-      throwIfStopRequested: () => {},
-      sleep: async () => {}
-    }, { prompt: 'ping', baseline, attachmentReport: [] }),
+    kimiAdapter.composer.awaitSendReady(clearedCtx, { prompt: 'ping', baseline, attachmentReport: [] }),
     (error) => error.code === 'conversation_navigation_changed' && error.data.reason === 'earlier_turns_changed_before_send'
   );
   assert.equal(clearedState.sent, 0);
+});
+
+test('readBaseline still takes its confirming second read when the first turn read exceeds controlMs', async () => {
+  const history = [user('earlier question'), answer('earlier reply')];
+  const { page } = makeKimi({ url: CHAT_AI, turns: history });
+  const controlMs = 20;
+  const timings = { ...FAST_TIMINGS, controlMs, pollMs: 5 };
+  const core = new ProviderCore({ page, adapter: kimiAdapter, timings });
+  let turnReads = 0;
+  const originalEvaluate = page.evaluate;
+  page.evaluate = async (js) => {
+    if (js.includes('function readKimiTurns(')) {
+      turnReads += 1;
+      if (turnReads === 1) await new Promise((resolve) => setTimeout(resolve, controlMs + 35));
+    }
+    return await originalEvaluate(js);
+  };
+  const ctx = {
+    page,
+    timings,
+    evalScript: (fn, args) => core.evalScript(fn, args),
+    throwIfStopRequested: () => {},
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+  };
+  ctx.waitFor = (read, accept, options) => waitFor(ctx, read, accept, options);
+
+  const baseline = await kimiAdapter.wait.readBaseline(ctx);
+  assert.equal(turnReads, 2);
+  assert.equal(baseline.userTurns, 1);
+  assert.equal(baseline.turns.length, 2);
+  assert.equal(baseline.expectedUserText, null);
+});
+
+test('a Kimi live-continuation send succeeds under a non-default profileScopeId', async () => {
+  const history = [user('earlier question'), answer('earlier reply')];
+  const { state, page, ask } = makeKimi({ history });
+  const { text, meta } = await ask({
+    chatUrl: CHAT_AI,
+    expectedProfileScopeId: 'profile-work:kimi-ai'
+  });
+  assert.deepEqual(page.navigations, [CHAT_AI]);
+  assert.equal(text, 'Answer');
+  assert.deepEqual(meta.scopedIdentity, {
+    provider: 'kimi',
+    profileScopeId: 'profile-work:kimi-ai',
+    providerConversationId: 'd5119f544a4282b90a070001'
+  });
+  assert.equal(state.sent, 1);
 });

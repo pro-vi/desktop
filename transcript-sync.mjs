@@ -10,6 +10,7 @@ import {
   locationFromConversationUrl,
   projectUrlForLocation
 } from './provider-location.mjs';
+import { TURN_FILES_STATES } from './conversation-artifact-contract.mjs';
 import { getProviderDescriptor } from './providers/descriptors.mjs';
 import { makeTranscriptSnapshotV2, parseSnapshotRef } from './library-blob-store.mjs';
 import {
@@ -64,6 +65,16 @@ const COMMIT_GUARD_REJECTION_CODES = new Set([
   'transcript_commit_incomplete_capture'
 ]);
 const OBSERVATION_CAPTURE_SOURCES = new Set(['backend', 'dom', 'hybrid', 'archive']);
+const CAPTURE_EVIDENCE_KEYS = Object.freeze([
+  'topBoundary',
+  'bottomBoundary',
+  'orderedWindowStitching',
+  'scrollPasses',
+  'windowCount',
+  'messageCount',
+  'providerIdCount',
+  'byteCount'
+]);
 
 function syncError(code) {
   const error = new Error(code);
@@ -148,10 +159,132 @@ function isV2CapturePayload(value) {
   );
 }
 
-function normalizeObservationCaptureSource(value) {
+export function normalizeObservationCaptureSource(value) {
   if (value === 'backend-api') return 'backend';
   if (typeof value === 'string' && OBSERVATION_CAPTURE_SOURCES.has(value)) return value;
   return 'dom';
+}
+
+export function extractNormalizedLiveCaptureV2(captured, identity) {
+  const preNormalized = captured?.normalized || captured?.normalizedTranscript || null;
+  if (
+    preNormalized &&
+    preNormalized.normalizationVersion === TRANSCRIPT_NORMALIZATION_VERSION_V2 &&
+    Array.isArray(preNormalized.turns) &&
+    preNormalized.turns.length > 0
+  ) {
+    return preNormalized;
+  }
+  const rawTurns = Array.isArray(captured?.turns)
+    ? captured.turns
+    : Array.isArray(captured?.rawTurns)
+      ? captured.rawTurns
+      : [];
+  return normalizeLiveCaptureV2({ identity, rawTurns });
+}
+
+export function buildFilesStateByTurn(normalized, rawFilesStateByTurn = null) {
+  const sourceMap = isRecord(rawFilesStateByTurn) ? rawFilesStateByTurn : null;
+  const filesStateByTurn = {};
+  for (const turn of normalized.turns) {
+    const candidateState = sourceMap && Object.hasOwn(sourceMap, turn.turnId)
+      ? sourceMap[turn.turnId]
+      : null;
+    filesStateByTurn[turn.turnId] =
+      typeof candidateState === 'string' && TURN_FILES_STATES.includes(candidateState)
+        ? candidateState
+        : (turn.attachments.length > 0 || turn.artifacts.length > 0 ? 'observed' : 'verified_empty');
+  }
+  return filesStateByTurn;
+}
+
+export function buildLiveCaptureSnapshotV2(captured, {
+  identity,
+  expectedDocumentUrl = null,
+  now = () => new Date().toISOString()
+} = {}) {
+  const normalized = extractNormalizedLiveCaptureV2(captured, identity);
+  const completeness = isRecord(captured?.completeness)
+    ? {
+        topBoundaryVerified: Boolean(captured.completeness.topBoundaryVerified),
+        bottomBoundaryVerified: Boolean(captured.completeness.bottomBoundaryVerified),
+        branchVerified: Boolean(captured.completeness.branchVerified),
+        continuityVerified: Boolean(captured.completeness.continuityVerified),
+        byteBudgetExceeded: Boolean(captured.completeness.byteBudgetExceeded),
+        paginationMetadataValid: Boolean(captured.completeness.paginationMetadataValid)
+      }
+    : {
+        topBoundaryVerified: true,
+        bottomBoundaryVerified: true,
+        branchVerified: true,
+        continuityVerified: true,
+        byteBudgetExceeded: false,
+        paginationMetadataValid: true
+      };
+
+  const providerIdCount = normalized.turns.filter((turn) => turn?.identity?.kind === 'provider').length;
+  const rawEvidence = isRecord(captured?.evidence) ? captured.evidence : null;
+  const hasValidRawEvidence =
+    rawEvidence &&
+    exactKeys(rawEvidence, CAPTURE_EVIDENCE_KEYS) &&
+    rawEvidence.topBoundary === true &&
+    rawEvidence.bottomBoundary === true &&
+    rawEvidence.orderedWindowStitching === true &&
+    Number.isSafeInteger(rawEvidence.scrollPasses) && rawEvidence.scrollPasses >= 0 &&
+    Number.isSafeInteger(rawEvidence.windowCount) && rawEvidence.windowCount >= 1 &&
+    Number.isSafeInteger(rawEvidence.byteCount) && rawEvidence.byteCount >= 0 &&
+    rawEvidence.messageCount === normalized.turns.length &&
+    rawEvidence.providerIdCount === providerIdCount;
+  const captureEvidence = hasValidRawEvidence
+    ? rawEvidence
+    : {
+        topBoundary: Boolean(completeness.topBoundaryVerified),
+        bottomBoundary: Boolean(completeness.bottomBoundaryVerified),
+        orderedWindowStitching: Boolean(completeness.continuityVerified),
+        scrollPasses: Number.isSafeInteger(rawEvidence?.scrollPasses) && rawEvidence.scrollPasses >= 0 ? rawEvidence.scrollPasses : 0,
+        windowCount: Number.isSafeInteger(rawEvidence?.windowCount) && rawEvidence.windowCount >= 1 ? rawEvidence.windowCount : 1,
+        messageCount: normalized.turns.length,
+        providerIdCount,
+        byteCount: Math.max(0, Number(normalized.characterCount) || 0)
+      };
+
+  const filesStateByTurn = buildFilesStateByTurn(normalized, captured?.filesStateByTurn);
+  const captureSource = normalizeObservationCaptureSource(captured?.captureSource);
+  const conversationUrl =
+    (typeof captured?.conversationUrl === 'string' && captured.conversationUrl.trim() ? captured.conversationUrl.trim() : null) ||
+    (typeof captured?.documentUrl === 'string' && captured.documentUrl.trim() ? captured.documentUrl.trim() : null) ||
+    expectedDocumentUrl;
+  const capturedAt = typeof captured?.capturedAt === 'string' && captured.capturedAt.trim()
+    ? captured.capturedAt.trim()
+    : now();
+
+  const snapshot = makeTranscriptSnapshotV2({
+    identity,
+    normalizedTranscript: normalized,
+    origin: {
+      kind: 'live-capture',
+      conversationUrl,
+      captureEvidence
+    },
+    observation: {
+      captureSource,
+      completeness,
+      filesStateByTurn,
+      sources: isRecord(captured?.sources) ? captured.sources : { state: 'none', reason: null },
+      toolUse: isRecord(captured?.toolUse) ? captured.toolUse : { state: 'none', reason: null }
+    },
+    capturedAt
+  });
+
+  return {
+    normalized,
+    snapshot,
+    completeness,
+    filesStateByTurn,
+    captureSource,
+    capturedAt,
+    observedDocumentUrl: conversationUrl
+  };
 }
 
 function partialReasonForCapture(captured) {
@@ -185,110 +318,17 @@ function normalizeCaptureForSync(rawCaptured, { source, expectedDocumentUrl }) {
     return { status: 'partial', reason: partialReasonForCapture(captured) };
   }
 
-  const normalized = (() => {
-    const preNormalized = captured.normalized || captured.normalizedTranscript || null;
-    if (
-      preNormalized &&
-      preNormalized.normalizationVersion === TRANSCRIPT_NORMALIZATION_VERSION_V2 &&
-      Array.isArray(preNormalized.turns) &&
-      preNormalized.turns.length > 0
-    ) {
-      return preNormalized;
-    }
-    const rawTurns = Array.isArray(captured.turns)
-      ? captured.turns
-      : Array.isArray(captured.rawTurns)
-        ? captured.rawTurns
-        : [];
-    return normalizeLiveCaptureV2({ identity: source.identity, rawTurns });
-  })();
-
-  const completeness = isRecord(captured.completeness)
-    ? {
-        topBoundaryVerified: Boolean(captured.completeness.topBoundaryVerified),
-        bottomBoundaryVerified: Boolean(captured.completeness.bottomBoundaryVerified),
-        branchVerified: Boolean(captured.completeness.branchVerified),
-        continuityVerified: Boolean(captured.completeness.continuityVerified),
-        byteBudgetExceeded: Boolean(captured.completeness.byteBudgetExceeded),
-        paginationMetadataValid: Boolean(captured.completeness.paginationMetadataValid)
-      }
-    : {
-        topBoundaryVerified: true,
-        bottomBoundaryVerified: true,
-        branchVerified: true,
-        continuityVerified: true,
-        byteBudgetExceeded: false,
-        paginationMetadataValid: true
-      };
-
-  const providerIdCount = normalized.turns.filter((turn) => turn?.identity?.kind === 'provider').length;
-  const rawEvidence = isRecord(captured.evidence) ? captured.evidence : null;
-  const captureEvidence =
-    rawEvidence &&
-    rawEvidence.topBoundary === true &&
-    rawEvidence.bottomBoundary === true &&
-    rawEvidence.orderedWindowStitching === true &&
-    rawEvidence.messageCount === normalized.turns.length &&
-    rawEvidence.providerIdCount === providerIdCount
-      ? rawEvidence
-      : {
-          topBoundary: Boolean(completeness.topBoundaryVerified),
-          bottomBoundary: Boolean(completeness.bottomBoundaryVerified),
-          orderedWindowStitching: Boolean(completeness.continuityVerified),
-          scrollPasses: Number.isSafeInteger(rawEvidence?.scrollPasses) && rawEvidence.scrollPasses >= 0 ? rawEvidence.scrollPasses : 0,
-          windowCount: Number.isSafeInteger(rawEvidence?.windowCount) && rawEvidence.windowCount >= 1 ? rawEvidence.windowCount : 1,
-          messageCount: normalized.turns.length,
-          providerIdCount,
-          byteCount: Math.max(0, Number(normalized.characterCount) || 0)
-        };
-
-  const validTurnIds = new Set(normalized.turns.map((turn) => turn.turnId));
-  const rawFilesStateByTurn = isRecord(captured.filesStateByTurn) ? captured.filesStateByTurn : null;
-  const filesStateByTurn = {};
-  for (const turn of normalized.turns) {
-    const candidateState = rawFilesStateByTurn && Object.hasOwn(rawFilesStateByTurn, turn.turnId)
-      ? rawFilesStateByTurn[turn.turnId]
-      : null;
-    filesStateByTurn[turn.turnId] =
-      candidateState ||
-      (turn.attachments.length > 0 || turn.artifacts.length > 0 ? 'observed' : 'verified_empty');
-  }
-  for (const key of Object.keys(filesStateByTurn)) {
-    if (!validTurnIds.has(key)) delete filesStateByTurn[key];
-  }
-
-  const conversationUrl =
-    (typeof captured.conversationUrl === 'string' && captured.conversationUrl.trim() ? captured.conversationUrl.trim() : null) ||
-    (typeof captured.documentUrl === 'string' && captured.documentUrl.trim() ? captured.documentUrl.trim() : null) ||
-    expectedDocumentUrl;
-  const capturedAt = typeof captured.capturedAt === 'string' && captured.capturedAt.trim()
-    ? captured.capturedAt.trim()
-    : new Date().toISOString();
-
-  const snapshot = makeTranscriptSnapshotV2({
+  const built = buildLiveCaptureSnapshotV2(captured, {
     identity: source.identity,
-    normalizedTranscript: normalized,
-    origin: {
-      kind: 'live-capture',
-      conversationUrl,
-      captureEvidence
-    },
-    observation: {
-      captureSource: normalizeObservationCaptureSource(captured.captureSource),
-      completeness,
-      filesStateByTurn,
-      sources: isRecord(captured.sources) ? captured.sources : { state: 'none', reason: null },
-      toolUse: isRecord(captured.toolUse) ? captured.toolUse : { state: 'none', reason: null }
-    },
-    capturedAt
+    expectedDocumentUrl
   });
 
   return {
     status: 'complete',
-    normalized,
-    snapshot,
-    completeness,
-    observedDocumentUrl: conversationUrl
+    normalized: built.normalized,
+    snapshot: built.snapshot,
+    completeness: built.completeness,
+    observedDocumentUrl: built.observedDocumentUrl
   };
 }
 
@@ -370,9 +410,6 @@ async function withReservedCaptureTab({
   kind = 'transcript-sync',
   operationSource = 'transcript-library',
   timeoutMs = 30_000,
-  vendorFallback = null,
-  alwaysEnsureTab = false,
-  requirePrepareChatEntry = false,
   mapErrors = false,
   runCapture
 }) {
@@ -382,8 +419,8 @@ async function withReservedCaptureTab({
     throw syncError('transcript_capture_source_invalid');
   }
   const descriptor = getProviderDescriptor(identity.provider);
-  const resolvedVendorId = descriptor.id || vendorFallback?.id || 'chatgpt';
-  const resolvedVendorName = descriptor.name || vendorFallback?.name || 'ChatGPT';
+  const resolvedVendorId = descriptor.id || 'chatgpt';
+  const resolvedVendorName = descriptor.name || 'ChatGPT';
   const effectiveKey = key || source?.key || `${resolvedVendorId}-query-${identity.providerConversationId.slice(0, 12)}`;
   const ownerId = providerTabOperations.currentOwnerId() || crypto.randomUUID();
   const operation = {
@@ -406,7 +443,7 @@ async function withReservedCaptureTab({
       reserveScope(`key:${effectiveKey}`);
       const existingTabId = requestedTabId || (tabs.listTabs?.() || []).find((tab) => tab?.key === effectiveKey)?.id || null;
       if (existingTabId) reserveScope(`tab:${existingTabId}`);
-      if (alwaysEnsureTab || !existingTabId) {
+      if (!existingTabId) {
         tabId = await tabs.ensureTab({
           key: effectiveKey,
           name: source?.label || resolvedVendorName,
@@ -427,8 +464,7 @@ async function withReservedCaptureTab({
     if (
       !controller ||
       typeof controller.runExclusive !== 'function' ||
-      typeof controller.captureConversation !== 'function' ||
-      (requirePrepareChatEntry && typeof controller.prepareChatEntry !== 'function')
+      typeof controller.captureConversation !== 'function'
     ) {
       throw syncError('transcript_capture_controller_invalid');
     }
@@ -454,56 +490,6 @@ async function withReservedCaptureTab({
   } finally {
     for (const scope of acquiredScopes.reverse()) providerTabOperations.release(scope, ownerId);
   }
-}
-
-export function createChatGptTranscriptCapture({
-  tabs,
-  providerTabOperations,
-  maxCaptureBytes = 4 * 1024 * 1024,
-  navigationTimeoutMs = 30_000,
-  vendorId = 'chatgpt',
-  vendorName = 'ChatGPT'
-} = {}) {
-  const { captureLimit, timeoutMs } = validateCapturePortDeps({
-    tabs,
-    providerTabOperations,
-    maxCaptureBytes,
-    navigationTimeoutMs
-  });
-
-  async function captureOwnedSource(source) {
-    if (!source?.target?.location || !source?.identity || !source?.key) {
-      throw syncError('transcript_capture_source_invalid');
-    }
-    return await withReservedCaptureTab({
-      tabs,
-      providerTabOperations,
-      identity: source.identity,
-      location: source.target.location,
-      source,
-      key: source.key,
-      kind: 'transcript-sync',
-      operationSource: 'transcript-library',
-      timeoutMs,
-      vendorFallback: { id: vendorId, name: vendorName },
-      alwaysEnsureTab: true,
-      requirePrepareChatEntry: true,
-      mapErrors: true,
-      runCapture: async ({ controller }) => {
-        const rawCapture = await controller.captureConversation({ maxCaptureBytes: captureLimit });
-        const capture = isV2CapturePayload(rawCapture) ? rawCapture : parseConversationCapture(rawCapture);
-        const observedUrl = capture.conversationUrl || capture.documentUrl || null;
-        if (observedUrl) {
-          verifyObservedConversationIdentity(source.identity, observedUrl, {
-            mismatchCode: 'transcript_capture_identity_mismatch'
-          });
-        }
-        return capture;
-      }
-    });
-  }
-
-  return Object.freeze({ captureOwnedSource });
 }
 
 export function createProviderTranscriptCapturePort({
@@ -541,8 +527,6 @@ export function createProviderTranscriptCapturePort({
       kind,
       operationSource,
       timeoutMs,
-      alwaysEnsureTab: false,
-      requirePrepareChatEntry: false,
       mapErrors,
       runCapture: async ({ controller, conversationUrl }) => {
         const captured = await controller.captureConversation({

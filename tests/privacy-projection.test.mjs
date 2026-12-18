@@ -11,6 +11,7 @@ import {
   sanitizeBrowserText,
   sanitizeErrorPayload
 } from '../privacy-projection.mjs';
+import { modeReadFailureDetail } from '../run-recipient-contract.mjs';
 
 test('privacy_projection_allows_benign_prose_and_filenames', () => {
   const benignSamples = [
@@ -159,4 +160,12 @@ test('privacy projection omits dead excluded-type export and allowlists typed er
   assert.equal(safe.data.rawHtml, undefined);
   assert.equal(safe.data.body, undefined);
   assert.equal(safe.data.unlistedSecretField, undefined);
+});
+
+test('modeReadFailureDetail redacts Bearer tokens and signed URLs before storing failure prose', () => {
+  const raw = 'HTTP 403 Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9 while loading https://files.oaiusercontent.com/file?sig=secret123';
+  const redacted = modeReadFailureDetail(raw);
+  assert.equal(typeof redacted, 'string');
+  assert.equal(detectForbiddenSecret(redacted).forbidden, false, redacted);
+  assert.ok(redacted.includes('[redacted-secret]'));
 });

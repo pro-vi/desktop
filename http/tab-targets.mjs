@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { parseChatGptRecipient } from '../chatgpt-recipient.mjs';
 import { normalizeChatGptModeIntent } from '../chatgpt-mode-intent.mjs';
 import { chatGptProjectIdFromUrl } from '../providers/chatgpt/location.mjs';
+import { detectProviderFromUrl } from '../providers/descriptors.mjs';
 import { getTabIdFromUrl, normalizeVendorToken, trimOrNull } from './request-fields.mjs';
 import { assertServedLocation, scopedConversationKeyFromUrl } from './conversation-locations.mjs';
 
@@ -53,6 +54,79 @@ export function resolveVendor({ body, vendors = [] } = {}) {
 export function defaultVendor(vendors = []) {
   const rows = Array.isArray(vendors) ? vendors : [];
   return rows.find((item) => String(item?.id || '').trim() === 'chatgpt') || rows[0] || builtinChatGPTVendor();
+}
+
+// Infers vendorId from a supplied chatUrl before reserving scopes or resolving
+// a tab, and fails closed if explicit model/vendorId/tabId/key selectors
+// disagree with the URL's provider.
+export function resolveBodyWithChatUrlVendor({
+  body,
+  url = null,
+  tabs,
+  defaultTabId = null,
+  vendors = [],
+  entryTarget = null
+} = {}) {
+  const suppliedChatUrl = trimOrNull(body?.chatUrl);
+  const urlProvider = entryTarget?.provider || (suppliedChatUrl ? detectProviderFromUrl(suppliedChatUrl) : null);
+  if (suppliedChatUrl && !urlProvider) {
+    const error = new Error('invalid_provider_url');
+    error.code = 'invalid_provider_url';
+    error.data = { field: 'chatUrl', reason: 'unsupported_provider_url' };
+    throw error;
+  }
+  if (!urlProvider) return body;
+  const normalizedUrlProvider = normalizeVendorToken(urlProvider);
+  const explicitVendor = resolveVendor({ body, vendors });
+  if (explicitVendor && normalizeVendorToken(explicitVendor.id) !== normalizedUrlProvider) {
+    const error = new Error('invalid_provider_url');
+    error.code = 'invalid_provider_url';
+    error.data = {
+      vendorId: explicitVendor.id,
+      urlProvider,
+      reason: 'vendor_url_mismatch'
+    };
+    throw error;
+  }
+  const explicitTabId = trimOrNull(body?.tabId) || (url ? getTabIdFromUrl(url) : null);
+  if (explicitTabId) {
+    const tabMeta = getTabMeta(tabs, explicitTabId);
+    if (tabMeta?.vendorId && normalizeVendorToken(tabMeta.vendorId) !== normalizedUrlProvider) {
+      const error = new Error('invalid_provider_url');
+      error.code = 'invalid_provider_url';
+      error.data = {
+        tabId: explicitTabId,
+        vendorId: tabMeta.vendorId,
+        urlProvider,
+        reason: 'tab_url_mismatch'
+      };
+      throw error;
+    }
+    return body;
+  }
+  if (explicitVendor) return body;
+  const explicitKey = trimOrNull(body?.key);
+  if (explicitKey) {
+    const keyedTab = (Array.isArray(tabs?.listTabs?.()) ? tabs.listTabs() : [])
+      .find((item) => item?.key === explicitKey) || null;
+    if (keyedTab?.vendorId && normalizeVendorToken(keyedTab.vendorId) !== normalizedUrlProvider) {
+      const error = new Error('invalid_provider_url');
+      error.code = 'invalid_provider_url';
+      error.data = {
+        key: explicitKey,
+        vendorId: keyedTab.vendorId,
+        urlProvider,
+        reason: 'key_url_mismatch'
+      };
+      throw error;
+    }
+  } else if (normalizedUrlProvider === 'chatgpt') {
+    const defaultMeta = defaultTabId ? getTabMeta(tabs, defaultTabId) : null;
+    if (!defaultMeta?.vendorId && !defaultMeta?.url) {
+      return body;
+    }
+  }
+  return { ...body, vendorId: urlProvider };
 }
 
 export function chatGptTabMetaPatch({ projectUrl, modeIntent } = {}) {

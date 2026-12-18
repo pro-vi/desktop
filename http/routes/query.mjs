@@ -14,6 +14,7 @@ import {
   parseRequestedRunId,
   positiveIntOr,
   requestSourceForBody,
+  resolveOptionalProfileScope,
   trimOrNull,
   trimPreview
 } from '../request-fields.mjs';
@@ -24,6 +25,7 @@ import {
   chatGptTabMetaPatch,
   defaultVendor,
   getTabMeta,
+  resolveBodyWithChatUrlVendor,
   resolveTab,
   resolveVendor,
   runExclusive
@@ -39,7 +41,6 @@ import {
   logicalResearchRequest,
   packRunContext,
   researchTimeoutMs,
-  resolveOptionalProfileScope,
   withSubmissionMutationTracking
 } from '../query-run.mjs';
 import { parseBody, sendJson } from '../router.mjs';
@@ -58,13 +59,14 @@ export function createQueryRoutes({
     'POST /provider-options': async ({ req, res, url, governor }) => {
       const body = await parseBody(req);
       const timeoutMs = positiveIntOr(body?.timeoutMs, 30_000, 120_000);
-      const { scope, scopes: initialScopes } = requestOperationScopes(body, { requestUrl: url });
+      const effectiveBody = resolveBodyWithChatUrlVendor({ body, url, tabs, defaultTabId, vendors });
+      const { scope, scopes: initialScopes } = requestOperationScopes(effectiveBody, { requestUrl: url });
       const op = {
         id: crypto.randomUUID(),
         kind: 'provider-options',
-        tabId: body?.tabId ? String(body.tabId).trim() : null,
+        tabId: effectiveBody?.tabId ? String(effectiveBody.tabId).trim() : null,
         startedAt: Date.now(),
-        source: requestSourceForBody(body),
+        source: requestSourceForBody(effectiveBody),
         phase: 'resolving_tab',
         scope
       };
@@ -74,10 +76,10 @@ export function createQueryRoutes({
         const tabId = await resolveTab({
           tabs,
           defaultTabId,
-          body: { ...body, show: body?.show === true },
+          body: { ...effectiveBody, show: effectiveBody?.show === true },
           url,
           showTabsByDefault: governor.showTabsByDefault,
-          createIfMissing: body?.createIfMissing !== false,
+          createIfMissing: effectiveBody?.createIfMissing !== false,
           vendors
         });
         assertTabNotBusy(tabId);

@@ -576,7 +576,7 @@ export function createActiveQueries({
   return {
     activeQueries, lastOutcomes, markRunStatusUnconfirmed, throwRunFailure, durableRunFinalizeFromOutcome,
     runtimeSnapshot, emitRuntimeChanged, setActiveQuery, assertTabNotBusy, closeIdleTabs, patchActiveQuery,
-    setLastOutcome, clearActiveQuery, activeQueryByRunId, assertProviderSendAllowed, withProviderSlot,
-    stopQueuedProviderRun, stopPendingProviderRun, stopActiveQuery
+    setLastOutcome, clearActiveQuery, assertProviderSendAllowed, withProviderSlot,
+    stopActiveQuery
   };
 }

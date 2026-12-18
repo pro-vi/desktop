@@ -352,3 +352,72 @@ test('downloadChatGptFileViaPage returns timeout on Strategy 1 abort without run
   assert.deepEqual(hostTimedOut, { ok: false, reason: 'timeout' });
   assert.equal(Date.now() - startedAt < 500, true);
 });
+
+test('downloadChatGptConversationFiles reuses precomputed hash/bytes and unlinks newly downloaded files when recordDownloads fails', async (t) => {
+  const stateDir = await tempDir(t, 'prehash-and-cleanup');
+  const outDir = path.join(stateDir, 'downloads');
+  await fs.mkdir(outDir, { recursive: true });
+
+  const live = makeSampleLiveTurns();
+  const userKey = live.turns[0].attachments[0].fileKey;
+  const imgKey = live.turns[1].artifacts[0].fileKey;
+
+  // 1. Precomputed bytes + sha256 from triggerBrowserDownload are reused without re-reading the downloaded file.
+  const prePath = path.join(outDir, 'prehashed-spec.md');
+  await fs.writeFile(prePath, 'prehashed-body', 'utf8');
+  const preHash = 'e'.repeat(64);
+  const origReadFile = fs.readFile;
+  let readDownloadedCount = 0;
+  t.mock.method(fs, 'readFile', async (filePath, ...rest) => {
+    if (filePath === prePath) readDownloadedCount += 1;
+    return await origReadFile(filePath, ...rest);
+  });
+
+  const localIndex = createLocalArtifactIndex({ stateDir });
+  const reusedOutcome = await downloadChatGptConversationFiles({
+    identity: IDENTITY,
+    conversationUrl: CONV_URL,
+    providerConversationId: CONV_ID,
+    artifactKeys: [userKey],
+    localArtifactIndex: localIndex,
+    outDir,
+    captureLiveState: async () => ({ identity: IDENTITY, turns: live.turns }),
+    triggerBrowserDownload: async () => ({
+      path: prePath,
+      mime: 'text/markdown',
+      bytes: 14,
+      sha256: preHash
+    })
+  });
+  assert.equal(reusedOutcome.results[0].status, 'saved');
+  assert.equal(reusedOutcome.results[0].bytes, 14);
+  assert.equal(reusedOutcome.results[0].sha256, preHash);
+  assert.equal(readDownloadedCount, 0, 'valid precomputed bytes and sha256 must skip fs.readFile');
+
+  // 2. When localArtifactIndex.recordDownloads throws, newly downloaded files in that batch are unlinked from outDir before rethrowing.
+  const cleanupPathA = path.join(outDir, 'batch-fail-a.md');
+  const cleanupPathB = path.join(outDir, 'batch-fail-b.webp');
+  await assert.rejects(
+    () => downloadChatGptConversationFiles({
+      identity: IDENTITY,
+      conversationUrl: CONV_URL,
+      providerConversationId: CONV_ID,
+      artifactKeys: [userKey, imgKey],
+      localArtifactIndex: {
+        recordDownloads: async () => {
+          throw new Error('simulated_index_write_failure');
+        }
+      },
+      outDir,
+      captureLiveState: async () => ({ identity: IDENTITY, turns: live.turns }),
+      triggerBrowserDownload: async ({ fileKey }) => {
+        const target = fileKey === userKey ? cleanupPathA : cleanupPathB;
+        await fs.writeFile(target, 'temp-download', 'utf8');
+        return { path: target, mime: 'application/octet-stream', bytes: 13, sha256: 'd'.repeat(64) };
+      }
+    }),
+    /simulated_index_write_failure/
+  );
+  await assert.rejects(() => fs.access(cleanupPathA), /ENOENT/);
+  await assert.rejects(() => fs.access(cleanupPathB), /ENOENT/);
+});

@@ -10,10 +10,10 @@ import {
   expandChatGptUserMessages,
   freshStopCountScript,
   jitter,
+  modeOptionLooksSelected,
   recordPreSendStopControlsScript,
   sleep
 } from './page.mjs';
-import { CHATGPT_MODE_PICKER_PRIMITIVES_JS } from '../../chatgpt-ui-primitives.mjs';
 import { promptDeliveryFor } from '../../provider-core.mjs';
 import { recordSendAcknowledged, recordSendGesture } from '../../run-failure.mjs';
 
@@ -645,10 +645,10 @@ async function clickSendImpl(page, run, { submitReadyTimeoutMs = 180_000, assert
       const stopCount = stopNodes.length;
       ${recordPreSendStopControlsScript(preSendStopToken)}
       const prompt = findChatGptPrompt();
-      ${CHATGPT_MODE_PICKER_PRIMITIVES_JS}
+      ${modeOptionLooksSelected.toString()}
       ${chatgptComposerSurface.toString()}
       if (host === 'chatgpt.com') {
-        const chatSurface = chatgptComposerSurface({ document, prompt, visible, isSelected: modePickerPrimitives.modeOptionLooksSelected });
+        const chatSurface = chatgptComposerSurface({ document, prompt, visible, isSelected: modeOptionLooksSelected });
         if (!chatSurface.active) return { ok: false, error: 'chat_surface_activation_failed', host, chatSurface };
       }
       const promptLen = prompt
@@ -785,10 +785,10 @@ async function clickSendImpl(page, run, { submitReadyTimeoutMs = 180_000, assert
         ${buildFindChatGptPromptScript(page.selectors.promptTextarea, { defineVisible: true })}
         const disabled = (n) => !!n.disabled || String(n.getAttribute('aria-disabled') || '').toLowerCase() === 'true';
         const prompt = findChatGptPrompt();
-        ${CHATGPT_MODE_PICKER_PRIMITIVES_JS}
+        ${modeOptionLooksSelected.toString()}
         ${chatgptComposerSurface.toString()}
         if (${page.vendorId === 'chatgpt'} || location.hostname === 'chatgpt.com') {
-          const chatSurface = chatgptComposerSurface({ document, prompt, visible, isSelected: modePickerPrimitives.modeOptionLooksSelected });
+          const chatSurface = chatgptComposerSurface({ document, prompt, visible, isSelected: modeOptionLooksSelected });
           if (!chatSurface.active) return { error: 'chat_surface_activation_failed', chatSurface };
         }
         const form = prompt?.closest?.('form') || null;
@@ -869,10 +869,10 @@ async function clickSendImpl(page, run, { submitReadyTimeoutMs = 180_000, assert
         ${buildFindChatGptPromptScript(page.selectors.promptTextarea, { defineVisible: true })}
         const disabled = (n) => !!n.disabled || String(n.getAttribute('aria-disabled') || '').toLowerCase() === 'true';
         const prompt = findChatGptPrompt() || document.activeElement;
-        ${CHATGPT_MODE_PICKER_PRIMITIVES_JS}
+        ${modeOptionLooksSelected.toString()}
         ${chatgptComposerSurface.toString()}
         if (${page.vendorId === 'chatgpt'} || location.hostname === 'chatgpt.com') {
-          const chatSurface = chatgptComposerSurface({ document, prompt, visible, isSelected: modePickerPrimitives.modeOptionLooksSelected });
+          const chatSurface = chatgptComposerSurface({ document, prompt, visible, isSelected: modeOptionLooksSelected });
           if (!chatSurface.active) return { error: 'chat_surface_activation_failed', chatSurface };
         }
         const form = prompt?.closest?.('form') || null;

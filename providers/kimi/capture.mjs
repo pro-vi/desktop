@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import { identityFromOwnedLocation } from '../../conversation-identity.mjs';
 import { captureAnswer as captureAnswerScript, readPageText as readPageTextScript } from '../../page-script.mjs';
 import { redactStrings, sanitizeBrowserText } from '../../privacy-projection.mjs';
-import { normalizeToolUse, waitFor as coreWaitFor } from '../../provider-core.mjs';
+import { normalizeToolUse } from '../../provider-core.mjs';
 import { selectorsFromProfile } from '../profile-schema.mjs';
 import { TRANSCRIPT_TURN_MAX_TEXT_CHARS, deriveWindowComplete, normalizeLiveCaptureV2 } from '../../transcript-contract.mjs';
 import { locationFromConversationUrl } from './location.mjs';
@@ -15,9 +15,12 @@ const PROVIDER_FILE = '[provider-file]';
 const NOT_EXPANDED = 'historical_turn_not_expanded';
 const IMAGE_TYPE = /^(?:png|jpe?g|webp|gif|bmp|heic)$/;
 const HASH_CACHE_MAX = 512;
+const HASH_CACHE_MAX_ENTRY_CHARS = 32_768;
+const HASH_CACHE_MAX_TOTAL_CHARS = 4_000_000;
 const turnTextHashCache = new Map();
+let turnTextHashCacheChars = 0;
 
-const KIMI_CAPTURE_FALLBACK_ANCHORS = Object.freeze([
+const KIMI_CAPTURE_ANCHORS = Object.freeze([
   'composer', 'send-button', 'send-disabled', 'stop-button', 'file-input',
   'attachment-area', 'attachment-item', 'attachment-pending', 'attachment-error', 'attachment-remove',
   'turn-attachment-item', 'turn-unread-media', 'user-turn', 'assistant-turn', 'answer-body',
@@ -35,9 +38,7 @@ export function kimiError(code, data = {}) {
 }
 
 export function waitUntil(ctx, read, accept, timeoutMs) {
-  return typeof ctx?.waitFor === 'function'
-    ? ctx.waitFor(read, accept, { timeoutMs })
-    : coreWaitFor(ctx, read, accept, { timeoutMs });
+  return ctx.waitFor(read, accept, { timeoutMs });
 }
 
 // The conversation a page address names, or null when it names none.
@@ -54,12 +55,24 @@ const collapse = (text) => String(text || '').normalize('NFC').replace(/\s+/g, '
 export function hashTurnText(text) {
   const raw = String(text || '');
   const cached = turnTextHashCache.get(raw);
-  if (cached !== undefined) return cached;
-  const digest = crypto.createHash('sha256').update(collapse(raw)).digest('hex');
-  if (turnTextHashCache.size >= HASH_CACHE_MAX) {
-    turnTextHashCache.delete(turnTextHashCache.keys().next().value);
+  if (cached !== undefined) {
+    turnTextHashCache.delete(raw);
+    turnTextHashCache.set(raw, cached);
+    return cached;
   }
-  turnTextHashCache.set(raw, digest);
+  const digest = crypto.createHash('sha256').update(collapse(raw)).digest('hex');
+  if (raw.length <= HASH_CACHE_MAX_ENTRY_CHARS) {
+    while (
+      turnTextHashCache.size >= HASH_CACHE_MAX ||
+      (turnTextHashCache.size > 0 && turnTextHashCacheChars + raw.length > HASH_CACHE_MAX_TOTAL_CHARS)
+    ) {
+      const oldestKey = turnTextHashCache.keys().next().value;
+      turnTextHashCache.delete(oldestKey);
+      turnTextHashCacheChars = Math.max(0, turnTextHashCacheChars - oldestKey.length);
+    }
+    turnTextHashCache.set(raw, digest);
+    turnTextHashCacheChars += raw.length;
+  }
   return digest;
 }
 
@@ -128,7 +141,7 @@ export function kimiPageSelectors(profile) {
       // so a click meant to send would end that answer instead.
       sendDisabled: [...profile.selectorsFor('send-disabled'), ...profile.selectorsFor('stop-button')]
     },
-    profile?.anchors instanceof Map ? {} : { anchorIds: KIMI_CAPTURE_FALLBACK_ANCHORS }
+    { anchorIds: KIMI_CAPTURE_ANCHORS }
   );
 }
 
@@ -479,7 +492,9 @@ export function createKimiCapture({ profile, selectors = kimiPageSelectors(profi
     mode = 'full',
     tailTurns = DEFAULT_TAIL_TURNS,
     maxCaptureBytes = DEFAULT_CAPTURE_BYTES,
-    timeoutMs = DEFAULT_CAPTURE_MS
+    timeoutMs = DEFAULT_CAPTURE_MS,
+    identity: requestedIdentity = null,
+    profileScopeId = null
   } = {}) {
     const deadline = Date.now() + timeoutMs;
     const location = locationFromConversationUrl(await ctx.page.getUrl());
@@ -516,7 +531,8 @@ export function createKimiCapture({ profile, selectors = kimiPageSelectors(profi
       readable, projected, startsWithUserTurn, pageRead, completeness, timedOut: Date.now() >= deadline
     });
 
-    const identity = identityFromOwnedLocation(ctx.profileNamespace, location);
+    const effectiveProfileScopeId = requestedIdentity?.profileScopeId || profileScopeId || ctx.profileNamespace;
+    const identity = identityFromOwnedLocation(effectiveProfileScopeId, location);
     const normalized = kept.length
       ? normalizeLiveCaptureV2({ identity, rawTurns: kept.map((turn) => turn.raw) })
       : null;

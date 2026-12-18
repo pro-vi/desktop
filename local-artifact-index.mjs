@@ -84,6 +84,7 @@ export function createLocalArtifactIndex({ stateDir } = {}) {
   let queue = Promise.resolve();
   let cachedEntries = null;
   let cachedStatSig = null;
+  let writeEpoch = 0;
 
   function enqueue(fn) {
     const next = queue.catch(() => {}).then(fn);
@@ -102,14 +103,18 @@ export function createLocalArtifactIndex({ stateDir } = {}) {
   }
 
   async function loadEntries() {
-    const statSig = await readStatSignature();
-    if (cachedEntries !== null && cachedStatSig === statSig) {
+    const startEpoch = writeEpoch;
+    const preStatSig = await readStatSignature();
+    if (cachedEntries !== null && cachedStatSig === preStatSig && startEpoch === writeEpoch) {
       return cachedEntries;
     }
-    if (statSig === 'missing') {
-      cachedEntries = {};
-      cachedStatSig = 'missing';
-      return cachedEntries;
+    if (preStatSig === 'missing') {
+      const empty = {};
+      if (startEpoch === writeEpoch) {
+        cachedEntries = empty;
+        cachedStatSig = 'missing';
+      }
+      return empty;
     }
     let raw;
     try {
@@ -118,9 +123,13 @@ export function createLocalArtifactIndex({ stateDir } = {}) {
       cachedEntries = null;
       cachedStatSig = null;
       if (error?.code === 'ENOENT') {
-        cachedEntries = {};
-        cachedStatSig = 'missing';
-        return cachedEntries;
+        const empty = {};
+        const postMissingSig = await readStatSignature();
+        if (startEpoch === writeEpoch && postMissingSig === 'missing') {
+          cachedEntries = empty;
+          cachedStatSig = 'missing';
+        }
+        return empty;
       }
       throw error;
     }
@@ -157,9 +166,15 @@ export function createLocalArtifactIndex({ stateDir } = {}) {
       cachedStatSig = null;
       throw error;
     }
-    cachedEntries = entries;
-    cachedStatSig = await readStatSignature();
-    return cachedEntries;
+    const postStatSig = await readStatSignature();
+    if (startEpoch === writeEpoch && preStatSig === postStatSig) {
+      cachedEntries = entries;
+      cachedStatSig = postStatSig;
+    } else {
+      cachedEntries = null;
+      cachedStatSig = null;
+    }
+    return entries;
   }
 
   async function saveEntries(entries) {
@@ -168,11 +183,14 @@ export function createLocalArtifactIndex({ stateDir } = {}) {
       schemaVersion: INDEX_SCHEMA_VERSION,
       entries
     };
+    writeEpoch += 1;
     try {
       await atomicWriteFile(indexPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
+      writeEpoch += 1;
       cachedEntries = entries;
       cachedStatSig = await readStatSignature();
     } catch (error) {
+      writeEpoch += 1;
       cachedEntries = null;
       cachedStatSig = null;
       throw error;
@@ -202,8 +220,10 @@ export function createLocalArtifactIndex({ stateDir } = {}) {
 
   async function lookupByFileKey(fileKey) {
     if (typeof fileKey !== 'string' || !FILE_KEY_PATTERN.test(fileKey)) return null;
-    const entries = await loadEntries();
-    return entries[fileKey] || null;
+    return await enqueue(async () => {
+      const entries = await loadEntries();
+      return entries[fileKey] || null;
+    });
   }
 
   async function lookupMany(fileKeys) {
@@ -213,15 +233,17 @@ export function createLocalArtifactIndex({ stateDir } = {}) {
         validKeys.push(key);
       }
     }
-    const out = new Map();
-    if (validKeys.length === 0) return out;
-    const entries = await loadEntries();
-    for (const key of validKeys) {
-      if (Object.hasOwn(entries, key)) {
-        out.set(key, entries[key]);
+    if (validKeys.length === 0) return new Map();
+    return await enqueue(async () => {
+      const entries = await loadEntries();
+      const out = new Map();
+      for (const key of validKeys) {
+        if (Object.hasOwn(entries, key)) {
+          out.set(key, entries[key]);
+        }
       }
-    }
-    return out;
+      return out;
+    });
   }
 
   async function removeByIdentity(identity) {
