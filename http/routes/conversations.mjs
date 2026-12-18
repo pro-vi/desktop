@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { parseEntryTarget } from '../../provider-location.mjs';
+import { parseProfileScopeId } from '../../conversation-identity.mjs';
 import {
   parseConversationArtifactDownloadBatch,
   parseConversationArtifactDownloadOutcome,
@@ -12,7 +13,7 @@ import { assertArtifactFileReady, ensureArtifactsDir, registerArtifact } from '.
 import { assertWithin } from '../../orchestrator/security.mjs';
 import { atomicWriteFile } from '../../fs-utils.mjs';
 import { getTabIdFromUrl, positiveIntOr, requestSourceForBody } from '../request-fields.mjs';
-import { assertServedLocation, conversationIdFromUrl } from '../conversation-locations.mjs';
+import { assertServedLocation, scopedConversationKeyFromUrl } from '../conversation-locations.mjs';
 import { getTabMeta, resolveTab, runExclusive } from '../tab-targets.mjs';
 import { parseBody, sendJson } from '../router.mjs';
 
@@ -27,18 +28,18 @@ async function removeDownloadedFileWithin(rawPath, outDir) {
   } catch {}
 }
 
-async function registerConversationArtifactOutcome({
-  stateDir,
+async function prepareConversationArtifactOutcome({
   tabs,
   tabId,
   outDir,
-  controllerOutcome,
-  localArtifactIndex = null,
-  pendingIndexRecords = null
+  controllerOutcome
 }) {
   const artifactKey = String(controllerOutcome?.artifactKey || '');
   if (controllerOutcome?.status !== 'downloaded') {
-    return parseConversationArtifactDownloadOutcome(controllerOutcome);
+    return {
+      ready: false,
+      outcome: parseConversationArtifactDownloadOutcome(controllerOutcome)
+    };
   }
   const rawPath = String(controllerOutcome.filePath || '').trim();
   try {
@@ -46,67 +47,107 @@ async function registerConversationArtifactOutcome({
     if (provenance.artifactKey !== artifactKey) throw new Error('artifact_key_mismatch');
     const ready = await assertArtifactFileReady(rawPath);
     const realOutDir = await fs.realpath(outDir);
+    const resolvedFilePath = ready.realFilePath || ready.filePath;
     assertWithin({
-      filePath: ready.realFilePath || ready.filePath,
+      filePath: resolvedFilePath,
       allowedRoots: [realOutDir]
     });
     const tabMeta = getTabMeta(tabs, tabId);
     const artifactKind = provenance.kind === 'image' ? 'image' : 'file';
+    const localArtifactId = crypto.randomUUID();
+    const savedAt = new Date().toISOString();
+    const mime = controllerOutcome.mime ? String(controllerOutcome.mime) : null;
+    const name = String(provenance.name || path.basename(resolvedFilePath)).trim() || path.basename(resolvedFilePath);
+    const indexEntry = provenance.schemaVersion === 2
+      ? {
+          fileKey: artifactKey,
+          identity: {
+            provider: provenance.provider,
+            profileScopeId: provenance.profileScopeId,
+            providerConversationId: provenance.providerConversationId
+          },
+          localArtifactId,
+          path: resolvedFilePath,
+          name,
+          kind: artifactKind,
+          mime,
+          bytes: Number.isSafeInteger(controllerOutcome.bytes)
+            ? controllerOutcome.bytes
+            : Number.isSafeInteger(ready?.stat?.size) ? ready.stat.size : null,
+          sha256: typeof controllerOutcome.sha256 === 'string' ? controllerOutcome.sha256 : null,
+          savedAt
+        }
+      : null;
+    return {
+      ready: true,
+      artifactKey,
+      rawPath,
+      resolvedFilePath,
+      tabMeta,
+      artifactKind,
+      localArtifactId,
+      savedAt,
+      mime,
+      provenance,
+      indexEntry
+    };
+  } catch {
+    await removeDownloadedFileWithin(rawPath, outDir);
+    return {
+      ready: false,
+      outcome: parseConversationArtifactDownloadOutcome({
+        status: 'download_failed',
+        artifactKey,
+        reason: 'artifact_invalid'
+      })
+    };
+  }
+}
+
+async function finalizePreparedArtifactOutcome({
+  stateDir,
+  tabId,
+  outDir,
+  prepared,
+  localArtifactIndex = null,
+  indexedInLocalStore = false
+}) {
+  try {
     const record = await registerArtifact({
       stateDir,
       tabId,
-      tabKey: tabMeta?.key || null,
-      vendorId: tabMeta?.vendorId || null,
-      kind: artifactKind,
-      filePath: ready.realFilePath || ready.filePath,
-      originalName: provenance.name,
-      mime: controllerOutcome.mime || null,
+      tabKey: prepared.tabMeta?.key || null,
+      vendorId: prepared.tabMeta?.vendorId || null,
+      kind: prepared.artifactKind,
+      filePath: prepared.resolvedFilePath,
+      originalName: prepared.provenance.name,
+      mime: prepared.mime,
       source: null,
-      meta: { conversationArtifact: provenance }
+      meta: { conversationArtifact: prepared.provenance },
+      id: prepared.localArtifactId,
+      savedAt: prepared.savedAt
     });
-    if (localArtifactIndex && provenance.schemaVersion === 2) {
-      const indexEntry = {
-        fileKey: artifactKey,
-        identity: {
-          provider: provenance.provider,
-          profileScopeId: provenance.profileScopeId,
-          providerConversationId: provenance.providerConversationId
-        },
-        localArtifactId: record.id,
-        path: record.path,
-        name: record.name,
-        kind: artifactKind,
-        mime: record.mime,
-        bytes: Number.isSafeInteger(controllerOutcome.bytes)
-          ? controllerOutcome.bytes
-          : Number.isSafeInteger(ready?.stat?.size) ? ready.stat.size : null,
-        sha256: typeof controllerOutcome.sha256 === 'string' ? controllerOutcome.sha256 : null,
-        savedAt: record.savedAt
-      };
-      if (Array.isArray(pendingIndexRecords) && typeof localArtifactIndex.recordDownloads === 'function') {
-        pendingIndexRecords.push({ entry: indexEntry, rawPath, artifactKey });
-      } else if (typeof localArtifactIndex.recordDownload === 'function') {
-        await localArtifactIndex.recordDownload(indexEntry);
-      }
-    }
     return parseConversationArtifactDownloadOutcome({
       status: 'saved',
-      artifactKey,
+      artifactKey: prepared.artifactKey,
       artifact: {
         id: record.id,
         path: record.path,
         name: record.name,
         mime: record.mime,
-        kind: artifactKind,
+        kind: prepared.artifactKind,
         savedAt: record.savedAt
       },
-      provenance
+      provenance: prepared.provenance
     });
   } catch {
-    await removeDownloadedFileWithin(rawPath, outDir);
+    if (indexedInLocalStore && typeof localArtifactIndex?.removeByFileKey === 'function') {
+      await localArtifactIndex.removeByFileKey(prepared.artifactKey).catch(() => {});
+    }
+    await removeDownloadedFileWithin(prepared.rawPath, outDir);
     return parseConversationArtifactDownloadOutcome({
       status: 'download_failed',
-      artifactKey,
+      artifactKey: prepared.artifactKey,
       reason: 'artifact_invalid'
     });
   }
@@ -255,6 +296,9 @@ export function createConversationRoutes({
       // supplied conversation cannot append a turn to it. Parse before resolving
       // a tab so an unusable URL fails without creating one.
       const entryTarget = body.chatUrl ? parseEntryTarget(body.chatUrl) : null;
+      const requestedProfileScopeId = typeof body.profileScopeId === 'string' && body.profileScopeId.trim()
+        ? parseProfileScopeId(body.profileScopeId.trim())
+        : null;
       const { scope, scopes: initialScopes } = requestOperationScopes(body, { requestUrl: url });
       const op = {
         id: crypto.randomUUID(),
@@ -292,7 +336,7 @@ export function createConversationRoutes({
         // conversation. This compares URLs, not page content.
         if (entryTarget?.kind === 'canonical-conversation') {
           assertServedLocation({
-            idOf: conversationIdFromUrl,
+            idOf: scopedConversationKeyFromUrl,
             target: entryTarget.chatUrl,
             servedUrl,
             code: 'read_location_mismatch'
@@ -368,6 +412,9 @@ export function createConversationRoutes({
         timeoutMs: positiveIntOr(body.timeoutMs, 20_000, 120_000)
       });
       const entryTarget = body.chatUrl ? parseEntryTarget(body.chatUrl) : null;
+      const requestedProfileScopeId = typeof body.profileScopeId === 'string' && body.profileScopeId.trim()
+        ? parseProfileScopeId(body.profileScopeId.trim())
+        : null;
       const { scope, scopes: initialScopes } = requestOperationScopes(body, { requestUrl: url });
       const op = {
         id: crypto.randomUUID(),
@@ -407,6 +454,7 @@ export function createConversationRoutes({
           });
           const controllerOutcomes = await controller.downloadConversationArtifacts({
             ...downloadRequest,
+            ...(requestedProfileScopeId ? { profileScopeId: requestedProfileScopeId } : {}),
             outDir
           });
           const requestedKeys = new Set(downloadRequest.artifactKeys);
@@ -418,56 +466,92 @@ export function createConversationRoutes({
             if (outcomesByKey.has(artifactKey)) duplicateKeys.add(artifactKey);
             else outcomesByKey.set(artifactKey, controllerOutcome);
           }
-          const outcomes = [];
-          const pendingIndexRecords = [];
-          for (const artifactKey of downloadRequest.artifactKeys) {
+          const outcomes = new Array(downloadRequest.artifactKeys.length);
+          const stagedItems = [];
+          for (let outcomeIndex = 0; outcomeIndex < downloadRequest.artifactKeys.length; outcomeIndex += 1) {
+            const artifactKey = downloadRequest.artifactKeys[outcomeIndex];
             const controllerOutcome = duplicateKeys.has(artifactKey)
               ? null
               : outcomesByKey.get(artifactKey);
-            const outcomeIndex = outcomes.length;
-            const itemPending = [];
             try {
-              outcomes.push(await registerConversationArtifactOutcome({
-                stateDir,
+              const prepared = await prepareConversationArtifactOutcome({
                 tabs,
                 tabId,
                 outDir,
-                localArtifactIndex,
-                pendingIndexRecords: itemPending,
                 controllerOutcome: controllerOutcome || {
                   status: 'download_failed',
                   artifactKey,
                   reason: 'artifact_invalid'
                 }
-              }));
-              for (const pending of itemPending) {
-                pendingIndexRecords.push({ ...pending, outcomeIndex });
+              });
+              if (!prepared.ready) {
+                outcomes[outcomeIndex] = prepared.outcome;
+              } else {
+                stagedItems.push({ outcomeIndex, prepared });
               }
             } catch {
-              outcomes.push(parseConversationArtifactDownloadOutcome({
+              outcomes[outcomeIndex] = parseConversationArtifactDownloadOutcome({
                 status: 'download_failed',
                 artifactKey,
                 reason: 'artifact_invalid'
-              }));
+              });
             }
           }
-          if (pendingIndexRecords.length > 0 && localArtifactIndex && typeof localArtifactIndex.recordDownloads === 'function') {
-            try {
-              await localArtifactIndex.recordDownloads(pendingIndexRecords.map((item) => item.entry));
-            } catch {
-              for (const pending of pendingIndexRecords) {
+          // Commit localArtifactIndex BEFORE registerArtifact so an index
+          // failure never leaves an orphaned artifact-store record on disk.
+          const indexedOutcomeIndices = new Set();
+          const failedIndexOutcomeIndices = new Set();
+          const indexableItems = localArtifactIndex
+            ? stagedItems.filter((item) => item.prepared.indexEntry !== null)
+            : [];
+          if (indexableItems.length > 0) {
+            if (typeof localArtifactIndex.recordDownloads === 'function') {
+              try {
+                await localArtifactIndex.recordDownloads(indexableItems.map((item) => item.prepared.indexEntry));
+                for (const item of indexableItems) indexedOutcomeIndices.add(item.outcomeIndex);
+              } catch {
+                for (const item of indexableItems) {
+                  try {
+                    await localArtifactIndex.recordDownload(item.prepared.indexEntry);
+                    indexedOutcomeIndices.add(item.outcomeIndex);
+                  } catch {
+                    failedIndexOutcomeIndices.add(item.outcomeIndex);
+                    await removeDownloadedFileWithin(item.prepared.rawPath, outDir);
+                    outcomes[item.outcomeIndex] = parseConversationArtifactDownloadOutcome({
+                      status: 'download_failed',
+                      artifactKey: item.prepared.artifactKey,
+                      reason: 'artifact_invalid'
+                    });
+                  }
+                }
+              }
+            } else if (typeof localArtifactIndex.recordDownload === 'function') {
+              for (const item of indexableItems) {
                 try {
-                  await localArtifactIndex.recordDownload(pending.entry);
+                  await localArtifactIndex.recordDownload(item.prepared.indexEntry);
+                  indexedOutcomeIndices.add(item.outcomeIndex);
                 } catch {
-                  await removeDownloadedFileWithin(pending.rawPath, outDir);
-                  outcomes[pending.outcomeIndex] = parseConversationArtifactDownloadOutcome({
+                  failedIndexOutcomeIndices.add(item.outcomeIndex);
+                  await removeDownloadedFileWithin(item.prepared.rawPath, outDir);
+                  outcomes[item.outcomeIndex] = parseConversationArtifactDownloadOutcome({
                     status: 'download_failed',
-                    artifactKey: pending.artifactKey,
+                    artifactKey: item.prepared.artifactKey,
                     reason: 'artifact_invalid'
                   });
                 }
               }
             }
+          }
+          for (const item of stagedItems) {
+            if (failedIndexOutcomeIndices.has(item.outcomeIndex)) continue;
+            outcomes[item.outcomeIndex] = await finalizePreparedArtifactOutcome({
+              stateDir,
+              tabId,
+              outDir,
+              prepared: item.prepared,
+              localArtifactIndex,
+              indexedInLocalStore: indexedOutcomeIndices.has(item.outcomeIndex)
+            });
           }
           const batch = parseConversationArtifactDownloadBatch({
             outcomes,

@@ -5,11 +5,10 @@ import {
   resolveChatGptChatProfile,
   resolveChatGptQueryProfile
 } from '../../chatgpt-mode-intent.mjs';
-import { derivedChatKey } from '../../chatgpt-location.mjs';
 import { ensureRunArtifactsDir } from '../../artifact-store.mjs';
-import { getBundle } from '../../bundle-store.mjs';
-import { prepareQueryContext } from '../../context-packer.mjs';
+import { detectProviderFromUrl } from '../../providers/descriptors.mjs';
 import {
+  hasScopedTabSelector,
   normalizeQueryModelIntent,
   normalizeVendorToken,
   parseQueryPickerFields,
@@ -20,14 +19,11 @@ import {
   trimPreview
 } from '../request-fields.mjs';
 import { assertNoForbiddenSecrets } from '../../privacy-projection.mjs';
-import { identityFromOwnedLocation } from '../../conversation-identity.mjs';
-import { locationFromConversationUrl, parseEntryTarget } from '../../provider-location.mjs';
-import { extractConversationUrl, isCanonicalConversationUrl } from '../conversation-locations.mjs';
+import { derivedChatKey, parseEntryTarget } from '../../provider-location.mjs';
+import { extractConversationUrl } from '../conversation-locations.mjs';
 import {
-  chatGptPersistedMetaPatch,
   chatGptTabMetaPatch,
   defaultVendor,
-  finalizeCompatibilityTerminal,
   getTabMeta,
   resolveTab,
   resolveVendor,
@@ -35,34 +31,29 @@ import {
 } from '../tab-targets.mjs';
 import {
   assertLiveContinuationSelectors,
-  assertLiveContinuationServedRoute,
   assertLiveContinuationTab
 } from '../live-continuation.mjs';
 import { cloneResearchMeta, defaultResearchMeta } from '../run-records.mjs';
-import { noteProviderReturned, successOutcomeForResult } from '../run-outcomes.mjs';
-import { assertConfirmedModelIntent, modeFieldsFromUsage } from '../answer-mode.mjs';
-import { completionReceiptForManifest } from '../run-outputs.mjs';
+import { noteProviderReturned } from '../run-outcomes.mjs';
 import {
-  contextBudgetForVendor,
-  effectiveContextBudget,
   logicalQueryRequest,
   logicalResearchRequest,
-  materializedReplay,
-  mergeQueryInputs,
-  researchTimeoutMs
+  packRunContext,
+  researchTimeoutMs,
+  resolveOptionalProfileScope,
+  withSubmissionMutationTracking
 } from '../query-run.mjs';
 import { parseBody, sendJson } from '../router.mjs';
 
 export function createQueryRoutes({
-  stateDir, tabs, defaultTabId, vendors, getSettings, transcriptSync, transcriptQuery = null, runStore, projectsReady, persistKeyMeta,
+  stateDir, tabs, defaultTabId, vendors, getSettings, transcriptQuery = null, runStore, projectsReady, persistKeyMeta,
   getPersistedKeyMeta, assertChatTarget, assertLiveContinuationTabInventory, requireLiveContinuationBinding,
   publishRunTranscript, awaitRunTranscriptTerminal, persistKeyLocation, markRunStatusUnconfirmed, runsReady,
-  createRunRecord, patchRunRecord, runSubmissionRecorder, activeQueries, outcomeFromError, throwRunFailure,
-  durableRunFinalizeFromOutcome, ensureRunLocation, assertResearchTab, oneShotImageArgs, finalizeQueryOutputs,
-  executeResearchFlow, runtimeSnapshot, setActiveQuery, scopesForListedTab, requestOperationScopes,
+  createRunRecord, patchRunRecord, runSubmissionRecorder, runRecordForId, activeQueries, outcomeFromError, throwRunFailure,
+  durableRunFinalizeFromOutcome, ensureRunLocation, assertResearchTab, executeAndFinalizeQueryRun,
+  executeResearchFlow, setActiveQuery, scopesForListedTab, requestOperationScopes,
   reserveOperationScopes, releaseOperationScopes, assertTabNotBusy, patchActiveQuery, setLastOutcome,
-  clearActiveQuery, activeQueryByRunId, assertProviderSendAllowed, withProviderSlot, stopQueuedProviderRun,
-  stopPendingProviderRun, hasPersistedKeyMeta
+  clearActiveQuery, assertProviderSendAllowed, withProviderSlot, stopActiveQuery, hasPersistedKeyMeta
 }) {
   return {
     'POST /provider-options': async ({ req, res, url, governor }) => {
@@ -160,11 +151,12 @@ export function createQueryRoutes({
         blockedKind: null,
         scope
       };
+      const requestedProfileScopeId = resolveOptionalProfileScope(body.profileScopeId);
       const heldScopes = new Set();
       reserveOperationScopes({ heldScopes, scopes: initialScopes, operation: op });
       let detachedResearchStarted = false;
       try {
-        const researchPersistPatch = chatGptPersistedMetaPatch({
+        const researchPersistPatch = chatGptTabMetaPatch({
           projectUrl: trimOrNull(body.projectUrl),
           modeIntent: trimOrNull(body.modeIntent) ? modeIntent : null
         });
@@ -250,34 +242,21 @@ export function createQueryRoutes({
           assertProviderSendAllowed(op.id);
           setActiveQuery(tabId, activeOp);
 
-          const bundle = bundleName ? await getBundle(stateDir, bundleName) : null;
-          if (bundleName && !bundle) {
-            const err = new Error('bundle_not_found');
-            err.data = { name: bundleName };
-            throw err;
-          }
-          patchActiveQuery(tabId, { phase: 'preparing_context', blocked: false, blockedKind: null });
-          const vendorBudget = contextBudgetForVendor('chatgpt');
-          const merged = mergeQueryInputs({ bundle, promptPrefix: '', attachments, contextPaths });
-          const { budget: effectiveBudget, clampedLimits } = effectiveContextBudget(body, vendorBudget);
-          const packed = await prepareQueryContext({
+          const { packed } = await packRunContext({
+            stateDir,
+            body,
             prompt,
-            promptPrefix: merged.promptPrefix,
-            attachments: merged.attachments,
-            contextPaths: merged.contextPaths,
-            maxContextChars: effectiveBudget.maxContextChars,
-            maxFiles: effectiveBudget.maxFiles,
-            maxFileChars: effectiveBudget.maxFileChars,
-            maxChunkChars: effectiveBudget.maxChunkChars,
-            maxChunksPerFile: effectiveBudget.maxChunksPerFile,
-            maxInlineFiles: effectiveBudget.maxInlineFiles,
-            maxAttachmentFiles: effectiveBudget.maxAttachmentFiles
-          });
-          packed.context.summary.clampedLimits = clampedLimits;
-          await patchRunRecord(op.id, {
-            materializedReplay: materializedReplay({ packed, timeoutMs, kind: 'research' }),
-            packedContextSummary: packed.context?.summary || null,
-            packedContextBudget: effectiveBudget
+            promptPrefix: '',
+            attachments,
+            contextPaths,
+            bundleName,
+            vendorId: 'chatgpt',
+            timeoutMs,
+            kind: 'research',
+            opId: op.id,
+            tabId,
+            patchActiveQuery,
+            patchRunRecord
           });
           const controller = tabs.getControllerById(tabId);
           await withProviderSlot({
@@ -303,7 +282,8 @@ export function createQueryRoutes({
               outDir: outputDir,
               existingConversationUrl: savedConversationUrl || null,
               projectUrl: projectUrl || tabMeta?.projectUrl || null,
-              effectiveKey
+              effectiveKey,
+              profileScopeId: requestedProfileScopeId
             });
           });
         } catch (error) {
@@ -372,13 +352,21 @@ export function createQueryRoutes({
       const tabKey = liveContinuationSource?.key || (body.key ? String(body.key).trim() : '') ||
         (!body?.tabId && suppliedChatUrl ? derivedChatKey(suppliedChatUrl) : null);
       const settings = await getSettings?.() || {};
-      const vendor = resolveVendor({ body, vendors }) || defaultVendor(vendors);
+      const explicitVendor = resolveVendor({ body, vendors });
       const advisoryTabMeta = body?.tabId
         ? getTabMeta(tabs, String(body.tabId).trim() || null)
         : tabKey
           ? ((tabs.listTabs?.() || []).find((item) => item?.key === tabKey) || null)
           : null;
+      const inferredVendorId =
+        liveContinuationSource?.identity?.provider ||
+        (!explicitVendor && !advisoryTabMeta?.vendorId && suppliedChatUrl ? detectProviderFromUrl(suppliedChatUrl) : null);
+      const vendor =
+        explicitVendor ||
+        (inferredVendorId ? resolveVendor({ body: { vendorId: inferredVendorId }, vendors }) : null) ||
+        defaultVendor(vendors);
       const effectiveVendorId = normalizeVendorToken(advisoryTabMeta?.vendorId || vendor?.id || '');
+      const requestedProfileScopeId = resolveOptionalProfileScope(body.profileScopeId);
       if (advisoryTabMeta && (advisoryTabMeta.recipient?.kind || 'chat') !== recipient.kind) throw new Error('recipient_conflict');
       const isChatGpt = effectiveVendorId === 'chatgpt';
       const suppliedProjectUrl = trimOrNull(body.projectUrl);
@@ -460,7 +448,11 @@ export function createQueryRoutes({
       let runCreated = false;
       let detachedQueryStarted = false;
       try {
-        const resolutionBody = requestedKey ? { ...body, key: requestedKey } : body;
+        const resolutionBody = {
+          ...body,
+          ...(requestedKey ? { key: requestedKey } : {}),
+          ...(inferredVendorId && !body?.vendorId && !body?.model ? { vendorId: inferredVendorId } : {})
+        };
         tabId = await resolveTab({ tabs, defaultTabId, body: resolutionBody, url, showTabsByDefault: governor.showTabsByDefault, createIfMissing: true, vendors });
         assertTabNotBusy(tabId);
         reserveOperationScopes({ heldScopes, scopes: scopesForListedTab(tabId), operation: op, tabId });
@@ -471,7 +463,7 @@ export function createQueryRoutes({
         if (chatProfile?.locationSource === 'explicit-chat') tabPatch.projectUrl = projectUrl || null;
         if (Object.keys(tabPatch).length) tabs.updateTabMeta?.(tabId, tabPatch);
         const queryPersistPatch = requestedKey && persistKeyLocationForRun
-          ? chatGptPersistedMetaPatch({
+          ? chatGptTabMetaPatch({
             projectUrl: trimOrNull(body.projectUrl),
             modeIntent: trimOrNull(body.modeIntent) ? modeIntent : null
           })
@@ -532,189 +524,51 @@ export function createQueryRoutes({
           })
         });
         runCreated = true;
-        const vendorBudget = contextBudgetForVendor(tabMeta?.vendorId || 'chatgpt');
         try {
-          patchActiveQuery(tabId, { phase: 'preparing_context', blocked: false, blockedKind: null });
-          const bundle = bundleName ? await getBundle(stateDir, bundleName) : null;
-          if (bundleName && !bundle) {
-            const err = new Error('bundle_not_found');
-            err.data = { name: bundleName };
-            throw err;
-          }
-          const merged = mergeQueryInputs({ bundle, promptPrefix, attachments, contextPaths });
-          const { budget: effectiveBudget, clampedLimits } = effectiveContextBudget(body, vendorBudget);
-          const packed = await prepareQueryContext({
+          const { packed, effectiveBudget, bundle } = await packRunContext({
+            stateDir,
+            body,
             prompt,
-            promptPrefix: merged.promptPrefix,
-            attachments: merged.attachments,
-            contextPaths: merged.contextPaths,
-            maxContextChars: effectiveBudget.maxContextChars,
-            maxFiles: effectiveBudget.maxFiles,
-            maxFileChars: effectiveBudget.maxFileChars,
-            maxChunkChars: effectiveBudget.maxChunkChars,
-            maxChunksPerFile: effectiveBudget.maxChunksPerFile,
-            maxInlineFiles: effectiveBudget.maxInlineFiles,
-            maxAttachmentFiles: effectiveBudget.maxAttachmentFiles
+            promptPrefix,
+            attachments,
+            contextPaths,
+            bundleName,
+            vendorId: tabMeta?.vendorId || 'chatgpt',
+            timeoutMs,
+            kind: 'query',
+            opId: op.id,
+            tabId,
+            patchActiveQuery,
+            patchRunRecord
           });
-          packed.context.summary.clampedLimits = clampedLimits;
           const controller = tabs.getControllerById(tabId);
           const effectiveProjectUrl = !isChatGpt ? null : projectUrl || getTabMeta(tabs, tabId)?.projectUrl || null;
-          await patchRunRecord(op.id, {
-            materializedReplay: materializedReplay({ packed, timeoutMs }),
-            packedContextSummary: packed.context?.summary || null,
-            packedContextBudget: effectiveBudget
+          const runQuery = async () => await executeAndFinalizeQueryRun({
+            op,
+            tabId,
+            tabMeta,
+            controller,
+            isChatGpt,
+            prompt: packed.prompt,
+            attachments: packed.attachments,
+            timeoutMs,
+            imageGeneration,
+            maxImages: body.maxImages,
+            modeIntent,
+            modelIntent,
+            pickerFields,
+            entryTarget,
+            savedConversationUrl,
+            effectiveProjectUrl,
+            effectiveKey,
+            persistKeyLocationForRun,
+            hasLiveContinuation: hasLiveSourceId,
+            liveSourceId,
+            liveContinuationKey: effectiveKey,
+            liveContinuationUrl: suppliedChatUrl,
+            liveContinuationSource,
+            profileScopeId: requestedProfileScopeId
           });
-          const runQuery = async () => {
-            const execution = await runExclusive(controller, async () => {
-              const nonChatTargetChatUrl = !isChatGpt ? (entryTarget?.chatUrl || savedConversationUrl || null) : null;
-              if (isChatGpt) {
-                if (entryTarget) {
-                  patchActiveQuery(tabId, {
-                    phase: entryTarget.kind === 'shared-snapshot' ? 'opening_shared_chat' : 'resuming_conversation'
-                  });
-                  await controller.prepareChatEntry({ chatUrl: entryTarget.chatUrl, timeoutMs });
-                } else if (savedConversationUrl || effectiveProjectUrl) {
-                  await ensureRunLocation({
-                    controller,
-                    tabId,
-                    timeoutMs,
-                    conversationUrl: savedConversationUrl,
-                    projectUrl: effectiveProjectUrl
-                  });
-                }
-              } else if (hasLiveSourceId && entryTarget && typeof controller.prepareChatEntry === 'function') {
-                patchActiveQuery(tabId, { phase: 'resuming_conversation' });
-                await controller.prepareChatEntry({ chatUrl: entryTarget.chatUrl, timeoutMs });
-              }
-              if (hasLiveSourceId) {
-                const preSendSource = await requireLiveContinuationBinding({
-                  liveSourceId,
-                  key: effectiveKey,
-                  conversationUrl: suppliedChatUrl
-                });
-                const servedUrl = typeof controller.getUrl === 'function'
-                  ? await controller.getUrl().catch(() => null)
-                  : null;
-                assertLiveContinuationServedRoute(preSendSource, suppliedChatUrl, servedUrl);
-              }
-              // A stop sent while the page loaded reached no controller run; honor it here.
-              assertProviderSendAllowed(op.id);
-              const mutationIdentity = (() => {
-                if (liveContinuationSource?.identity) return liveContinuationSource.identity;
-                const targetUrl = suppliedChatUrl || savedConversationUrl || null;
-                if (!targetUrl) return null;
-                try {
-                  return identityFromOwnedLocation('profile-main', locationFromConversationUrl(targetUrl));
-                } catch {
-                  return null;
-                }
-              })();
-              let mutationTracked = false;
-              if (mutationIdentity && typeof transcriptQuery?.onMutationStart === 'function') {
-                await transcriptQuery.onMutationStart(mutationIdentity, {
-                  expectedDocumentUrl: suppliedChatUrl || savedConversationUrl || null
-                }).catch(() => {});
-                mutationTracked = true;
-              }
-              let queryResult;
-              try {
-                queryResult = await controller.query({
-                  prompt: packed.prompt,
-                  attachments: packed.attachments,
-                  timeoutMs,
-                  onProgress: (patch) => patchActiveQuery(tabId, patch),
-                  recordSubmission: runSubmissionRecorder(op.id),
-                  imageGeneration,
-                  ...(await oneShotImageArgs({ runId: op.id, tabMeta, imageGeneration, maxImages: body.maxImages })),
-                  ...(!isChatGpt && nonChatTargetChatUrl ? { chatUrl: nonChatTargetChatUrl } : {}),
-                  modeIntent,
-                  modelIntent,
-                  ...pickerFields,
-                  durableObservation: true
-                });
-                if (mutationTracked && typeof transcriptQuery?.onMutationResolved === 'function') {
-                  await transcriptQuery.onMutationResolved(mutationIdentity, 'idle').catch(() => {});
-                }
-              } catch (queryErr) {
-                if (mutationTracked && typeof transcriptQuery?.onMutationResolved === 'function') {
-                  const sub = queryErr?.runFailure?.submission || queryErr?.submission || 'unknown';
-                  await transcriptQuery.onMutationResolved(
-                    mutationIdentity,
-                    sub === 'not-submitted' ? 'idle' : 'submission_uncertain'
-                  ).catch(() => {});
-                }
-                throw queryErr;
-              }
-              noteProviderReturned(op);
-              const servedUrl = extractConversationUrl(queryResult?.meta?.conversationUrl) || (typeof controller.getUrl === 'function'
-                ? await controller.getUrl().catch(() => null)
-                : null);
-              return { result: queryResult, conversationUrl: servedUrl };
-            });
-            const result = execution.result;
-            const activeQuery = activeQueries.get(tabId);
-            if (isChatGpt) assertConfirmedModelIntent({ modelIntent, activeQuery });
-            // Keep the conversation URL associated with the captured answer.
-            const conversationUrl = execution.conversationUrl;
-            if (entryTarget?.kind === 'shared-snapshot' && !extractConversationUrl(conversationUrl)) {
-              const error = new Error('shared_chat_materialization_failed');
-              error.data = { sourceUrl: entryTarget.chatUrl, conversationUrl };
-              throw error;
-            }
-            if (hasLiveSourceId) {
-              assertLiveContinuationServedRoute(
-                liveContinuationSource,
-                suppliedChatUrl,
-                conversationUrl
-              );
-            }
-            if (persistKeyLocationForRun && effectiveKey && conversationUrl) {
-              await persistKeyLocation(effectiveKey, {
-                conversationUrl,
-                projectUrl: effectiveProjectUrl,
-                sourceUrl: entryTarget?.chatUrl || null
-              });
-            }
-            let outputManifest;
-            let completionReceipt;
-            try {
-              outputManifest = await finalizeQueryOutputs({
-                runId: op.id,
-                tabId,
-                tabMeta,
-                result,
-                conversationUrl,
-                modeIntent,
-                modelIntent,
-                activeQuery,
-                transcriptState: imageGeneration || !effectiveKey || !conversationUrl || !transcriptSync || !isCanonicalConversationUrl(conversationUrl) ? 'not_applicable' : 'pending'
-              });
-              completionReceipt = await completionReceiptForManifest({ kind: 'assistant-response', outputManifest, conversationUrl });
-            } catch (error) {
-              await finalizeCompatibilityTerminal(controller, 'response', { mode: 'receipt-backed', status: 'failed' });
-              throw error;
-            }
-            await finalizeCompatibilityTerminal(controller, 'response', { mode: 'receipt-backed', status: 'satisfied' });
-            const outcome = successOutcomeForResult({ result, op, conversationUrl, outputManifest, completionReceipt });
-            const resultWithMeta = {
-              ...result,
-              meta: {
-                ...(result?.meta && typeof result.meta === 'object' ? result.meta : {}),
-                ...modeFieldsFromUsage(outputManifest),
-                // Only the saved, parsed list reaches the caller.
-                modeReadFailures: outputManifest.modeReadFailures,
-                modelUsed: outputManifest.modelUsed || null,
-                actualModeIntent: outputManifest.modeUsed || null,
-                actualModeLabel: outputManifest.modeUsed ? result?.meta?.actualModeLabel || null : null,
-                actualModeSource: outputManifest.responseModeEvidence ? 'response_metadata' : null,
-                outputManifest,
-                durationMs: outcome.durationMs
-              }
-            };
-            setLastOutcome(tabId, outcome);
-            await durableRunFinalizeFromOutcome(op.id, outcome);
-            return { result: resultWithMeta, conversationUrl };
-          };
           const runQueryWithLease = async () => await withProviderSlot({
             op: activeOp,
             tabId,
@@ -733,9 +587,10 @@ export function createQueryRoutes({
                 liveSourceId,
                 key: effectiveKey,
                 conversationUrl: completed?.conversationUrl || null,
+                profileScopeId: requestedProfileScopeId,
                 providerMessageId: completed?.result?.meta?.providerMessageId || null,
                 operationId: op.id
-                });
+              });
               return completed;
             }).catch((error) => {
               const outcome = outcomeFromError(error, op);
@@ -762,9 +617,10 @@ export function createQueryRoutes({
             liveSourceId,
             key: effectiveKey,
             conversationUrl: completed?.conversationUrl || null,
+            profileScopeId: requestedProfileScopeId,
             providerMessageId: completed?.result?.meta?.providerMessageId || null,
             operationId: op.id
-            });
+          });
           // Blocking callers get a bounded transcript-readiness grace: the
           // detached publication usually lands within it, so the common
           // response carries a ready pointer instead of a pending state.
@@ -815,7 +671,21 @@ export function createQueryRoutes({
       }
       const tabKey = (body.key ? String(body.key).trim() : '') ||
         (!body?.tabId && suppliedChatUrl ? derivedChatKey(suppliedChatUrl) : null);
-      const sendBody = tabKey && !body.key ? { ...body, key: tabKey } : body;
+      const requestedProfileScopeId = resolveOptionalProfileScope(body.profileScopeId);
+      const existingSendTab = body?.tabId
+        ? getTabMeta(tabs, String(body.tabId).trim() || null)
+        : tabKey
+          ? ((tabs.listTabs?.() || []).find((item) => item?.key === tabKey) || null)
+          : null;
+      const inferredSendVendorId =
+        !body?.vendorId && !body?.model && !existingSendTab?.vendorId && suppliedChatUrl
+          ? detectProviderFromUrl(suppliedChatUrl)
+          : null;
+      const sendBody = {
+        ...body,
+        ...(tabKey && !body.key ? { key: tabKey } : {}),
+        ...(inferredSendVendorId ? { vendorId: inferredSendVendorId } : {})
+      };
       const { scope, scopes: initialScopes } = requestOperationScopes(sendBody, {
         overrideKey: tabKey,
         requestUrl: url
@@ -935,14 +805,32 @@ export function createQueryRoutes({
             });
           }
           assertProviderSendAllowed(activeOp.id);
-          const sendResult = await controller.send({
+          const sendDocumentUrl =
+            entryTarget?.chatUrl ||
+            chatProfile?.conversationUrl ||
+            getPersistedKeyMeta(effectiveKey)?.conversationUrl ||
+            (transcriptQuery && typeof controller?.getUrl === 'function'
+              ? extractConversationUrl(await controller.getUrl().catch(() => null))
+              : null);
+          const sendResult = await withSubmissionMutationTracking({
+            controller,
+            runId: op.id,
+            profileScopeId: requestedProfileScopeId,
+            documentUrl: sendDocumentUrl,
+            baseRecordSubmission: runSubmissionRecorder(op.id),
+            transcriptQuery,
+            runRecordForId,
+            extractResultConversationUrl: (res) => extractConversationUrl(res?.conversationUrl) || sendDocumentUrl,
+            isAcknowledged: (res) => res?.sendReceipt?.acknowledged !== false
+          }, async (recordSubmission) => await controller.send({
             text,
             timeoutMs,
             stopAfterSend,
             ...(!isChatGpt && entryTarget?.chatUrl ? { chatUrl: entryTarget.chatUrl } : {}),
+            ...(requestedProfileScopeId ? { expectedProfileScopeId: requestedProfileScopeId } : {}),
             onProgress: (patch) => patchActiveQuery(tabId, patch),
-            recordSubmission: runSubmissionRecorder(op.id)
-          });
+            recordSubmission
+          }));
           noteProviderReturned(op);
           const servedUrl = sendResult?.conversationUrl ||
             (typeof controller.getUrl === 'function' ? await controller.getUrl().catch(() => null) : null);
@@ -988,92 +876,16 @@ export function createQueryRoutes({
     'POST /query/stop': async ({ req, res, url, governor }) => {
       const body = await parseBody(req);
       const requestedRunId = body?.runId ? String(body.runId).trim() : '';
-      if (requestedRunId) {
-        const queuedStop = await stopQueuedProviderRun({ runId: requestedRunId, reason: 'user_stop' });
-        if (queuedStop) {
-          return sendJson(res, 200, {
-            ok: true,
-            runId: requestedRunId,
-            tabId: queuedStop.active?.tabId || null,
-            requested: true,
-            clicked: false,
-            activeQuery: queuedStop.active || null,
-            runtime: runtimeSnapshot()
-          });
-        }
-        const pendingStop = await stopPendingProviderRun({ runId: requestedRunId, reason: 'user_stop' });
-        if (pendingStop) {
-          return sendJson(res, 200, {
-            ok: true,
-            runId: requestedRunId,
-            tabId: pendingStop.active?.tabId || pendingStop.run?.tabId || null,
-            requested: true,
-            clicked: false,
-            activeQuery: pendingStop.active || null,
-            runtime: runtimeSnapshot()
-          });
-        }
-        const activeByRun = activeQueryByRunId(requestedRunId);
-        if (activeByRun?.tabId) body.tabId = activeByRun.tabId;
-      }
-      const hasScopedTab = !!(
-        (body?.tabId ? String(body.tabId).trim() : '') ||
-        (body?.key ? String(body.key).trim() : '') ||
-        (body?.vendorId ? String(body.vendorId).trim() : '') ||
-        (body?.model ? String(body.model).trim() : '')
+      const resolveStopTabId = async () => (
+        hasScopedTabSelector(body, url)
+          ? await resolveTab({ tabs, defaultTabId, body, url, showTabsByDefault: governor.showTabsByDefault, createIfMissing: false, vendors })
+          : defaultTabId
       );
-      const tabId = hasScopedTab
-        ? await resolveTab({ tabs, defaultTabId, body, url, showTabsByDefault: governor.showTabsByDefault, createIfMissing: false, vendors })
-        : defaultTabId;
-      const active = patchActiveQuery(tabId, { stopRequested: true, stopRequestedAt: Date.now() }) || null;
-      if (active?.providerSlot?.status === 'queued') {
-        const queuedStop = await stopQueuedProviderRun({ runId: active.id, reason: 'user_stop' });
-        if (!queuedStop) {
-          const pendingStop = await stopPendingProviderRun({ runId: active.id, reason: 'user_stop' });
-          return sendJson(res, 200, {
-            ok: true,
-            tabId,
-            runId: active.id,
-            requested: !!pendingStop,
-            clicked: false,
-            activeQuery: pendingStop?.active || active || null,
-            runtime: runtimeSnapshot()
-          });
-        }
-        return sendJson(res, 200, {
-          ok: true,
-          tabId,
-          runId: active.id,
-          requested: true,
-          clicked: false,
-          activeQuery: queuedStop?.active || activeQueries.get(tabId) || active || null,
-          runtime: runtimeSnapshot()
-        });
-      }
-      if (active && active.providerSlot?.status !== 'leased') {
-        const pendingStop = await stopPendingProviderRun({ runId: active.id, reason: 'user_stop' });
-        return sendJson(res, 200, {
-          ok: true,
-          tabId,
-          runId: active.id,
-          requested: !!pendingStop,
-          clicked: false,
-          activeQuery: pendingStop?.active || active || null,
-          runtime: runtimeSnapshot()
-        });
-      }
-      const controller = tabs.getControllerById(tabId);
-      const stopped = typeof controller?.requestStop === 'function'
-        ? await controller.requestStop({ reason: 'user_stop' })
-        : { ok: true, requested: false, clicked: false };
-      return sendJson(res, 200, {
-        ok: true,
-        tabId,
-        requested: !!stopped?.requested || !!active,
-        clicked: !!stopped?.clicked,
-        activeQuery: activeQueries.get(tabId) || active || null,
-        runtime: runtimeSnapshot()
+      const outcome = await stopActiveQuery({
+        runId: requestedRunId || null,
+        resolveTabId: resolveStopTabId
       });
+      return sendJson(res, 200, outcome);
     }
   };
 }

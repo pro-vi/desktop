@@ -10,7 +10,7 @@ import { ChatGPTController } from '../chatgpt-controller.mjs';
 import { TabManager } from '../tab-manager.mjs';
 import { writeProjects } from '../state.mjs';
 import { identityFromOwnedLocation } from '../conversation-identity.mjs';
-import { locationFromConversationUrl } from '../chatgpt-location.mjs';
+import { locationFromConversationUrl } from '../providers/chatgpt/location.mjs';
 import { createPrivateLibraryBlobStore } from '../library-blob-store.mjs';
 import { createProviderTabOperationLeases } from '../provider-tab-operation-leases.mjs';
 import { createTranscriptStore } from '../transcript-store.mjs';
@@ -40,10 +40,21 @@ async function req({ port, token, method, pth, body, headers = {} }) {
 // its last usage count. Removed first, the folder can gain that write mid-removal
 // (ENOTEMPTY); node:test then skips the after hooks registered later, the server
 // close among them, and the file never exits (Node 24.14.0).
+async function closeServer(server) {
+  if (!server) return;
+  server.closeAllConnections?.();
+  if (server.listening) {
+    await new Promise((resolve) => server.close(resolve));
+  }
+  await server.flushToolUsage?.();
+}
+
 async function closeServerAndRemoveState(server, stateDir) {
-  if (server.listening) await new Promise((resolve) => server.close(resolve));
-  await server.flushToolUsage();
-  await fs.rm(stateDir, { recursive: true, force: true });
+  try {
+    await closeServer(server);
+  } finally {
+    await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
 }
 
 async function waitFor(check, { timeoutMs = 1_000, intervalMs = 10 } = {}) {
@@ -108,7 +119,7 @@ test('http-api: health is public and returns serverId', async (t) => {
     stateDir: '/tmp',
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const { res, data } = await req({ port, method: 'GET', pth: '/health' });
@@ -129,7 +140,7 @@ test('http-api: rejects unauthorized', async (t) => {
     stateDir: '/tmp',
     getStatus: async () => ({ ok: true, url: 'x' })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const { res, data } = await req({ port, method: 'GET', pth: '/status' });
@@ -139,7 +150,6 @@ test('http-api: rejects unauthorized', async (t) => {
 
 test('http-api: releases only operation scopes that reserve reports as acquired', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-unowned-operation-scope-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const releaseCalls = [];
   const providerTabOperations = {
     assertAvailable: () => {},
@@ -172,9 +182,7 @@ test('http-api: releases only operation scopes that reserve reports as acquired'
     providerTabOperations,
     getSettings: async () => ({ showTabsByDefault: false })
   });
-  t.after(async () => {
-    if (server.listening) await new Promise((resolve) => server.close(resolve));
-  });
+  t.after(() => closeServerAndRemoveState(server, stateDir));
 
   const result = await req({
     port: server.address().port,
@@ -224,7 +232,7 @@ async function startTranscriptHttp(t, {
     transcriptRead,
     getSettings: async () => ({ showTabsByDefault: false })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   return { port: server.address().port, state, tabs };
 }
 
@@ -249,10 +257,7 @@ async function startCatalogHttp(t, catalogSync, { requestExportGrant } = {}) {
     requestExportGrant,
     getSettings: async () => ({ showTabsByDefault: false })
   });
-  t.after(async () => {
-    if (server.listening) await new Promise((resolve) => server.close(resolve));
-    await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  });
+  t.after(() => closeServerAndRemoveState(server, stateDir));
   return { port: server.address().port };
 }
 
@@ -1107,7 +1112,6 @@ async function startContinuationHttp(t, {
   onList = null
 } = {}) {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-transcript-continuation-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const events = [];
   let currentObservedUrl = observedUrl;
   let latestRuns = [];
@@ -1246,7 +1250,7 @@ async function startContinuationHttp(t, {
     }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, url: currentObservedUrl, blocked: false, promptVisible: true, tabs: tabs.listTabs() })
   });
-  t.after(() => server.close());
+  t.after(() => closeServerAndRemoveState(server, stateDir));
   return {
     port: server.address().port,
     events,
@@ -1758,7 +1762,6 @@ test('http-api: generic queries preserve non-library behavior and provider failu
 
 test('http-api: post-query sync keeps its key reserved after releasing the provider slot', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-key-reserved-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const conversationUrl = 'https://chatgpt.com/c/44444444-4444-8444-8444-444444444444';
   const location = locationFromConversationUrl(conversationUrl);
   const providerTabOperations = createProviderTabOperationLeases();
@@ -1838,7 +1841,10 @@ test('http-api: post-query sync keeps its key reserved after releasing the provi
     }),
     getStatus: async () => ({ ok: true, url: conversationUrl, blocked: false })
   });
-  t.after(() => server.close());
+  t.after(async () => {
+    releaseCapture?.();
+    await closeServerAndRemoveState(server, stateDir);
+  });
 
   const submitted = await req({
     port: server.address().port,
@@ -1870,7 +1876,6 @@ test('http-api: post-query sync keeps its key reserved after releasing the provi
 
 test('http-api: post-query sync re-enters shared tab ownership and publishes a real snapshot', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-real-post-sync-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const conversationUrl = 'https://chatgpt.com/c/33333333-3333-8333-8333-333333333333';
   const location = locationFromConversationUrl(conversationUrl);
   const providerTabOperations = createProviderTabOperationLeases();
@@ -1960,7 +1965,7 @@ test('http-api: post-query sync re-enters shared tab ownership and publishes a r
     }),
     getStatus: async () => ({ ok: true, url: currentUrl, blocked: false })
   });
-  t.after(() => server.close());
+  t.after(() => closeServerAndRemoveState(server, stateDir));
 
   const response = await req({
     port: server.address().port,
@@ -2015,7 +2020,7 @@ test('http-api: status returns getStatus output', async (t) => {
     stateDir: '/tmp',
     getStatus: async () => ({ ok: true, url: 'https://chatgpt.com/', blocked: false })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const { res, data } = await req({ port, token: 'secret', method: 'GET', pth: '/status' });
@@ -2076,7 +2081,7 @@ test('http-api: status surfaces active query runtime and stop can cancel it', as
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, url: 'https://chatgpt.com/', blocked: false, promptVisible: true, kind: null, tabs: tabs.listTabs() })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const qPromise = req({
@@ -2160,10 +2165,7 @@ test('http-api: status surfaces source, phase, blocked state, and last outcome f
   });
   t.after(async () => {
     releaseQuery?.();
-    server.closeAllConnections();
-    await new Promise((resolve) => server.close(resolve));
-    await server.flushToolUsage();
-    await fs.rm(stateDir, { recursive: true, force: false });
+    await closeServerAndRemoveState(server, stateDir);
   });
   const port = server.address().port;
 
@@ -2259,7 +2261,7 @@ test('http-api: query returns runId and persists durable run state', async (t) =
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, url: 'https://chatgpt.com/', blocked: false, promptVisible: true, kind: null, tabs: tabs.listTabs() })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const response = await req({
@@ -2309,7 +2311,6 @@ test('http-api: query returns runId and persists durable run state', async (t) =
 
 test('http-api: query takes the caller\'s run id, and refuses a malformed or used one', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-requested-run-id-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   let queries = 0;
   const controller = {
     runExclusive: async (fn) => await fn(),
@@ -2337,7 +2338,7 @@ test('http-api: query takes the caller\'s run id, and refuses a malformed or use
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, url: 'https://chatgpt.com/', blocked: false, promptVisible: true, kind: null, tabs: tabs.listTabs() })
   });
-  t.after(() => server.close());
+  t.after(() => closeServerAndRemoveState(server, stateDir));
   const port = server.address().port;
   const runId = '0f6e2c0a-9d3b-4c55-8a41-5b7f3e2d1c09';
 
@@ -2357,7 +2358,6 @@ test('http-api: query takes the caller\'s run id, and refuses a malformed or use
 
 test('http-api: a query result without controller completion evidence creates no artifact, receipt, or success', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-evidence-missing-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const compatibilityTerminals = [];
   const controller = {
     runExclusive: async (fn) => await fn(),
@@ -2388,7 +2388,7 @@ test('http-api: a query result without controller completion evidence creates no
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, url: 'https://chatgpt.com/', blocked: false, promptVisible: true, kind: null, tabs: tabs.listTabs() })
   });
-  t.after(() => server.close());
+  t.after(() => closeServerAndRemoveState(server, stateDir));
   const port = server.address().port;
 
   const started = await req({
@@ -2445,7 +2445,7 @@ test('http-api: fire-and-forget query finalizes durable run on async error', asy
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, url: 'https://chatgpt.com/', blocked: false, promptVisible: true, kind: null, tabs: tabs.listTabs() })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const response = await req({
@@ -2509,10 +2509,7 @@ test('http-api: query setup failures release the active query and every scope', 
       showTabsByDefault: false
     })
   });
-  t.after(async () => {
-    if (server.listening) await new Promise((resolve) => server.close(resolve));
-    await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  });
+  t.after(() => closeServerAndRemoveState(server, stateDir));
   const port = server.address().port;
 
   const failed = await req({
@@ -2603,7 +2600,7 @@ test('http-api: runs/wait follows a reconciling background query through durable
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, url: 'https://chatgpt.com/', blocked: false, promptVisible: true, tabs: tabs.listTabs() })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const submitted = await req({
@@ -2636,7 +2633,6 @@ test('http-api: runs/wait follows a reconciling background query through durable
 
 test('http-api: reconciliation timeout persists diagnostics and releases its provider slot', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-reconcile-timeout-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   let queryCalls = 0;
   const controller = {
     runExclusive: async (fn) => await fn(),
@@ -2696,7 +2692,7 @@ test('http-api: reconciliation timeout persists diagnostics and releases its pro
     getSettings: async () => ({ maxInflightQueries: 1, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, url: 'https://chatgpt.com/', blocked: false, promptVisible: true, tabs: tabs.listTabs() })
   });
-  t.after(() => server.close());
+  t.after(() => closeServerAndRemoveState(server, stateDir));
   const port = server.address().port;
 
   const first = await req({
@@ -2739,7 +2735,6 @@ test('http-api: reconciliation timeout persists diagnostics and releases its pro
 
 test('http-api: synchronous reconciliation timeout is typed and content-free', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-sync-reconcile-timeout-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const controller = {
     runExclusive: async (fn) => await fn(),
     query: async () => {
@@ -2784,7 +2779,7 @@ test('http-api: synchronous reconciliation timeout is typed and content-free', a
     getSettings: async () => ({ maxInflightQueries: 1, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, url: 'https://chatgpt.com/', blocked: false, promptVisible: true, tabs: tabs.listTabs() })
   });
-  t.after(() => server.close());
+  t.after(() => closeServerAndRemoveState(server, stateDir));
 
   const { res, data } = await req({
     port: server.address().port,
@@ -2860,7 +2855,7 @@ test('http-api: query forwards explicit model intent without persisting it as ke
     }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, url: 'https://chatgpt.com/', blocked: false, promptVisible: true, kind: null, tabs: tabs.listTabs() })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const response = await req({
@@ -2921,7 +2916,7 @@ test('http-api: explicit model intent fails if controller returns without confir
     }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, url: 'https://chatgpt.com/', blocked: false, promptVisible: true, kind: null, tabs: tabs.listTabs() })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const response = await req({
@@ -2947,7 +2942,6 @@ test('http-api: explicit model intent fails if controller returns without confir
 
 test('http-api: a model selection that fails before the prompt keeps its record', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-model-selection-failed-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const provenance = {
     requestedIntent: 'gpt-5.4-pro',
     targetIntent: 'gpt-5.4-pro',
@@ -2989,7 +2983,7 @@ test('http-api: a model selection that fails before the prompt keeps its record'
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, url: 'https://chatgpt.com/', blocked: false, promptVisible: true, kind: null, tabs: tabs.listTabs() })
   });
-  t.after(() => server.close());
+  t.after(() => closeServerAndRemoveState(server, stateDir));
   const port = server.address().port;
 
   const response = await req({ port, token: 'secret', method: 'POST', pth: '/query', body: { prompt: 'needs the legacy model', source: 'mcp', modelIntent: 'gpt-5.4-pro' } });
@@ -3096,7 +3090,7 @@ test('http-api: response verification controls downgrade errors and saved-answer
     }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, url: 'https://chatgpt.com/', blocked: false, promptVisible: true, kind: null, tabs: tabs.listTabs() })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const response = await req({
@@ -3173,7 +3167,6 @@ test('http-api: response verification controls downgrade errors and saved-answer
 // sent again by the caller.
 test('http-api: a failed mode selection keeps its record and a retry can name another mode', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-mode-failure-retry-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const queries = [];
   const failedProvenance = {
     requestedIntent: 'extended-pro',
@@ -3229,7 +3222,7 @@ test('http-api: a failed mode selection keeps its record and a retry can name an
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, url: 'https://chatgpt.com/', blocked: false, promptVisible: true, kind: null, tabs: tabs.listTabs() })
   });
-  t.after(() => server.close());
+  t.after(() => closeServerAndRemoveState(server, stateDir));
   const port = server.address().port;
 
   const failed = await req({ port, token: 'secret', method: 'POST', pth: '/query', body: { prompt: 'a long reply, sent once', source: 'mcp', modeIntent: 'extended-pro' } });
@@ -3285,7 +3278,7 @@ test('http-api: runs list/get/archive expose durable query history', async (t) =
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, url: 'https://chatgpt.com/', blocked: false, promptVisible: true, kind: null, tabs: tabs.listTabs() })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const queried = await req({
@@ -3381,7 +3374,7 @@ test('http-api: legacy unverified run history stays visible and non-successful a
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100 }),
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const listed = await req({ port, token: 'secret', method: 'POST', pth: '/runs/list', body: {} });
@@ -3458,7 +3451,7 @@ test('http-api: compact runs/get payload is materially smaller than full replay 
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, url: 'https://chatgpt.com/', blocked: false, promptVisible: true, kind: null, tabs: tabs.listTabs() })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const queried = await req({
@@ -3498,7 +3491,7 @@ test('http-api: compact runs/get payload is materially smaller than full replay 
   assert.ok(compactWithOutputBytes * 10 < fullBytes, `expected compact output payload to stay >10x smaller, got full=${fullBytes} compactWithOutput=${compactWithOutputBytes}`);
 });
 
-test('http-api: runs get reloads query output manifest after restart', async () => {
+test('http-api: runs get reloads query output manifest after restart', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-query-output-restart-'));
   const controller = {
     runExclusive: async (fn) => await fn(),
@@ -3522,6 +3515,7 @@ test('http-api: runs get reloads query output manifest after restart', async () 
     getStatus: async ({ tabId }) => ({ ok: true, tabId, url: 'https://chatgpt.com/', blocked: false, promptVisible: true, kind: null, tabs: tabs.listTabs() })
   };
   const server1 = await startHttpApi({ ...common, port: 0, serverId: 'sid-restart-1' });
+  t.after(() => closeServer(server1));
   const port1 = server1.address().port;
   const response = await req({
     port: port1,
@@ -3532,7 +3526,7 @@ test('http-api: runs get reloads query output manifest after restart', async () 
   });
   assert.equal(response.res.status, 200);
   const runId = response.data.runId;
-  await new Promise((resolve) => server1.close(resolve));
+  await closeServer(server1);
 
   const server2 = await startHttpApi({ ...common, port: 0, serverId: 'sid-restart-2' });
   try {
@@ -3543,7 +3537,7 @@ test('http-api: runs get reloads query output manifest after restart', async () 
     assert.equal(path.basename(fetched.data.run.outputManifest.responsePath), 'assistant_response.md');
     assert.equal(await fs.readFile(fetched.data.run.outputManifest.responsePath, 'utf8'), 'restart durable answer\n');
   } finally {
-    await new Promise((resolve) => server2.close(resolve));
+    await closeServer(server2);
   }
 });
 
@@ -3619,7 +3613,7 @@ test('http-api: runs open saved conversations and retry exact materialized repla
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, url: currentUrl, blocked: false, promptVisible: true, kind: null, tabs: tabs.listTabs() })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const queried = await req({
@@ -3766,6 +3760,7 @@ test('http-api: fire-and-forget query persists in-flight conversationUrl for reo
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, url: conversationUrl, blocked: false, promptVisible: true, kind: null, tabs: tabs1.listTabs() })
   });
+  t.after(() => closeServer(server1));
   const port1 = server1.address().port;
 
   const started = await req({
@@ -3796,7 +3791,7 @@ test('http-api: fire-and-forget query persists in-flight conversationUrl for reo
   assert.equal(persisted.phase, 'waiting_for_response');
   assert.equal(persisted.conversationUrl, conversationUrl);
 
-  await new Promise((resolve) => server1.close(resolve));
+  await closeServer(server1);
 
   let currentUrl2 = 'about:blank';
   const navigateCalls = [];
@@ -3843,7 +3838,7 @@ test('http-api: fire-and-forget query persists in-flight conversationUrl for reo
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, url: currentUrl2, blocked: false, promptVisible: true, kind: null, tabs: tabs2.listTabs() })
   });
-  t.after(() => server2.close());
+  t.after(() => closeServer(server2));
   const port2 = server2.address().port;
 
   const reopened = await req({
@@ -3897,6 +3892,7 @@ test('http-api: keyed navigate persists conversationUrl for later query recovery
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, url: currentUrl1, blocked: false, promptVisible: true, kind: null, tabs: tabs1.listTabs() })
   });
+  t.after(() => closeServer(server1));
   const port1 = server1.address().port;
 
   const recoveredConversationUrl = 'https://chatgpt.com/g/g-p-recovery/c/thread-1';
@@ -3910,7 +3906,7 @@ test('http-api: keyed navigate persists conversationUrl for later query recovery
   assert.equal(navigated.res.status, 200);
   assert.equal(navigated.data.url, recoveredConversationUrl);
 
-  await new Promise((resolve) => server1.close(resolve));
+  await closeServer(server1);
 
   let currentUrl2 = 'https://chatgpt.com/';
   const navigateCalls = [];
@@ -3962,7 +3958,7 @@ test('http-api: keyed navigate persists conversationUrl for later query recovery
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, url: currentUrl2, blocked: false, promptVisible: true, kind: null, tabs: tabs2.listTabs() })
   });
-  t.after(() => server2.close());
+  t.after(() => closeServer(server2));
   const port2 = server2.address().port;
 
   const queried = await req({
@@ -4026,7 +4022,7 @@ test('http-api: explicit shared chat materializes outside the default project an
     }),
     getStatus: async () => ({ ok: true, url: currentUrl, tabs: tabsList })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
 
   const response = await req({
     port: server.address().port,
@@ -4061,7 +4057,7 @@ test('http-api: chatUrl and projectUrl conflict before navigation', async (t) =>
     stateDir,
     getSettings: async () => ({})
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const response = await req({
     port: server.address().port,
     token: 'secret',
@@ -4094,7 +4090,7 @@ async function startProjectQueryHttp(t, controller) {
     stateDir,
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0 })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   return server.address().port;
 }
 
@@ -4223,7 +4219,7 @@ test('http-api: failed shared materialization preserves keyed project affinity w
     stateDir,
     getSettings: async () => ({ defaultProjectUrl: projectUrl, maxInflightQueries: 2, maxQueriesPerMinute: 100 })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
 
   const response = await req({
     port: server.address().port,
@@ -4336,7 +4332,7 @@ test('http-api: research is async, clamps timeout, persists outputs, and retries
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, url: currentUrl, blocked: false, promptVisible: true, kind: null, tabs: tabs.listTabs() })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const started = await req({
@@ -4421,10 +4417,8 @@ test('http-api: research is async, clamps timeout, persists outputs, and retries
 
 test('http-api: timed-out research navigation releases its provider slot for another tab', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-research-navigation-timeout-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   let settleNavigation;
   const navigation = new Promise((resolve) => { settleNavigation = resolve; });
-  t.after(() => settleNavigation());
   const researchController = new ChatGPTController({
     page: {
       getUrl: async () => 'https://chatgpt.com/',
@@ -4465,7 +4459,10 @@ test('http-api: timed-out research navigation releases its provider slot for ano
     getSettings: async () => ({ maxInflightQueries: 1, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, url: 'https://chatgpt.com/', blocked: false, promptVisible: true, tabs: listedTabs })
   });
-  t.after(() => server.close());
+  t.after(async () => {
+    settleNavigation?.();
+    await closeServerAndRemoveState(server, stateDir);
+  });
   const port = server.address().port;
 
   const started = await req({
@@ -4547,7 +4544,7 @@ test('http-api: research merges saved bundle promptPrefix into packed prompt and
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const savedBundle = await req({
@@ -4587,9 +4584,6 @@ test('http-api: research merges saved bundle promptPrefix into packed prompt and
 
 test('http-api: research without controller completion evidence saves no artifact and stays non-success', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-research-placeholder-'));
-  t.after(async () => {
-    await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  });
 
   const researchResult = (meta) => ({
     text: 'You said:\nInvestigate this.\n\nChatGPT said:\n\nDeep research\nApps\nSites\nChatGPT can make mistakes. Check important info.',
@@ -4640,7 +4634,7 @@ test('http-api: research without controller completion evidence saves no artifac
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServerAndRemoveState(server, stateDir));
   const port = server.address().port;
 
   const started = await req({
@@ -4686,9 +4680,6 @@ test('http-api: research without controller completion evidence saves no artifac
 
 test('http-api: research canonical response uses exported markdown when captured text is placeholder chrome', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-research-exported-markdown-'));
-  t.after(async () => {
-    await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  });
 
   let exportedPath = null;
 
@@ -4738,7 +4729,7 @@ test('http-api: research canonical response uses exported markdown when captured
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServerAndRemoveState(server, stateDir));
   const port = server.address().port;
 
   const started = await req({
@@ -4800,7 +4791,7 @@ test('http-api: research bundle resolution fails asynchronously after run creati
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, url: 'https://chatgpt.com/', blocked: false, promptVisible: true, kind: null, tabs: tabs.listTabs() })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const started = await req({
@@ -4877,7 +4868,7 @@ test('http-api: research reserves the underlying tab against concurrent query ca
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, url: 'https://chatgpt.com/', blocked: false, promptVisible: true, kind: null, tabs: tabs.listTabs() })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const started = await req({
@@ -4958,7 +4949,6 @@ test('http-api: research reserves the underlying tab against concurrent query ca
 
 test('http-api: detached research keeps its operation leases when writing the 202 response fails', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-research-response-failure-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   let releaseResearch = null;
   let markResearchEntered;
   const researchEntered = new Promise((resolve) => {
@@ -5024,7 +5014,7 @@ test('http-api: detached research keeps its operation leases when writing the 20
   });
   t.after(async () => {
     releaseResearch?.();
-    if (server.listening) await new Promise((resolve) => server.close(resolve));
+    await closeServerAndRemoveState(server, stateDir);
   });
   server.prependListener('request', (request, response) => {
     if (request.url !== '/research') return;
@@ -5122,7 +5112,7 @@ test('http-api: research without tab/key does not lock an unrelated default non-
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const started = await req({
@@ -5231,7 +5221,7 @@ test('http-api: unkeyed run reopen and retry prefer the recorded tab over anothe
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, url: currentUrls.get(tabId) || '', blocked: false, promptVisible: true, kind: null, tabs: tabs.listTabs() })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const queried = await req({
@@ -5382,10 +5372,7 @@ test('http-api: same-tab query/send requests are rejected while a run is already
   });
   t.after(async () => {
     releaseQuery?.();
-    server.closeAllConnections();
-    await new Promise((resolve) => server.close(resolve));
-    await server.flushToolUsage();
-    await fs.rm(stateDir, { recursive: true, force: false });
+    await closeServerAndRemoveState(server, stateDir);
   });
   const port = server.address().port;
 
@@ -5438,7 +5425,7 @@ test('http-api: status invalid tabId returns 404', async (t) => {
       throw new Error('tab_not_found');
     }
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const r = await req({ port, token: 'secret', method: 'GET', pth: '/status?tabId=nope' });
@@ -5475,7 +5462,7 @@ test('http-api: status routes key/model selectors to the requested vendor tab', 
       return { ok: true, tabId, url: 'https://claude.ai/' };
     }
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const r = await req({
@@ -5507,7 +5494,7 @@ test('http-api: body_too_large returns 413', async (t) => {
     stateDir: '/tmp',
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const big = 'x'.repeat(2_200_000);
@@ -5539,7 +5526,7 @@ test('http-api: invalid JSON returns 400', async (t) => {
     stateDir: '/tmp',
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const res = await fetch(`http://127.0.0.1:${port}/read-page`, {
@@ -5583,7 +5570,7 @@ test('http-api: tabs list/create/close', async (t) => {
     stateDir: '/tmp',
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const l1 = await req({ port, token: 'secret', method: 'GET', pth: '/tabs' });
@@ -5622,7 +5609,7 @@ test('http-api: tabs/create returns 409 when max tabs reached', async (t) => {
     stateDir: '/tmp',
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const r = await req({ port, token: 'secret', method: 'POST', pth: '/tabs/create', body: { key: 'projA' } });
@@ -5656,7 +5643,7 @@ test('http-api: tabs/create routes keyed tabs to the requested vendor', async (t
     stateDir: '/tmp',
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const r = await req({
@@ -5697,7 +5684,7 @@ test('http-api: tabs/create persists ChatGPT mode intent on keyed tabs', async (
     stateDir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const r = await req({
@@ -5738,7 +5725,7 @@ test('http-api: tabs/create rejects sticky model intent defaults', async (t) => 
     stateDir: '/tmp',
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const r = await req({
@@ -5786,7 +5773,7 @@ test('http-api: show creates missing key tab (and hide does not)', async (t) => 
     onHide: async ({ tabId }) => hidden.push(tabId),
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   // show should create
@@ -5864,7 +5851,7 @@ test('http-api: operations run through controller.runExclusive when available', 
     stateDir: '/tmp',
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   await req({ port, token: 'secret', method: 'POST', pth: '/navigate', body: { url: 'https://chatgpt.com/' } });
@@ -5878,7 +5865,6 @@ test('http-api: operations run through controller.runExclusive when available', 
 
 test('http-api: read-conversation exposes complete transcript capture through the exclusive controller', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-read-conversation-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   let inExclusive = false;
   let received = null;
   const transcriptText = `User\n${'A'.repeat(30_000)}\n\nAssistant\n${'B'.repeat(30_000)}`;
@@ -5942,7 +5928,7 @@ test('http-api: read-conversation exposes complete transcript capture through th
     stateDir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServerAndRemoveState(server, stateDir));
 
   const { res, data } = await req({
     port: server.address().port,
@@ -5981,7 +5967,6 @@ test('http-api: read-conversation exposes complete transcript capture through th
 
 test('http-api: failed transcript registration removes the unpublished file', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-read-conversation-failure-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   await fs.mkdir(path.join(stateDir, 'artifacts', 'index.jsonl'), { recursive: true });
   const controller = {
     runExclusive: async (fn) => await fn(),
@@ -6016,7 +6001,7 @@ test('http-api: failed transcript registration removes the unpublished file', as
     stateDir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServerAndRemoveState(server, stateDir));
 
   const { res } = await req({
     port: server.address().port,
@@ -6070,7 +6055,7 @@ test('http-api: read-conversation enters a supplied chatUrl without sending anyt
     stateDir: '/tmp',
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
 
   const { res, data } = await req({
     port: server.address().port,
@@ -6091,7 +6076,6 @@ test('http-api: read-conversation enters a supplied chatUrl without sending anyt
 
 test('http-api: read-conversation refuses text from a conversation other than the chatUrl', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-read-conversation-mismatch-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const requested = 'https://chatgpt.com/c/6a53466c-5dc0-83e8-a29b-f34ea32724d6';
   let served = 'https://chatgpt.com/c/other-conversation-1';
   const otherText = 'User\nText of the conversation the caller did not ask for';
@@ -6130,7 +6114,7 @@ test('http-api: read-conversation refuses text from a conversation other than th
     stateDir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServerAndRemoveState(server, stateDir));
 
   const { res, data } = await req({
     port: server.address().port,
@@ -6164,7 +6148,6 @@ test('http-api: read-conversation refuses text from a conversation other than th
 
 test('http-api: conversation artifact download registers successes and preserves per-item failures', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-conversation-artifacts-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const savedDescriptor = createConversationArtifactDescriptor({
     providerConversationId: 'conversation-files',
     providerMessageId: 'message-files',
@@ -6227,7 +6210,7 @@ test('http-api: conversation artifact download registers successes and preserves
     stateDir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServerAndRemoveState(server, stateDir));
 
   const { res, data } = await req({
     port: server.address().port,
@@ -6259,10 +6242,6 @@ test('http-api: conversation artifact download registers successes and preserves
 test('http-api: rejected conversation artifact cannot delete a file outside its owned directory', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-conversation-artifact-safety-'));
   const outsideDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-conversation-artifact-outside-'));
-  t.after(async () => {
-    await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-    await fs.rm(outsideDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  });
   const descriptor = createConversationArtifactDescriptor({
     providerConversationId: 'conversation-safety',
     providerMessageId: 'message-safety',
@@ -6304,7 +6283,10 @@ test('http-api: rejected conversation artifact cannot delete a file outside its 
     stateDir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(async () => {
+    await closeServerAndRemoveState(server, stateDir);
+    await fs.rm(outsideDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
 
   const { res, data } = await req({
     port: server.address().port,
@@ -6351,7 +6333,7 @@ test('http-api: read-conversation rejects an unusable chatUrl before touching a 
     stateDir: '/tmp',
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
 
   const { res, data } = await req({
     port: server.address().port,
@@ -6475,8 +6457,7 @@ test('http-api: route-changing operations exclude provider work across key and t
     releaseNextResolution?.();
     releaseNavigate?.();
     releaseTrack?.();
-    if (server.listening) await new Promise((resolve) => server.close(resolve));
-    await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    await closeServerAndRemoveState(server, stateDir);
   });
   const port = server.address().port;
 
@@ -6796,7 +6777,6 @@ test('http-api: route-changing operations exclude provider work across key and t
 
 test('http-api: read-page rejects a contradictory explicit tabId and key before any controller work', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-readpage-conflict-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const controllerCalls = [];
   const recordCalls = (label) => ({
     runExclusive: async (fn) => await fn(),
@@ -6835,7 +6815,7 @@ test('http-api: read-page rejects a contradictory explicit tabId and key before 
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServerAndRemoveState(server, stateDir));
   const port = server.address().port;
 
   const conflict = await req({
@@ -6889,7 +6869,6 @@ test('http-api: read-page rejects a contradictory explicit tabId and key before 
 
 test('http-api: read-page returns resolved tab identity and served URL provenance', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-readpage-provenance-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const controllers = new Map([
     ['t0', {
       runExclusive: async (fn) => await fn(),
@@ -6923,7 +6902,7 @@ test('http-api: read-page returns resolved tab identity and served URL provenanc
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServerAndRemoveState(server, stateDir));
   const port = server.address().port;
 
   const byTab = await req({
@@ -6957,7 +6936,6 @@ test('http-api: read-page returns resolved tab identity and served URL provenanc
 
 test('http-api: a base-URL keyed tab restores only its own conversation and reports the served URL', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-readpage-restore-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const conversationUrl = 'https://chatgpt.com/c/keyed-restored-conversation';
   await writeProjects({ gamma: { conversationUrl } }, stateDir);
   const navigated = [];
@@ -6991,7 +6969,7 @@ test('http-api: a base-URL keyed tab restores only its own conversation and repo
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServerAndRemoveState(server, stateDir));
   const port = server.address().port;
 
   const restored = await req({
@@ -7209,12 +7187,20 @@ function refuseRunRecordWrites(t, stateDir, runId) {
 
 test('http-api: wait request kinds count each /runs/wait request under what it asked, how it ended and how recently the run changed', { timeout: 20_000 }, async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-wait-kinds-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   let releaseFirst;
   let releaseLast;
   const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
   const lastGate = new Promise((resolve) => { releaseLast = resolve; });
-  t.after(() => { releaseFirst(); releaseLast(); });
+  const servers = [];
+  t.after(async () => {
+    releaseFirst();
+    releaseLast();
+    for (const s of servers) {
+      await s.close();
+      await s.server.flushToolUsage?.();
+    }
+    await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
   const controller = {
     runExclusive: async (fn) => await fn(),
     query: async ({ onProgress }) => {
@@ -7227,7 +7213,7 @@ test('http-api: wait request kinds count each /runs/wait request under what it a
     getUrl: async () => 'https://chatgpt.com/c/wait-kinds-conversation'
   };
   const api = await startWaitKindsServer({ stateDir, controller });
-  t.after(() => api.close());
+  servers.push(api);
   const runId = await api.submit();
 
   const r1 = await settledRevision(api, runId, 'first_step');
@@ -7297,7 +7283,7 @@ test('http-api: wait request kinds count each /runs/wait request under what it a
   // A second server on the same state reads the counts back and adds to them.
   await api.close();
   const api2 = await startWaitKindsServer({ stateDir, controller });
-  t.after(() => api2.close());
+  servers.push(api2);
   assert.deepEqual(await api2.kinds(), kinds);
   await api2.wait({ runId });
   assert.equal((await api2.kinds()).requests['missing/terminal/ended'], 2);
@@ -7305,10 +7291,8 @@ test('http-api: wait request kinds count each /runs/wait request under what it a
 
 test('http-api: a wait woken because the run\'s final status could not be saved counts as error', { timeout: 10_000 }, async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-wait-kinds-error-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   let failQuery;
   const failGate = new Promise((resolve) => { failQuery = resolve; });
-  t.after(() => failQuery());
   const controller = {
     runExclusive: async (fn) => await fn(),
     query: async ({ onProgress }) => {
@@ -7319,7 +7303,10 @@ test('http-api: a wait woken because the run\'s final status could not be saved 
     getUrl: async () => 'https://chatgpt.com/c/wait-kinds-error'
   };
   const api = await startWaitKindsServer({ stateDir, controller });
-  t.after(() => api.close());
+  t.after(async () => {
+    failQuery();
+    await closeAndRemove(api, stateDir);
+  });
   const runId = await api.submit();
   const revision = await settledRevision(api, runId, 'before_failure');
   const waiting = api.wait({ runId, afterRevision: revision, waitTimeoutMs: 10_000 });
@@ -7333,10 +7320,8 @@ test('http-api: a wait woken because the run\'s final status could not be saved 
 
 test('http-api: a retried run whose final write fails wakes its waiters with run_status_unconfirmed', { timeout: 10_000 }, async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-retry-unconfirmed-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   let failRetry;
   const retryGate = new Promise((resolve) => { failRetry = resolve; });
-  t.after(() => failRetry());
   let queries = 0;
   const controller = {
     query: async ({ onProgress }) => {
@@ -7349,7 +7334,10 @@ test('http-api: a retried run whose final write fails wakes its waiters with run
     getUrl: async () => 'https://chatgpt.com/c/retry-unconfirmed'
   };
   const api = await startWaitKindsServer({ stateDir, controller });
-  t.after(() => api.close());
+  t.after(async () => {
+    failRetry();
+    await closeAndRemove(api, stateDir);
+  });
   const firstRunId = await api.submit();
   await waitFor(async () => (await api.runOf(firstRunId))?.status === 'error', { timeoutMs: 2_000 });
   const retried = await req({ port: api.port, token: 'secret', method: 'POST', pth: '/runs/retry', body: { runId: firstRunId, fireAndForget: true } });
@@ -7365,10 +7353,8 @@ test('http-api: a retried run whose final write fails wakes its waiters with run
 
 test('http-api: a research run whose final write fails wakes its waiters with run_status_unconfirmed', { timeout: 10_000 }, async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-research-unconfirmed-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   let failResearch;
   const researchGate = new Promise((resolve) => { failResearch = resolve; });
-  t.after(() => failResearch());
   const controller = {
     runExclusive: async (fn) => await fn(),
     ensureReady: async () => ({ ok: true }),
@@ -7380,7 +7366,10 @@ test('http-api: a research run whose final write fails wakes its waiters with ru
     getUrl: async () => 'https://chatgpt.com/c/research-unconfirmed'
   };
   const api = await startWaitKindsServer({ stateDir, controller });
-  t.after(() => api.close());
+  t.after(async () => {
+    failResearch();
+    await closeAndRemove(api, stateDir);
+  });
   const started = await req({ port: api.port, token: 'secret', method: 'POST', pth: '/research', body: { key: 'wait-kinds', prompt: 'Investigate this.' } });
   assert.equal(started.res.status, 202);
   const runId = started.data.runId;
@@ -7394,7 +7383,6 @@ test('http-api: a research run whose final write fails wakes its waiters with ru
 
 test('http-api: tool usage is rewritten at most once per 10 seconds, and a flush writes at once', { timeout: 10_000 }, async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-usage-gap-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const writeFile = fs.writeFile;
   const usageTemp = path.join(stateDir, '.tool-usage.json.');
   let writes = 0;
@@ -7412,6 +7400,7 @@ test('http-api: tool usage is rewritten at most once per 10 seconds, and a flush
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
     await server.flushToolUsage();
+    await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
   const status = () => req({ port: server.address().port, token: 'fixture', method: 'GET', pth: '/status' });
 
@@ -7428,7 +7417,6 @@ test('http-api: tool usage is rewritten at most once per 10 seconds, and a flush
 
 test('http-api: an explicit tab cannot bypass ownership of the same logical key', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-key-alias-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const providerTabOperations = createProviderTabOperationLeases();
   let releaseFirst;
   let firstStarted = false;
@@ -7484,9 +7472,9 @@ test('http-api: an explicit tab cannot bypass ownership of the same logical key'
     }),
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => {
+  t.after(async () => {
     releaseFirst?.();
-    server.close();
+    await closeServerAndRemoveState(server, stateDir);
   });
 
   const firstPromise = req({
@@ -7577,7 +7565,7 @@ test('http-api: query packs context paths before forwarding to controller', asyn
     stateDir: dir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const r = await req({
@@ -7632,7 +7620,7 @@ test('http-api: query merges saved bundle inputs', async (t) => {
     stateDir: dir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const savedBundle = await req({
@@ -7702,7 +7690,7 @@ test('http-api: query with keyed tab uses default vendor metadata when no model 
     stateDir: dir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const r = await req({
@@ -7787,7 +7775,7 @@ test('http-api: image-generation queries prefer the default image project and do
     }),
     getStatus: async () => ({ ok: true, url: currentUrl, blocked: false, promptVisible: true, kind: null, tabs: tabs.listTabs() })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const r = await req({
@@ -7889,7 +7877,7 @@ test('http-api: image-generation queries without an explicit key use the dedicat
     }),
     getStatus: async () => ({ ok: true, url: currentUrlByTab.t0, blocked: false, promptVisible: true, kind: null, tabs: tabs.listTabs() })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const r = await req({
@@ -7974,9 +7962,9 @@ test('http-api: image-generation queries use the image-key scope instead of rese
     }),
     getStatus: async () => ({ ok: true, url: 'https://chatgpt.com/', blocked: false, promptVisible: true, kind: null, tabs: tabs.listTabs() })
   });
-  t.after(() => {
+  t.after(async () => {
     releaseDefaultQuery?.();
-    server.close();
+    await closeServer(server);
   });
   const port = server.address().port;
 
@@ -8024,7 +8012,7 @@ test('http-api: bundle save/list/get/delete work', async (t) => {
     stateDir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const saved = await req({
@@ -8080,7 +8068,7 @@ test('http-api: bundles/save rejects relative local paths on the direct HTTP sur
     stateDir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const saved = await req({
@@ -8118,7 +8106,7 @@ test('http-api: query returns 404 for missing bundle', async (t) => {
     stateDir: dir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const resp = await req({
@@ -8151,7 +8139,7 @@ test('http-api: get bundle returns 404 when missing', async (t) => {
     stateDir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const resp = await req({
@@ -8188,7 +8176,7 @@ test('http-api: query returns 400 for missing context path', async (t) => {
     stateDir: dir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const r = await req({
@@ -8227,7 +8215,7 @@ test('http-api: query returns 400 for missing explicit attachment path', async (
     stateDir: dir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const r = await req({
@@ -8265,7 +8253,7 @@ test('http-api: query rejects relative local paths on the direct HTTP surface', 
     stateDir: dir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const r = await req({
@@ -8310,7 +8298,7 @@ test('http-api: invalid query input does not consume rate-limit budget', async (
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 1, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const bad = await req({
@@ -8371,7 +8359,7 @@ test('http-api: artifacts save/list/open-folder work', async (t) => {
     },
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const saved = await req({
@@ -8432,7 +8420,7 @@ test('http-api: artifacts open-folder ignores blank scoped selectors and opens g
     },
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const openedResp = await req({
@@ -8470,7 +8458,7 @@ test('http-api: artifacts save rejects invalid mode', async (t) => {
     stateDir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const resp = await req({
@@ -8522,7 +8510,7 @@ test('http-api: artifacts save routes model hint to the requested vendor tab', a
     stateDir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const resp = await req({
@@ -8566,7 +8554,7 @@ test('http-api: artifacts save fails cleanly before partial writes when controll
     stateDir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const saved = await req({
@@ -8615,7 +8603,7 @@ test('http-api: artifacts save fails if controller reports a non-existent artifa
     stateDir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const saved = await req({
@@ -8667,7 +8655,7 @@ test('http-api: artifacts save rejects files outside the tab artifacts directory
     stateDir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const saved = await req({
@@ -8721,7 +8709,7 @@ test('http-api: artifacts save rejects symlink escape outside the tab artifacts 
     stateDir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const saved = await req({
@@ -8780,7 +8768,7 @@ test('http-api: artifacts save rejects mixed candidates atomically when one is a
     stateDir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const saved = await req({
@@ -8834,7 +8822,7 @@ test('http-api: artifacts save rejects hard-link escape outside the tab artifact
     stateDir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const saved = await req({
@@ -8886,7 +8874,7 @@ test('http-api: artifacts list without tab scope returns global artifacts', asyn
     stateDir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   await req({
@@ -8935,7 +8923,7 @@ test('http-api: watch-folder list/open/scan work', async (t) => {
     onScanWatchFolder: async () => ({ folderPath: path.join(stateDir, 'watch-folders', 'inbox'), ingested: [{ id: 'a1' }] }),
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const listed = await req({ port, token: 'secret', method: 'GET', pth: '/watch-folders/list' });
@@ -8981,7 +8969,7 @@ test('http-api: watch-folder add/delete work', async (t) => {
     },
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const addResp = await req({
@@ -9027,7 +9015,7 @@ test('http-api: watch-folder add rejects filesystem root', async (t) => {
     },
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const resp = await req({
@@ -9063,7 +9051,7 @@ test('http-api: watch-folder add rejects file paths cleanly', async (t) => {
     },
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const resp = await req({
@@ -9099,7 +9087,7 @@ test('http-api: watch-folders/add rejects relative paths on the direct HTTP surf
     },
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const resp = await req({
@@ -9134,7 +9122,7 @@ test('http-api: opening unknown watch folder returns 404', async (t) => {
     onWatchFoldersList: async () => [{ name: 'inbox', path: path.join(stateDir, 'watch-folders', 'inbox') }],
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const resp = await req({
@@ -9172,7 +9160,7 @@ test('http-api: query returns vendor-specific context budget', async (t) => {
     stateDir: dir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const r = await req({
@@ -9211,7 +9199,7 @@ test('http-api: query returns effective override context budget metadata', async
     stateDir: dir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const r = await req({
@@ -9262,7 +9250,7 @@ test('http-api: query reports context limits held to their caps and derives chun
     stateDir: dir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const capped = await req({
@@ -9316,7 +9304,7 @@ test('http-api: query ignores invalid non-positive context budget overrides', as
     stateDir: dir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const r = await req({
@@ -9378,7 +9366,7 @@ test('http-api: non-positive timeoutMs values fall back to safe defaults', async
     stateDir: dir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const ready = await req({
@@ -9457,7 +9445,7 @@ test('http-api: oversized numeric overrides are clamped to bounded ceilings', as
     stateDir: dir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const queried = await req({
@@ -9512,9 +9500,6 @@ test('http-api: oversized numeric overrides are clamped to bounded ceilings', as
 
 test('http-api: research export forces the controller export path and registers the markdown artifact', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-research-export-'));
-  t.after(async () => {
-    await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  });
 
   const seen = [];
   const controller = {
@@ -9547,7 +9532,7 @@ test('http-api: research export forces the controller export path and registers 
     stateDir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServerAndRemoveState(server, stateDir));
   const port = server.address().port;
 
   const exported = await req({
@@ -9607,7 +9592,7 @@ test('http-api: query model hint routes to a vendor-scoped tab when default tab 
     stateDir: dir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const r = await req({
@@ -9650,7 +9635,7 @@ test('http-api: query rejects unknown vendor hint', async (t) => {
     stateDir: '/tmp',
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const r = await req({
@@ -9872,7 +9857,7 @@ test('http-api: ensure-ready timeout maps to 408 with details', async (t) => {
     stateDir: '/tmp',
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const r = await req({ port, token: 'secret', method: 'POST', pth: '/ensure-ready', body: { timeoutMs: 1000 } });
@@ -9883,7 +9868,6 @@ test('http-api: ensure-ready timeout maps to 408 with details', async (t) => {
 
 test('http-api: a query that times out waiting for a blocked prompt ends as a finished error run', { timeout: 10_000 }, async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-blocked-timeout-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const controller = {
     query: async () => {
       const err = new Error('timeout_waiting_for_prompt');
@@ -9893,7 +9877,7 @@ test('http-api: a query that times out waiting for a blocked prompt ends as a fi
     getUrl: async () => 'https://chatgpt.com/'
   };
   const api = await startWaitKindsServer({ stateDir, controller });
-  t.after(() => api.close());
+  t.after(() => closeAndRemove(api, stateDir));
   const runId = await api.submit();
   const run = await waitFor(async () => {
     const current = await api.runOf(runId);
@@ -9960,10 +9944,7 @@ test('http-api: query returns 429 when maxInflightQueries exceeded', async (t) =
   });
   t.after(async () => {
     release();
-    server.closeAllConnections();
-    await new Promise((resolve) => server.close(resolve));
-    await server.flushToolUsage();
-    await fs.rm(stateDir, { recursive: true, force: false });
+    await closeServerAndRemoveState(server, stateDir);
   });
   const port = server.address().port;
 
@@ -9974,7 +9955,7 @@ test('http-api: query returns 429 when maxInflightQueries exceeded', async (t) =
   assert.equal(q2.res.status, 429);
   assert.equal(q2.data.error, 'rate_limited');
   assert.equal(q2.data.reason, 'provider_slot');
-  assert.equal(q2.data.legacyReason, 'max_inflight');
+  assert.equal(Object.hasOwn(q2.data, 'legacyReason'), false);
   assert.equal(q2.data.providerSlots.activeLeases.length, 1);
 
   // The first query still holds the only slot, so the server must refuse the
@@ -9995,7 +9976,7 @@ test('http-api: query returns 429 when maxInflightQueries exceeded', async (t) =
   assert.equal(startedBeforeRelease, 1);
   assert.equal(q3.res.status, 429);
   assert.equal(q3.data.reason, 'provider_slot');
-  assert.equal(q3.data.legacyReason, 'max_inflight');
+  assert.equal(Object.hasOwn(q3.data, 'legacyReason'), false);
 });
 
 test('http-api: fire-and-forget query queues for provider slot and can be stopped before send', async (t) => {
@@ -10052,7 +10033,7 @@ test('http-api: fire-and-forget query queues for provider slot and can be stoppe
     getStatus: async () => ({ ok: true }),
     getSettings: async () => ({ maxInflightQueries: 1, maxQueriesPerMinute: 999, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const q1 = req({ port, token: 'secret', method: 'POST', pth: '/query', body: { key: 'q1', prompt: 'hold slot' } });
@@ -10139,7 +10120,10 @@ test('http-api: fire-and-forget query stopped before provider-slot admission nev
       return { maxInflightQueries: 1, maxQueriesPerMinute: 999, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false };
     }
   });
-  t.after(() => server.close());
+  t.after(async () => {
+    releaseAdmission?.();
+    await closeServer(server);
+  });
   const port = server.address().port;
 
   const started = await req({ port, token: 'secret', method: 'POST', pth: '/query', body: { key: 'pre-slot', prompt: 'stop before slot', fireAndForget: true } });
@@ -10225,7 +10209,7 @@ test('http-api: research stopped before active tab resolution never sends', asyn
     getStatus: async () => ({ ok: true }),
     getSettings: async () => ({ maxInflightQueries: 1, maxQueriesPerMinute: 999, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const started = await req({ port, token: 'secret', method: 'POST', pth: '/research', body: { key: 'research-stop', prompt: 'stop before tab' } });
@@ -10274,7 +10258,7 @@ test('http-api: query pacing returns 429 with retryAfterMs when max wait is 0', 
     getStatus: async () => ({ ok: true }),
     getSettings: async () => ({ maxInflightQueries: 10, maxQueriesPerMinute: 999, minTabGapMs: 5_000, minGlobalGapMs: 0, showTabsByDefault: false })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const q1 = await req({ port, token: 'secret', method: 'POST', pth: '/query', body: { prompt: 'hi' } });
@@ -10310,7 +10294,7 @@ test('http-api: invalid tabId returns 404', async (t) => {
     stateDir: '/tmp',
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const r = await req({ port, token: 'secret', method: 'POST', pth: '/read-page', body: { tabId: 'nope', maxChars: 10 } });
@@ -10336,7 +10320,7 @@ test('http-api: default tab cannot be closed', async (t) => {
     stateDir: '/tmp',
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const r = await req({ port, token: 'secret', method: 'POST', pth: '/tabs/close', body: { tabId: 't0' } });
@@ -10364,7 +10348,7 @@ test('http-api: tab_closed returns 409', async (t) => {
     stateDir: '/tmp',
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const r = await req({ port, token: 'secret', method: 'POST', pth: '/read-page', body: { tabId: 't0', maxChars: 10 } });
@@ -10385,7 +10369,7 @@ test('http-api: rotate-token updates auth', async (t) => {
     stateDir: dir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const r1 = await req({ port, token: 'old', method: 'POST', pth: '/rotate-token' });
@@ -10411,7 +10395,7 @@ test('http-api: shutdown calls onShutdown', async (t) => {
     },
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const r = await req({ port, token: 'secret', method: 'POST', pth: '/shutdown', body: { scope: 'app' } });
@@ -10453,7 +10437,7 @@ test('http-api: query rate limits (qpm + inflight)', async (t) => {
       return { maxInflightQueries: 2, maxQueriesPerMinute: 1, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false };
     }
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const r1 = await req({ port, token: 'secret', method: 'POST', pth: '/query', body: { prompt: 'hi', attachments: [] } });
@@ -10488,7 +10472,7 @@ test('http-api: query rate limits (qpm + inflight)', async (t) => {
   const p2Res = await p2;
   assert.equal(p2Res.res.status, 429);
   assert.equal(p2Res.data.reason, 'provider_slot');
-  assert.equal(p2Res.data.legacyReason, 'max_inflight');
+  assert.equal(Object.hasOwn(p2Res.data, 'legacyReason'), false);
 
   resolveHang();
   const p1Res = await p1;
@@ -10518,7 +10502,7 @@ test('http-api: send uses governor too', async (t) => {
     getStatus: async () => ({ ok: true }),
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: qpm, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const r1 = await req({ port, token: 'secret', method: 'POST', pth: '/send', body: { text: 'hi', stopAfterSend: true } });
@@ -10562,10 +10546,7 @@ test('http-api: send runs the real controller inside the route lock instead of w
     getStatus: async () => ({ ok: true }),
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false })
   });
-  t.after(() => {
-    server.closeAllConnections?.();
-    server.close();
-  });
+  t.after(() => closeServer(server));
   await req({ port: server.address().port, token: 'secret', method: 'POST', pth: '/send', body: { text: 'hi', timeoutMs: 200 } });
   assert.ok(pageReads > 0, 'send never reached the page');
 });
@@ -10676,7 +10657,7 @@ test('http-api: idle sweep closes unused tabs but not the default tab or one who
     idleTabCloseMs: 1,
     idleTabSweepMs: 10
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
 
   await waitFor(() => closed.includes('t1'));
   await new Promise((resolve) => setTimeout(resolve, 50));
@@ -10715,7 +10696,7 @@ test('http-api: a finished query marks its tab used, so idle time starts when th
     stateDir: dir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
 
   const r = await req({ port: server.address().port, token: 'secret', method: 'POST', pth: '/query', body: { prompt: 'hi' } });
   assert.equal(r.res.status, 200);
@@ -10747,7 +10728,7 @@ test('http-api: a query result that reports a missing prompt line keeps it on th
     stateDir: dir,
     getStatus: async () => ({ ok: true })
   });
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const port = server.address().port;
 
   const r = await req({ port, token: 'secret', method: 'POST', pth: '/query', body: { prompt: 'line one\nline two' } });
@@ -10823,7 +10804,7 @@ test('http-api: a mode recheck verifies a finished unverified run from its saved
       getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
       getStatus: async ({ tabId }) => ({ ok: true, tabId, url: currentUrl, blocked: false, promptVisible: true, kind: null, tabs: tabs.listTabs() })
     });
-    t.after(() => server.close());
+    t.after(() => closeServer(server));
     const port = server.address().port;
     return { navigations, reads, recheck: async (runId) => await req({ port, token: 'secret', method: 'POST', pth: '/runs/recheck-mode', body: { runId } }), get: async (runId) => await req({ port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId } }) };
   };
@@ -10946,6 +10927,7 @@ test('http-api: a mode recheck verifies a finished unverified run from its saved
     let release;
     const reading = new Promise((resolve) => { entered = resolve; });
     const held = new Promise((resolve) => { release = resolve; });
+    t.after(() => release?.());
     const api = await startWith(t, stateDir, async () => { entered(); await held; return evidence('gpt-5-6-pro'); });
 
     const first = api.recheck('run-overlap');
@@ -11382,8 +11364,11 @@ async function runAfterRestart(t, save) {
   // lands before its directory is removed.
   t.after(async () => {
     release();
-    await waitFor(async () => (await first.runOf(runId))?.finishedAt, { timeoutMs: 5_000 });
-    await closeAndRemove(first, stateDir);
+    try {
+      await waitFor(async () => (await first.runOf(runId))?.finishedAt, { timeoutMs: 5_000 });
+    } finally {
+      await closeAndRemove(first, stateDir);
+    }
   });
   await reachedCut;
   await fs.cp(path.join(stateDir, 'runs'), path.join(restartedDir, 'runs'), { recursive: true });

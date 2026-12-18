@@ -11,6 +11,16 @@ export function getTabIdFromUrl(url) {
   return tabId || null;
 }
 
+export function hasScopedTabSelector(body, url = null) {
+  return !!(
+    trimOrNull(body?.tabId) ||
+    trimOrNull(body?.key) ||
+    trimOrNull(body?.vendorId) ||
+    trimOrNull(body?.model) ||
+    (url ? getTabIdFromUrl(url) : null)
+  );
+}
+
 export function positiveIntOr(value, fallback, max = Number.POSITIVE_INFINITY) {
   const n = Number(value);
   if (!Number.isFinite(n) || n <= 0) return fallback;

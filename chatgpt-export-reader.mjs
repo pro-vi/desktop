@@ -11,8 +11,8 @@ import {
   parseSha256
 } from './conversation-catalog-contract.mjs';
 import {
-  parseChatGptConversationId,
-  parseProfileScopeId
+  parseProfileScopeId,
+  parseProviderConversationId
 } from './conversation-identity.mjs';
 import {
   TRANSCRIPT_TURN_MAX_TEXT_CHARS,
@@ -717,7 +717,7 @@ function identityForRecord(record, profileScopeId) {
   const value = hasId ? record.id : record.conversation_id;
   let providerConversationId;
   try {
-    providerConversationId = parseChatGptConversationId(value);
+    providerConversationId = parseProviderConversationId(value);
   } catch {
     throw readerError('export_malformed_identity');
   }

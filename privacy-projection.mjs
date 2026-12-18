@@ -153,7 +153,7 @@ const SAFE_ERROR_DATA_KEYS = Object.freeze([
   // Run lifecycle, pacing, timeouts, staging, and browser UI diagnostics
   'runId', 'stage', 'failureStage', 'phase', 'step', 'pageVisibility',
   'blocked', 'blockedKind', 'submission', 'previousSubmission',
-  'activeQuery', 'providerSlots', 'retryAfterMs', 'legacyReason',
+  'activeQuery', 'providerSlots', 'retryAfterMs',
   'timeoutMs', 'limitMs', 'durationMs', 'elapsedMs', 'waitedMs', 'maxBytes', 'actualBytes', 'maxChars', 'actualChars', 'limit',
   'count', 'index', 'userTurns', 'assistantTurns', 'expectedChars', 'stagedChars', 'firstDifference',
   'missing', 'extra', 'unexpected', 'draftAttachments', 'pendingText',

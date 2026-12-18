@@ -190,6 +190,7 @@ export function createRunRecords({
       // of waiters on the run right now.
       noteWaitersOnOneRun(failureWaiters.size);
       timer = setTimeout(() => finish('timeout', runStore.get(initial.id)), timeout);
+      timer.unref?.();
     });
   };
 

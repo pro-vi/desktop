@@ -274,6 +274,8 @@ export async function openComposerAction(
     last = snap;
     if (snap?.reason === 'research_option_absent_in_menu') return snap;
     if (snap?.action === 'click_item') return snap;
+    if (snap?.action === 'file_input_ready' || snap?.action === 'upload_menu_item_ready') return snap;
+    if (snap?.reason === 'upload_file_input_not_available') return snap;
     if (snap?.action === 'pointer_item' && snap?.rect?.w > 0 && snap?.rect?.h > 0) {
       const cx = Math.round(snap.rect.x + Math.max(6, Math.min(snap.rect.w - 6, snap.rect.w / 2)));
       const cy = Math.round(snap.rect.y + Math.max(6, Math.min(snap.rect.h - 6, snap.rect.h / 2)));

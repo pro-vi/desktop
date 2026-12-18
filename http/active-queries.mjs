@@ -1,4 +1,4 @@
-import { locationFromConversationUrl, projectUrlForLocation } from '../chatgpt-location.mjs';
+import { locationFromConversationUrl, projectUrlForLocation } from '../provider-location.mjs';
 import { providerTabOperationEvidence } from '../provider-tab-operation-leases.mjs';
 import { isTerminalRunStatus } from '../run-lifecycle.mjs';
 import { runFailureFor, runFailureLabel, savedRunSubmission } from '../run-failure.mjs';
@@ -338,7 +338,6 @@ export function createActiveQueries({
     const err = new Error('rate_limited');
     err.data = {
       reason: 'provider_slot',
-      legacyReason: 'max_inflight',
       retryAfterMs: Number(error?.data?.retryAfterMs || 250) || 250,
       providerSlots: providerSlots.snapshot()
     };
@@ -425,38 +424,42 @@ export function createActiveQueries({
     }
   };
 
+  const finalizePreProviderStop = async ({ id, tabId = null, active = null, durable = null, failure, detail, stoppedAt }) => {
+    let stoppedActive = active;
+    const outcome = {
+      status: 'stopped',
+      label: runFailureLabel(failure),
+      detail,
+      failure,
+      source: active?.source || durable?.source || 'http',
+      kind: active?.kind || durable?.kind || 'query',
+      finishedAt: stoppedAt,
+      durationMs: Math.max(0, stoppedAt - Number(active?.startedAt || durable?.startedAt || stoppedAt))
+    };
+    if (tabId) {
+      stoppedActive = patchActiveQuery(tabId, { stopRequested: true, stopRequestedAt: stoppedAt }) || active;
+      setLastOutcome(tabId, outcome);
+      clearActiveQuery(tabId, id);
+    }
+    await durableRunFinalizeFromOutcome(id, outcome);
+    return stoppedActive;
+  };
+
   const stopQueuedProviderRun = async ({ runId, reason = 'user_stop' } = {}) => {
     const id = String(runId || '').trim();
     if (!id) return null;
     const cancelled = providerSlots.cancelQueued(id, { reason });
     if (!cancelled.cancelled) return null;
     const active = activeQueryByRunId(id);
-    let stoppedActive = active;
     const stoppedAt = Date.now();
     const failure = runFailureFor({ code: 'provider_slot_cancelled', submission: 'not-submitted' });
-    if (active?.tabId) {
-      stoppedActive = patchActiveQuery(active.tabId, { stopRequested: true, stopRequestedAt: stoppedAt }) || active;
-      setLastOutcome(active.tabId, {
-        status: 'stopped',
-        label: runFailureLabel(failure),
-        detail: 'Queued run stopped before a provider slot opened.',
-        source: active.source || 'http',
-        kind: active.kind || 'query',
-        finishedAt: stoppedAt,
-        durationMs: Math.max(0, stoppedAt - Number(active.startedAt || stoppedAt)),
-        failure
-      });
-      clearActiveQuery(active.tabId, id);
-    }
-    await durableRunFinalizeFromOutcome(id, {
-      status: 'stopped',
-      label: runFailureLabel(failure),
-      detail: 'Queued run stopped before a provider slot opened.',
+    const stoppedActive = await finalizePreProviderStop({
+      id,
+      tabId: active?.tabId || null,
+      active,
       failure,
-      source: active?.source || 'http',
-      kind: active?.kind || 'query',
-      finishedAt: stoppedAt,
-      durationMs: Math.max(0, stoppedAt - Number(active?.startedAt || stoppedAt))
+      detail: 'Queued run stopped before a provider slot opened.',
+      stoppedAt
     });
     return { cancelled, active: stoppedActive };
   };
@@ -473,38 +476,22 @@ export function createActiveQueries({
     const stoppedAt = Date.now();
     preProviderStops.set(id, { reason, stoppedAt });
     const tabId = active?.tabId || durable?.tabId || null;
-    let stoppedActive = active;
     // No provider slot was leased, so no send step has begun; the record's
     // saved evidence (a Dot run's checkpoint) says how far a send got.
     const failure = runFailureFor({ code: 'query_aborted', submission: savedRunSubmission(durable) });
-    if (tabId) {
-      stoppedActive = patchActiveQuery(tabId, { stopRequested: true, stopRequestedAt: stoppedAt }) || active;
-      setLastOutcome(tabId, {
-        status: 'stopped',
-        label: runFailureLabel(failure),
-        detail: 'Run stopped before a provider request was sent.',
-        source: active?.source || durable?.source || 'http',
-        kind: active?.kind || durable?.kind || 'query',
-        finishedAt: stoppedAt,
-        durationMs: Math.max(0, stoppedAt - Number(active?.startedAt || durable?.startedAt || stoppedAt)),
-        failure
-      });
-      clearActiveQuery(tabId, id);
-    }
-    await durableRunFinalizeFromOutcome(id, {
-      status: 'stopped',
-      label: runFailureLabel(failure),
-      detail: 'Run stopped before a provider request was sent.',
+    const stoppedActive = await finalizePreProviderStop({
+      id,
+      tabId,
+      active,
+      durable,
       failure,
-      source: active?.source || durable?.source || 'http',
-      kind: active?.kind || durable?.kind || 'query',
-      finishedAt: stoppedAt,
-      durationMs: Math.max(0, stoppedAt - Number(active?.startedAt || durable?.startedAt || stoppedAt))
+      detail: 'Run stopped before a provider request was sent.',
+      stoppedAt
     });
     return { active: stoppedActive, run: durable, stoppedAt };
   };
 
-  const stopActiveQuery = async ({ tabId, runId = null }) => {
+  const stopActiveQuery = async ({ tabId = null, runId = null, resolveTabId = null } = {}) => {
     if (runId) {
       const queuedStop = await stopQueuedProviderRun({ runId, reason: 'user_stop' });
       if (queuedStop) {
@@ -531,14 +518,19 @@ export function createActiveQueries({
         };
       }
     }
-    const active = patchActiveQuery(tabId, { stopRequested: true, stopRequestedAt: Date.now() }) || null;
+    const effectiveTabId =
+      tabId ||
+      (runId ? activeQueryByRunId(runId)?.tabId || null : null) ||
+      (typeof resolveTabId === 'function' ? await resolveTabId() : null);
+    const active = patchActiveQuery(effectiveTabId, { stopRequested: true, stopRequestedAt: Date.now() }) || null;
     if (active?.providerSlot?.status === 'queued') {
       const queuedStop = await stopQueuedProviderRun({ runId: active.id, reason: 'user_stop' });
       if (!queuedStop) {
         const pendingStop = await stopPendingProviderRun({ runId: active.id, reason: 'user_stop' });
         return {
           ok: true,
-          tabId,
+          tabId: effectiveTabId,
+          runId: active.id,
           requested: !!pendingStop,
           clicked: false,
           activeQuery: pendingStop?.active || active || null,
@@ -547,10 +539,11 @@ export function createActiveQueries({
       }
       return {
         ok: true,
-        tabId,
+        tabId: effectiveTabId,
+        runId: active.id,
         requested: true,
         clicked: false,
-        activeQuery: activeQueries.get(tabId) || active || null,
+        activeQuery: queuedStop.active || activeQueries.get(effectiveTabId) || active || null,
         runtime: runtimeSnapshot()
       };
     }
@@ -558,23 +551,24 @@ export function createActiveQueries({
       const pendingStop = await stopPendingProviderRun({ runId: active.id, reason: 'user_stop' });
       return {
         ok: true,
-        tabId,
+        tabId: effectiveTabId,
+        runId: active.id,
         requested: !!pendingStop,
         clicked: false,
         activeQuery: pendingStop?.active || active || null,
         runtime: runtimeSnapshot()
       };
     }
-    const controller = tabs.getControllerById(tabId);
+    const controller = tabs.getControllerById(effectiveTabId);
     const stopped = typeof controller?.requestStop === 'function'
       ? await controller.requestStop({ reason: 'user_stop' })
       : { ok: true, requested: false, clicked: false };
     return {
       ok: true,
-      tabId,
+      tabId: effectiveTabId,
       requested: !!stopped?.requested || !!active,
       clicked: !!stopped?.clicked,
-      activeQuery: activeQueries.get(tabId) || active || null,
+      activeQuery: activeQueries.get(effectiveTabId) || active || null,
       runtime: runtimeSnapshot()
     };
   };

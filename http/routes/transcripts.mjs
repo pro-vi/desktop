@@ -4,6 +4,7 @@ import { SUPPORTED_PROVIDER_IDS } from '../../providers/descriptors.mjs';
 import { assertNoForbiddenSecrets } from '../../privacy-projection.mjs';
 import {
   LIBRARY_LOCAL_ID_PATTERN,
+  formatConversationIdentity,
   identityFromOwnedLocation,
   parseProfileScopeId
 } from '../../conversation-identity.mjs';
@@ -154,7 +155,7 @@ function safeCatalogImportSummary(value) {
 }
 
 export function createTranscriptRoutes({
-  tabs, defaultTabId, vendors, transcriptSync, transcriptRead, transcriptQuery = null, catalogSync, requestExportGrant,
+  tabs, defaultTabId, vendors, transcriptSync, transcriptRead, transcriptQuery = null, localArtifactIndex = null, catalogSync, requestExportGrant,
   scopesForListedTab, distinctScopes, reserveOperationScopes, releaseOperationScopes, assertTabNotBusy
 }) {
   return {
@@ -427,9 +428,21 @@ export function createTranscriptRoutes({
         }
         if (body.confirm !== true) throw transcriptRequestError('transcript_confirmation_required');
         if (!transcriptSync || typeof transcriptSync.forget !== 'function') throw transcriptRequestError('transcript_service_unavailable');
+        const existingSource = typeof transcriptSync.list === 'function'
+          ? (await transcriptSync.list().catch(() => [])).find((item) => item?.id === body.sourceId) || null
+          : null;
         const outcome = await transcriptSync.forget(body.sourceId);
-        if (outcome?.revokedLifetimeId && typeof transcriptQuery?.onSourceForgotten === 'function') {
-          transcriptQuery.onSourceForgotten(outcome.revokedLifetimeId);
+        // Fallback cleanup for lightweight test stubs that bypass createTranscriptSyncService's forget hooks.
+        if (outcome?.revokedLifetimeId) {
+          if (typeof transcriptQuery?.onSourceForgotten === 'function') {
+            const identityKey = existingSource?.identity
+              ? formatConversationIdentity(existingSource.identity)
+              : null;
+            transcriptQuery.onSourceForgotten(outcome.revokedLifetimeId, identityKey);
+          }
+          if (existingSource?.identity && typeof localArtifactIndex?.removeByIdentity === 'function') {
+            await localArtifactIndex.removeByIdentity(existingSource.identity).catch(() => {});
+          }
         }
         if (outcome && typeof outcome === 'object') {
           const { revokedLifetimeId: _revoked, ...publicOutcome } = outcome;

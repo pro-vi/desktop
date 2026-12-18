@@ -13,7 +13,7 @@ import {
   parseTurnFileDescriptor,
   revalidationMatchesFileDescriptor
 } from '../conversation-artifact-contract.mjs';
-import { identityFromOwnedLocation, canonicalIdentityKey } from '../conversation-identity.mjs';
+import { formatConversationIdentity, identityFromOwnedLocation } from '../conversation-identity.mjs';
 import {
   LIBRARY_BLOB_SCHEMA_VERSION,
   LIBRARY_BLOB_SCHEMA_VERSION_V2,
@@ -148,7 +148,7 @@ test('transcript v2 stores, verifies, and projects ChatGPT, Gemini, and Kimi sna
     assert.deepEqual(loaded, snapshot);
 
     const model = projectSnapshotToQueryModel(loaded);
-    assert.equal(model.identityKey, canonicalIdentityKey(fixture.identity));
+    assert.equal(model.identityKey, formatConversationIdentity(fixture.identity));
     assert.equal(model.turns[0].attachments.length, 1);
     assert.equal(model.turns[1].artifacts.length, 1);
     assert.match(model.turns[0].attachments[0].fileKey, /^ca2_[a-f0-9]{64}$/);

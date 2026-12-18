@@ -38,6 +38,7 @@ const TRANSCRIPT_HTTP_STATUS_BY_ERROR_CODE = createStatusMap([
   ]],
   [409, [
     'key_vendor_mismatch',
+    'conversation_scope_mismatch',
     'owned_conversation_required',
     'tab_busy',
     'tab_closed',
@@ -53,6 +54,7 @@ const TRANSCRIPT_HTTP_STATUS_BY_ERROR_CODE = createStatusMap([
     'transcript_mutation_pending',
     'transcript_source_forgotten',
     'transcript_stale_capture',
+    'transcript_commit_stale_generation',
     'conversation_navigation_changed',
     'transcript_capture_incomplete',
     'transcript_commit_incomplete_capture'

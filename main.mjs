@@ -38,7 +38,6 @@ import { createTranscriptQueryService } from './transcript-query-service.mjs';
 import { createProviderTabOperationLeases } from './provider-tab-operation-leases.mjs';
 import { TabManager } from './tab-manager.mjs';
 import {
-  createChatGptTranscriptCapture,
   createProviderTranscriptCapturePort,
   createTranscriptSyncService
 } from './transcript-sync.mjs';
@@ -320,11 +319,19 @@ async function main() {
     routeVerifier: createChatGptRouteVerifier({ tabs, providerTabOperations }),
     onChanged: emitLibraryChanged
   });
+  const localArtifactIndex = createLocalArtifactIndex({ stateDir });
+  const tailCaptureCache = createTailCaptureCache();
+  const transcriptCapturePort = createProviderTranscriptCapturePort({ tabs, providerTabOperations });
   const transcriptSync = createTranscriptSyncService({
     store: transcriptStore,
     blobs: transcriptBlobs,
-    capture: createChatGptTranscriptCapture({ tabs, providerTabOperations }),
+    capture: transcriptCapturePort,
     providerTabOperations,
+    localArtifactIndex,
+    tailCache: tailCaptureCache,
+    onSourceForgotten: ({ revokedLifetimeId, identityKey }) => {
+      transcriptQuery?.onSourceForgotten?.(revokedLifetimeId, identityKey);
+    },
     onChanged: emitLibraryChanged
   });
   const transcriptRead = createTranscriptReadService({
@@ -332,15 +339,13 @@ async function main() {
     imported: catalogStore,
     blobs: transcriptBlobs
   });
-  const localArtifactIndex = createLocalArtifactIndex({ stateDir });
-  const tailCaptureCache = createTailCaptureCache();
   transcriptQuery = createTranscriptQueryService({
     store: transcriptStore,
     blobs: transcriptBlobs,
     imported: catalogStore,
     tailCache: tailCaptureCache,
     localArtifactIndex,
-    capturePort: createProviderTranscriptCapturePort({ tabs, providerTabOperations }),
+    capturePort: transcriptCapturePort,
     resolveSource: transcriptSync.resolveSource
   });
 

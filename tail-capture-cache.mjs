@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { canonicalIdentityKey } from './conversation-identity.mjs';
+import { formatConversationIdentity } from './conversation-identity.mjs';
 import { sameConversationDocumentUrl } from './provider-location.mjs';
 import { assertNoForbiddenSecrets } from './privacy-projection.mjs';
 
@@ -17,7 +17,7 @@ export function createTailCaptureCache({
   const revokedLifetimes = new Set();
 
   function keyFor(identity) {
-    return typeof identity === 'string' ? identity : canonicalIdentityKey(identity);
+    return typeof identity === 'string' ? identity : formatConversationIdentity(identity);
   }
 
   function pruneExpired() {

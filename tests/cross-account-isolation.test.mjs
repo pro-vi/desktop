@@ -4,7 +4,9 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
-import { canonicalIdentityKey } from '../conversation-identity.mjs';
+import * as conversationIdentity from '../conversation-identity.mjs';
+import { formatConversationIdentity, parseConversationIdentity } from '../conversation-identity.mjs';
+import { chatgptLocation, isValidProfileScopeId } from '../providers/chatgpt/location.mjs';
 import { createPrivateLibraryBlobStore } from '../library-blob-store.mjs';
 import { locationFromConversationUrl } from '../provider-location.mjs';
 import { createProviderTabOperationLeases } from '../provider-tab-operation-leases.mjs';
@@ -79,8 +81,8 @@ test('cross-account isolation: Kimi .ai and .com sharing equal conversation id s
   assert.equal(resCom.status, 'resolved');
   assert.equal(resCom.created, true);
   assert.notEqual(resAi.source.id, resCom.source.id);
-  assert.equal(canonicalIdentityKey(resAi.source.identity), 'kimi/profile-main:kimi-ai/shared-id-99');
-  assert.equal(canonicalIdentityKey(resCom.source.identity), 'kimi/profile-main:kimi-com/shared-id-99');
+  assert.equal(formatConversationIdentity(resAi.source.identity), 'kimi/profile-main:kimi-ai/shared-id-99');
+  assert.equal(formatConversationIdentity(resCom.source.identity), 'kimi/profile-main:kimi-com/shared-id-99');
 
   // Re-resolving each returns its own source without aliasing.
   const againAi = await service.resolveSource({ key: 'kimi-ai-key', location: locAi });
@@ -155,8 +157,8 @@ test('cross-account isolation: Gemini /app/ and /u/1/app/ sharing equal conversa
   const res0 = await service.resolveSource({ key: 'gem-0', location: loc0 });
   const res1 = await service.resolveSource({ key: 'gem-1', location: loc1 });
   assert.notEqual(res0.source.id, res1.source.id);
-  assert.equal(canonicalIdentityKey(res0.source.identity), 'gemini/profile-main:acct-0/0123456789abcdef');
-  assert.equal(canonicalIdentityKey(res1.source.identity), 'gemini/profile-main:acct-1/0123456789abcdef');
+  assert.equal(formatConversationIdentity(res0.source.identity), 'gemini/profile-main:acct-0/0123456789abcdef');
+  assert.equal(formatConversationIdentity(res1.source.identity), 'gemini/profile-main:acct-1/0123456789abcdef');
 
   const sync0 = await service.sync(res0.source.id);
   const sync1 = await service.sync(res1.source.id);
@@ -172,4 +174,48 @@ test('cross-account isolation: Gemini /app/ and /u/1/app/ sharing equal conversa
   const badSync = await service.sync(res0.source.id);
   assert.equal(badSync.status, 'failed');
   assert.equal(badSync.source.latestLiveSnapshot.hash, sync0.outcome.snapshot.hash);
+});
+
+test('cross-account isolation: ChatGPT rejects foreign scope suffixes and conversation-identity exposes canonical names only', () => {
+  assert.equal(typeof isValidProfileScopeId, 'function');
+  assert.equal(chatgptLocation.isValidProfileScopeId, isValidProfileScopeId);
+
+  assert.equal(isValidProfileScopeId('profile-main'), true);
+  assert.equal(isValidProfileScopeId('personal'), true);
+  for (const foreignScope of [
+    'profile-main:acct-0',
+    'profile-main:acct-1',
+    'profile-main:kimi-ai',
+    'profile-main:kimi-com'
+  ]) {
+    assert.equal(isValidProfileScopeId(foreignScope), false, `ChatGPT must reject foreign scope ${foreignScope}`);
+    assert.throws(
+      () => parseConversationIdentity({
+        provider: 'chatgpt',
+        profileScopeId: foreignScope,
+        providerConversationId: 'thread-1'
+      }),
+      /invalid_profile_scope_id/
+    );
+  }
+
+  const validChatGpt = parseConversationIdentity({
+    provider: 'chatgpt',
+    profileScopeId: 'work-profile',
+    providerConversationId: 'thread-1'
+  });
+  assert.equal(formatConversationIdentity(validChatGpt), 'chatgpt/work-profile/thread-1');
+
+  for (const removedAlias of [
+    'CHATGPT_CONVERSATION_ID_PATTERN',
+    'parseChatGptConversationId',
+    'canonicalIdentityKey',
+    'identitiesEqual'
+  ]) {
+    assert.equal(
+      Object.hasOwn(conversationIdentity, removedAlias),
+      false,
+      `duplicate alias ${removedAlias} should not be exported from conversation-identity.mjs`
+    );
+  }
 });

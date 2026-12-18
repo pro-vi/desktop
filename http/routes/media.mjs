@@ -3,7 +3,7 @@ import { artifactsRoot, ensureArtifactsDir, listArtifacts } from '../../artifact
 import { deleteBundle, getBundle, listBundles, saveBundle } from '../../bundle-store.mjs';
 import { PROVIDER_DESCRIPTORS } from '../../providers/descriptors.mjs';
 import {
-  getTabIdFromUrl,
+  hasScopedTabSelector,
   normalizeAbsolutePathList,
   normalizeAbsoluteSinglePath,
   positiveIntOr
@@ -248,14 +248,7 @@ export function createMediaRoutes({
     'POST /artifacts/list': async ({ req, res, url, governor }) => {
       const body = await parseBody(req);
       const limit = positiveIntOr(body.limit, 50, 500);
-      const hasScopedTab = !!(
-        (body?.tabId ? String(body.tabId).trim() : '') ||
-        (body?.key ? String(body.key).trim() : '') ||
-        (body?.vendorId ? String(body.vendorId).trim() : '') ||
-        (body?.model ? String(body.model).trim() : '') ||
-        getTabIdFromUrl(url)
-      );
-      const tabId = hasScopedTab
+      const tabId = hasScopedTabSelector(body, url)
         ? await resolveTab({ tabs, defaultTabId, body, url, showTabsByDefault: governor.showTabsByDefault, createIfMissing: false, vendors })
         : null;
       const artifacts = await listArtifacts({ stateDir, tabId, limit });
@@ -264,13 +257,7 @@ export function createMediaRoutes({
 
     'POST /artifacts/open-folder': async ({ req, res, url, governor }) => {
       const body = await parseBody(req);
-      const hasScopedTab = !!(
-        (body?.tabId ? String(body.tabId).trim() : '') ||
-        (body?.key ? String(body.key).trim() : '') ||
-        (body?.vendorId ? String(body.vendorId).trim() : '') ||
-        (body?.model ? String(body.model).trim() : '')
-      );
-      const tabId = hasScopedTab
+      const tabId = hasScopedTabSelector(body, url)
         ? await resolveTab({ tabs, defaultTabId, body, url, showTabsByDefault: governor.showTabsByDefault, createIfMissing: false, vendors })
         : null;
       const meta = tabId ? getTabMeta(tabs, tabId) : null;

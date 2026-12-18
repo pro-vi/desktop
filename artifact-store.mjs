@@ -82,12 +82,15 @@ export async function registerArtifact({
   originalName = null,
   mime = null,
   source = null,
-  meta = null
+  meta = null,
+  id = null,
+  savedAt = null
 } = {}) {
   const ready = await assertArtifactFileReady(filePath);
-  const savedAt = new Date().toISOString();
+  const resolvedSavedAt = typeof savedAt === 'string' && savedAt.trim() ? savedAt.trim() : new Date().toISOString();
+  const resolvedId = typeof id === 'string' && id.trim() ? id.trim() : crypto.randomUUID();
   const record = {
-    id: crypto.randomUUID(),
+    id: resolvedId,
     tabId: String(tabId || '').trim() || null,
     tabKey: String(tabKey || '').trim() || null,
     vendorId: String(vendorId || '').trim() || null,
@@ -97,7 +100,7 @@ export async function registerArtifact({
     mime: mime ? String(mime) : null,
     source: source ? String(source) : null,
     meta: meta && typeof meta === 'object' ? meta : null,
-    savedAt
+    savedAt: resolvedSavedAt
   };
   await appendLine(artifactsIndexPath(stateDir), JSON.stringify(record));
   return record;

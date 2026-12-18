@@ -1,4 +1,4 @@
-import { parseChatGptEntryTarget } from '../../chatgpt-location.mjs';
+import { parseChatGptEntryTarget } from './location.mjs';
 import {
   chatSurfaceActivationError,
   chatgptComposerSurface,

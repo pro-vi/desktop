@@ -174,6 +174,10 @@ export function canonicalProfileScopeId(location, { profileNamespace = 'profile-
   return scope;
 }
 
+export function isValidProfileScopeId(value) {
+  return typeof value === 'string' && value.trim().length > 0 && !FOREIGN_SCOPE_SUFFIX.test(value);
+}
+
 export function assertLocationMatchesScope(location, profileScopeId) {
   if (FOREIGN_SCOPE_SUFFIX.test(String(profileScopeId || ''))) {
     const error = new Error('conversation_scope_mismatch');
@@ -255,5 +259,6 @@ export const chatgptLocation = Object.freeze({
   canonicalProfileScopeId,
   assertLocationMatchesScope,
   resolveLocation: resolveChatGptLocation,
-  derivedChatKey
+  derivedChatKey,
+  isValidProfileScopeId
 });

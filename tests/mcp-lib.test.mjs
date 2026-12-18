@@ -186,12 +186,15 @@ test('mcp-lib: ensureDesktopRunning resolves bundled electron relative to deskto
 
 test('mcp-lib: relaunch retries after a lock-denied launcher exits normally', async (t) => {
   const dir = await tempDir();
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
   let launcher;
   t.after(async () => {
-    if (launcher?.exitCode === null) {
-      launcher.kill();
-      await once(launcher, 'exit');
+    try {
+      if (launcher?.exitCode === null) {
+        launcher.kill();
+        await once(launcher, 'exit');
+      }
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
   await fs.writeFile(path.join(dir, 'token.txt'), 't\n');
@@ -224,15 +227,18 @@ test('mcp-lib: relaunch retries after a lock-denied launcher exits normally', as
 
 test('mcp-lib: an unresponsive live launcher times out without spawning a competitor', async (t) => {
   const dir = await tempDir();
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
   await fs.writeFile(path.join(dir, 'token.txt'), 't\n');
   await writeState({ port: 12345, serverId: 'sid-old' }, dir);
   let spawned = 0;
   let launcher;
   t.after(async () => {
-    if (launcher?.exitCode === null) {
-      launcher.kill();
-      await once(launcher, 'exit');
+    try {
+      if (launcher?.exitCode === null) {
+        launcher.kill();
+        await once(launcher, 'exit');
+      }
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
   await assert.rejects(() => ensureDesktopRunning({

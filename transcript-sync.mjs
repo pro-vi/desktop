@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import {
   assertIdentityMatchesLocation,
+  formatConversationIdentity,
   identityFromOwnedLocation,
   sameConversationIdentity
 } from './conversation-identity.mjs';
@@ -10,9 +11,12 @@ import {
   projectUrlForLocation
 } from './provider-location.mjs';
 import { getProviderDescriptor } from './providers/descriptors.mjs';
-import { makeTranscriptSnapshot, parseSnapshotRef } from './library-blob-store.mjs';
+import { makeTranscriptSnapshotV2, parseSnapshotRef } from './library-blob-store.mjs';
 import {
-  normalizeLiveCapture,
+  TRANSCRIPT_CAPTURE_REASONS,
+  TRANSCRIPT_NORMALIZATION_VERSION_V2,
+  deriveWindowComplete,
+  normalizeLiveCaptureV2,
   parseConversationCapture
 } from './transcript-contract.mjs';
 
@@ -52,6 +56,14 @@ const PRECOMMIT_SNAPSHOT_CODES = new Set([
   'transcript_snapshot_identity_mismatch',
   'transcript_snapshot_origin_mismatch'
 ]);
+const COMMIT_GUARD_REJECTION_CODES = new Set([
+  'transcript_commit_stale_generation',
+  'transcript_mutation_pending',
+  'transcript_source_forgotten',
+  'conversation_navigation_changed',
+  'transcript_commit_incomplete_capture'
+]);
+const OBSERVATION_CAPTURE_SOURCES = new Set(['backend', 'dom', 'hybrid', 'archive']);
 
 function syncError(code) {
   const error = new Error(code);
@@ -119,6 +131,167 @@ function isProvablyPrecommitSnapshotFailure(error) {
   return code.startsWith('library_blob_') || PRECOMMIT_SNAPSHOT_CODES.has(code);
 }
 
+function isCommitGuardRejection(error) {
+  const code = String(error?.code || error?.message || '');
+  return COMMIT_GUARD_REJECTION_CODES.has(code);
+}
+
+function isV2CapturePayload(value) {
+  if (!isRecord(value)) return false;
+  return (
+    isRecord(value.completeness) ||
+    typeof value.complete === 'boolean' ||
+    Array.isArray(value.turns) ||
+    isRecord(value.normalized) ||
+    isRecord(value.normalizedTranscript) ||
+    typeof value.captureSource === 'string'
+  );
+}
+
+function normalizeObservationCaptureSource(value) {
+  if (value === 'backend-api') return 'backend';
+  if (typeof value === 'string' && OBSERVATION_CAPTURE_SOURCES.has(value)) return value;
+  return 'dom';
+}
+
+function partialReasonForCapture(captured) {
+  if (typeof captured?.reason === 'string' && TRANSCRIPT_CAPTURE_REASONS.includes(captured.reason)) {
+    return captured.reason;
+  }
+  if (captured?.completeness?.byteBudgetExceeded) return 'max_capture_bytes';
+  if (captured?.completeness?.topBoundaryVerified === false) return 'conversation_top_not_reached';
+  if (captured?.completeness?.bottomBoundaryVerified === false) return 'conversation_generation_active';
+  return 'compatibility_drift';
+}
+
+function normalizeCaptureForSync(rawCaptured, { source, expectedDocumentUrl }) {
+  if (!isRecord(rawCaptured)) {
+    throw syncError('capture_failed');
+  }
+  const isV2 = isV2CapturePayload(rawCaptured);
+  const captured = isV2 ? rawCaptured : parseConversationCapture(rawCaptured);
+
+  if (captured.status === 'partial') {
+    return { status: 'partial', reason: partialReasonForCapture(captured) };
+  }
+  if (isV2) {
+    const completenessComplete = isRecord(captured.completeness)
+      ? deriveWindowComplete(captured.completeness)
+      : true;
+    if (captured.complete === false || !completenessComplete) {
+      return { status: 'partial', reason: partialReasonForCapture(captured) };
+    }
+  } else if (captured.status !== 'complete') {
+    return { status: 'partial', reason: partialReasonForCapture(captured) };
+  }
+
+  const normalized = (() => {
+    const preNormalized = captured.normalized || captured.normalizedTranscript || null;
+    if (
+      preNormalized &&
+      preNormalized.normalizationVersion === TRANSCRIPT_NORMALIZATION_VERSION_V2 &&
+      Array.isArray(preNormalized.turns) &&
+      preNormalized.turns.length > 0
+    ) {
+      return preNormalized;
+    }
+    const rawTurns = Array.isArray(captured.turns)
+      ? captured.turns
+      : Array.isArray(captured.rawTurns)
+        ? captured.rawTurns
+        : [];
+    return normalizeLiveCaptureV2({ identity: source.identity, rawTurns });
+  })();
+
+  const completeness = isRecord(captured.completeness)
+    ? {
+        topBoundaryVerified: Boolean(captured.completeness.topBoundaryVerified),
+        bottomBoundaryVerified: Boolean(captured.completeness.bottomBoundaryVerified),
+        branchVerified: Boolean(captured.completeness.branchVerified),
+        continuityVerified: Boolean(captured.completeness.continuityVerified),
+        byteBudgetExceeded: Boolean(captured.completeness.byteBudgetExceeded),
+        paginationMetadataValid: Boolean(captured.completeness.paginationMetadataValid)
+      }
+    : {
+        topBoundaryVerified: true,
+        bottomBoundaryVerified: true,
+        branchVerified: true,
+        continuityVerified: true,
+        byteBudgetExceeded: false,
+        paginationMetadataValid: true
+      };
+
+  const providerIdCount = normalized.turns.filter((turn) => turn?.identity?.kind === 'provider').length;
+  const rawEvidence = isRecord(captured.evidence) ? captured.evidence : null;
+  const captureEvidence =
+    rawEvidence &&
+    rawEvidence.topBoundary === true &&
+    rawEvidence.bottomBoundary === true &&
+    rawEvidence.orderedWindowStitching === true &&
+    rawEvidence.messageCount === normalized.turns.length &&
+    rawEvidence.providerIdCount === providerIdCount
+      ? rawEvidence
+      : {
+          topBoundary: Boolean(completeness.topBoundaryVerified),
+          bottomBoundary: Boolean(completeness.bottomBoundaryVerified),
+          orderedWindowStitching: Boolean(completeness.continuityVerified),
+          scrollPasses: Number.isSafeInteger(rawEvidence?.scrollPasses) && rawEvidence.scrollPasses >= 0 ? rawEvidence.scrollPasses : 0,
+          windowCount: Number.isSafeInteger(rawEvidence?.windowCount) && rawEvidence.windowCount >= 1 ? rawEvidence.windowCount : 1,
+          messageCount: normalized.turns.length,
+          providerIdCount,
+          byteCount: Math.max(0, Number(normalized.characterCount) || 0)
+        };
+
+  const validTurnIds = new Set(normalized.turns.map((turn) => turn.turnId));
+  const rawFilesStateByTurn = isRecord(captured.filesStateByTurn) ? captured.filesStateByTurn : null;
+  const filesStateByTurn = {};
+  for (const turn of normalized.turns) {
+    const candidateState = rawFilesStateByTurn && Object.hasOwn(rawFilesStateByTurn, turn.turnId)
+      ? rawFilesStateByTurn[turn.turnId]
+      : null;
+    filesStateByTurn[turn.turnId] =
+      candidateState ||
+      (turn.attachments.length > 0 || turn.artifacts.length > 0 ? 'observed' : 'verified_empty');
+  }
+  for (const key of Object.keys(filesStateByTurn)) {
+    if (!validTurnIds.has(key)) delete filesStateByTurn[key];
+  }
+
+  const conversationUrl =
+    (typeof captured.conversationUrl === 'string' && captured.conversationUrl.trim() ? captured.conversationUrl.trim() : null) ||
+    (typeof captured.documentUrl === 'string' && captured.documentUrl.trim() ? captured.documentUrl.trim() : null) ||
+    expectedDocumentUrl;
+  const capturedAt = typeof captured.capturedAt === 'string' && captured.capturedAt.trim()
+    ? captured.capturedAt.trim()
+    : new Date().toISOString();
+
+  const snapshot = makeTranscriptSnapshotV2({
+    identity: source.identity,
+    normalizedTranscript: normalized,
+    origin: {
+      kind: 'live-capture',
+      conversationUrl,
+      captureEvidence
+    },
+    observation: {
+      captureSource: normalizeObservationCaptureSource(captured.captureSource),
+      completeness,
+      filesStateByTurn,
+      sources: isRecord(captured.sources) ? captured.sources : { state: 'none', reason: null },
+      toolUse: isRecord(captured.toolUse) ? captured.toolUse : { state: 'none', reason: null }
+    },
+    capturedAt
+  });
+
+  return {
+    status: 'complete',
+    normalized,
+    snapshot,
+    completeness,
+    observedDocumentUrl: conversationUrl
+  };
+}
+
 function tabClosedAfterFailure(tabs, tabId) {
   try {
     tabs.getControllerById(tabId);
@@ -144,14 +317,7 @@ function assertServiceDependencies(store, blobs) {
   if (typeof blobs?.putSnapshot !== 'function') throw syncError('transcript_blobs_required');
 }
 
-export function createChatGptTranscriptCapture({
-  tabs,
-  providerTabOperations,
-  maxCaptureBytes = 4 * 1024 * 1024,
-  navigationTimeoutMs = 30_000,
-  vendorId = 'chatgpt',
-  vendorName = 'ChatGPT'
-} = {}) {
+function validateCapturePortDeps({ tabs, providerTabOperations, maxCaptureBytes, navigationTimeoutMs }) {
   if (
     !tabs ||
     typeof tabs.ensureTab !== 'function' ||
@@ -167,105 +333,174 @@ export function createChatGptTranscriptCapture({
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 10 * 60_000) {
     throw syncError('transcript_navigation_timeout_invalid');
   }
-  const operationScopes = providerTabOperations;
   if (
-    !operationScopes ||
-    typeof operationScopes.currentOwnerId !== 'function' ||
-    typeof operationScopes.reserve !== 'function' ||
-    typeof operationScopes.release !== 'function'
+    !providerTabOperations ||
+    typeof providerTabOperations.currentOwnerId !== 'function' ||
+    typeof providerTabOperations.reserve !== 'function' ||
+    typeof providerTabOperations.release !== 'function'
   ) {
     throw syncError('transcript_tab_operations_required');
   }
+  return { captureLimit, timeoutMs };
+}
 
-  async function captureOwnedSource(source) {
-    const conversationUrl = conversationUrlForLocation(source?.target?.location);
-    if (!conversationUrl || !source?.identity || !source?.key) {
-      throw syncError('transcript_capture_source_invalid');
-    }
-    const ownerId = operationScopes.currentOwnerId() || crypto.randomUUID();
-    const operation = {
-      id: ownerId,
-      kind: 'transcript-sync',
-      key: source.key,
-      source: 'transcript-library',
-      phase: 'resolving_tab',
-      startedAt: Date.now()
-    };
-    const acquiredScopes = [];
-    const reserveScope = (scope) => {
-      if (!scope || acquiredScopes.includes(scope)) return;
-      if (operationScopes.reserve(scope, operation)) acquiredScopes.push(scope);
-    };
-    let tabId = null;
-    let controller = null;
-    const sourceDescriptor = getProviderDescriptor(source.identity.provider);
-    const resolvedVendorId = sourceDescriptor.id || vendorId;
-    const resolvedVendorName = sourceDescriptor.name || vendorName;
+function verifyObservedConversationIdentity(identity, observedUrl, { mismatchCode = null } = {}) {
+  if (!observedUrl) return;
+  const observedLocation = locationFromConversationUrl(observedUrl, { provider: identity.provider });
+  try {
+    assertIdentityMatchesLocation(identity, observedLocation);
+  } catch (error) {
+    if (mismatchCode) throw syncError(mismatchCode);
+    throw error;
+  }
+  const observedIdentity = identityFromOwnedLocation(identity.profileScopeId, observedLocation);
+  if (!sameConversationIdentity(observedIdentity, identity)) {
+    throw syncError(mismatchCode || 'transcript_capture_identity_mismatch');
+  }
+}
+
+async function withReservedCaptureTab({
+  tabs,
+  providerTabOperations,
+  identity,
+  location,
+  source = null,
+  key = null,
+  requestedTabId = null,
+  kind = 'transcript-sync',
+  operationSource = 'transcript-library',
+  timeoutMs = 30_000,
+  vendorFallback = null,
+  alwaysEnsureTab = false,
+  requirePrepareChatEntry = false,
+  mapErrors = false,
+  runCapture
+}) {
+  const effectiveLocation = location || source?.target?.location || null;
+  const conversationUrl = conversationUrlForLocation(effectiveLocation);
+  if (!conversationUrl || !identity) {
+    throw syncError('transcript_capture_source_invalid');
+  }
+  const descriptor = getProviderDescriptor(identity.provider);
+  const resolvedVendorId = descriptor.id || vendorFallback?.id || 'chatgpt';
+  const resolvedVendorName = descriptor.name || vendorFallback?.name || 'ChatGPT';
+  const effectiveKey = key || source?.key || `${resolvedVendorId}-query-${identity.providerConversationId.slice(0, 12)}`;
+  const ownerId = providerTabOperations.currentOwnerId() || crypto.randomUUID();
+  const operation = {
+    id: ownerId,
+    kind,
+    key: effectiveKey,
+    source: operationSource,
+    phase: 'resolving_tab',
+    startedAt: Date.now()
+  };
+  const acquiredScopes = [];
+  const reserveScope = (scope) => {
+    if (!scope || acquiredScopes.includes(scope)) return;
+    if (providerTabOperations.reserve(scope, operation)) acquiredScopes.push(scope);
+  };
+  let tabId = null;
+  let controller = null;
+  try {
     try {
-      try {
-        reserveScope(`key:${source.key}`);
-        const existingTabId = (tabs.listTabs?.() || []).find((tab) => tab?.key === source.key)?.id || null;
-        if (existingTabId) reserveScope(`tab:${existingTabId}`);
+      reserveScope(`key:${effectiveKey}`);
+      const existingTabId = requestedTabId || (tabs.listTabs?.() || []).find((tab) => tab?.key === effectiveKey)?.id || null;
+      if (existingTabId) reserveScope(`tab:${existingTabId}`);
+      if (alwaysEnsureTab || !existingTabId) {
         tabId = await tabs.ensureTab({
-          key: source.key,
-          name: source.label,
+          key: effectiveKey,
+          name: source?.label || resolvedVendorName,
           url: conversationUrl,
           vendorId: resolvedVendorId,
           vendorName: resolvedVendorName,
           show: false,
-          projectUrl: projectUrlForLocation(source.target.location)
+          projectUrl: projectUrlForLocation(effectiveLocation)
         });
-        reserveScope(`tab:${tabId}`);
-        controller = tabs.getControllerById(tabId);
-      } catch (error) {
-        throw capturePortFailure(error, 'tab');
+      } else {
+        tabId = existingTabId;
       }
-      if (
-        !controller ||
-        typeof controller.runExclusive !== 'function' ||
-        typeof controller.prepareChatEntry !== 'function' ||
-        typeof controller.captureConversation !== 'function'
-      ) {
-        throw syncError('transcript_capture_controller_invalid');
-      }
-      try {
-        return await controller.runExclusive(async () => {
+      reserveScope(`tab:${tabId}`);
+      controller = tabs.getControllerById(tabId);
+    } catch (error) {
+      throw mapErrors ? capturePortFailure(error, 'tab') : error;
+    }
+    if (
+      !controller ||
+      typeof controller.runExclusive !== 'function' ||
+      typeof controller.captureConversation !== 'function' ||
+      (requirePrepareChatEntry && typeof controller.prepareChatEntry !== 'function')
+    ) {
+      throw syncError('transcript_capture_controller_invalid');
+    }
+    try {
+      return await controller.runExclusive(async () => {
+        if (typeof controller.prepareChatEntry === 'function') {
           try {
             await controller.prepareChatEntry({ chatUrl: conversationUrl, timeoutMs });
           } catch (error) {
-            throw capturePortFailure(error, 'navigation');
+            throw mapErrors ? capturePortFailure(error, 'navigation') : error;
           }
-          try {
-            const capture = parseConversationCapture(
-              await controller.captureConversation({ maxCaptureBytes: captureLimit })
-            );
-            if (capture.conversationUrl !== null) {
-              const observedLocation = locationFromConversationUrl(capture.conversationUrl);
-              try {
-                assertIdentityMatchesLocation(source.identity, observedLocation);
-              } catch {
-                throw syncError('transcript_capture_identity_mismatch');
-              }
-              const observedIdentity = identityFromOwnedLocation(
-                source.identity.profileScopeId,
-                observedLocation
-              );
-              if (!sameConversationIdentity(observedIdentity, source.identity)) {
-                throw syncError('transcript_capture_identity_mismatch');
-              }
-            }
-            return capture;
-          } catch (error) {
-            throw capturePortFailure(error, 'capture');
-          }
-        });
-      } catch (error) {
-        if (tabClosedAfterFailure(tabs, tabId)) throw syncError('tab_closed');
-        throw capturePortFailure(error, 'capture');
-      }
-    } finally {
-      for (const scope of acquiredScopes.reverse()) operationScopes.release(scope, ownerId);
+        }
+        try {
+          return await runCapture({ controller, tabId, conversationUrl });
+        } catch (error) {
+          throw mapErrors ? capturePortFailure(error, 'capture') : error;
+        }
+      });
+    } catch (error) {
+      if (mapErrors && tabClosedAfterFailure(tabs, tabId)) throw syncError('tab_closed');
+      throw mapErrors ? capturePortFailure(error, 'capture') : error;
     }
+  } finally {
+    for (const scope of acquiredScopes.reverse()) providerTabOperations.release(scope, ownerId);
+  }
+}
+
+export function createChatGptTranscriptCapture({
+  tabs,
+  providerTabOperations,
+  maxCaptureBytes = 4 * 1024 * 1024,
+  navigationTimeoutMs = 30_000,
+  vendorId = 'chatgpt',
+  vendorName = 'ChatGPT'
+} = {}) {
+  const { captureLimit, timeoutMs } = validateCapturePortDeps({
+    tabs,
+    providerTabOperations,
+    maxCaptureBytes,
+    navigationTimeoutMs
+  });
+
+  async function captureOwnedSource(source) {
+    if (!source?.target?.location || !source?.identity || !source?.key) {
+      throw syncError('transcript_capture_source_invalid');
+    }
+    return await withReservedCaptureTab({
+      tabs,
+      providerTabOperations,
+      identity: source.identity,
+      location: source.target.location,
+      source,
+      key: source.key,
+      kind: 'transcript-sync',
+      operationSource: 'transcript-library',
+      timeoutMs,
+      vendorFallback: { id: vendorId, name: vendorName },
+      alwaysEnsureTab: true,
+      requirePrepareChatEntry: true,
+      mapErrors: true,
+      runCapture: async ({ controller }) => {
+        const rawCapture = await controller.captureConversation({ maxCaptureBytes: captureLimit });
+        const capture = isV2CapturePayload(rawCapture) ? rawCapture : parseConversationCapture(rawCapture);
+        const observedUrl = capture.conversationUrl || capture.documentUrl || null;
+        if (observedUrl) {
+          verifyObservedConversationIdentity(source.identity, observedUrl, {
+            mismatchCode: 'transcript_capture_identity_mismatch'
+          });
+        }
+        return capture;
+      }
+    });
   }
 
   return Object.freeze({ captureOwnedSource });
@@ -277,92 +512,82 @@ export function createProviderTranscriptCapturePort({
   maxCaptureBytes = 4 * 1024 * 1024,
   navigationTimeoutMs = 30_000
 } = {}) {
-  if (!tabs || typeof tabs.ensureTab !== 'function' || typeof tabs.getControllerById !== 'function') {
-    throw syncError('transcript_tabs_required');
-  }
-  if (
-    !providerTabOperations ||
-    typeof providerTabOperations.currentOwnerId !== 'function' ||
-    typeof providerTabOperations.reserve !== 'function' ||
-    typeof providerTabOperations.release !== 'function'
-  ) {
-    throw syncError('transcript_tab_operations_required');
-  }
+  const { captureLimit, timeoutMs } = validateCapturePortDeps({
+    tabs,
+    providerTabOperations,
+    maxCaptureBytes,
+    navigationTimeoutMs
+  });
 
-  async function runModeCapture({ mode, identity, location, source = null, key = null, tabId: requestedTabId = null } = {}) {
-    const effectiveLocation = location || source?.target?.location || null;
-    const conversationUrl = conversationUrlForLocation(effectiveLocation);
-    if (!conversationUrl || !identity) {
-      throw syncError('transcript_capture_source_invalid');
-    }
-    const descriptor = getProviderDescriptor(identity.provider);
-    const effectiveKey = key || source?.key || `${descriptor.id}-query-${identity.providerConversationId.slice(0, 12)}`;
-    const ownerId = providerTabOperations.currentOwnerId() || crypto.randomUUID();
-    const operation = {
-      id: ownerId,
-      kind: `transcript-query-${mode}`,
-      key: effectiveKey,
-      source: 'transcript-query',
-      phase: 'resolving_tab',
-      startedAt: Date.now()
-    };
-    const acquiredScopes = [];
-    const reserveScope = (scope) => {
-      if (!scope || acquiredScopes.includes(scope)) return;
-      if (providerTabOperations.reserve(scope, operation)) acquiredScopes.push(scope);
-    };
-    try {
-      reserveScope(`key:${effectiveKey}`);
-      let tabId = requestedTabId;
-      if (!tabId) {
-        const existingTab = (tabs.listTabs?.() || []).find((tab) => tab?.key === effectiveKey) || null;
-        if (existingTab?.id) {
-          tabId = existingTab.id;
-        } else {
-          tabId = await tabs.ensureTab({
-            key: effectiveKey,
-            name: source?.label || descriptor.name,
-            url: conversationUrl,
-            vendorId: descriptor.id,
-            vendorName: descriptor.name,
-            show: false,
-            projectUrl: projectUrlForLocation(effectiveLocation)
-          });
-        }
-      }
-      reserveScope(`tab:${tabId}`);
-      const controller = tabs.getControllerById(tabId);
-      if (!controller || typeof controller.runExclusive !== 'function' || typeof controller.captureConversation !== 'function') {
-        throw syncError('transcript_capture_controller_invalid');
-      }
-      return await controller.runExclusive(async () => {
-        if (typeof controller.prepareChatEntry === 'function') {
-          await controller.prepareChatEntry({ chatUrl: conversationUrl, timeoutMs: navigationTimeoutMs });
-        }
+  async function runModeCapture({
+    mode,
+    identity,
+    location,
+    source = null,
+    key = null,
+    tabId: requestedTabId = null,
+    kind = `transcript-query-${mode}`,
+    operationSource = 'transcript-query',
+    mapErrors = false
+  } = {}) {
+    return await withReservedCaptureTab({
+      tabs,
+      providerTabOperations,
+      identity,
+      location,
+      source,
+      key,
+      requestedTabId,
+      kind,
+      operationSource,
+      timeoutMs,
+      alwaysEnsureTab: false,
+      requirePrepareChatEntry: false,
+      mapErrors,
+      runCapture: async ({ controller, conversationUrl }) => {
         const captured = await controller.captureConversation({
           mode,
           v2: true,
           preferBackend: true,
           identity,
-          maxCaptureBytes,
+          maxCaptureBytes: captureLimit,
           alreadyExclusive: true
         });
-        const observedUrl = captured?.conversationUrl || (typeof controller.getUrl === 'function' ? await controller.getUrl().catch(() => null) : null);
+        const observedUrl =
+          captured?.conversationUrl ||
+          captured?.documentUrl ||
+          (typeof controller.getUrl === 'function' ? await controller.getUrl().catch(() => null) : null);
         if (observedUrl) {
-          const observedLocation = locationFromConversationUrl(observedUrl, { provider: identity.provider });
-          assertIdentityMatchesLocation(identity, observedLocation);
+          verifyObservedConversationIdentity(identity, observedUrl, {
+            mismatchCode: mapErrors ? 'transcript_capture_identity_mismatch' : null
+          });
         }
         return {
           ...captured,
           conversationUrl: observedUrl || conversationUrl
         };
-      });
-    } finally {
-      for (const scope of acquiredScopes.reverse()) providerTabOperations.release(scope, ownerId);
+      }
+    });
+  }
+
+  async function captureOwnedSource(source) {
+    if (!source?.target?.location || !source?.identity || !source?.key) {
+      throw syncError('transcript_capture_source_invalid');
     }
+    return await runModeCapture({
+      mode: 'full',
+      identity: source.identity,
+      location: source.target.location,
+      source,
+      key: source.key,
+      kind: 'transcript-sync',
+      operationSource: 'transcript-library',
+      mapErrors: true
+    });
   }
 
   return Object.freeze({
+    captureOwnedSource,
     captureTail: (opts) => runModeCapture({ ...opts, mode: 'tail' }),
     captureFull: (opts) => runModeCapture({ ...opts, mode: 'full' })
   });
@@ -373,6 +598,9 @@ export function createTranscriptSyncService({
   blobs,
   capture,
   onChanged = null,
+  onSourceForgotten = null,
+  localArtifactIndex = null,
+  tailCache = null,
   providerTabOperations
 } = {}) {
   assertServiceDependencies(store, blobs);
@@ -423,11 +651,21 @@ export function createTranscriptSyncService({
   async function resolveSource({
     key,
     location,
-    profileScopeId = AUTO_TRACK_PROFILE_SCOPE_ID,
+    profileScopeId = undefined,
+    identity: requestedIdentity = null,
     label = 'Auto-tracked conversation',
     tags = []
   } = {}) {
-    const identity = identityFromOwnedLocation(profileScopeId, location);
+    const effectiveProfileScopeId =
+      (typeof profileScopeId === 'string' && profileScopeId.trim() ? profileScopeId.trim() : null) ||
+      (typeof requestedIdentity?.profileScopeId === 'string' && requestedIdentity.profileScopeId.trim()
+        ? requestedIdentity.profileScopeId.trim()
+        : null) ||
+      AUTO_TRACK_PROFILE_SCOPE_ID;
+    const identity = identityFromOwnedLocation(effectiveProfileScopeId, location);
+    if (requestedIdentity && !sameConversationIdentity(requestedIdentity, identity)) {
+      assertIdentityMatchesLocation(requestedIdentity, location);
+    }
     const exact = await store.findSource(identity);
     if (exact) return { status: 'resolved', source: exact, created: false };
     const sources = await store.list();
@@ -454,37 +692,25 @@ export function createTranscriptSyncService({
   }
 
   async function syncOwnedSource(source, trigger) {
+    const expectedDocumentUrl = conversationUrlForLocation(source?.target?.location) || null;
     const attempt = await changedAfter(store.beginAttempt(source.id, trigger));
-    let captured;
+    const startGen = typeof store.getGenerationState === 'function'
+      ? await store.getGenerationState(source.identity)
+      : null;
+
+    let rawCaptured;
     try {
-      captured = parseConversationCapture(await capturePort.captureOwnedSource(source));
+      rawCaptured = await capturePort.captureOwnedSource(source);
     } catch (error) {
       return await changedAfter(store.finishIncomplete(attempt.id, {
         kind: 'failed',
         reason: failureReason(error)
       }));
     }
-    if (captured.status === 'partial') {
-      return await changedAfter(store.finishIncomplete(attempt.id, {
-        kind: 'partial',
-        reason: captured.reason
-      }));
-    }
 
-    let normalized;
-    let snapshot;
+    let prepared;
     try {
-      normalized = normalizeLiveCapture(captured);
-      snapshot = makeTranscriptSnapshot({
-        identity: source.identity,
-        normalizedTranscript: normalized,
-        origin: {
-          kind: 'live-capture',
-          conversationUrl: captured.conversationUrl,
-          captureEvidence: captured.evidence
-        },
-        capturedAt: captured.capturedAt
-      });
+      prepared = normalizeCaptureForSync(rawCaptured, { source, expectedDocumentUrl });
     } catch {
       return await changedAfter(store.finishIncomplete(attempt.id, {
         kind: 'failed',
@@ -492,9 +718,16 @@ export function createTranscriptSyncService({
       }));
     }
 
+    if (prepared.status === 'partial') {
+      return await changedAfter(store.finishIncomplete(attempt.id, {
+        kind: 'partial',
+        reason: prepared.reason
+      }));
+    }
+
     let snapshotRef;
     try {
-      snapshotRef = await blobs.putSnapshot(snapshot);
+      snapshotRef = await blobs.putSnapshot(prepared.snapshot);
     } catch {
       return await changedAfter(store.finishIncomplete(attempt.id, {
         kind: 'failed',
@@ -502,9 +735,30 @@ export function createTranscriptSyncService({
       }));
     }
 
+    const commitGuard = startGen
+      ? {
+          startGeneration: startGen.mutationGeneration,
+          sourceLifetimeId: startGen.sourceLifetimeId,
+          expectedDocumentUrl,
+          actualDocumentUrl: prepared.observedDocumentUrl,
+          completeness: prepared.completeness,
+          preserveExistingSnapshotOnSameContent: false
+        }
+      : null;
+
     try {
-      return await changedAfter(store.commitComplete(attempt.id, snapshotRef, normalized.contentHash));
+      const committed = await changedAfter(
+        store.commitComplete(attempt.id, snapshotRef, prepared.normalized.contentHash, commitGuard)
+      );
+      if (tailCache && typeof tailCache.evict === 'function') {
+        tailCache.evict(formatConversationIdentity(source.identity));
+      }
+      return committed;
     } catch (error) {
+      if (isCommitGuardRejection(error)) {
+        await changedAfter(store.finishIncomplete(attempt.id, { kind: 'interrupted' }).catch(() => null));
+        throw error;
+      }
       if (!isProvablyPrecommitSnapshotFailure(error)) throw error;
       return await changedAfter(store.finishIncomplete(attempt.id, {
         kind: 'failed',
@@ -559,12 +813,42 @@ export function createTranscriptSyncService({
     };
   }
 
+  async function forget(sourceId) {
+    const existing = await store.getSource(sourceId).catch(() => null);
+    const rawOutcome = await changedAfter(store.forget(sourceId));
+    const revokedLifetimeId = rawOutcome?.revokedLifetimeId || null;
+    const identity = existing?.identity || null;
+    const identityKey = identity ? formatConversationIdentity(identity) : null;
+    if (revokedLifetimeId && typeof tailCache?.invalidateLifetime === 'function') {
+      tailCache.invalidateLifetime(revokedLifetimeId);
+    }
+    if (identityKey && typeof tailCache?.evict === 'function') {
+      tailCache.evict(identityKey);
+    }
+    if (typeof onSourceForgotten === 'function') {
+      await Promise.resolve(onSourceForgotten({
+        revokedLifetimeId,
+        identity,
+        identityKey,
+        sourceId
+      })).catch(() => {});
+    }
+    if (identity && typeof localArtifactIndex?.removeByIdentity === 'function') {
+      await localArtifactIndex.removeByIdentity(identity).catch(() => {});
+    }
+    if (rawOutcome && typeof rawOutcome === 'object') {
+      const { revokedLifetimeId: _revoked, ...publicOutcome } = rawOutcome;
+      return publicOutcome;
+    }
+    return rawOutcome;
+  }
+
   return Object.freeze({
     track,
     resolveSource,
     inspectSnapshot,
     sync,
     list: async () => await store.list(),
-    forget: async (sourceId) => await changedAfter(store.forget(sourceId))
+    forget
   });
 }

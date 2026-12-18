@@ -6,7 +6,7 @@ import {
   derivedChatKey,
   parseChatGptEntryTarget,
   resolveChatGptLocation
-} from '../chatgpt-location.mjs';
+} from '../providers/chatgpt/location.mjs';
 
 test('chatgpt-location: parses supported entry URL families', () => {
   assert.deepEqual(parseChatGptEntryTarget('https://chatgpt.com/c/abc?x=1'), {

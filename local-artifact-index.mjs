@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { canonicalIdentityKey } from './conversation-identity.mjs';
+import { formatConversationIdentity } from './conversation-identity.mjs';
 import { atomicWriteFile } from './fs-utils.mjs';
 import { assertNoForbiddenSecrets } from './privacy-projection.mjs';
 
@@ -32,7 +32,7 @@ function normalizeRecord(input) {
   }
   const identityKey = typeof input.identityKey === 'string' && input.identityKey.trim()
     ? input.identityKey.trim()
-    : canonicalIdentityKey(input.identity);
+    : formatConversationIdentity(input.identity);
   if (typeof input.localArtifactId !== 'string' || !input.localArtifactId.trim()) {
     throw indexError('invalid_local_artifact_record', { field: 'localArtifactId' });
   }
@@ -225,7 +225,7 @@ export function createLocalArtifactIndex({ stateDir } = {}) {
   }
 
   async function removeByIdentity(identity) {
-    const targetKey = typeof identity === 'string' ? identity : canonicalIdentityKey(identity);
+    const targetKey = typeof identity === 'string' ? identity : formatConversationIdentity(identity);
     return await enqueue(async () => {
       const nextEntries = { ...(await loadEntries()) };
       let removed = 0;
@@ -240,12 +240,24 @@ export function createLocalArtifactIndex({ stateDir } = {}) {
     });
   }
 
+  async function removeByFileKey(fileKey) {
+    if (typeof fileKey !== 'string' || !FILE_KEY_PATTERN.test(fileKey)) return false;
+    return await enqueue(async () => {
+      const nextEntries = { ...(await loadEntries()) };
+      if (!Object.hasOwn(nextEntries, fileKey)) return false;
+      delete nextEntries[fileKey];
+      await saveEntries(nextEntries);
+      return true;
+    });
+  }
+
   return Object.freeze({
     indexPath,
     recordDownload,
     recordDownloads,
     lookupByFileKey,
     lookupMany,
-    removeByIdentity
+    removeByIdentity,
+    removeByFileKey
   });
 }

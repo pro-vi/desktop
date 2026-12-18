@@ -1,16 +1,18 @@
 import { URL } from 'node:url';
-import { readProjects, writeProjects } from '../state.mjs';
-import { normalizePersistedChatGptKeyMeta } from '../chatgpt-mode-intent.mjs';
+import { normalizePersistedKeyMeta, readProjects, writeProjects } from '../state.mjs';
 import {
   conversationUrlForLocation,
+  detectProviderFromLocation,
   locationFromConversationUrl,
+  locationFromProjectUrl,
   parseEntryTarget,
   projectUrlForLocation
 } from '../provider-location.mjs';
 import {
-  locationFromProjectUrl
-} from '../chatgpt-location.mjs';
-import { providerConversationIdFromOwnedLocation } from '../conversation-identity.mjs';
+  formatConversationIdentity,
+  identityFromOwnedLocation,
+  providerConversationIdFromOwnedLocation
+} from '../conversation-identity.mjs';
 
 // Conversation and project URLs, and the location saved for each key.
 
@@ -58,6 +60,15 @@ export function conversationIdFromUrl(value) {
   }
 }
 
+export function scopedConversationKeyFromUrl(value) {
+  try {
+    const location = locationFromConversationUrl(value);
+    return formatConversationIdentity(identityFromOwnedLocation('profile-main', location));
+  } catch {
+    return null;
+  }
+}
+
 // Throws `code` unless the served URL names the same conversation or project as
 // the target. A target or served URL without a readable id fails the check.
 export function assertServedLocation({ idOf, target, servedUrl, code }) {
@@ -96,6 +107,8 @@ function locationPatchForPersistence({ url = null, projectUrl = null, conversati
   if (nextConversationUrl) {
     try {
       const location = locationFromConversationUrl(nextConversationUrl);
+      const provider = detectProviderFromLocation(location);
+      if (provider && provider !== 'chatgpt') patch.vendorId = provider;
       patch.location = location;
       patch.projectUrl = projectUrlForLocation(location);
       patch.conversationUrl = conversationUrlForLocation(location);
@@ -103,6 +116,8 @@ function locationPatchForPersistence({ url = null, projectUrl = null, conversati
   } else if (nextProjectUrl) {
     try {
       const location = locationFromProjectUrl(nextProjectUrl);
+      const provider = detectProviderFromLocation(location);
+      if (provider && provider !== 'chatgpt') patch.vendorId = provider;
       patch.location = location;
       patch.projectUrl = projectUrlForLocation(location);
       patch.conversationUrl = null;
@@ -112,8 +127,8 @@ function locationPatchForPersistence({ url = null, projectUrl = null, conversati
 }
 
 // Whether a served URL is a canonical owned conversation — the transcript
-// publication gate. parseChatGptEntryTarget throws on non-conforming
-// conversation ids, so callers route through this instead.
+// publication gate. parseEntryTarget throws on non-conforming conversation
+// URLs, so callers route through this instead.
 export function isCanonicalConversationUrl(url) {
   try {
     return parseEntryTarget(url)?.kind === 'canonical-conversation';
@@ -123,7 +138,7 @@ export function isCanonicalConversationUrl(url) {
 }
 
 export function createKeyLocations({ stateDir }) {
-  // Persistent key -> { projectUrl, conversationUrl, modeIntent } map.
+  // Persistent key -> normalized multi-provider location & intent metadata map.
   let keyMetaByKey = {};
   let keyMetaWriteQueue = Promise.resolve();
   const projectsReady = readProjects(stateDir).then((p) => { keyMetaByKey = p; }).catch(() => {});
@@ -131,11 +146,11 @@ export function createKeyLocations({ stateDir }) {
     if (!key || !patch) return Promise.resolve(null);
     const operation = keyMetaWriteQueue.catch(() => {}).then(async () => {
       const hasExisting = Object.hasOwn(keyMetaByKey, key);
-      const existing = normalizePersistedChatGptKeyMeta(keyMetaByKey[key]);
+      const existing = normalizePersistedKeyMeta(keyMetaByKey[key]);
       const dotPatch = patch.recipient?.kind === 'dot';
       if (dotPatch && hasExisting && existing.recipient?.kind !== 'dot') throw new Error('recipient_conflict');
       if (!dotPatch && existing.recipient?.kind === 'dot') throw new Error('recipient_conflict');
-      const updated = normalizePersistedChatGptKeyMeta(dotPatch ? patch : { ...existing, ...patch });
+      const updated = normalizePersistedKeyMeta(dotPatch ? patch : { ...existing, ...patch });
       if (JSON.stringify(existing) === JSON.stringify(updated)) return updated;
       const previous = keyMetaByKey;
       const snapshot = { ...previous, [key]: updated };
@@ -154,7 +169,7 @@ export function createKeyLocations({ stateDir }) {
     return operation;
   }
   function getPersistedKeyMeta(key) {
-    return key ? normalizePersistedChatGptKeyMeta(keyMetaByKey[key]) : null;
+    return key ? normalizePersistedKeyMeta(keyMetaByKey[key]) : null;
   }
   function hasPersistedKeyMeta(key) {
     return Object.hasOwn(keyMetaByKey, key);

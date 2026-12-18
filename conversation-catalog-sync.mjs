@@ -23,7 +23,7 @@ import {
 import {
   locationFromConversationUrl,
   parseChatGptEntryTarget
-} from './chatgpt-location.mjs';
+} from './providers/chatgpt/location.mjs';
 import {
   DEFAULT_LIBRARY_MAX_SNAPSHOT_BYTES,
   makeTranscriptSnapshot,

@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import {
-  canonicalIdentityKey,
+  formatConversationIdentity,
   identityFromOwnedLocation
 } from '../conversation-identity.mjs';
 import {
@@ -21,6 +21,7 @@ import { conversationUrlForLocation, locationFromConversationUrl } from '../prov
 import { pickerError } from '../picker-contract.mjs';
 import { detectForbiddenSecret } from '../privacy-projection.mjs';
 import { createProviderTabOperationLeases } from '../provider-tab-operation-leases.mjs';
+import { readProjects } from '../state.mjs';
 import { createTailCaptureCache } from '../tail-capture-cache.mjs';
 import { createTranscriptQueryService } from '../transcript-query-service.mjs';
 import { createTranscriptStore } from '../transcript-store.mjs';
@@ -40,9 +41,27 @@ async function httpJson({ port, method = 'POST', pth, body }) {
   return { status: res.status, data: await res.json().catch(() => ({})) };
 }
 
-async function startMultiProviderServer(t, { controllersByVendor, captureByUrl = new Map() } = {}) {
+async function startMultiProviderServer(t, {
+  controllersByVendor,
+  captureByUrl = new Map(),
+  maxInflightQueries = 4,
+  withTranscriptSync = false
+} = {}) {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-multi-http-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  let server = null;
+  t.after(async () => {
+    if (server) {
+      if (server.listening) {
+        const closed = new Promise((resolve) => server.close(resolve));
+        server.closeAllConnections?.();
+        await closed;
+      } else {
+        server.closeAllConnections?.();
+      }
+      await server.flushToolUsage?.();
+    }
+    await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
 
   const tabRows = [
     { id: 'tab-chatgpt', key: 'default', vendorId: 'chatgpt', vendorName: 'ChatGPT' },
@@ -91,7 +110,7 @@ async function startMultiProviderServer(t, { controllersByVendor, captureByUrl =
     }
   });
 
-  const server = await startHttpApi({
+  server = await startHttpApi({
     providerTabOperations,
     port: 0,
     token: 'secret',
@@ -100,10 +119,11 @@ async function startMultiProviderServer(t, { controllersByVendor, captureByUrl =
     defaultTabId: 'tab-chatgpt',
     serverId: 'sid-multi',
     stateDir,
+    ...(withTranscriptSync ? { transcriptSync: { list: async () => await transcriptStore.list() } } : {}),
     transcriptQuery,
     localArtifactIndex,
     getSettings: async () => ({
-      maxInflightQueries: 4,
+      maxInflightQueries,
       maxQueriesPerMinute: 120,
       minTabGapMs: 0,
       minGlobalGapMs: 0,
@@ -112,19 +132,23 @@ async function startMultiProviderServer(t, { controllersByVendor, captureByUrl =
     }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, blocked: false, promptVisible: true, tabs: tabRows })
   });
-  t.after(() => server.close());
-  return { stateDir, port: server.address().port, transcriptStore, localArtifactIndex };
+  return { stateDir, port: server.address().port, server, transcriptStore, localArtifactIndex };
 }
 
 function stubController(vendorId, overrides = {}) {
   const calls = { options: [], query: [], send: [], readConversation: [], download: [] };
   const baseUrl = VENDORS.find((v) => v.id === vendorId).url;
+  const currentUrl = async () => (
+    typeof overrides.getUrl === 'function'
+      ? await overrides.getUrl()
+      : (overrides.url || baseUrl)
+  );
   return {
     calls,
     runExclusive: async (fn) => await fn(),
     navigate: async () => {},
-    getUrl: async () => overrides.url || baseUrl,
-    prepareChatEntry: async () => ({ url: overrides.url || baseUrl }),
+    getUrl: currentUrl,
+    prepareChatEntry: async () => ({ url: await currentUrl() }),
     listProviderOptions: async (opts) => {
       calls.options.push(opts);
       return {
@@ -445,7 +469,7 @@ test('http-multi-provider: Gemini /u/0 vs /u/1 and Kimi kimi.ai vs kimi.com isol
 
   const indexed = await localArtifactIndex.lookupByFileKey(imgFileKey);
   assert.ok(indexed);
-  assert.equal(indexed.identityKey, canonicalIdentityKey(gemU1Identity));
+  assert.equal(indexed.identityKey, formatConversationIdentity(gemU1Identity));
 
   // Subsequent cache-only query joins localArtifact WITHOUT changing snapshotHash!
   const qU1After = await httpJson({
@@ -555,4 +579,347 @@ test('http-multi-provider: picker, provider, and internal errors sanitize secret
   assert.equal(internalRes.data.error, 'internal_error');
   assert.equal(detectForbiddenSecret(JSON.stringify(internalRes.data)).forbidden, false);
   assert.doesNotMatch(JSON.stringify(internalRes.data), /eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9|secret333|secretcookie333/);
+});
+
+test('http-multi-provider: projects.json retains Gemini and Kimi entries across ChatGPT writes and chatUrl-only /query and /send infer vendor', async (t) => {
+  const chatUrl = 'https://chatgpt.com/c/11111111-2222-4333-8444-555555555555';
+  const gemUrl = 'https://gemini.google.com/u/1/app/0123456789abcdef';
+  const kimiUrl = 'https://www.kimi.com/chat/d5119f544a4282b90a070001';
+
+  const chatgpt = stubController('chatgpt', { url: chatUrl });
+  const gemini = stubController('gemini', { url: gemUrl });
+  const kimi = stubController('kimi', { url: kimiUrl });
+
+  const { stateDir, port } = await startMultiProviderServer(t, {
+    controllersByVendor: { chatgpt, gemini, kimi }
+  });
+
+  // Persist Gemini /u/1 and Kimi .com keys, then write a ChatGPT key afterwards.
+  const gemRes = await httpJson({
+    port,
+    pth: '/query',
+    body: { vendorId: 'gemini', key: 'gem-main', chatUrl: gemUrl, prompt: 'persist gemini' }
+  });
+  assert.equal(gemRes.status, 200, JSON.stringify(gemRes.data));
+
+  const kimiRes = await httpJson({
+    port,
+    pth: '/query',
+    body: { vendorId: 'kimi', key: 'kimi-main', chatUrl: kimiUrl, prompt: 'persist kimi' }
+  });
+  assert.equal(kimiRes.status, 200, JSON.stringify(kimiRes.data));
+
+  const chatRes = await httpJson({
+    port,
+    pth: '/query',
+    body: { vendorId: 'chatgpt', key: 'default', chatUrl, prompt: 'persist chatgpt' }
+  });
+  assert.equal(chatRes.status, 200, JSON.stringify(chatRes.data));
+
+  const persisted = await readProjects(stateDir);
+  assert.equal(persisted['gem-main']?.vendorId, 'gemini');
+  assert.equal(persisted['gem-main']?.location?.accountIndex, 1);
+  assert.equal(persisted['gem-main']?.conversationUrl, gemUrl);
+  assert.equal(persisted['kimi-main']?.vendorId, 'kimi');
+  assert.equal(persisted['kimi-main']?.location?.origin, 'https://www.kimi.com');
+  assert.equal(persisted['kimi-main']?.conversationUrl, kimiUrl);
+  assert.equal(persisted.default?.conversationUrl, chatUrl);
+
+  // chatUrl-only /query and /send without key, tabId, or vendorId infer provider cleanly.
+  const inferredGemQuery = await httpJson({
+    port,
+    pth: '/query',
+    body: { chatUrl: gemUrl, prompt: 'chatUrl only gemini query' }
+  });
+  assert.equal(inferredGemQuery.status, 200, JSON.stringify(inferredGemQuery.data));
+  assert.equal(gemini.calls.query.length, 2);
+  assert.equal(gemini.calls.query[1].chatUrl, gemUrl);
+
+  const inferredKimiSend = await httpJson({
+    port,
+    pth: '/send',
+    body: { chatUrl: kimiUrl, text: 'chatUrl only kimi send' }
+  });
+  assert.equal(inferredKimiSend.status, 200, JSON.stringify(inferredKimiSend.data));
+  assert.equal(kimi.calls.send.length, 1);
+  assert.equal(kimi.calls.send[0].chatUrl, kimiUrl);
+});
+
+test('http-multi-provider: liveSourceId continuation works for Gemini and Kimi and redirects across slot or origin fail closed', async (t) => {
+  const gemU1 = 'https://gemini.google.com/u/1/app/abcdef0123456789';
+  const gemU0 = 'https://gemini.google.com/u/0/app/abcdef0123456789';
+  const kimiCom = 'https://www.kimi.com/chat/d5119f544a4282b90a070042';
+  const kimiAi = 'https://www.kimi.ai/chat/d5119f544a4282b90a070042';
+
+  let servedGemUrl = gemU1;
+  let servedKimiUrl = kimiCom;
+  const gemini = stubController('gemini', { getUrl: () => servedGemUrl });
+  const kimi = stubController('kimi', { getUrl: () => servedKimiUrl });
+  const chatgpt = stubController('chatgpt');
+
+  const { port, transcriptStore } = await startMultiProviderServer(t, {
+    controllersByVendor: { chatgpt, gemini, kimi },
+    withTranscriptSync: true
+  });
+
+  const gemLoc = locationFromConversationUrl(gemU1, { provider: 'gemini' });
+  const kimiLoc = locationFromConversationUrl(kimiCom, { provider: 'kimi' });
+  const gemSource = await transcriptStore.register({
+    label: 'Gemini Bound',
+    tags: [],
+    key: 'gem-main',
+    identity: identityFromOwnedLocation('profile-main', gemLoc),
+    target: { kind: 'owned-conversation', location: gemLoc }
+  });
+  const kimiSource = await transcriptStore.register({
+    label: 'Kimi Bound',
+    tags: [],
+    key: 'kimi-main',
+    identity: identityFromOwnedLocation('profile-main', kimiLoc),
+    target: { kind: 'owned-conversation', location: kimiLoc }
+  });
+
+  const gemCont = await httpJson({
+    port,
+    pth: '/query',
+    body: { liveSourceId: gemSource.id, key: 'gem-main', chatUrl: gemU1, prompt: 'continue gemini' }
+  });
+  assert.equal(gemCont.status, 200, JSON.stringify(gemCont.data));
+  assert.equal(gemini.calls.query.length, 1);
+
+  const kimiCont = await httpJson({
+    port,
+    pth: '/query',
+    body: { liveSourceId: kimiSource.id, key: 'kimi-main', chatUrl: kimiCom, prompt: 'continue kimi' }
+  });
+  assert.equal(kimiCont.status, 200, JSON.stringify(kimiCont.data));
+  assert.equal(kimi.calls.query.length, 1);
+
+  // Gemini /u/1 -> /u/0 redirect fails closed across /read-conversation, /runs/open, and liveSourceId continuation.
+  servedGemUrl = gemU0;
+  const gemReadRedirect = await httpJson({
+    port,
+    pth: '/read-conversation',
+    body: { vendorId: 'gemini', key: 'gem-main', chatUrl: gemU1 }
+  });
+  assert.equal(gemReadRedirect.status, 409);
+  assert.equal(gemReadRedirect.data.error, 'read_location_mismatch');
+
+  const gemOpenRedirect = await httpJson({
+    port,
+    pth: '/runs/open',
+    body: { runId: gemCont.data.runId }
+  });
+  assert.equal(gemOpenRedirect.status, 409);
+  assert.equal(gemOpenRedirect.data.error, 'run_location_mismatch');
+
+  const gemContRedirect = await httpJson({
+    port,
+    pth: '/query',
+    body: { liveSourceId: gemSource.id, key: 'gem-main', chatUrl: gemU1, prompt: 'redirected gemini' }
+  });
+  assert.equal(gemContRedirect.status, 409);
+  assert.equal(gemContRedirect.data.error, 'conversation-not-live-bound');
+
+  // Kimi .com -> .ai redirect fails closed across /read-conversation and /runs/open.
+  servedKimiUrl = kimiAi;
+  const kimiReadRedirect = await httpJson({
+    port,
+    pth: '/read-conversation',
+    body: { vendorId: 'kimi', key: 'kimi-main', chatUrl: kimiCom }
+  });
+  assert.equal(kimiReadRedirect.status, 409);
+  assert.equal(kimiReadRedirect.data.error, 'read_location_mismatch');
+
+  const kimiOpenRedirect = await httpJson({
+    port,
+    pth: '/runs/open',
+    body: { runId: kimiCont.data.runId }
+  });
+  assert.equal(kimiOpenRedirect.status, 409);
+  assert.equal(kimiOpenRedirect.data.error, 'run_location_mismatch');
+});
+
+test('http-multi-provider: failed localArtifactIndex write rolls back cleanly without orphaned artifact-store records', async (t) => {
+  const gemU1 = 'https://gemini.google.com/u/1/app/bbbbbbbbbbbbbbbb';
+  const gemU1Identity = identityFromOwnedLocation('profile-main', locationFromConversationUrl(gemU1, { provider: 'gemini' }));
+  const imgName = 'atomic-check.png';
+  const assetFingerprint = computeAssetFingerprint({ name: imgName, mime: 'image/png', width: 128, height: 128 });
+  const imgFileKey = createConversationFileKeyV2({
+    identity: gemU1Identity,
+    turnId: 'provider:gem-atomic-a',
+    ownership: 'assistant-artifact',
+    kind: 'image',
+    occurrenceWithinMessage: 0,
+    assetFingerprint
+  });
+
+  let downloadedFilePath = null;
+  const gemini = stubController('gemini', {
+    url: gemU1,
+    download: async ({ artifactKeys, outDir }) => {
+      downloadedFilePath = path.join(outDir, imgName);
+      const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+      await fs.writeFile(downloadedFilePath, pngBytes);
+      return artifactKeys.map((key) => ({
+        status: 'downloaded',
+        artifactKey: key,
+        filePath: downloadedFilePath,
+        originalName: imgName,
+        mime: 'image/png',
+        bytes: pngBytes.length,
+        sha256: crypto.createHash('sha256').update(pngBytes).digest('hex'),
+        provenance: {
+          schemaVersion: 2,
+          artifactKey: key,
+          conversationUrl: gemU1,
+          ...gemU1Identity,
+          turnId: 'provider:gem-atomic-a',
+          providerMessageId: 'gem-atomic-a',
+          providerTurnIndex: 1,
+          exchangeId: 'gem-atomic',
+          occurrenceWithinMessage: 0,
+          assetFingerprint,
+          name: imgName,
+          kind: 'image'
+        }
+      }));
+    }
+  });
+
+  const { stateDir, port, localArtifactIndex } = await startMultiProviderServer(t, {
+    controllersByVendor: {
+      chatgpt: stubController('chatgpt'),
+      gemini,
+      kimi: stubController('kimi')
+    }
+  });
+
+  // Corrupt the local artifact index file so localArtifactIndex.recordDownloads fails before registerArtifact runs.
+  await fs.mkdir(path.dirname(localArtifactIndex.indexPath), { recursive: true });
+  await fs.writeFile(localArtifactIndex.indexPath, '{not-valid-json', 'utf8');
+
+  const dl = await httpJson({
+    port,
+    pth: '/conversation-artifacts/download',
+    body: { vendorId: 'gemini', key: 'gem-main', chatUrl: gemU1, artifactKeys: [imgFileKey] }
+  });
+  assert.equal(dl.status, 200, JSON.stringify(dl.data));
+  assert.equal(dl.data.savedCount, 0);
+  assert.equal(dl.data.outcomes[0].status, 'download_failed');
+  assert.ok(downloadedFilePath);
+  await assert.rejects(() => fs.stat(downloadedFilePath), { code: 'ENOENT' });
+
+  const artifactIndexText = await fs.readFile(path.join(stateDir, 'artifacts', 'index.jsonl'), 'utf8').catch(() => '');
+  assert.equal(artifactIndexText.trim(), '', 'failed index write must not leave orphaned records in artifacts/index.jsonl');
+});
+
+test('http-multi-provider: POST /query/stop cancels queued runs with runId and activeQuery, and 429 provider_slot omits legacyReason', async (t) => {
+  let enteredFirst;
+  let releaseFirst;
+  const firstRunning = new Promise((resolve) => { enteredFirst = resolve; });
+  const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
+  t.after(() => releaseFirst?.());
+
+  const chatgpt = stubController('chatgpt', {
+    url: 'https://chatgpt.com/c/11111111-2222-4333-8444-555555555555',
+    query: async () => {
+      enteredFirst();
+      await firstGate;
+      return {
+        text: 'done',
+        meta: {
+          vendorId: 'chatgpt',
+          conversationUrl: 'https://chatgpt.com/c/11111111-2222-4333-8444-555555555555',
+          completionEvidence: { source: 'assistant-node', observedAt: Date.now() },
+          plainText: 'done',
+          sources: []
+        }
+      };
+    }
+  });
+  const gemini = stubController('gemini', { url: 'https://gemini.google.com/u/1/app/1111222233334444' });
+
+  const { port } = await startMultiProviderServer(t, {
+    controllersByVendor: {
+      chatgpt,
+      gemini,
+      kimi: stubController('kimi')
+    },
+    maxInflightQueries: 1
+  });
+
+  // Occupy the single provider slot with an async ChatGPT query.
+  const first = await httpJson({
+    port,
+    pth: '/query',
+    body: {
+      vendorId: 'chatgpt',
+      key: 'default',
+      chatUrl: 'https://chatgpt.com/c/11111111-2222-4333-8444-555555555555',
+      prompt: 'hold slot',
+      fireAndForget: true
+    }
+  });
+  assert.equal(first.status, 202);
+  await firstRunning;
+
+  // Blocking query while slot is full returns 429 provider_slot without legacyReason.
+  const rateLimited = await httpJson({
+    port,
+    pth: '/query',
+    body: {
+      vendorId: 'gemini',
+      key: 'gem-main',
+      chatUrl: 'https://gemini.google.com/u/1/app/1111222233334444',
+      prompt: 'should be rate limited'
+    }
+  });
+  assert.equal(rateLimited.status, 429);
+  assert.equal(rateLimited.data.error, 'rate_limited');
+  assert.equal(rateLimited.data.reason, 'provider_slot');
+  assert.equal(Object.hasOwn(rateLimited.data, 'legacyReason'), false);
+
+  // Queue an async Gemini query behind the slot, then cancel it via POST /query/stop.
+  const queued = await httpJson({
+    port,
+    pth: '/query',
+    body: {
+      vendorId: 'gemini',
+      key: 'gem-main',
+      chatUrl: 'https://gemini.google.com/u/1/app/1111222233334444',
+      prompt: 'queued gemini query',
+      fireAndForget: true
+    }
+  });
+  assert.equal(queued.status, 202);
+  const queuedRunId = queued.data.runId;
+
+  const stopRes = await httpJson({
+    port,
+    pth: '/query/stop',
+    body: { runId: queuedRunId }
+  });
+  assert.equal(stopRes.status, 200, JSON.stringify(stopRes.data));
+  assert.equal(stopRes.data.ok, true);
+  assert.equal(stopRes.data.runId, queuedRunId);
+  assert.equal(stopRes.data.tabId, 'tab-gemini');
+  assert.equal(stopRes.data.requested, true);
+  assert.equal(stopRes.data.clicked, false);
+  assert.equal(stopRes.data.activeQuery?.id, queuedRunId);
+
+  releaseFirst();
+  let afterRevision = 0;
+  let firstDone = null;
+  for (let i = 0; i < 40; i += 1) {
+    firstDone = await httpJson({
+      port,
+      pth: '/runs/wait',
+      body: { runId: first.data.runId, afterRevision, waitTimeoutMs: 5000 }
+    });
+    if (firstDone.status === 200) break;
+    assert.equal(firstDone.status, 202);
+    afterRevision = firstDone.data?.run?.revision ?? afterRevision + 1;
+  }
+  assert.equal(firstDone?.status, 200, JSON.stringify(firstDone?.data));
 });

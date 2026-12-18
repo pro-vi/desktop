@@ -63,6 +63,23 @@ export function locationFromConversationUrl(value, { provider = null, sourceUrl 
   return PROVIDER_DESCRIPTORS[resolvedProvider].location.locationFromConversationUrl(value, { sourceUrl });
 }
 
+export function locationFromProjectUrl(value, { provider = null } = {}) {
+  const detected = detectProviderFromUrl(value);
+  const resolvedProvider = provider ?? detected ?? 'chatgpt';
+  const descriptor = getProviderDescriptor(resolvedProvider);
+  if (provider && detected && detected !== descriptor.id) {
+    throw locationError('conversation_scope_mismatch', {
+      expectedProvider: descriptor.id,
+      actualProvider: detected,
+      field: 'projectUrl'
+    });
+  }
+  if (typeof descriptor.location.locationFromProjectUrl !== 'function') {
+    throw locationError('project_unavailable', { provider: descriptor.id, field: 'projectUrl' });
+  }
+  return descriptor.location.locationFromProjectUrl(value);
+}
+
 export function conversationUrlForLocation(location) {
   const provider = detectProviderFromLocation(location);
   if (!provider) return null;

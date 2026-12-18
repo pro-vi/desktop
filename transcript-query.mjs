@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { canonicalIdentityKey } from './conversation-identity.mjs';
+import { formatConversationIdentity } from './conversation-identity.mjs';
 import { assertNoForbiddenSecrets } from './privacy-projection.mjs';
 import { TRANSCRIPT_TURN_ROLES } from './transcript-contract.mjs';
 
@@ -611,7 +611,7 @@ export function selectTranscriptQueryFileKeys({
 } = {}) {
   const query = parseTranscriptQuery(rawQuery);
   if (!query.includeFiles) return [];
-  const identityKey = typeof identity === 'string' ? identity : canonicalIdentityKey(identity);
+  const identityKey = typeof identity === 'string' ? identity : formatConversationIdentity(identity);
   const isPartial = sourceKind !== 'snapshot' || coverage !== 'complete';
   const { selectedRaw } = selectQueryTurns({
     identityKey,
@@ -651,7 +651,7 @@ export function queryTranscript({
   localArtifactLookup = null,
   query: rawQuery = {}
 } = {}) {
-  const identityKey = typeof identity === 'string' ? identity : canonicalIdentityKey(identity);
+  const identityKey = typeof identity === 'string' ? identity : formatConversationIdentity(identity);
   const query = parseTranscriptQuery(rawQuery);
   const isPartial = sourceKind !== 'snapshot' || coverage !== 'complete';
 

@@ -774,21 +774,55 @@ function machineVerdict(inspection) {
   return 'pass';
 }
 
+const activeChildren = new Set();
+
+function killActiveChildren() {
+  for (const child of activeChildren) {
+    try {
+      child.kill('SIGKILL');
+    } catch {}
+  }
+  activeChildren.clear();
+}
+
+for (const signal of ['SIGTERM', 'SIGINT']) {
+  process.once(signal, () => {
+    killActiveChildren();
+    process.exit(128 + (signal === 'SIGINT' ? 2 : 15));
+  });
+}
+
 async function closeOwnedRuntime({ client, child, closed, runtimeDir }) {
   try {
     await client?.evaluate('window.close()');
   } catch {}
   client?.close();
-  let exit = await Promise.race([
-    closed,
-    new Promise((resolve) => setTimeout(() => resolve(null), 5_000))
-  ]);
+  let closeTimer = null;
+  let exit = null;
+  try {
+    exit = await Promise.race([
+      closed,
+      new Promise((resolve) => {
+        closeTimer = setTimeout(() => resolve(null), 5_000);
+        closeTimer.unref?.();
+      })
+    ]);
+  } finally {
+    if (closeTimer !== null) clearTimeout(closeTimer);
+  }
   if (!exit) {
     try {
       child.kill('SIGTERM');
     } catch {}
     exit = await timeoutAfter(closed, 5_000, 'electron_fixture_shutdown_timeout').catch(() => null);
   }
+  if (!exit) {
+    try {
+      child.kill('SIGKILL');
+    } catch {}
+    exit = await timeoutAfter(closed, 2_000, 'electron_fixture_kill_timeout').catch(() => null);
+  }
+  activeChildren.delete(child);
   const temporaryRoot = await privateTemporaryRoot();
   if (
     runtimeDir &&
@@ -816,6 +850,8 @@ async function captureScenario({ scenario, config, evidenceDir, electron, privac
     env: { ...process.env, ELECTRON_DISABLE_SECURITY_WARNINGS: 'true' },
     stdio: ['ignore', 'pipe', 'pipe']
   });
+  activeChildren.add(child);
+  child.once('close', () => activeChildren.delete(child));
   let bytesScanned = 0;
   const processOutput = [createSentinelObserver(), createSentinelObserver()];
   for (const [index, stream] of [child.stdout, child.stderr].entries()) {

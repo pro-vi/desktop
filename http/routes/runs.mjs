@@ -80,6 +80,7 @@ export function createRunRoutes({
         fireAndForget: !!body.fireAndForget,
         show: !!body.show,
         modeIntent: body.modeIntent,
+        confirmResend: body.confirmResend === true,
         source: requestSourceForBody(body)
       });
       return sendJson(res, retried.async ? 202 : 200, retried);

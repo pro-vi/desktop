@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 import {
-  canonicalIdentityKey,
+  formatConversationIdentity,
   identityFromOwnedLocation
 } from './conversation-identity.mjs';
 import {
@@ -670,6 +670,34 @@ export class ProviderCore {
 
     let scopedIdentity = null;
     let mutationStarted = false;
+    const activeProfileScope = expectedProfileScopeId || this.profileNamespace;
+    const baseRecordDispatchPossible = submission.recordDispatchPossible;
+    submission.recordDispatchPossible = async (details = null) => {
+      const prevStage = submission.stage;
+      const nextStage = await baseRecordDispatchPossible(details);
+      if (prevStage === 'not_submitted' && nextStage !== 'not_submitted' && !mutationStarted) {
+        if (!scopedIdentity) {
+          const candidateUrl = details?.documentUrl || submission.documentUrl || (await this.getUrl().catch(() => null));
+          if (candidateUrl) {
+            try {
+              const liveLoc = locationFromConversationUrl(candidateUrl, { provider: this.vendorId });
+              scopedIdentity = identityFromOwnedLocation(activeProfileScope, liveLoc);
+              submission.scopedIdentity = scopedIdentity;
+            } catch {}
+          }
+        }
+        if (scopedIdentity) {
+          mutationStarted = true;
+          await this.onMutationStart?.({
+            identity: scopedIdentity,
+            identityKey: formatConversationIdentity(scopedIdentity),
+            documentUrl: details?.documentUrl || submission.documentUrl || null,
+            attemptId
+          });
+        }
+      }
+      return nextStage;
+    };
     const assertAttemptActive = () => {
       if (this.activeAttemptId !== attemptId || this.quarantined) {
         throw namedError('stale_attempt_ignored', { attemptId, activeAttemptId: this.activeAttemptId });
@@ -691,7 +719,7 @@ export class ProviderCore {
         if (expectedProfileScopeId) {
           assertLocationMatchesScope(loc, expectedProfileScopeId, { expectedProvider: this.vendorId });
         }
-        scopedIdentity = identityFromOwnedLocation(this.profileNamespace, loc);
+        scopedIdentity = identityFromOwnedLocation(activeProfileScope, loc);
       }
 
       if (typeof this.adapter.entry.prepareEntry === 'function') {
@@ -705,7 +733,7 @@ export class ProviderCore {
       if (!scopedIdentity && submission.documentUrl) {
         try {
           const liveLoc = locationFromConversationUrl(submission.documentUrl, { provider: this.vendorId });
-          scopedIdentity = identityFromOwnedLocation(this.profileNamespace, liveLoc);
+          scopedIdentity = identityFromOwnedLocation(activeProfileScope, liveLoc);
         } catch {}
       }
       submission.scopedIdentity = scopedIdentity;
@@ -739,15 +767,6 @@ export class ProviderCore {
       this.#throwIfStopRequested();
       assertAttemptActive();
 
-      if (scopedIdentity) {
-        mutationStarted = true;
-        await this.onMutationStart?.({
-          identity: scopedIdentity,
-          identityKey: canonicalIdentityKey(scopedIdentity),
-          documentUrl: submission.documentUrl,
-          attemptId
-        });
-      }
       await submission.recordDispatchPossible({ documentUrl: submission.documentUrl });
       this.#throwIfStopRequested();
       assertAttemptActive();
@@ -773,8 +792,8 @@ export class ProviderCore {
       if (scopedIdentity && mutationStarted) {
         await this.onMutationResolved?.({
           identity: scopedIdentity,
-          identityKey: canonicalIdentityKey(scopedIdentity),
-          state: 'idle',
+          identityKey: formatConversationIdentity(scopedIdentity),
+          state: sendReceipt?.acknowledged ? 'idle' : 'submission_uncertain',
           attemptId
         });
       }
@@ -802,7 +821,7 @@ export class ProviderCore {
         try {
           await this.onMutationResolved?.({
             identity: scopedIdentity,
-            identityKey: canonicalIdentityKey(scopedIdentity),
+            identityKey: formatConversationIdentity(scopedIdentity),
             state: nextMutationState,
             attemptId
           });
@@ -890,6 +909,34 @@ export class ProviderCore {
 
     let scopedIdentity = null;
     let mutationStarted = false;
+    const activeProfileScope = expectedProfileScopeId || this.profileNamespace;
+    const baseRecordDispatchPossible = submission.recordDispatchPossible;
+    submission.recordDispatchPossible = async (details = null) => {
+      const prevStage = submission.stage;
+      const nextStage = await baseRecordDispatchPossible(details);
+      if (prevStage === 'not_submitted' && nextStage !== 'not_submitted' && !mutationStarted) {
+        if (!scopedIdentity) {
+          const candidateUrl = details?.documentUrl || submission.documentUrl || (await this.getUrl().catch(() => null));
+          if (candidateUrl) {
+            try {
+              const liveLoc = locationFromConversationUrl(candidateUrl, { provider: this.vendorId });
+              scopedIdentity = identityFromOwnedLocation(activeProfileScope, liveLoc);
+              submission.scopedIdentity = scopedIdentity;
+            } catch {}
+          }
+        }
+        if (scopedIdentity) {
+          mutationStarted = true;
+          await this.onMutationStart?.({
+            identity: scopedIdentity,
+            identityKey: formatConversationIdentity(scopedIdentity),
+            documentUrl: details?.documentUrl || submission.documentUrl || null,
+            attemptId
+          });
+        }
+      }
+      return nextStage;
+    };
 
     const assertAttemptActive = () => {
       if (this.activeAttemptId !== attemptId || this.quarantined) {
@@ -907,7 +954,7 @@ export class ProviderCore {
         if (expectedProfileScopeId) {
           assertLocationMatchesScope(loc, expectedProfileScopeId, { expectedProvider: this.vendorId });
         }
-        scopedIdentity = identityFromOwnedLocation(this.profileNamespace, loc);
+        scopedIdentity = identityFromOwnedLocation(activeProfileScope, loc);
         targetUrl = chatUrl;
       } else if (projectUrl) {
         targetUrl = projectUrl;
@@ -927,7 +974,7 @@ export class ProviderCore {
       if (!scopedIdentity && submission.documentUrl) {
         try {
           const liveLoc = locationFromConversationUrl(submission.documentUrl, { provider: this.vendorId });
-          scopedIdentity = identityFromOwnedLocation(this.profileNamespace, liveLoc);
+          scopedIdentity = identityFromOwnedLocation(activeProfileScope, liveLoc);
         } catch {}
       }
       submission.scopedIdentity = scopedIdentity;
@@ -1007,16 +1054,7 @@ export class ProviderCore {
       this.#throwIfStopRequested();
       assertAttemptActive();
 
-      // 5. Monotonic dispatch gate: record dispatch_possible & mutation start BEFORE clickSend!
-      if (scopedIdentity) {
-        mutationStarted = true;
-        await this.onMutationStart?.({
-          identity: scopedIdentity,
-          identityKey: canonicalIdentityKey(scopedIdentity),
-          documentUrl: submission.documentUrl,
-          attemptId
-        });
-      }
+      // 5. Monotonic dispatch gate: record dispatch_possible & mutation start BEFORE clickSend.
       await submission.recordDispatchPossible({ documentUrl: submission.documentUrl });
       this.#throwIfStopRequested();
       assertAttemptActive();
@@ -1080,7 +1118,7 @@ export class ProviderCore {
       if (scopedIdentity && mutationStarted) {
         await this.onMutationResolved?.({
           identity: scopedIdentity,
-          identityKey: canonicalIdentityKey(scopedIdentity),
+          identityKey: formatConversationIdentity(scopedIdentity),
           state: 'idle',
           attemptId
         });
@@ -1123,7 +1161,7 @@ export class ProviderCore {
         try {
           await this.onMutationResolved?.({
             identity: scopedIdentity,
-            identityKey: canonicalIdentityKey(scopedIdentity),
+            identityKey: formatConversationIdentity(scopedIdentity),
             state: nextMutationState,
             attemptId
           });

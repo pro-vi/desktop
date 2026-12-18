@@ -33,17 +33,29 @@ export async function createDotServiceFixture({ native = createNativeDotPage(), 
     const response = await fetch(`http://127.0.0.1:${api.address().port}${route}`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(body), ...options });
     return { status: response.status, data: await response.json() };
   };
+  const clients = new Set();
   const connect = async () => {
     const transport = new StdioClientTransport({ command: process.execPath, args: [path.resolve('mcp-server.mjs'), '--tool-profile', 'core'], env: { ...process.env, AGENTIFY_DESKTOP_STATE_DIR: stateDir }, stderr: 'pipe' });
     const client = new Client({ name: 'dot-messaging-fixture', version: '1.0.0' }, { capabilities: {} });
     await client.connect(transport);
+    clients.add(client);
     return client;
   };
   const close = async ({ remove = ownsDirectory } = {}) => {
-    api.closeAllConnections();
-    await new Promise((resolve) => api.close(resolve));
-    await api.flushToolUsage();
-    if (remove) await fs.rm(stateDir, { recursive: true, force: false });
+    try {
+      for (const client of [...clients]) {
+        clients.delete(client);
+        await client.close().catch(() => {});
+      }
+    } finally {
+      try {
+        api.closeAllConnections?.();
+        if (api.listening) await new Promise((resolve) => api.close(resolve));
+        await api.flushToolUsage?.();
+      } finally {
+        if (remove) await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      }
+    }
   };
   return { native, tabs, api, call, connect, close, stateDir, binding };
 }

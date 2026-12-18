@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { writeToken } from '../../state.mjs';
 import { parseChatGptCompatibilityStatus } from '../../chatgpt-compatibility.mjs';
+import { hasScopedTabSelector } from '../request-fields.mjs';
 import { resolveTab } from '../tab-targets.mjs';
 import { parseBody, sendJson } from '../router.mjs';
 
@@ -33,8 +34,7 @@ export function createAdminRoutes({
         vendorId: url.searchParams.get('vendorId') || '',
         model: url.searchParams.get('model') || ''
       };
-      const hasScopedTab = !!(statusBody.tabId || statusBody.key || statusBody.vendorId || statusBody.model);
-      const tabId = hasScopedTab
+      const tabId = hasScopedTabSelector(statusBody, url)
         ? await resolveTab({ tabs, defaultTabId, body: statusBody, url, showTabsByDefault: governor.showTabsByDefault, createIfMissing: false, vendors })
         : defaultTabId;
       const st = await getStatus({ tabId });

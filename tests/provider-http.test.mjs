@@ -22,9 +22,17 @@ async function req({ port, method, pth, body }) {
   return { status: res.status, data: await res.json().catch(() => ({})) };
 }
 
+async function closeServerAndRemoveState(server, stateDir) {
+  if (server.listening) {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+  }
+  await server.flushToolUsage?.();
+  await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+}
+
 async function startWithController(t, controller) {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-oneshot-http-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const tabs = {
     listTabs: () => [
       { id: 't0', key: 'default', vendorId: 'chatgpt', vendorName: 'ChatGPT' },
@@ -55,7 +63,7 @@ async function startWithController(t, controller) {
     }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, url: 'https://www.kimi.ai/', blocked: false, promptVisible: true, kind: null, tabs: tabs.listTabs() })
   });
-  t.after(() => server.close());
+  t.after(() => closeServerAndRemoveState(server, stateDir));
   return { stateDir, port: server.address().port };
 }
 
@@ -340,7 +348,6 @@ test('oneshot-http: a refusal after Kimi took the prompt says so and keeps its s
 // A Gemini tab beside ChatGPT's default tab, each with its own controller.
 async function startWithGemini(t, { gemini, chatgpt = null, geminiTab = true }) {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-oneshot-image-http-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const listed = [
     { id: 't0', key: 'default', vendorId: 'chatgpt', vendorName: 'ChatGPT' },
     ...(geminiTab ? [{ id: 'tg', key: 'gemini-images', vendorId: 'gemini', vendorName: 'Gemini' }] : [])
@@ -369,7 +376,7 @@ async function startWithGemini(t, { gemini, chatgpt = null, geminiTab = true }) 
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, url: 'https://gemini.google.com/app', blocked: false, promptVisible: true, kind: null, tabs: tabs.listTabs() })
   });
-  t.after(() => server.close());
+  t.after(() => closeServerAndRemoveState(server, stateDir));
   return { stateDir, port: server.address().port, opened };
 }
 

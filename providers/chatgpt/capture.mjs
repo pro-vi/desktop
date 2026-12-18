@@ -1,4 +1,4 @@
-import { locationFromConversationUrl, parseChatGptEntryTarget } from '../../chatgpt-location.mjs';
+import { locationFromConversationUrl, parseChatGptEntryTarget } from './location.mjs';
 import { chatgptMessageId, chatgptMessageRole } from './message-identity.mjs';
 import { expandChatGptUserMessages, sleep } from './page.mjs';
 import {

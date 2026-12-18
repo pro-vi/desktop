@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import {
-  canonicalIdentityKey,
+  formatConversationIdentity,
   identityFromOwnedLocation
 } from '../conversation-identity.mjs';
 import { createTurnFileDescriptor } from '../conversation-artifact-contract.mjs';
@@ -107,8 +107,8 @@ test('provider-conformance: canonical scoped identities stay isolated across pro
     const locB = locationFromConversationUrl(urlB, { provider: adapter.id });
     const idA = identityFromOwnedLocation('profile-main', locA);
     const idB = identityFromOwnedLocation('profile-main', locB);
-    const keyA = canonicalIdentityKey(idA);
-    const keyB = canonicalIdentityKey(idB);
+    const keyA = formatConversationIdentity(idA);
+    const keyB = formatConversationIdentity(idB);
 
     assert.notEqual(keyA, keyB, `${adapter.id} distinct scopes/ids must not collide`);
     assert.ok(!allKeys.has(keyA), `duplicate key across providers: ${keyA}`);

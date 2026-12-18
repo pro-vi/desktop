@@ -2,7 +2,6 @@ import { parseDotCursor, parseDotMessageBatch, parseDotOperationRequest } from '
 import { resolveChatGptChatProfile } from '../../chatgpt-mode-intent.mjs';
 import { assertNoModelIntent, normalizeVendorToken, positiveIntOr, trimOrNull } from '../request-fields.mjs';
 import {
-  chatGptPersistedMetaPatch,
   chatGptTabMetaPatch,
   defaultVendor,
   envShowTabsDefault,
@@ -76,7 +75,7 @@ export function createTabRoutes({
         tabs.updateTabMeta?.(tabId, tabPatch);
       }
       if (key && isChatGpt) {
-        const persistedPatch = chatGptPersistedMetaPatch({
+        const persistedPatch = chatGptTabMetaPatch({
           projectUrl,
           modeIntent
         });
@@ -118,6 +117,7 @@ export function createTabRoutes({
         if (batch?.messages.length || batch?.hasMore) return sendJson(res, 200, batch);
         await new Promise((resolve) => {
           const timer = setTimeout(finish, Math.min(200, Math.max(1, deadline - Date.now())));
+          timer.unref?.();
           function finish() { clearTimeout(timer); abortController.signal.removeEventListener('abort', finish); resolve(); }
           abortController.signal.addEventListener('abort', finish, { once: true });
         });

@@ -4,11 +4,16 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
+import { createTurnFileDescriptor } from '../conversation-artifact-contract.mjs';
 import { identityFromOwnedLocation } from '../conversation-identity.mjs';
-import { locationFromConversationUrl } from '../chatgpt-location.mjs';
+import { locationFromConversationUrl } from '../providers/chatgpt/location.mjs';
+import { locationFromConversationUrl as providerLocationFromUrl } from '../provider-location.mjs';
 import { createPrivateLibraryBlobStore } from '../library-blob-store.mjs';
+import { createLocalArtifactIndex } from '../local-artifact-index.mjs';
+import { createTailCaptureCache } from '../tail-capture-cache.mjs';
 import {
   createChatGptTranscriptCapture,
+  createProviderTranscriptCapturePort,
   createTranscriptSyncService
 } from '../transcript-sync.mjs';
 import { createTranscriptStore } from '../transcript-store.mjs';
@@ -710,4 +715,325 @@ test('transcript sync: a register race resolves to the concurrent same-scope win
   assert.equal(outcome.status, 'resolved');
   assert.equal(outcome.created, false);
   assert.equal(outcome.source.id, 'source-existing');
+});
+
+test('transcript sync: unified capture port syncs Gemini, Kimi, and ChatGPT v2 captures and evicts tail cache on commit', async (t) => {
+  const stateDir = await tempState(t, 'multi-provider-v2');
+  const blobs = createPrivateLibraryBlobStore({ stateDir });
+  const store = createTranscriptStore({ stateDir, blobs, clock: clockAt(), randomId: ids('mp') });
+  const tailCache = createTailCaptureCache();
+  const providerTabOperations = createProviderTabOperationLeases();
+
+  const gemUrl = 'https://gemini.google.com/u/1/app/1234567890abcdef';
+  const kimiUrl = 'https://www.kimi.com/chat/d5119f544a4282b90a070088';
+  const chatUrl = 'https://chatgpt.com/c/6941a0b1-aaaa-4222-8333-444455556666';
+
+  const gemLoc = providerLocationFromUrl(gemUrl);
+  const kimiLoc = providerLocationFromUrl(kimiUrl);
+  const chatLoc = providerLocationFromUrl(chatUrl);
+  const gemId = identityFromOwnedLocation('profile-main', gemLoc);
+  const kimiId = identityFromOwnedLocation('profile-main', kimiLoc);
+  const chatId = identityFromOwnedLocation('profile-main', chatLoc);
+
+  const chatAttachment = createTurnFileDescriptor({
+    identity: chatId,
+    turnId: 'provider:cg-u1',
+    ownership: 'user-attachment',
+    kind: 'file',
+    name: 'brief.pdf',
+    mime: 'application/pdf',
+    bytes: 512,
+    providerAssetId: 'file_brief_1',
+    occurrenceWithinMessage: 0,
+    provenance: 'backend',
+    downloadStatus: 'downloadable'
+  });
+
+  const fullCompleteness = {
+    topBoundaryVerified: true,
+    bottomBoundaryVerified: true,
+    branchVerified: true,
+    continuityVerified: true,
+    byteBudgetExceeded: false,
+    paginationMetadataValid: true
+  };
+
+  const controllers = {
+    'tab-gem': {
+      runExclusive: async (fn) => await fn(),
+      getUrl: async () => gemUrl,
+      prepareChatEntry: async () => ({ url: gemUrl }),
+      captureConversation: async () => ({
+        captureSource: 'dom',
+        documentUrl: gemUrl,
+        completeness: fullCompleteness,
+        turns: [
+          {
+            turnId: 'provider:g-u1',
+            providerMessageId: 'g-u1',
+            ordinal: 0,
+            role: 'user',
+            text: 'Gemini slot 1 prompt',
+            attachments: [],
+            artifacts: [],
+            filesState: 'verified_empty'
+          },
+          {
+            turnId: 'provider:g-a1',
+            providerMessageId: 'g-a1',
+            ordinal: 1,
+            role: 'assistant',
+            text: 'Gemini slot 1 reply',
+            attachments: [],
+            artifacts: [],
+            filesState: 'verified_empty'
+          }
+        ]
+      })
+    },
+    'tab-kimi': {
+      runExclusive: async (fn) => await fn(),
+      getUrl: async () => kimiUrl,
+      prepareChatEntry: async () => ({ url: kimiUrl }),
+      captureConversation: async () => ({
+        captureSource: 'dom',
+        conversationUrl: kimiUrl,
+        completeness: fullCompleteness,
+        turns: [
+          {
+            turnId: 'provider:k-u1',
+            providerMessageId: 'k-u1',
+            ordinal: 0,
+            role: 'user',
+            text: 'Kimi com prompt',
+            attachments: [],
+            artifacts: [],
+            filesState: 'verified_empty'
+          },
+          {
+            turnId: 'provider:k-a1',
+            providerMessageId: 'k-a1',
+            ordinal: 1,
+            role: 'assistant',
+            text: 'Kimi com reply',
+            attachments: [],
+            artifacts: [],
+            filesState: 'verified_empty'
+          }
+        ]
+      })
+    },
+    'tab-chat': {
+      runExclusive: async (fn) => await fn(),
+      getUrl: async () => chatUrl,
+      prepareChatEntry: async () => ({ url: chatUrl }),
+      captureConversation: async () => ({
+        captureSource: 'backend',
+        conversationUrl: chatUrl,
+        completeness: fullCompleteness,
+        rawTurns: [
+          {
+            providerMessageId: 'cg-u1',
+            role: 'user',
+            text: 'Prompt with attachment',
+            attachments: [chatAttachment],
+            artifacts: [],
+            filesState: 'observed'
+          },
+          {
+            providerMessageId: 'cg-a1',
+            role: 'assistant',
+            text: 'Reply acknowledging attachment',
+            attachments: [],
+            artifacts: [],
+            filesState: 'verified_empty'
+          }
+        ]
+      })
+    }
+  };
+
+  const tabs = {
+    listTabs: () => [
+      { id: 'tab-gem', key: 'gem-key', vendorId: 'gemini' },
+      { id: 'tab-kimi', key: 'kimi-key', vendorId: 'kimi' },
+      { id: 'tab-chat', key: 'chat-key', vendorId: 'chatgpt' }
+    ],
+    ensureTab: async ({ key }) => (key === 'gem-key' ? 'tab-gem' : key === 'kimi-key' ? 'tab-kimi' : 'tab-chat'),
+    getControllerById: (id) => controllers[id] || null
+  };
+
+  const capture = createProviderTranscriptCapturePort({ tabs, providerTabOperations });
+  const service = createTranscriptSyncService({
+    store,
+    blobs,
+    capture,
+    providerTabOperations,
+    tailCache
+  });
+
+  const gemSource = (await service.resolveSource({ key: 'gem-key', location: gemLoc })).source;
+  const kimiSource = (await service.resolveSource({ key: 'kimi-key', location: kimiLoc })).source;
+  const chatSource = (await service.resolveSource({ key: 'chat-key', location: chatLoc })).source;
+
+  // Seed tailCache before sync so commit must evict stale live-window entries.
+  const chatGen = await store.getGenerationState(chatId);
+  const seededTail = tailCache.set({
+    identity: chatId,
+    startGeneration: chatGen.mutationGeneration,
+    currentGeneration: chatGen.mutationGeneration,
+    sourceLifetimeId: chatSource.sourceLifetimeId,
+    captureSource: 'backend',
+    turns: [{ turnId: 'provider:cg-u1', ordinal: null, windowOrdinal: 0, role: 'user', text: 'stale' }],
+    hasEarlier: true,
+    hasLater: false
+  });
+  assert.equal(seededTail.stored, true);
+  assert.ok(tailCache.get(chatId, {
+    currentGeneration: chatGen.mutationGeneration,
+    sourceLifetimeId: chatSource.sourceLifetimeId,
+    mutationState: 'idle'
+  }));
+
+  const [gemSync, kimiSync, chatSync] = [
+    await service.sync(gemSource.id),
+    await service.sync(kimiSource.id),
+    await service.sync(chatSource.id)
+  ];
+
+  assert.equal(gemSync.status, 'complete');
+  assert.equal(kimiSync.status, 'complete');
+  assert.equal(chatSync.status, 'complete');
+
+  const gemSnap = await blobs.getSnapshot(gemSync.outcome.snapshot);
+  const kimiSnap = await blobs.getSnapshot(kimiSync.outcome.snapshot);
+  const chatSnap = await blobs.getSnapshot(chatSync.outcome.snapshot);
+
+  assert.equal(gemSnap.schemaVersion, 2);
+  assert.equal(gemSnap.identity.profileScopeId, 'profile-main:acct-1');
+  assert.equal(gemSnap.turns[1].text, 'Gemini slot 1 reply');
+
+  assert.equal(kimiSnap.schemaVersion, 2);
+  assert.equal(kimiSnap.identity.profileScopeId, 'profile-main:kimi-com');
+  assert.equal(kimiSnap.turns[1].text, 'Kimi com reply');
+
+  assert.equal(chatSnap.schemaVersion, 2);
+  assert.equal(chatSnap.turns[0].attachments.length, 1);
+  assert.equal(chatSnap.turns[0].attachments[0].fileKey, chatAttachment.fileKey);
+  assert.equal(chatSnap.observation.filesStateByTurn['provider:cg-u1'], 'observed');
+  assert.equal(
+    tailCache.get(chatId, {
+      currentGeneration: chatGen.mutationGeneration,
+      sourceLifetimeId: chatSource.sourceLifetimeId,
+      mutationState: 'idle'
+    }),
+    null,
+    'committing a full snapshot must evict cached tail windows for that identity'
+  );
+});
+
+test('transcript sync: stale generation commit guard rejects mid-capture mutations and closes attempt as interrupted', async (t) => {
+  let enteredCapture;
+  let releaseCapture;
+  const captureReady = new Promise((resolve) => { enteredCapture = resolve; });
+  const captureGate = new Promise((resolve) => { releaseCapture = resolve; });
+
+  const { store, service } = await realParts(t, 'stale-guard', async () => {
+    enteredCapture();
+    await captureGate;
+    return completeCapture({ thread: 'stale-guard-thread' });
+  });
+
+  const source = await service.track(trackInput({ thread: 'stale-guard-thread', key: 'stale-guard-key' }));
+
+  const syncPromise = service.sync(source.id);
+  await captureReady;
+
+  // Mutation starts and resolves while capture is in flight, advancing mutationGeneration.
+  await store.recordMutationStart(source.identity);
+  await store.resolveMutationState(source.identity, 'idle');
+  releaseCapture();
+
+  await assert.rejects(
+    () => syncPromise,
+    (err) => err?.code === 'transcript_commit_stale_generation' || err?.message === 'transcript_commit_stale_generation'
+  );
+
+  // Attempt MUST be closed as interrupted (never stuck in syncing) so the next sync can proceed.
+  const persisted = await store.getSource(source.id);
+  assert.equal(persisted.state, 'interrupted');
+  assert.equal(persisted.latestLiveSnapshot, null);
+});
+
+test('transcript sync: forget clears tail cache, removes local artifact index entries, invokes callback, and strips revokedLifetimeId', async (t) => {
+  const stateDir = await tempState(t, 'forget-cleanup');
+  const blobs = createPrivateLibraryBlobStore({ stateDir });
+  const store = createTranscriptStore({ stateDir, blobs, clock: clockAt(), randomId: ids('fc') });
+  const tailCache = createTailCaptureCache();
+  const localArtifactIndex = createLocalArtifactIndex({ stateDir });
+  const forgottenEvents = [];
+
+  const service = createTranscriptSyncService({
+    store,
+    blobs,
+    capture: capturePort(async () => completeCapture()),
+    providerTabOperations: createProviderTabOperationLeases(),
+    tailCache,
+    localArtifactIndex,
+    onSourceForgotten: async (event) => { forgottenEvents.push(event); }
+  });
+
+  const source = await service.track(trackInput({ thread: 'forget-cleanup-thread', key: 'forget-cleanup-key' }));
+  const gen = await store.getGenerationState(source.identity);
+  const seededForgetTail = tailCache.set({
+    identity: source.identity,
+    startGeneration: gen.mutationGeneration,
+    currentGeneration: gen.mutationGeneration,
+    sourceLifetimeId: source.sourceLifetimeId,
+    captureSource: 'backend',
+    turns: [{ turnId: 'provider:u1', ordinal: null, windowOrdinal: 0, role: 'user', text: 'cached' }],
+    hasEarlier: false,
+    hasLater: false
+  });
+  assert.equal(seededForgetTail.stored, true);
+  const fileDesc = createTurnFileDescriptor({
+    identity: source.identity,
+    turnId: 'provider:u1',
+    ownership: 'assistant-artifact',
+    kind: 'image',
+    name: 'plot.png',
+    mime: 'image/png',
+    bytes: 64,
+    providerAssetId: 'img-1',
+    occurrenceWithinMessage: 0,
+    provenance: 'backend',
+    downloadStatus: 'downloadable'
+  });
+  await localArtifactIndex.recordDownload({
+    fileKey: fileDesc.fileKey,
+    identity: source.identity,
+    localArtifactId: 'art-forget-1',
+    path: path.join(stateDir, 'downloads', 'plot.png'),
+    name: 'plot.png',
+    kind: 'image',
+    mime: 'image/png',
+    bytes: 64,
+    sha256: 'a'.repeat(64)
+  });
+
+  const forgotten = await service.forget(source.id);
+  assert.equal(forgotten.recoverable, true);
+  assert.equal(Object.hasOwn(forgotten, 'revokedLifetimeId'), false);
+  assert.equal(forgottenEvents.length, 1);
+  assert.equal(forgottenEvents[0].identity?.providerConversationId, 'forget-cleanup-thread');
+  assert.ok(forgottenEvents[0].revokedLifetimeId);
+  assert.equal(
+    tailCache.get(source.identity, {
+      currentGeneration: gen.mutationGeneration,
+      sourceLifetimeId: source.sourceLifetimeId,
+      mutationState: 'idle'
+    }),
+    null
+  );
+  assert.equal(await localArtifactIndex.lookupByFileKey(fileDesc.fileKey), null);
 });

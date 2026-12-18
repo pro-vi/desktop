@@ -3,7 +3,7 @@ import {
   isQualifiedCompletionEvidence
 } from '../../chatgpt-completion-evidence.mjs';
 import { captureConversation } from './capture.mjs';
-import { parseChatGptEntryTarget } from '../../chatgpt-location.mjs';
+import { parseChatGptEntryTarget } from './location.mjs';
 import {
   applyAssistantNodeBasis,
   captureExtendsAssistantBaseline,

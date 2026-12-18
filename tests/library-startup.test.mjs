@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
-import { locationFromConversationUrl } from '../chatgpt-location.mjs';
+import { locationFromConversationUrl } from '../providers/chatgpt/location.mjs';
 import { createConversationCatalogStore } from '../conversation-catalog-store.mjs';
 import { identityFromOwnedLocation } from '../conversation-identity.mjs';
 import { recoverTranscriptLibraryStartup } from '../library-startup.mjs';

@@ -4,7 +4,6 @@ import path from 'node:path';
 import {
   LIBRARY_LOCAL_ID_PATTERN,
   assertIdentityMatchesLocation,
-  canonicalIdentityKey,
   formatConversationIdentity,
   parseConversationIdentity,
   sameConversationIdentity
@@ -517,7 +516,7 @@ export function createTranscriptStore({
     sourceByIdentityKey = new Map();
     for (const source of nextState.sources) {
       sourceById.set(source.id, source);
-      sourceByIdentityKey.set(canonicalIdentityKey(source.identity), source);
+      sourceByIdentityKey.set(formatConversationIdentity(source.identity), source);
     }
     attemptById = new Map(nextState.attempts.map((attempt) => [attempt.id, attempt]));
   }
@@ -533,11 +532,11 @@ export function createTranscriptStore({
   function resolveIdentityKey(identityOrKey) {
     if (typeof identityOrKey === 'string') {
       const source = sourceById.get(identityOrKey);
-      if (source) return canonicalIdentityKey(source.identity);
+      if (source) return formatConversationIdentity(source.identity);
       if (identityOrKey.includes('/')) return identityOrKey;
       throw storeError('transcript_source_not_found');
     }
-    return canonicalIdentityKey(parseConversationIdentity(identityOrKey));
+    return formatConversationIdentity(parseConversationIdentity(identityOrKey));
   }
 
   function ensureGenEntryOn(targetGen, identityKey, { sourceId = null, latestLiveSnapshot = null, updatedAt = null } = {}) {
@@ -651,7 +650,7 @@ export function createTranscriptStore({
   }
 
   function reconcileGenerationsWithState(loadedGen, state) {
-    const activeSourceIds = new Map(state.sources.map((s) => [canonicalIdentityKey(s.identity), s]));
+    const activeSourceIds = new Map(state.sources.map((s) => [formatConversationIdentity(s.identity), s]));
     for (const [identityKey, entry] of Object.entries(loadedGen.byIdentity)) {
       const liveSource = activeSourceIds.get(identityKey);
       if (!liveSource) {
@@ -671,7 +670,7 @@ export function createTranscriptStore({
       }
     }
     for (const source of state.sources) {
-      const key = canonicalIdentityKey(source.identity);
+      const key = formatConversationIdentity(source.identity);
       if (!loadedGen.byIdentity[key]) {
         loadedGen.byIdentity[key] = {
           sourceId: source.id,
@@ -945,13 +944,13 @@ export function createTranscriptStore({
     return await enqueue(async () => {
       const now = nowIso();
       const source = parseRegisterInput(input, randomId, now);
-      if (sourceByIdentityKey.has(canonicalIdentityKey(source.identity))) {
+      if (sourceByIdentityKey.has(formatConversationIdentity(source.identity))) {
         throw storeError('transcript_source_exists');
       }
       if (durableState.sources.some(({ key }) => key === source.key)) throw storeError('transcript_source_key_exists');
       await persist({ ...clone(durableState), sources: [...durableState.sources, source] });
       const nextGen = clone(generationState);
-      ensureGenEntryOn(nextGen, canonicalIdentityKey(source.identity), {
+      ensureGenEntryOn(nextGen, formatConversationIdentity(source.identity), {
         sourceId: source.id,
         latestLiveSnapshot: null,
         updatedAt: now
@@ -979,7 +978,7 @@ export function createTranscriptStore({
   async function findSource(identity) {
     await ensureLoaded();
     const parsedIdentity = parseConversationIdentity(identity);
-    const source = sourceByIdentityKey.get(canonicalIdentityKey(parsedIdentity));
+    const source = sourceByIdentityKey.get(formatConversationIdentity(parsedIdentity));
     return source ? publicSource(source, attemptById) : null;
   }
 
@@ -1026,7 +1025,7 @@ export function createTranscriptStore({
       const sourceIndex = durableState.sources.findIndex((source) => source.id === attempt.sourceId);
       if (sourceIndex < 0) throw storeError('transcript_source_not_found');
       const source = durableState.sources[sourceIndex];
-      const identityKey = canonicalIdentityKey(source.identity);
+      const identityKey = formatConversationIdentity(source.identity);
       const nextGen = clone(generationState);
       const genEntry = ensureGenEntryOn(nextGen, identityKey, {
         sourceId: source.id,
@@ -1293,7 +1292,7 @@ export function createTranscriptStore({
         attempts: durableState.attempts.filter((attempt) => attempt.sourceId !== id),
         deletedSources: [...durableState.deletedSources, tombstone]
       });
-      const identityKey = canonicalIdentityKey(source.identity);
+      const identityKey = formatConversationIdentity(source.identity);
       const nextGen = clone(generationState);
       const existingGen = nextGen.byIdentity[identityKey];
       const revokedLifetimeId = existingGen?.sourceLifetimeId || null;

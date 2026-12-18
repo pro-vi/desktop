@@ -9,7 +9,7 @@ import {
   providerConversationIdFromOwnedLocation,
   sameConversationIdentity
 } from '../conversation-identity.mjs';
-import { locationFromConversationUrl } from '../chatgpt-location.mjs';
+import { locationFromConversationUrl } from '../providers/chatgpt/location.mjs';
 
 test('conversation identity: scope plus exact provider id is the stable identity', () => {
   const standalone = identityFromOwnedLocation('personal', locationFromConversationUrl('https://chatgpt.com/c/thread-123?ignored=1'));

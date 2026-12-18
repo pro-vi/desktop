@@ -13,7 +13,7 @@ import {
 import { createAxisVerification } from '../picker-contract.mjs';
 import { pageScript, readAttachments } from '../page-script.mjs';
 import { parseProviderProfile } from '../providers/profile-schema.mjs';
-import { createDocument, el, runInDocument } from './fixtures/provider-fake-dom.mjs';
+import { createDocument, createFakePage, el, runInDocument } from './fixtures/provider-fake-dom.mjs';
 
 function makeFakePage(initialUrl = 'https://chatgpt.com/c/6941a0b1-aaaa-4222-8333-444455556666') {
   let currentUrl = initialUrl;
@@ -345,4 +345,122 @@ test('compareStagedPrompt, matchAttachments, promptDeliveryFor, normalizeToolUse
     () => parseProviderProfile({ schemaVersion: 1, vendorId: 'gemini', contractVersion: '1', anchors: [], capabilities: [] }, { vendorId: 'gemini', requiredAnchorIds: ['composer'] }),
     /provider_profile_invalid/
   );
+});
+
+test('multiline Shift+Enter early send triggers onMutationStart once before dispatch and resolves submission_uncertain', async () => {
+  const events = [];
+  const state = {
+    visibilityState: 'visible',
+    composerText: '',
+    userTurns: ['Existing user turn']
+  };
+  const page = createFakePage({
+    state,
+    url: 'https://chatgpt.com/c/6941a0b1-cccc-4222-8333-444455556666',
+    render: () => [
+      ...state.userTurns.map((text) => el('div', {
+        attrs: { 'data-message-author-role': 'user' },
+        matches: ['[data-message-author-role="user"]'],
+        text
+      })),
+      el('div', {
+        attrs: { contenteditable: 'true' },
+        matches: ['#prompt-textarea'],
+        text: state.composerText,
+        rect: { x: 100, y: 600, w: 400, h: 40 }
+      })
+    ]
+  });
+  const baseSendKey = page.sendKey.bind(page);
+  page.sendKey = async (key, opts) => {
+    if (key === 'Enter' && opts?.modifiers?.includes('shift')) {
+      events.push('shift+Enter');
+      // Simulate an app that submits the prompt on Shift+Enter instead of inserting a newline.
+      state.userTurns.push(state.composerText);
+      state.composerText = '';
+      return;
+    }
+    return await baseSendKey(key, opts);
+  };
+
+  const baseAdapter = makeStubAdapter({
+    composer: {
+      readLastUserText: async () => state.userTurns.at(-1) || ''
+    }
+  });
+  // Omit custom stagePrompt so ProviderCore's built-in Shift+Enter staging path executes.
+  delete baseAdapter.composer.stagePrompt;
+  baseAdapter.selectors = {
+    composer: ['#prompt-textarea'],
+    userTurn: ['[data-message-author-role="user"]'],
+    assistantTurn: ['[data-message-author-role="assistant"]'],
+    stop: ['button[aria-label="Stop"]']
+  };
+
+  const core = new ProviderCore({
+    page,
+    adapter: baseAdapter,
+    onMutationStart: () => events.push('mutationStart'),
+    onMutationResolved: ({ state: resolved }) => events.push(`mutationResolved:${resolved}`)
+  });
+
+  await assert.rejects(
+    () => core.query({ prompt: 'First line\nSecond line' }),
+    (err) => (
+      err?.message === 'prompt_sent_early' &&
+      err?.submissionStage === 'submission_observed' &&
+      err?.failureSubmission === 'submitted'
+    )
+  );
+
+  const mutationStarts = events.filter((event) => event === 'mutationStart');
+  assert.equal(mutationStarts.length, 1, `expected exactly one onMutationStart, saw ${events.join(',')}`);
+  assert.ok(
+    events.indexOf('mutationStart') < events.indexOf('shift+Enter'),
+    `onMutationStart must precede Shift+Enter dispatch: ${events.join(',')}`
+  );
+  assert.equal(events.at(-1), 'mutationResolved:submission_uncertain');
+  assert.equal(baseAdapter._state.sendClicked, false);
+});
+
+test('unacknowledged send resolves submission_uncertain and pre-send picker refusal skips mutation callbacks', async () => {
+  // 1. Unacknowledged send() resolves mutationState to submission_uncertain (never idle).
+  const sendEvents = [];
+  const unackedAdapter = makeStubAdapter({
+    state: {
+      clickSendHook: async () => ({ acknowledged: false, observedBy: null })
+    }
+  });
+  const unackedCore = new ProviderCore({
+    page: makeFakePage(),
+    adapter: unackedAdapter,
+    onMutationStart: () => sendEvents.push('mutationStart'),
+    onMutationResolved: ({ state }) => sendEvents.push(`mutationResolved:${state}`)
+  });
+  const sendResult = await unackedCore.send({ text: 'Follow up without receipt' });
+  assert.equal(sendResult.sendReceipt.acknowledged, false);
+  assert.deepEqual(sendEvents, ['mutationStart', 'mutationResolved:submission_uncertain']);
+
+  // 2. Pre-send picker refusal leaves submission at not_submitted and skips mutation callbacks.
+  const pickerEvents = [];
+  const refusingAdapter = makeStubAdapter({
+    picker: {
+      applySelection: async () => {
+        const err = new Error('picker_confirmation_failed');
+        err.code = 'picker_confirmation_failed';
+        throw err;
+      }
+    }
+  });
+  const refusingCore = new ProviderCore({
+    page: makeFakePage(),
+    adapter: refusingAdapter,
+    onMutationStart: () => pickerEvents.push('mutationStart'),
+    onMutationResolved: ({ state }) => pickerEvents.push(`mutationResolved:${state}`)
+  });
+  await assert.rejects(
+    () => refusingCore.query({ prompt: 'Must fail before dispatch', modelIntent: 'Missing Model' }),
+    (err) => err?.message === 'picker_confirmation_failed' && err?.submissionStage === 'not_submitted'
+  );
+  assert.deepEqual(pickerEvents, []);
 });

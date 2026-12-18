@@ -21,7 +21,6 @@ import {
   parseRouteVerificationOutcome
 } from './conversation-catalog-contract.mjs';
 import {
-  CHATGPT_CONVERSATION_ID_PATTERN,
   PROVIDER_CONVERSATION_ID_PATTERN,
   LIBRARY_LOCAL_ID_PATTERN,
   PROFILE_SCOPE_ID_PATTERN,
@@ -584,7 +583,7 @@ const catalogReassignmentSchema = z.object({
 const catalogRouteSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('unverified'),
-    claimedConversationId: z.string().regex(CHATGPT_CONVERSATION_ID_PATTERN)
+    claimedConversationId: z.string().regex(PROVIDER_CONVERSATION_ID_PATTERN)
   }).strict(),
   z.object({
     kind: z.literal('verified'),

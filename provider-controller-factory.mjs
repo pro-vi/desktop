@@ -64,6 +64,7 @@ export function createProviderControllerFactory({
       selectors: controllerSelectors,
       vendorId: normalizedVendorId,
       vendorName,
+      profileNamespace,
       recipient,
       ...compatibilityBridge,
       compatibilityBackend: browserBackendKind === 'chrome-cdp' ? 'chrome-cdp' : 'electron',

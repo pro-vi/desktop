@@ -166,7 +166,7 @@ export async function writeSettings(settings, stateDir = defaultStateDir()) {
 
 // --- Key metadata persistence (key -> { vendorId?, location, projectUrl, conversationUrl, modeIntent, pickerIntent? }) ---
 
-function normalizePersistedKeyMeta(input) {
+export function normalizePersistedKeyMeta(input) {
   if (input && typeof input === 'object' && !Array.isArray(input)) {
     const explicitVendor = isSupportedProviderId(input.vendorId) ? input.vendorId : null;
     const detectedVendor =

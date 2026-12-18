@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 import { createChatGptExportReader } from '../../chatgpt-export-reader.mjs';
-import { locationFromConversationUrl } from '../../chatgpt-location.mjs';
+import { locationFromConversationUrl } from '../../providers/chatgpt/location.mjs';
 import { INITIAL_PREPARED_IMPORT_BATCH_RECORDS } from '../../conversation-catalog-contract.mjs';
 import { createConversationCatalogStore } from '../../conversation-catalog-store.mjs';
 import { createConversationCatalogService } from '../../conversation-catalog-sync.mjs';

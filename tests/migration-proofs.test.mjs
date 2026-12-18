@@ -1157,7 +1157,7 @@ test('migration proof: stop requested during send dispatch preserves unknown sub
     }),
     (error) => {
       assert.equal(error?.message, 'query_aborted');
-      assert.notEqual(error?.runFailure?.submission, 'not-submitted');
+      assert.equal(error?.failureSubmission, 'unknown');
       return true;
     }
   );

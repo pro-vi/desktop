@@ -26,9 +26,9 @@ const serverPath = path.join(repoDir, 'mcp-server.mjs');
 
 async function startStubDesktop(t, handlers) {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-mp-'));
-  t.after(async () => { await fs.rm(stateDir, { recursive: true, force: true }); });
   const token = 'test-token-mp';
   const received = [];
+  const clients = new Set();
   const server = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const c of req) chunks.push(c);
@@ -56,7 +56,21 @@ async function startStubDesktop(t, handlers) {
     res.end(JSON.stringify(out.body));
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => { server.closeAllConnections?.(); server.close(); });
+  t.after(async () => {
+    try {
+      for (const client of [...clients]) {
+        clients.delete(client);
+        await client.close().catch(() => {});
+      }
+    } finally {
+      try {
+        server.closeAllConnections?.();
+        if (server.listening) await new Promise((resolve) => server.close(resolve));
+      } finally {
+        await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      }
+    }
+  });
   const { port } = server.address();
   await writeToken(token, stateDir);
   await writeState({
@@ -66,10 +80,10 @@ async function startStubDesktop(t, handlers) {
     serverId: 'stub-mp',
     startedAt: new Date().toISOString()
   }, stateDir);
-  return { stateDir, port, token, received };
+  return { stateDir, port, token, received, clients };
 }
 
-async function connectMcp(t, { stateDir, profile }) {
+async function connectMcp(t, { stateDir, profile, clients = null }) {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [serverPath, '--tool-profile', profile],
@@ -78,7 +92,8 @@ async function connectMcp(t, { stateDir, profile }) {
   });
   const client = new Client({ name: 'agentify-mp-test', version: '1.0.0' }, { capabilities: {} });
   await client.connect(transport);
-  t.after(async () => { await client.close().catch(() => {}); });
+  if (clients) clients.add(client);
+  else t.after(async () => { await client.close().catch(() => {}); });
   return client;
 }
 
@@ -168,14 +183,14 @@ test('mcp stdio core (16 tools) and library (12 tools) expose multi-provider que
     })
   });
 
-  const coreClient = await connectMcp(t, { stateDir: stub.stateDir, profile: 'core' });
+  const coreClient = await connectMcp(t, { stateDir: stub.stateDir, profile: 'core', clients: stub.clients });
   const coreTools = (await coreClient.listTools()).tools;
   assert.equal(coreTools.length, 16);
   const coreNames = coreTools.map((tool) => tool.name);
   assert.ok(coreNames.includes('agentify_provider_options'));
   assert.ok(coreNames.includes('agentify_query_transcript'));
 
-  const libraryClient = await connectMcp(t, { stateDir: stub.stateDir, profile: 'library' });
+  const libraryClient = await connectMcp(t, { stateDir: stub.stateDir, profile: 'library', clients: stub.clients });
   const libNames = (await libraryClient.listTools()).tools.map((tool) => tool.name);
   assert.equal(libNames.length, 12);
   assert.ok(libNames.includes('agentify_query_transcript'));
@@ -383,7 +398,7 @@ test('mcp stdio library profile tracks, lists, syncs, and pages Gemini, Kimi, an
     }
   });
 
-  const libraryClient = await connectMcp(t, { stateDir: stub.stateDir, profile: 'library' });
+  const libraryClient = await connectMcp(t, { stateDir: stub.stateDir, profile: 'library', clients: stub.clients });
 
   // 1. Track ChatGPT, Gemini (/u/1), and Kimi (kimi.com) sources through MCP stdio.
   const chatTrack = await libraryClient.callTool({

@@ -31,7 +31,7 @@ import {
   providerConversationIdFromOwnedLocation,
   sameConversationIdentity
 } from './conversation-identity.mjs';
-import { locationFromConversationUrl, parseChatGptEntryTarget } from './chatgpt-location.mjs';
+import { locationFromConversationUrl, parseChatGptEntryTarget } from './providers/chatgpt/location.mjs';
 import { parseRawRecordRef, parseSnapshotRef } from './library-blob-store.mjs';
 import { privateFileSystem } from './private-filesystem.mjs';
 

@@ -4,7 +4,7 @@ import path from 'node:path';
 import {
   LIBRARY_LOCAL_ID_PATTERN,
   assertIdentityMatchesLocation,
-  canonicalIdentityKey,
+  formatConversationIdentity,
   parseConversationIdentity,
   providerConversationIdFromOwnedLocation
 } from './conversation-identity.mjs';
@@ -503,7 +503,7 @@ export function projectSnapshotToQueryModel(snapshot) {
   if (!isRecord(snapshot) || (snapshot.schemaVersion !== LIBRARY_BLOB_SCHEMA_VERSION && snapshot.schemaVersion !== LIBRARY_BLOB_SCHEMA_VERSION_V2)) {
     throw blobError('library_blob_invalid_snapshot');
   }
-  const identityKey = canonicalIdentityKey(snapshot.identity);
+  const identityKey = formatConversationIdentity(snapshot.identity);
   if (snapshot.schemaVersion === LIBRARY_BLOB_SCHEMA_VERSION_V2) {
     return Object.freeze({
       schemaVersion: LIBRARY_BLOB_SCHEMA_VERSION_V2,

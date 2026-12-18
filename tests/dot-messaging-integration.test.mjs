@@ -10,7 +10,7 @@ const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 test('Dot HTTP and MCP retain only an allowlisted not-ready reason', async (t) => {
   const fixture = await createDotServiceFixture(); t.after(() => fixture.close());
-  const client = await fixture.connect(); t.after(() => client.close());
+  const client = await fixture.connect();
   await client.callTool({ name: 'agentify_dot_read', arguments: {} });
   const tab = fixture.tabs.tabs.get(fixture.tabs.keyToId.get('personal-dot'));
   tab.controller.prepareDotEntry = async () => {
@@ -38,7 +38,7 @@ test('Dot messaging crosses native evaluator, controller, HTTP, durable storage 
 
 test('Dot MCP read and wait retain complete text in both result representations', async (t) => {
   const fixture = await createDotServiceFixture(); t.after(() => fixture.close());
-  const client = await fixture.connect(); t.after(() => client.close());
+  const client = await fixture.connect();
   const initial = await client.callTool({ name: 'agentify_dot_read', arguments: {} });
   const text = 'First line\n第二行 with `code`';
   fixture.native.state.messages.push(fixture.native.incoming('text', text), fixture.native.incoming('attachment', undefined, { text: undefined, attachments: [{}] }));
@@ -147,7 +147,7 @@ test('Dot cursors survive active conversation changes across restart and MCP rea
   native.state.conversationId = 'current-conversation';
   await fixture.close({ remove: false });
   fixture = await createDotServiceFixture({ native, stateDir });
-  const client = await fixture.connect(); t.after(() => client.close());
+  const client = await fixture.connect();
   const empty = await client.callTool({ name: 'agentify_dot_read', arguments: { after: initial.data.cursor } });
   assert.equal(empty.isError, undefined, JSON.stringify(empty));
   assert.equal(empty.structuredContent.binding.conversationId, native.state.conversationId);
@@ -179,7 +179,7 @@ test('Dot MCP binding refusals name changed fields and retain delivery checkpoin
   const fixture = await createDotServiceFixture(); t.after(() => fixture.close());
   const initial = await fixture.call('/dot/read', {});
   fixture.native.state.account = 'other-account';
-  const client = await fixture.connect(); t.after(() => client.close());
+  const client = await fixture.connect();
   for (const [operation, args] of [['read', {}], ['wait', { after: initial.data.cursor, timeoutMs: 1_000 }], ['talk', { text: 'must not send' }]]) {
     const result = await client.callTool({ name: `agentify_dot_${operation}`, arguments: args });
     assert.equal(result.isError, true);
@@ -202,7 +202,7 @@ test('Dot MCP wait preserves binding diagnostics from a foreign successful batch
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ binding: foreign, messages: [], cursor: encodeDotCursor(foreign), hasMore: false }));
   });
-  const client = await fixture.connect(); t.after(() => client.close());
+  const client = await fixture.connect();
   const result = await client.callTool({ name: 'agentify_dot_wait', arguments: { after: initial.data.cursor, timeoutMs: 1_000 } });
   assert.equal(result.isError, true);
   assert.equal(result.structuredContent?.error, 'dot_binding_mismatch');
@@ -248,7 +248,7 @@ test('Dot canceled HTTP wait leaves send ownership available', async (t) => {
 
 test('Dot MCP oversized-message errors preserve IDs, budgets, and reading positions', async (t) => {
   const fixture = await createDotServiceFixture(); t.after(() => fixture.close());
-  const client = await fixture.connect(); t.after(() => client.close());
+  const client = await fixture.connect();
   const initial = await client.callTool({ name: 'agentify_dot_read', arguments: {} });
   fixture.native.state.messages.push(fixture.native.incoming('oversized', '1234'));
   for (const name of ['agentify_dot_read', 'agentify_dot_wait']) {

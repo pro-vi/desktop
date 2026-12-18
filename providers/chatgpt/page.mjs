@@ -499,10 +499,18 @@ export class ChatGPTPage {
       if (!expired) throw error;
       running.catch(() => {});
       await termination.catch(() => {});
-      await Promise.race([
-        running.catch(() => {}),
-        sleep(this.responseSettlementTimeoutMs)
-      ]);
+      let settlementTimer = null;
+      try {
+        await Promise.race([
+          running.catch(() => {}),
+          new Promise((resolve) => {
+            settlementTimer = setTimeout(resolve, this.responseSettlementTimeoutMs);
+            settlementTimer.unref?.();
+          })
+        ]);
+      } finally {
+        if (settlementTimer !== null) clearTimeout(settlementTimer);
+      }
       const timeout = new Error('response_observation_deadline');
       timeout.code = 'response_observation_deadline';
       throw timeout;

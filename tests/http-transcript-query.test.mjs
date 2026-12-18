@@ -11,8 +11,10 @@ import { createTranscriptStore } from '../transcript-store.mjs';
 import { createTailCaptureCache } from '../tail-capture-cache.mjs';
 import { createLocalArtifactIndex } from '../local-artifact-index.mjs';
 import { createTranscriptQueryService } from '../transcript-query-service.mjs';
+import { createTranscriptSyncService } from '../transcript-sync.mjs';
 import { createProviderTabOperationLeases } from '../provider-tab-operation-leases.mjs';
-import { identityFromOwnedLocation, canonicalIdentityKey } from '../conversation-identity.mjs';
+import { pickerError } from '../picker-contract.mjs';
+import { formatConversationIdentity, identityFromOwnedLocation } from '../conversation-identity.mjs';
 import { locationFromConversationUrl } from '../provider-location.mjs';
 import { createTurnFileDescriptor } from '../conversation-artifact-contract.mjs';
 
@@ -44,6 +46,20 @@ function httpRequest({ port, token = 'secret', method = 'POST', pth, body }) {
   });
 }
 
+async function closeServerAndRemoveDir(server, dir) {
+  if (server) {
+    if (server.listening) {
+      const closed = new Promise((resolve) => server.close(resolve));
+      server.closeAllConnections?.();
+      await closed;
+    } else {
+      server.closeAllConnections?.();
+    }
+    await server.flushToolUsage?.();
+  }
+  await fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+}
+
 async function createQueryHarness(t, {
   chatUrl = 'https://chatgpt.com/c/11111111-2222-4333-8444-555555555555',
   captureTailImpl = null,
@@ -51,7 +67,8 @@ async function createQueryHarness(t, {
   pendingWaitMs = 60
 } = {}) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-tq-http-'));
-  t.after(async () => { await fs.rm(dir, { recursive: true, force: true }); });
+  let server = null;
+  t.after(async () => { await closeServerAndRemoveDir(server, dir); });
   const blobs = createPrivateLibraryBlobStore({ stateDir: dir });
   const store = createTranscriptStore({ stateDir: dir, blobs });
   await store.load();
@@ -60,7 +77,7 @@ async function createQueryHarness(t, {
 
   const location = locationFromConversationUrl(chatUrl);
   const identity = identityFromOwnedLocation('profile-main', location);
-  const identityKey = canonicalIdentityKey(identity);
+  const identityKey = formatConversationIdentity(identity);
 
   const tracked = await store.register({
     label: 'Query Thread',
@@ -154,7 +171,7 @@ async function createQueryHarness(t, {
     ensureTab: async () => 'tab-q'
   };
 
-  const server = await startHttpApi({
+  server = await startHttpApi({
     port: 0,
     token: 'secret',
     tabs,
@@ -171,7 +188,6 @@ async function createQueryHarness(t, {
     transcriptQuery,
     providerTabOperations: leases
   });
-  t.after(() => { server.closeAllConnections?.(); server.close(); });
   const { port } = server.address();
   return {
     port,
@@ -550,4 +566,532 @@ test('http-transcript-query: untracked auto-registered source commits without li
   });
   assert.equal(emptyRes.status, 409);
   assert.equal(emptyRes.data.error, 'transcript_capture_incomplete');
+});
+
+test('http-transcript-query: contradictory identity and chatUrl returns 409 and non-default profileScopeId auto-tracks under requested scope', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-tq-scope-'));
+  let server = null;
+  t.after(async () => { await closeServerAndRemoveDir(server, dir); });
+
+  const blobs = createPrivateLibraryBlobStore({ stateDir: dir });
+  const store = createTranscriptStore({ stateDir: dir, blobs });
+  await store.load();
+  const tailCache = createTailCaptureCache();
+  const localArtifactIndex = createLocalArtifactIndex({ stateDir: dir });
+  const leases = createProviderTabOperationLeases();
+
+  const scopedChatUrl = 'https://chatgpt.com/c/33333333-4444-4555-8666-777777777777';
+  const capturePort = {
+    captureTail: async () => { throw new Error('unused'); },
+    captureFull: async () => ({
+      captureSource: 'backend',
+      conversationUrl: scopedChatUrl,
+      completeness: {
+        topBoundaryVerified: true,
+        bottomBoundaryVerified: true,
+        branchVerified: true,
+        continuityVerified: true,
+        byteBudgetExceeded: false,
+        paginationMetadataValid: true
+      },
+      rawTurns: [
+        { providerMessageId: 'ws-u1', role: 'user', text: 'Work scope prompt' },
+        { providerMessageId: 'ws-a1', role: 'assistant', text: 'Work scope reply' }
+      ]
+    })
+  };
+  const transcriptSync = createTranscriptSyncService({
+    store,
+    blobs,
+    capture: { captureOwnedSource: async () => { throw new Error('unused'); } },
+    providerTabOperations: leases,
+    tailCache,
+    localArtifactIndex
+  });
+  const transcriptQuery = createTranscriptQueryService({
+    store,
+    blobs,
+    tailCache,
+    localArtifactIndex,
+    capturePort,
+    resolveSource: transcriptSync.resolveSource
+  });
+
+  const tabs = {
+    listTabs: () => [{ id: 'tab-work', key: 'work-key', vendorId: 'chatgpt', vendorName: 'ChatGPT' }],
+    getControllerById: () => ({ runExclusive: async (fn) => await fn(), getUrl: async () => scopedChatUrl }),
+    ensureTab: async () => 'tab-work'
+  };
+  server = await startHttpApi({
+    port: 0,
+    token: 'secret',
+    tabs,
+    defaultTabId: 'tab-work',
+    vendors: [{ id: 'chatgpt', name: 'ChatGPT', url: 'https://chatgpt.com/' }],
+    serverId: 'test-scope-srv',
+    stateDir: dir,
+    getSettings: async () => ({}),
+    transcriptSync,
+    transcriptQuery,
+    localArtifactIndex,
+    providerTabOperations: leases
+  });
+  const { port } = server.address();
+
+  // Contradictory identity + chatUrl fails closed with 409 conversation_scope_mismatch.
+  const mismatchChat = await httpRequest({
+    port,
+    pth: '/transcripts/query',
+    body: {
+      identity: {
+        provider: 'chatgpt',
+        profileScopeId: 'work-scope',
+        providerConversationId: '33333333-4444-4555-8666-777777777777'
+      },
+      chatUrl: 'https://chatgpt.com/c/99999999-4444-4555-8666-777777777777',
+      refresh: 'never'
+    }
+  });
+  assert.equal(mismatchChat.status, 409);
+  assert.equal(mismatchChat.data.error, 'conversation_scope_mismatch');
+
+  const mismatchGemSlot = await httpRequest({
+    port,
+    pth: '/transcripts/query',
+    body: {
+      identity: {
+        provider: 'gemini',
+        profileScopeId: 'profile-main:acct-1',
+        providerConversationId: '0123456789abcdef'
+      },
+      chatUrl: 'https://gemini.google.com/u/0/app/0123456789abcdef',
+      refresh: 'never'
+    }
+  });
+  assert.equal(mismatchGemSlot.status, 409);
+  assert.equal(mismatchGemSlot.data.error, 'conversation_scope_mismatch');
+
+  // Matching non-default profileScopeId propagates into resolveSource and tracks under work-scope.
+  const tracked = await httpRequest({
+    port,
+    pth: '/transcripts/query',
+    body: {
+      identity: {
+        provider: 'chatgpt',
+        profileScopeId: 'work-scope',
+        providerConversationId: '33333333-4444-4555-8666-777777777777'
+      },
+      chatUrl: scopedChatUrl,
+      key: 'work-key',
+      refresh: 'full'
+    }
+  });
+  assert.equal(tracked.status, 200, JSON.stringify(tracked.data));
+  assert.equal(tracked.data.identityKey, 'chatgpt/work-scope/33333333-4444-4555-8666-777777777777');
+  const sources = await store.list();
+  assert.equal(sources.length, 1);
+  assert.equal(sources[0].identity.profileScopeId, 'work-scope');
+});
+
+test('http-transcript-query: live-window cursor continues under submission_uncertain and invalidates on newer mutation', async (t) => {
+  const h = await createQueryHarness(t);
+
+  await h.transcriptQuery.onMutationStart(h.identity);
+  await h.transcriptQuery.onMutationResolved(h.identity, 'submission_uncertain');
+
+  const first = await httpRequest({
+    port: h.port,
+    pth: '/transcripts/query',
+    body: { chatUrl: h.chatUrl, tail: 1 }
+  });
+  assert.equal(first.status, 200, JSON.stringify(first.data));
+  assert.equal(first.data.turns.length, 1);
+  assert.equal(first.data.turns[0].text, 'Latest answer');
+  assert.equal(first.data.nextCursor?.kind, 'live-window');
+  assert.equal(h.calls.tail, 1);
+
+  // Following the issued live-window cursor under submission_uncertain succeeds from cached tail window.
+  const pageBack = await httpRequest({
+    port: h.port,
+    pth: '/transcripts/query',
+    body: { chatUrl: h.chatUrl, cursor: first.data.nextCursor, direction: 'backward', limit: 1 }
+  });
+  assert.equal(pageBack.status, 200, JSON.stringify(pageBack.data));
+  assert.equal(pageBack.data.turns.length, 1);
+  assert.equal(pageBack.data.turns[0].text, 'Latest question');
+  assert.equal(h.calls.tail, 1);
+
+  // A new mutation immediately invalidates that live-window cursor.
+  await h.transcriptQuery.onMutationStart(h.identity);
+  const whilePending = await httpRequest({
+    port: h.port,
+    pth: '/transcripts/query',
+    body: { chatUrl: h.chatUrl, cursor: first.data.nextCursor, direction: 'backward', limit: 1, pendingWaitMs: 20 }
+  });
+  assert.equal(whilePending.status, 409);
+  assert.equal(whilePending.data.error, 'transcript_mutation_pending');
+
+  await h.transcriptQuery.onMutationResolved(h.identity, 'idle');
+  const afterNextGen = await httpRequest({
+    port: h.port,
+    pth: '/transcripts/query',
+    body: { chatUrl: h.chatUrl, cursor: first.data.nextCursor, direction: 'backward', limit: 1 }
+  });
+  assert.equal(afterNextGen.status, 409);
+  assert.equal(afterNextGen.data.error, 'transcript_cursor_mismatch');
+});
+
+test('http-transcript-query: submission-gated HTTP mutation lifecycle, non-Dot retry safety, and unified forget cleanup', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-tq-lifecycle-'));
+  let server = null;
+  t.after(async () => { await closeServerAndRemoveDir(server, dir); });
+
+  const chatUrl = 'https://chatgpt.com/c/44444444-5555-4666-8777-888888888888';
+  const gemUrl = 'https://gemini.google.com/u/1/app/5555666677778888';
+  const chatLoc = locationFromConversationUrl(chatUrl);
+  const gemLoc = locationFromConversationUrl(gemUrl);
+  const chatIdentity = identityFromOwnedLocation('profile-main', chatLoc);
+  const gemIdentity = identityFromOwnedLocation('profile-main', gemLoc);
+
+  const blobs = createPrivateLibraryBlobStore({ stateDir: dir });
+  const store = createTranscriptStore({ stateDir: dir, blobs });
+  await store.load();
+  const tailCache = createTailCaptureCache();
+  const localArtifactIndex = createLocalArtifactIndex({ stateDir: dir });
+  const leases = createProviderTabOperationLeases();
+
+  const chatSource = await store.register({
+    label: 'Lifecycle Chat',
+    tags: [],
+    key: 'chat-lc',
+    identity: chatIdentity,
+    target: { kind: 'owned-conversation', location: chatLoc }
+  });
+  await store.register({
+    label: 'Lifecycle Gem',
+    tags: [],
+    key: 'gem-lc',
+    identity: gemIdentity,
+    target: { kind: 'owned-conversation', location: gemLoc }
+  });
+
+  let transcriptQuery;
+  const transcriptSync = createTranscriptSyncService({
+    store,
+    blobs,
+    capture: { captureOwnedSource: async () => { throw new Error('unused'); } },
+    providerTabOperations: leases,
+    tailCache,
+    localArtifactIndex,
+    onSourceForgotten: ({ revokedLifetimeId, identityKey }) => {
+      transcriptQuery.onSourceForgotten(revokedLifetimeId, identityKey);
+    }
+  });
+  transcriptQuery = createTranscriptQueryService({
+    store,
+    blobs,
+    tailCache,
+    localArtifactIndex,
+    capturePort: {
+      captureTail: async () => ({
+        captureSource: 'backend',
+        conversationUrl: chatUrl,
+        completeness: {
+          topBoundaryVerified: false,
+          bottomBoundaryVerified: true,
+          branchVerified: true,
+          continuityVerified: true,
+          byteBudgetExceeded: false,
+          paginationMetadataValid: true
+        },
+        hasEarlier: true,
+        rawTurns: [{ providerMessageId: 'u1', role: 'user', text: 'cached tail' }]
+      }),
+      captureFull: async () => { throw new Error('unused'); }
+    },
+    resolveSource: transcriptSync.resolveSource
+  });
+
+  let chatQueryBehavior = 'picker_fail';
+  let chatQueryCalls = 0;
+  let gemQueryFailOnce = true;
+  const gemReceivedQueries = [];
+
+  const chatController = {
+    runExclusive: async (fn) => await fn(),
+    navigate: async () => {},
+    getUrl: async () => chatUrl,
+    prepareChatEntry: async () => ({ url: chatUrl }),
+    query: async ({ recordSubmission }) => {
+      chatQueryCalls += 1;
+      if (chatQueryBehavior === 'picker_fail') {
+        throw pickerError('picker_confirmation_failed', { vendorId: 'chatgpt', axis: 'model' });
+      }
+      if (chatQueryBehavior === 'dispatch_fail') {
+        await recordSubmission('unknown');
+        const err = new Error('upstream_mid_dispatch');
+        err.failureSubmission = 'unknown';
+        throw err;
+      }
+      await recordSubmission('submitted');
+      return {
+        text: 'ok',
+        meta: {
+          vendorId: 'chatgpt',
+          conversationUrl: chatUrl,
+          completionEvidence: { source: 'assistant-node', observedAt: Date.now() },
+          plainText: 'ok',
+          sources: []
+        }
+      };
+    },
+    send: async ({ recordSubmission }) => {
+      await recordSubmission('submitted');
+      return { ok: true, sent: true, conversationUrl: chatUrl, sendReceipt: { acknowledged: true } };
+    },
+    research: async ({ outDir, recordSubmission }) => {
+      await recordSubmission('submitted');
+      const mdPath = path.join(outDir, 'report.md');
+      await fs.writeFile(mdPath, '# Research Report\n\nFindings.', 'utf8');
+      return {
+        text: '# Research Report\n\nFindings.',
+        meta: {
+          completionEvidence: { source: 'deep-research-report', observedAt: Date.now() }
+        },
+        research: {
+          files: [{ path: mdPath, name: 'report.md', mime: 'text/markdown' }]
+        },
+        researchMeta: { activation: { activated: true, conversationUrl: chatUrl } }
+      };
+    }
+  };
+
+  const gemController = {
+    runExclusive: async (fn) => await fn(),
+    navigate: async () => {},
+    getUrl: async () => gemUrl,
+    prepareChatEntry: async () => ({ url: gemUrl }),
+    query: async (args) => {
+      gemReceivedQueries.push(args);
+      if (gemQueryFailOnce) {
+        gemQueryFailOnce = false;
+        throw pickerError('picker_confirmation_failed', { vendorId: 'gemini', axis: 'effort' });
+      }
+      await args.recordSubmission('submitted');
+      return {
+        text: 'gemini retry ok',
+        meta: {
+          vendorId: 'gemini',
+          conversationUrl: gemUrl,
+          completionEvidence: { source: 'assistant-node', observedAt: Date.now() },
+          plainText: 'gemini retry ok',
+          sources: []
+        }
+      };
+    }
+  };
+
+  const tabRows = [
+    { id: 'tab-chat', key: 'chat-lc', vendorId: 'chatgpt', vendorName: 'ChatGPT' },
+    { id: 'tab-gem', key: 'gem-lc', vendorId: 'gemini', vendorName: 'Gemini' }
+  ];
+  const tabs = {
+    listTabs: () => tabRows,
+    getControllerById: (id) => (id === 'tab-gem' ? gemController : chatController),
+    ensureTab: async ({ key, vendorId }) => (
+      key === 'gem-lc' || vendorId === 'gemini' ? 'tab-gem' : 'tab-chat'
+    )
+  };
+
+  server = await startHttpApi({
+    port: 0,
+    token: 'secret',
+    tabs,
+    defaultTabId: 'tab-chat',
+    vendors: [
+      { id: 'chatgpt', name: 'ChatGPT', url: 'https://chatgpt.com/' },
+      { id: 'gemini', name: 'Gemini', url: 'https://gemini.google.com/' }
+    ],
+    serverId: 'test-lc-srv',
+    stateDir: dir,
+    getSettings: async () => ({
+      maxInflightQueries: 4,
+      maxQueriesPerMinute: 120,
+      minTabGapMs: 0,
+      minGlobalGapMs: 0
+    }),
+    transcriptSync,
+    transcriptQuery,
+    localArtifactIndex,
+    providerTabOperations: leases
+  });
+  const { port } = server.address();
+
+  // Seed tailCache via tail query.
+  const seededTail = await httpRequest({ port, pth: '/transcripts/query', body: { chatUrl, tail: 1 } });
+  assert.equal(seededTail.status, 200);
+  const gen0 = await store.getGenerationState(chatIdentity);
+  assert.equal(gen0.mutationGeneration, 0);
+
+  // 1. Pre-send picker refusal does NOT bump mutationGeneration or evict tailCache.
+  const pickerFail = await httpRequest({
+    port,
+    pth: '/query',
+    body: { vendorId: 'chatgpt', key: 'chat-lc', chatUrl, prompt: 'will fail before send' }
+  });
+  assert.equal(pickerFail.status, 409);
+  const genAfterPickerFail = await store.getGenerationState(chatIdentity);
+  assert.equal(genAfterPickerFail.mutationGeneration, 0);
+  assert.equal(genAfterPickerFail.mutationState, 'idle');
+  assert.ok(tailCache.get(chatIdentity, {
+    currentGeneration: 0,
+    sourceLifetimeId: chatSource.sourceLifetimeId,
+    mutationState: 'idle'
+  }));
+
+  // 2. Post-dispatch failure bumps mutationGeneration once and resolves submission_uncertain.
+  chatQueryBehavior = 'dispatch_fail';
+  const dispatchFail = await httpRequest({
+    port,
+    pth: '/query',
+    body: { vendorId: 'chatgpt', key: 'chat-lc', chatUrl, prompt: 'fails mid dispatch' }
+  });
+  assert.equal(dispatchFail.status, 500);
+  const genAfterDispatchFail = await store.getGenerationState(chatIdentity);
+  assert.equal(genAfterDispatchFail.mutationGeneration, 1);
+  assert.equal(genAfterDispatchFail.mutationState, 'submission_uncertain');
+
+  // Retrying that uncertain non-Dot run fails closed with 409 retry_submission_uncertain.
+  const runsAfterFail = await httpRequest({ port, method: 'GET', pth: '/runs/list' });
+  const failedDispatchRun = runsAfterFail.data.runs.find((r) => r.status === 'error' && r.failure?.submission === 'unknown');
+  assert.ok(failedDispatchRun);
+  const callsBeforeBlockedRetry = chatQueryCalls;
+  const blockedRetry = await httpRequest({
+    port,
+    pth: '/runs/retry',
+    body: { runId: failedDispatchRun.id }
+  });
+  assert.equal(blockedRetry.status, 409);
+  assert.equal(blockedRetry.data.error, 'retry_submission_uncertain');
+  assert.equal(chatQueryCalls, callsBeforeBlockedRetry);
+
+  // 3. Explicit confirmResend unlocks an uncertain retry, and a normal ChatGPT /query succeeds and advances generation.
+  chatQueryBehavior = 'success';
+  const confirmedRetry = await httpRequest({
+    port,
+    pth: '/runs/retry',
+    body: { runId: failedDispatchRun.id, confirmResend: true }
+  });
+  assert.equal(confirmedRetry.status, 200, JSON.stringify(confirmedRetry.data));
+  assert.equal((await store.getGenerationState(chatIdentity)).mutationGeneration, 2);
+  assert.equal((await store.getGenerationState(chatIdentity)).mutationState, 'idle');
+
+  const succeeded = await httpRequest({
+    port,
+    pth: '/query',
+    body: { vendorId: 'chatgpt', key: 'chat-lc', chatUrl, prompt: 'succeeds' }
+  });
+  assert.equal(succeeded.status, 200);
+  assert.equal((await store.getGenerationState(chatIdentity)).mutationGeneration, 3);
+
+  // 4. Pre-send failed Gemini run IS retryable and forwards effort, surface, fast, and chatUrl without ChatGPT-only model check.
+  const gemFirst = await httpRequest({
+    port,
+    pth: '/query',
+    body: {
+      vendorId: 'gemini',
+      key: 'gem-lc',
+      chatUrl: gemUrl,
+      prompt: 'retry gemini with axes',
+      modelIntent: 'Deeper analysis',
+      effort: 'Medium',
+      surface: 'chat',
+      fast: false
+    }
+  });
+  assert.equal(gemFirst.status, 409);
+  assert.equal((await store.getGenerationState(gemIdentity)).mutationGeneration, 0);
+
+  const runsList = await httpRequest({ port, method: 'GET', pth: '/runs/list' });
+  const failedGemRun = runsList.data.runs.find((r) => r.vendorId === 'gemini' && r.status === 'error');
+  assert.ok(failedGemRun);
+  assert.equal(failedGemRun.failure?.submission, 'not-submitted');
+
+  const gemRetried = await httpRequest({
+    port,
+    pth: '/runs/retry',
+    body: { runId: failedGemRun.id }
+  });
+  assert.equal(gemRetried.status, 200, JSON.stringify(gemRetried.data));
+  assert.equal(gemReceivedQueries.length, 2);
+  assert.equal(gemReceivedQueries[1].chatUrl, gemUrl);
+  assert.equal(gemReceivedQueries[1].modelIntent, 'Deeper analysis');
+  assert.equal(gemReceivedQueries[1].effort, 'Medium');
+  assert.equal(gemReceivedQueries[1].surface, 'chat');
+  assert.strictEqual(gemReceivedQueries[1].fast, false);
+  assert.equal((await store.getGenerationState(gemIdentity)).mutationGeneration, 1);
+
+  // 5. /send and /research on ChatGPT each advance mutationGeneration by 1.
+  const sendRes = await httpRequest({
+    port,
+    pth: '/send',
+    body: { vendorId: 'chatgpt', key: 'chat-lc', chatUrl, text: 'send increments generation' }
+  });
+  assert.equal(sendRes.status, 200);
+  assert.equal((await store.getGenerationState(chatIdentity)).mutationGeneration, 4);
+
+  const researchRes = await httpRequest({
+    port,
+    pth: '/research',
+    body: { key: 'chat-lc', prompt: 'research increments generation' }
+  });
+  assert.equal(researchRes.status, 202);
+  let researchAfterRevision = 0;
+  let researchWait = null;
+  for (let i = 0; i < 40; i += 1) {
+    researchWait = await httpRequest({
+      port,
+      pth: '/runs/wait',
+      body: { runId: researchRes.data.runId, afterRevision: researchAfterRevision, waitTimeoutMs: 5000 }
+    });
+    if (researchWait.status === 200) break;
+    assert.equal(researchWait.status, 202);
+    researchAfterRevision = researchWait.data?.run?.revision ?? researchAfterRevision + 1;
+  }
+  assert.equal(researchWait?.status, 200, JSON.stringify(researchWait?.data));
+  assert.equal((await store.getGenerationState(chatIdentity)).mutationGeneration, 5);
+
+  // 6. POST /transcripts/forget removes localArtifactIndex entries, invalidates tailCache, and omits revokedLifetimeId.
+  const testFile = createTurnFileDescriptor({
+    identity: chatIdentity,
+    turnId: 'provider:u1',
+    ownership: 'assistant-artifact',
+    kind: 'file',
+    name: 'out.csv',
+    mime: 'text/csv',
+    bytes: 16,
+    providerAssetId: 'file-out',
+    occurrenceWithinMessage: 0,
+    provenance: 'backend',
+    downloadStatus: 'downloadable'
+  });
+  await localArtifactIndex.recordDownload({
+    fileKey: testFile.fileKey,
+    identity: chatIdentity,
+    localArtifactId: 'art-http-forget',
+    path: path.join(dir, 'out.csv'),
+    name: 'out.csv',
+    kind: 'file',
+    mime: 'text/csv',
+    bytes: 16,
+    sha256: 'b'.repeat(64)
+  });
+  const forgetRes = await httpRequest({
+    port,
+    pth: '/transcripts/forget',
+    body: { sourceId: chatSource.id, confirm: true }
+  });
+  assert.equal(forgetRes.status, 200);
+  assert.equal(Object.hasOwn(forgetRes.data, 'revokedLifetimeId'), false);
+  assert.equal(await localArtifactIndex.lookupByFileKey(testFile.fileKey), null);
 });

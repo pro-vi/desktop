@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { identityFromOwnedLocation } from '../conversation-identity.mjs';
-import { locationFromConversationUrl } from '../chatgpt-location.mjs';
+import { locationFromConversationUrl } from '../providers/chatgpt/location.mjs';
 import {
   createPrivateLibraryBlobStore,
   makeTranscriptSnapshot

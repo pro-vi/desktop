@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { normalizeChatGptModeIntent, normalizeChatGptModelIntent } from './chatgpt-mode-intent.mjs';
-import { locationFromConversationUrl, parseChatGptEntryTarget } from './chatgpt-location.mjs';
+import { locationFromConversationUrl, parseChatGptEntryTarget } from './providers/chatgpt/location.mjs';
 import { parseChatGptRecipient, parseDotBinding, assertSameDotBinding, parseDotCursor, encodeDotCursor, parseDotMessageBatch } from './chatgpt-recipient.mjs';
 import { dotPageScript, parseDotPageObservation } from './chatgpt-dot-ui.mjs';
 import {
@@ -273,6 +273,7 @@ export class ChatGPTController {
     stateDir,
     vendorId = null,
     vendorName = null,
+    profileNamespace = 'profile-main',
     recipient = undefined,
     uiContract = null,
     onCompatibilityObservation = null,
@@ -288,6 +289,9 @@ export class ChatGPTController {
     this.selectors = selectors;
     this.vendorId = vendorId;
     this.vendorName = vendorName;
+    this.profileNamespace = typeof profileNamespace === 'string' && profileNamespace.trim()
+      ? profileNamespace.trim()
+      : 'profile-main';
     const parsedRecipient = parseChatGptRecipient(recipient);
     if (parsedRecipient.kind === 'dot' && vendorId !== 'chatgpt') throw new Error('recipient_conflict');
     Object.defineProperty(this, 'recipient', { value: parsedRecipient, enumerable: true });
@@ -335,6 +339,7 @@ export class ChatGPTController {
       adapter: this.adapter,
       vendorId: this.vendorId || 'chatgpt',
       vendorName: this.vendorName || 'ChatGPT',
+      profileNamespace: this.profileNamespace,
       onBlocked: this.onBlocked,
       onUnblocked: this.onUnblocked
     });
@@ -811,6 +816,7 @@ export class ChatGPTController {
     maxFiles = 6,
     maxBytesPerFile = 100 * 1024 * 1024,
     timeoutMs = 20_000,
+    profileScopeId = null,
     outDir = path.join(this.stateDir, 'downloads')
   } = {}) {
     const keys = Array.from(artifactKeys, String).slice(0, Math.max(0, Number(maxFiles) || 0));
@@ -830,7 +836,10 @@ export class ChatGPTController {
     const outcomeByKey = new Map();
 
     if (v2Keys.length > 0) {
-      const identity = identityFromOwnedLocation('profile-main', ownedLocation);
+      const effectiveProfileScopeId = typeof profileScopeId === 'string' && profileScopeId.trim()
+        ? profileScopeId.trim()
+        : this.profileNamespace || 'profile-main';
+      const identity = identityFromOwnedLocation(effectiveProfileScopeId, ownedLocation);
       const liveCapture = await captureChatGptConversationV2(this.#chatPage, {
         mode: 'full',
         identity,
@@ -1581,10 +1590,18 @@ export class ChatGPTController {
 
   async #awaitImmediateResearchDownload(downloadPromise, { waitMs = 1_000 } = {}) {
     if (!downloadPromise) return null;
-    return await Promise.race([
-      downloadPromise,
-      sleep(Math.max(1, Number(waitMs) || 0)).then(() => null)
-    ]);
+    let timer = null;
+    try {
+      return await Promise.race([
+        downloadPromise,
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(null), Math.max(1, Number(waitMs) || 0));
+          timer.unref?.();
+        })
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
   }
 
   async #exportResearchMarkdown(options = {}) {
@@ -1888,13 +1905,19 @@ export class ChatGPTController {
     }
 
     if (!downloadedFile?.path && downloadPromise) {
+      let downloadTimer = null;
       try {
         downloadedFile = await Promise.race([
           downloadPromise,
-          sleep(Math.max(250, timeoutMs - Math.max(0, Date.now() - start))).then(() => null)
+          new Promise((resolve) => {
+            downloadTimer = setTimeout(() => resolve(null), Math.max(250, timeoutMs - Math.max(0, Date.now() - start)));
+            downloadTimer.unref?.();
+          })
         ]);
       } catch {
         downloadedFile = null;
+      } finally {
+        if (downloadTimer !== null) clearTimeout(downloadTimer);
       }
     }
 

@@ -54,6 +54,19 @@ async function readJsonBody(req) {
   return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
 }
 
+async function closeStubApiAndRemoveDirs(api, dirs) {
+  try {
+    api?.closeAllConnections?.();
+    if (api?.listening) {
+      await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
+    }
+  } finally {
+    await Promise.all(
+      dirs.map((dir) => fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }))
+    );
+  }
+}
+
 const transcriptSnapshotRef = Object.freeze({
   kind: 'snapshot',
   algorithm: 'sha256',
@@ -315,7 +328,6 @@ test('mcp server tools/list exposes only the selected core profile', async () =>
 
 test('mcp conversation read returns artifact metadata without duplicating the complete transcript', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-read-conversation-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const token = 'mcp-read-conversation-token';
   const serverId = 'mcp-read-conversation-server';
   const hiddenMiddle = 'MIDDLE_MUST_ONLY_EXIST_IN_THE_TRANSCRIPT_FILE';
@@ -352,10 +364,7 @@ test('mcp conversation read returns artifact metadata without duplicating the co
     return sendJsonStatus(res, 404, { error: 'not_found' });
   });
   await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {
-    api.closeAllConnections();
-    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
-  });
+  t.after(() => closeStubApiAndRemoveDirs(api, [stateDir]));
   await writeToken(token, stateDir);
   await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
   const transport = new StdioClientTransport({
@@ -390,7 +399,6 @@ test('mcp conversation read returns artifact metadata without duplicating the co
 // which is an error, points at its saved file instead of carrying a preview.
 test('mcp incomplete conversation read is an error that names its saved file and carries no preview', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-read-incomplete-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const token = 'mcp-read-incomplete-token';
   const serverId = 'mcp-read-incomplete-server';
   const capturedText = 'CAPTURED_TURN_TEXT_MUST_STAY_IN_THE_FILE';
@@ -423,10 +431,7 @@ test('mcp incomplete conversation read is an error that names its saved file and
     return sendJsonStatus(res, 404, { error: 'not_found' });
   });
   await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {
-    api.closeAllConnections();
-    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
-  });
+  t.after(() => closeStubApiAndRemoveDirs(api, [stateDir]));
   await writeToken(token, stateDir);
   await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
   const transport = new StdioClientTransport({
@@ -463,7 +468,6 @@ test('mcp incomplete conversation read is an error that names its saved file and
 
 async function callReadConversationTool(t, payload) {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-read-reason-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const token = 'mcp-read-reason-token';
   const serverId = 'mcp-read-reason-server';
   const api = http.createServer(async (req, res) => {
@@ -476,10 +480,7 @@ async function callReadConversationTool(t, payload) {
     return sendJsonStatus(res, 404, { error: 'not_found' });
   });
   await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {
-    api.closeAllConnections();
-    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
-  });
+  t.after(() => closeStubApiAndRemoveDirs(api, [stateDir]));
   await writeToken(token, stateDir);
   await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
   const transport = new StdioClientTransport({
@@ -546,7 +547,6 @@ test('mcp incomplete read missing the opening turn leads with the reason and poi
 
 test('mcp retry passes a replacement mode intent to the app, and omits it when not given', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-retry-mode-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const token = 'mcp-retry-mode-token';
   const serverId = 'mcp-retry-mode-server';
   const retryBodies = [];
@@ -560,10 +560,7 @@ test('mcp retry passes a replacement mode intent to the app, and omits it when n
     return sendJsonStatus(res, 404, { error: 'not_found' });
   });
   await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {
-    api.closeAllConnections();
-    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
-  });
+  t.after(() => closeStubApiAndRemoveDirs(api, [stateDir]));
   await writeToken(token, stateDir);
   await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
   const transport = new StdioClientTransport({
@@ -587,7 +584,6 @@ test('mcp retry passes a replacement mode intent to the app, and omits it when n
 
 test('mcp page read keeps plain text and exposes resolved tab provenance', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-read-page-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const token = 'mcp-read-page-token';
   const serverId = 'mcp-read-page-server';
   let requestBody = null;
@@ -611,10 +607,7 @@ test('mcp page read keeps plain text and exposes resolved tab provenance', async
     return sendJsonStatus(res, 404, { error: 'not_found' });
   });
   await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {
-    api.closeAllConnections();
-    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
-  });
+  t.after(() => closeStubApiAndRemoveDirs(api, [stateDir]));
   await writeToken(token, stateDir);
   await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
   const transport = new StdioClientTransport({
@@ -658,7 +651,6 @@ test('mcp page read keeps plain text and exposes resolved tab provenance', async
 
 test('mcp wait timeout returns the latest diagnostic snapshot without mutating the run', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-wait-timeout-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const token = 'mcp-wait-timeout-token';
   const serverId = 'mcp-wait-timeout-server';
   let waitCalls = 0;
@@ -700,10 +692,7 @@ test('mcp wait timeout returns the latest diagnostic snapshot without mutating t
     return sendJsonStatus(res, 404, { error: 'not_found' });
   });
   await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {
-    api.closeAllConnections();
-    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
-  });
+  t.after(() => closeStubApiAndRemoveDirs(api, [stateDir]));
   await writeToken(token, stateDir);
   await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
   const transport = new StdioClientTransport({
@@ -737,7 +726,6 @@ test('mcp wait timeout returns the latest diagnostic snapshot without mutating t
 
 test('mcp wait_run defaults to a bounded output preview and forwards explicit opt-ups', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-wait-preview-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const token = 'mcp-wait-preview-token';
   const serverId = 'mcp-wait-preview-server';
   const fullOutput = `${'X'.repeat(2_500)}MIDDLE_SENTINEL`;
@@ -780,10 +768,7 @@ test('mcp wait_run defaults to a bounded output preview and forwards explicit op
     return sendJsonStatus(res, 404, { error: 'not_found' });
   });
   await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {
-    api.closeAllConnections();
-    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
-  });
+  t.after(() => closeStubApiAndRemoveDirs(api, [stateDir]));
   await writeToken(token, stateDir);
   await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
   const transport = new StdioClientTransport({
@@ -825,7 +810,6 @@ test('mcp wait_run defaults to a bounded output preview and forwards explicit op
 
 test('mcp wait_run keeps diagnostics in the text only for non-success outcomes', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-wait-diagnostics-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const token = 'mcp-wait-diagnostics-token';
   const serverId = 'mcp-wait-diagnostics-server';
   const run = {
@@ -848,10 +832,7 @@ test('mcp wait_run keeps diagnostics in the text only for non-success outcomes',
     return sendJsonStatus(res, 404, { error: 'not_found' });
   });
   await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {
-    api.closeAllConnections();
-    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
-  });
+  t.after(() => closeStubApiAndRemoveDirs(api, [stateDir]));
   await writeToken(token, stateDir);
   await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
   const transport = new StdioClientTransport({
@@ -879,7 +860,6 @@ test('mcp wait_run keeps diagnostics in the text only for non-success outcomes',
 
 test('mcp query forwards an optional live continuation binding through real stdio and preserves generic queries', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-live-continuation-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const requests = [];
   const token = 'mcp-live-continuation-token';
   const serverId = 'mcp-live-continuation-server';
@@ -909,10 +889,7 @@ test('mcp query forwards an optional live continuation binding through real stdi
     return sendJsonStatus(res, 404, { error: 'not_found' });
   });
   await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {
-    api.closeAllConnections();
-    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
-  });
+  t.after(() => closeStubApiAndRemoveDirs(api, [stateDir]));
   await writeToken(token, stateDir);
   await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
 
@@ -988,7 +965,6 @@ test('mcp query forwards an optional live continuation binding through real stdi
 
 test('mcp sync query carries the response text exactly once', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-single-copy-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const token = 'mcp-single-copy-token';
   const serverId = 'mcp-single-copy-server';
   const api = http.createServer(async (req, res) => {
@@ -1016,10 +992,7 @@ test('mcp sync query carries the response text exactly once', async (t) => {
     return sendJsonStatus(res, 404, { error: 'not_found' });
   });
   await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {
-    api.closeAllConnections();
-    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
-  });
+  t.after(() => closeStubApiAndRemoveDirs(api, [stateDir]));
   await writeToken(token, stateDir);
   await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
   const transport = new StdioClientTransport({
@@ -1058,7 +1031,6 @@ test('mcp sync query carries the response text exactly once', async (t) => {
 
 test('mcp query states truncated files and capped limits in a text block', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-context-notice-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const token = 'mcp-context-notice-token';
   const serverId = 'mcp-context-notice-server';
   const packedContextSummary = {
@@ -1079,10 +1051,7 @@ test('mcp query states truncated files and capped limits in a text block', async
     return sendJsonStatus(res, 404, { error: 'not_found' });
   });
   await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {
-    api.closeAllConnections();
-    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
-  });
+  t.after(() => closeStubApiAndRemoveDirs(api, [stateDir]));
   await writeToken(token, stateDir);
   await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
   const transport = new StdioClientTransport({
@@ -1112,7 +1081,6 @@ test('mcp query states truncated files and capped limits in a text block', async
 
 test('mcp query and wait_run state an incomplete prompt delivery in text', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-prompt-delivery-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const token = 'mcp-prompt-delivery-token';
   const serverId = 'mcp-prompt-delivery-server';
   const promptDelivery = { checked: true, complete: false, missingLineCount: 1, firstMissingLine: '- verifiable judgment: a decision' };
@@ -1148,10 +1116,7 @@ test('mcp query and wait_run state an incomplete prompt delivery in text', async
     return sendJsonStatus(res, 404, { error: 'not_found' });
   });
   await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {
-    api.closeAllConnections();
-    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
-  });
+  t.after(() => closeStubApiAndRemoveDirs(api, [stateDir]));
   await writeToken(token, stateDir);
   await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
   const transport = new StdioClientTransport({
@@ -1185,7 +1150,6 @@ test('mcp query and wait_run state an incomplete prompt delivery in text', async
 
 test('mcp query surfaces the stable live-continuation guard error through real stdio', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-live-continuation-error-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const requests = [];
   const token = 'mcp-live-continuation-error-token';
   const serverId = 'mcp-live-continuation-error-server';
@@ -1200,10 +1164,7 @@ test('mcp query surfaces the stable live-continuation guard error through real s
     return sendJsonStatus(res, 404, { error: 'not_found' });
   });
   await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {
-    api.closeAllConnections();
-    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
-  });
+  t.after(() => closeStubApiAndRemoveDirs(api, [stateDir]));
   await writeToken(token, stateDir);
   await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
 
@@ -1243,7 +1204,6 @@ test('mcp query surfaces the stable live-continuation guard error through real s
 
 test('mcp query reports where prompt staging went wrong through real stdio', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-prompt-staging-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const token = 'mcp-prompt-staging-token';
   const serverId = 'mcp-prompt-staging-server';
   const detail = 'The composer text did not match the requested prompt on line 3, starting at " Second line". No prompt was sent.';
@@ -1258,10 +1218,7 @@ test('mcp query reports where prompt staging went wrong through real stdio', asy
     return sendJsonStatus(res, 404, { error: 'not_found' });
   });
   await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {
-    api.closeAllConnections();
-    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
-  });
+  t.after(() => closeStubApiAndRemoveDirs(api, [stateDir]));
   await writeToken(token, stateDir);
   await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
   const transport = new StdioClientTransport({
@@ -1379,7 +1336,6 @@ test('mcp server library profile exposes the exact twelve catalog and transcript
 
 test('mcp catalog tools forward authenticated HTTP through the real stdio server', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-catalog-state-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const requests = [];
   const token = 'mcp-catalog-test-token';
   const serverId = 'mcp-catalog-test-server';
@@ -1403,10 +1359,7 @@ test('mcp catalog tools forward authenticated HTTP through the real stdio server
     return sendJsonStatus(res, 404, { error: 'not_found' });
   });
   await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {
-    api.closeAllConnections();
-    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
-  });
+  t.after(() => closeStubApiAndRemoveDirs(api, [stateDir]));
   await writeToken(token, stateDir);
   await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
 
@@ -1543,7 +1496,6 @@ test('mcp catalog tools forward authenticated HTTP through the real stdio server
 
 test('mcp catalog tools fail closed and redact malformed or private HTTP responses', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-catalog-redaction-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const token = 'mcp-catalog-redaction-token';
   const serverId = 'mcp-catalog-redaction-server';
   const api = http.createServer(async (req, res) => {
@@ -1606,10 +1558,7 @@ test('mcp catalog tools fail closed and redact malformed or private HTTP respons
     return sendJsonStatus(res, 404, { error: 'not_found' });
   });
   await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {
-    api.closeAllConnections();
-    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
-  });
+  t.after(() => closeStubApiAndRemoveDirs(api, [stateDir]));
   await writeToken(token, stateDir);
   await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
 
@@ -1677,7 +1626,6 @@ test('mcp catalog tools fail closed and redact malformed or private HTTP respons
 
 test('mcp transcript tools forward authenticated HTTP and return only safe metadata', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-transcript-state-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const requests = [];
   const token = 'mcp-transcript-test-token';
   const serverId = 'mcp-transcript-test-server';
@@ -1705,10 +1653,7 @@ test('mcp transcript tools forward authenticated HTTP and return only safe metad
     return sendJsonStatus(res, 404, { error: 'not_found' });
   });
   await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {
-    api.closeAllConnections();
-    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
-  });
+  t.after(() => closeStubApiAndRemoveDirs(api, [stateDir]));
   await writeToken(token, stateDir);
   await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
 
@@ -1856,7 +1801,6 @@ test('mcp transcript tools forward authenticated HTTP and return only safe metad
 
 test('mcp transcript tools fail closed and redact malformed or private HTTP responses', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-transcript-redaction-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const token = 'mcp-transcript-redaction-token';
   const serverId = 'mcp-transcript-redaction-server';
   const privateResponseMarker = 'PRIVATE_MCP_RESPONSE_MARKER';
@@ -1927,10 +1871,7 @@ test('mcp transcript tools fail closed and redact malformed or private HTTP resp
     return sendJsonStatus(res, 404, { error: 'transcript_source_not_found' });
   });
   await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {
-    api.closeAllConnections();
-    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
-  });
+  t.after(() => closeStubApiAndRemoveDirs(api, [stateDir]));
   await writeToken(token, stateDir);
   await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
 
@@ -1995,10 +1936,6 @@ test('mcp transcript tools fail closed and redact malformed or private HTTP resp
 test('mcp image generation resolves and forwards reference attachments', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-image-state-'));
   const mcpCwd = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-image-cwd-'));
-  t.after(() => Promise.all([
-    fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }),
-    fs.rm(mcpCwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
-  ]));
   const requests = [];
   const token = 'mcp-image-test-token';
   const serverId = 'mcp-image-test-server';
@@ -2027,10 +1964,7 @@ test('mcp image generation resolves and forwards reference attachments', async (
   });
 
   await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {
-    api.closeAllConnections();
-    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
-  });
+  t.after(() => closeStubApiAndRemoveDirs(api, [stateDir, mcpCwd]));
   const port = api.address().port;
   await writeToken(token, stateDir);
   await writeState({ ok: true, port, serverId }, stateDir);
@@ -2097,7 +2031,6 @@ test('mcp image generation resolves and forwards reference attachments', async (
 
 test('mcp image generation on Gemini returns the images its run saved and calls no latest-image download', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-gemini-image-state-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const requests = [];
   const token = 'mcp-gemini-image-token';
   const serverId = 'mcp-gemini-image-server';
@@ -2132,10 +2065,7 @@ test('mcp image generation on Gemini returns the images its run saved and calls 
     res.end(JSON.stringify({ error: 'not_found' }));
   });
   await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {
-    api.closeAllConnections();
-    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
-  });
+  t.after(() => closeStubApiAndRemoveDirs(api, [stateDir]));
   await writeToken(token, stateDir);
   await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
   const transport = new StdioClientTransport({
@@ -2178,7 +2108,6 @@ test('mcp image tool descriptions name the vendors each one supports', async () 
 
 test('mcp query names its run id when the connection ends before the response', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-query-transport-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const token = 'mcp-query-transport-token';
   const serverId = 'mcp-query-transport-server';
   let queryBody = null;
@@ -2193,10 +2122,7 @@ test('mcp query names its run id when the connection ends before the response', 
     return sendJsonStatus(res, 404, { error: 'not_found' });
   });
   await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {
-    api.closeAllConnections();
-    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
-  });
+  t.after(() => closeStubApiAndRemoveDirs(api, [stateDir]));
   await writeToken(token, stateDir);
   await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
   const transport = new StdioClientTransport({
@@ -2305,7 +2231,6 @@ function fullStatusPayload({ tabId = 'tab-00', blockedKind = null } = {}) {
 // sign-in.
 async function callStatusTool(t, calls) {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-status-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const token = 'mcp-status-token';
   const serverId = 'mcp-status-server';
   const statusPaths = [];
@@ -2322,10 +2247,7 @@ async function callStatusTool(t, calls) {
     return sendJsonStatus(res, 404, { error: 'not_found' });
   });
   await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {
-    api.closeAllConnections();
-    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
-  });
+  t.after(() => closeStubApiAndRemoveDirs(api, [stateDir]));
   await writeToken(token, stateDir);
   await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
   const transport = new StdioClientTransport({
@@ -2412,7 +2334,6 @@ test('mcp status prints no tab line when the status names no tab', async (t) => 
 
 test('mcp agentify_wait_run aborts its /runs/wait request when the caller cancels the call', { timeout: 10_000 }, async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-wait-cancel-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const token = 'mcp-wait-cancel-token';
   const serverId = 'mcp-wait-cancel-server';
   let onRequest;
@@ -2432,10 +2353,7 @@ test('mcp agentify_wait_run aborts its /runs/wait request when the caller cancel
     return sendJsonStatus(res, 404, { error: 'not_found' });
   });
   await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {
-    api.closeAllConnections();
-    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
-  });
+  t.after(() => closeStubApiAndRemoveDirs(api, [stateDir]));
   await writeToken(token, stateDir);
   await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
   const transport = new StdioClientTransport({
@@ -2445,20 +2363,21 @@ test('mcp agentify_wait_run aborts its /runs/wait request when the caller cancel
     stderr: 'pipe'
   });
   const client = new Client({ name: 'agentify-wait-cancel-test', version: '1.0.0' }, { capabilities: {} });
-  await client.connect(transport);
-  t.after(async () => await client.close());
-
-  const cancel = new AbortController();
-  const call = client.callTool({ name: 'agentify_wait_run', arguments: { runId: 'run-wait-cancel' } }, undefined, { signal: cancel.signal });
-  await requested;
-  cancel.abort();
-  await assert.rejects(call);
-  await closed;
+  try {
+    await client.connect(transport);
+    const cancel = new AbortController();
+    const call = client.callTool({ name: 'agentify_wait_run', arguments: { runId: 'run-wait-cancel' } }, undefined, { signal: cancel.signal });
+    await requested;
+    cancel.abort();
+    await assert.rejects(call);
+    await closed;
+  } finally {
+    await client.close().catch(() => {});
+  }
 });
 
 test('mcp wait_run and get_run show a failed run\'s failure line above its label, and say when none was recorded', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-run-failure-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const token = 'mcp-run-failure-token';
   const serverId = 'mcp-run-failure-server';
   const failure = { step: 'send', code: 'send_not_triggered', submission: 'unknown' };
@@ -2479,10 +2398,7 @@ test('mcp wait_run and get_run show a failed run\'s failure line above its label
     return sendJsonStatus(res, 404, { error: 'not_found' });
   });
   await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {
-    api.closeAllConnections();
-    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
-  });
+  t.after(() => closeStubApiAndRemoveDirs(api, [stateDir]));
   await writeToken(token, stateDir);
   await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
   const transport = new StdioClientTransport({
@@ -2515,7 +2431,6 @@ test('mcp wait_run and get_run show a failed run\'s failure line above its label
 
 test('mcp agentify_query reports a blocking run failure with its run id and failure line', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-query-failure-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const token = 'mcp-query-failure-token';
   const serverId = 'mcp-query-failure-server';
   const api = http.createServer(async (req, res) => {
@@ -2533,10 +2448,7 @@ test('mcp agentify_query reports a blocking run failure with its run id and fail
     return sendJsonStatus(res, 404, { error: 'not_found' });
   });
   await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {
-    api.closeAllConnections();
-    if (api.listening) await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
-  });
+  t.after(() => closeStubApiAndRemoveDirs(api, [stateDir]));
   await writeToken(token, stateDir);
   await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
   const transport = new StdioClientTransport({
@@ -2546,9 +2458,13 @@ test('mcp agentify_query reports a blocking run failure with its run id and fail
     stderr: 'pipe'
   });
   const client = new Client({ name: 'agentify-query-failure-test', version: '1.0.0' }, { capabilities: {} });
-  await client.connect(transport);
-  t.after(async () => await client.close());
-  const result = await client.callTool({ name: 'agentify_query', arguments: { prompt: 'probe' } });
+  let result;
+  try {
+    await client.connect(transport);
+    result = await client.callTool({ name: 'agentify_query', arguments: { prompt: 'probe' } });
+  } finally {
+    await client.close().catch(() => {});
+  }
   assert.equal(result.isError, true);
   assert.deepEqual(result.content[0].text.split('\n').slice(0, 3), [
     'send_not_triggered',

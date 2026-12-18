@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 
-import { canonicalIdentityKey, parseConversationIdentity } from './conversation-identity.mjs';
+import { parseConversationIdentity } from './conversation-identity.mjs';
 import { assertNoForbiddenSecrets } from './privacy-projection.mjs';
 import { parseEntryTarget } from './provider-location.mjs';
 import { TRANSCRIPT_PROVIDER_MESSAGE_ID_PATTERN } from './transcript-contract.mjs';

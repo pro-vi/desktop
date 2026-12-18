@@ -1,4 +1,4 @@
-import { locationFromConversationUrl } from './chatgpt-location.mjs';
+import { locationFromConversationUrl } from './providers/chatgpt/location.mjs';
 import { providerConversationIdFromOwnedLocation } from './conversation-identity.mjs';
 import { MODE_READ_LIMIT, modeReadFailureDetail } from './run-recipient-contract.mjs';
 

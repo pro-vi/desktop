@@ -23,6 +23,7 @@ export function createRunTranscripts({ transcriptSync, transcriptQuery = null, o
     liveSourceId = null,
     key,
     conversationUrl,
+    profileScopeId = null,
     providerMessageId = null,
     operationId = null
   } = {}) {
@@ -50,7 +51,11 @@ export function createRunTranscripts({ transcriptSync, transcriptQuery = null, o
           await attachTranscriptState(runId, { state: 'not_applicable', reason: 'conversation_not_canonical' });
           return;
         }
-        const resolved = await transcriptSync.resolveSource({ key, location });
+        const resolved = await transcriptSync.resolveSource({
+          key,
+          location,
+          ...(profileScopeId ? { profileScopeId } : {})
+        });
         if (resolved?.status !== 'resolved' || !resolved?.source?.id) {
           await attachTranscriptState(runId, { state: 'not_applicable', reason: resolved?.reason || 'source_unresolved' });
           return;
@@ -119,6 +124,7 @@ export function createRunTranscripts({ transcriptSync, transcriptQuery = null, o
           liveSourceId: fullRun.logicalRequest?.liveSourceId || null,
           key: fullRun.key,
           conversationUrl: fullRun.conversationUrl,
+          profileScopeId: fullRun.logicalRequest?.profileScopeId || null,
           providerMessageId: fullRun.responseDebug?.providerMessageId || null
         });
       }

@@ -12,7 +12,6 @@ import {
 
 export const PROFILE_SCOPE_ID_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9._:-]{0,127})$/;
 export const PROVIDER_CONVERSATION_ID_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,255})$/;
-export const CHATGPT_CONVERSATION_ID_PATTERN = PROVIDER_CONVERSATION_ID_PATTERN;
 export const LIBRARY_LOCAL_ID_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9_.:-]{0,255})$/;
 const IDENTITY_KEYS = Object.freeze(['provider', 'profileScopeId', 'providerConversationId']);
 
@@ -50,8 +49,6 @@ export function parseProviderConversationId(value) {
   }
   return value;
 }
-
-export const parseChatGptConversationId = parseProviderConversationId;
 
 export function providerConversationIdFromOwnedLocation(location, { expectedProvider = null } = {}) {
   const id = providerConversationIdFromLocation(location, { expectedProvider });
@@ -95,13 +92,9 @@ export function formatConversationIdentity(value) {
   return `${identity.provider}/${identity.profileScopeId}/${identity.providerConversationId}`;
 }
 
-export const canonicalIdentityKey = formatConversationIdentity;
-
 export function sameConversationIdentity(left, right) {
   return formatConversationIdentity(left) === formatConversationIdentity(right);
 }
-
-export const identitiesEqual = sameConversationIdentity;
 
 export function assertIdentityMatchesLocation(identity, location) {
   const parsed = parseConversationIdentity(identity);

@@ -1,5 +1,6 @@
 import {
-  canonicalIdentityKey,
+  assertIdentityMatchesLocation,
+  formatConversationIdentity,
   identityFromOwnedLocation,
   parseConversationIdentity,
   sameConversationIdentity
@@ -64,6 +65,7 @@ function resolveRequestedIdentity(request) {
     let location = null;
     if (typeof request.chatUrl === 'string' && request.chatUrl.trim()) {
       location = locationFromConversationUrl(request.chatUrl.trim());
+      assertIdentityMatchesLocation(identity, location);
     }
     return { identity, location };
   }
@@ -391,7 +393,12 @@ export function createTranscriptQueryService({
       if (isComplete) {
         let activeSource = source;
         if (!activeSource && typeof resolveSource === 'function' && (key || tabId) && location) {
-          const resolved = await resolveSource({ key: key || `tab:${tabId}`, location, identity }).catch(() => null);
+          const resolved = await resolveSource({
+            key: key || `tab:${tabId}`,
+            location,
+            profileScopeId: identity.profileScopeId,
+            identity
+          }).catch(() => null);
           if (resolved?.status === 'resolved' && resolved.source) {
             activeSource = resolved.source;
           }
@@ -519,7 +526,7 @@ export function createTranscriptQueryService({
     const releaseInteractive = beginInteractiveWork();
     try {
       const { identity, location } = resolveRequestedIdentity(rawRequest);
-      const identityKey = canonicalIdentityKey(identity);
+      const identityKey = formatConversationIdentity(identity);
       const parsedQuery = parseTranscriptQuery(rawRequest);
       const needsComplete = queryRequiresCompleteHistory(parsedQuery);
       const source = await store.findSource(identity);
@@ -551,7 +558,7 @@ export function createTranscriptQueryService({
       // Wait for any in-flight mutation before checking whether offline state is fresh.
       const genState = await waitForPendingMutation(identityKey, rawRequest.pendingWaitMs ?? pendingWaitMs);
       if (genState.mutationState === 'pending_send') {
-        if (!needsComplete && parsedQuery.refresh === 'auto') {
+        if (!needsComplete && !parsedQuery.cursor && parsedQuery.refresh === 'auto') {
           const pendingOut = {
             identity,
             identityKey,
@@ -579,11 +586,14 @@ export function createTranscriptQueryService({
         genState.freshnessGeneration === genState.mutationGeneration;
 
       // Live-window cursor continuation: validate directly against cached tail window.
+      // Cursors issued under submission_uncertain stay usable while the
+      // generation and source lifetime remain unchanged, while pending_send
+      // is already refused above.
       if (parsedQuery.cursor?.kind === 'live-window') {
         const cached = tailCache.get(identityKey, {
           currentGeneration: genState.mutationGeneration,
           sourceLifetimeId: genState.sourceLifetimeId,
-          mutationState: freshnessVerified ? 'idle' : 'pending_send'
+          mutationState: genState.mutationState === 'pending_send' ? 'pending_send' : 'idle'
         });
         if (!cached) throw serviceError('transcript_cursor_mismatch');
         return await queryFromTailEntry({ identity, entry: cached, query: parsedQuery, source });

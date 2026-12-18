@@ -2,9 +2,19 @@ import crypto from 'node:crypto';
 import { parseDotOperationRequest, parseDotRunFields } from '../chatgpt-recipient.mjs';
 import { normalizeChatGptModeIntent, normalizeChatGptModelIntent } from '../chatgpt-mode-intent.mjs';
 import { ensureRunArtifactsDir } from '../artifact-store.mjs';
-import { CONTEXT_LIMIT_CAPS } from '../context-packer.mjs';
+import { getBundle } from '../bundle-store.mjs';
+import { CONTEXT_LIMIT_CAPS, prepareQueryContext } from '../context-packer.mjs';
+import { identityFromOwnedLocation, parseProfileScopeId } from '../conversation-identity.mjs';
+import { locationFromConversationUrl } from '../provider-location.mjs';
+import {
+  legacySubmissionFromStage,
+  savedRunSubmission,
+  strongerSubmission
+} from '../run-failure.mjs';
 import {
   normalizeAbsolutePathList,
+  normalizeVendorToken,
+  parseQueryPickerFields,
   positiveIntOr,
   retryModeIntentOverride,
   trimOrNull,
@@ -176,6 +186,7 @@ export const logicalQueryRequest = ({
   ...(Object.hasOwn(body || {}, 'effort') && body.effort !== undefined ? { effort: body.effort } : {}),
   ...(Object.hasOwn(body || {}, 'surface') && body.surface !== undefined ? { surface: body.surface } : {}),
   ...(Object.hasOwn(body || {}, 'fast') && body.fast !== undefined ? { fast: body.fast } : {}),
+  ...(trimOrNull(body?.profileScopeId) ? { profileScopeId: trimOrNull(body.profileScopeId) } : {}),
   // Non-ChatGPT providers use their own picker vocabulary; ChatGPT normalization would drop it.
   modeIntent: !isChatGpt ? trimOrNull(modeIntent) : normalizeChatGptModeIntent(modeIntent, { fallback: null }),
   modelIntent: !isChatGpt ? trimOrNull(modelIntent) : (normalizeChatGptModelIntent(modelIntent, { fallback: null }) || trimOrNull(modelIntent))
@@ -217,16 +228,351 @@ export const materializedReplay = ({ packed, timeoutMs, kind = 'query' }) => ({
 
 export const researchTimeoutMs = (value, fallback = 45 * 60_000) => positiveIntOr(value, fallback, 90 * 60_000);
 
-export function createQueryRun({
-  stateDir, tabs, transcriptSync, getPersistedKeyMeta, assertLiveContinuationTabInventory,
-  requireLiveContinuationBinding, publishRunTranscript, persistKeyLocation, markRunStatusUnconfirmed,
-  runsReady, createRunRecord, patchRunRecord, runSubmissionRecorder, activeQueries, outcomeFromError,
-  throwRunFailure, durableRunFinalizeFromOutcome, resolveRunTab, ensureRunLocation, assertResearchTab,
-  finalizeResearchOutputs, oneShotImageArgs, finalizeQueryOutputs, setActiveQuery, scopesForListedTab,
-  distinctScopes, reserveOperationScopes, releaseOperationScopes, assertTabNotBusy, patchActiveQuery,
-  setLastOutcome, clearActiveQuery, assertProviderSendAllowed, withProviderSlot, getRunRecordOrThrow,
-  talkDotAction
+export async function packRunContext({
+  stateDir,
+  body,
+  prompt,
+  promptPrefix = '',
+  attachments = [],
+  contextPaths = [],
+  bundleName = null,
+  vendorId = 'chatgpt',
+  timeoutMs,
+  kind = 'query',
+  opId,
+  tabId,
+  patchActiveQuery,
+  patchRunRecord
 }) {
+  const bundle = bundleName ? await getBundle(stateDir, bundleName) : null;
+  if (bundleName && !bundle) {
+    const err = new Error('bundle_not_found');
+    err.data = { name: bundleName };
+    throw err;
+  }
+  patchActiveQuery(tabId, { phase: 'preparing_context', blocked: false, blockedKind: null });
+  const vendorBudget = contextBudgetForVendor(vendorId || 'chatgpt');
+  const merged = mergeQueryInputs({ bundle, promptPrefix, attachments, contextPaths });
+  const { budget: effectiveBudget, clampedLimits } = effectiveContextBudget(body, vendorBudget);
+  const packed = await prepareQueryContext({
+    prompt,
+    promptPrefix: merged.promptPrefix,
+    attachments: merged.attachments,
+    contextPaths: merged.contextPaths,
+    maxContextChars: effectiveBudget.maxContextChars,
+    maxFiles: effectiveBudget.maxFiles,
+    maxFileChars: effectiveBudget.maxFileChars,
+    maxChunkChars: effectiveBudget.maxChunkChars,
+    maxChunksPerFile: effectiveBudget.maxChunksPerFile,
+    maxInlineFiles: effectiveBudget.maxInlineFiles,
+    maxAttachmentFiles: effectiveBudget.maxAttachmentFiles
+  });
+  packed.context.summary.clampedLimits = clampedLimits;
+  await patchRunRecord(opId, {
+    materializedReplay: materializedReplay({ packed, timeoutMs, kind }),
+    packedContextSummary: packed.context?.summary || null,
+    packedContextBudget: effectiveBudget
+  });
+  return { packed, effectiveBudget, bundle };
+}
+
+function resolveErrorSubmission(error, runRecord = null) {
+  const fromStage = typeof error?.submissionStage === 'string'
+    ? legacySubmissionFromStage(error.submissionStage)
+    : null;
+  const candidates = [
+    error?.failureSubmission,
+    fromStage,
+    error?.runFailure?.failure?.submission,
+    error?.runFailure?.submission,
+    error?.submission,
+    savedRunSubmission(runRecord)
+  ].filter((value) => value === 'not-submitted' || value === 'unknown' || value === 'submitted');
+  if (!candidates.length) return 'unknown';
+  return strongerSubmission(...candidates);
+}
+
+export function resolveOptionalProfileScope(value) {
+  const trimmed = trimOrNull(value);
+  return trimmed ? parseProfileScopeId(trimmed) : null;
+}
+
+export async function withSubmissionMutationTracking({
+  controller = null,
+  runId = null,
+  identity = null,
+  profileScopeId = null,
+  documentUrl = null,
+  baseRecordSubmission = null,
+  transcriptQuery = null,
+  runRecordForId = null,
+  extractResultConversationUrl = null,
+  isAcknowledged = null
+}, fn) {
+  const controllerOwnsMutation =
+    typeof controller?.onMutationStart === 'function' &&
+    typeof controller?.onMutationResolved === 'function';
+  if (controllerOwnsMutation || !transcriptQuery || typeof transcriptQuery.onMutationStart !== 'function') {
+    return await fn(baseRecordSubmission);
+  }
+  const effectiveProfileScope =
+    trimOrNull(profileScopeId) ||
+    (typeof controller?.profileNamespace === 'string' && controller.profileNamespace.trim()
+      ? controller.profileNamespace.trim()
+      : 'profile-main');
+  let activeIdentity = identity || null;
+  let mutationStarted = false;
+  const resolveIdentity = (urlCandidate = null) => {
+    if (activeIdentity) return activeIdentity;
+    const candidateUrl = trimOrNull(urlCandidate) || trimOrNull(documentUrl);
+    if (!candidateUrl) return null;
+    try {
+      activeIdentity = identityFromOwnedLocation(effectiveProfileScope, locationFromConversationUrl(candidateUrl));
+    } catch {}
+    return activeIdentity;
+  };
+  const ensureMutationStarted = async (urlCandidate = null) => {
+    if (mutationStarted) return;
+    const targetIdentity = resolveIdentity(urlCandidate);
+    if (!targetIdentity) return;
+    mutationStarted = true;
+    await transcriptQuery.onMutationStart(targetIdentity, {
+      expectedDocumentUrl: trimOrNull(urlCandidate) || trimOrNull(documentUrl) || null
+    }).catch(() => {});
+  };
+  const wrappedRecordSubmission = async (state) => {
+    if (typeof baseRecordSubmission === 'function') {
+      await baseRecordSubmission(state);
+    }
+    if (state && state !== 'not-submitted') {
+      await ensureMutationStarted();
+    }
+  };
+  try {
+    const result = await fn(wrappedRecordSubmission);
+    const resultUrl = typeof extractResultConversationUrl === 'function'
+      ? extractResultConversationUrl(result)
+      : (result?.conversationUrl || result?.meta?.conversationUrl || null);
+    if (!mutationStarted) {
+      await ensureMutationStarted(resultUrl);
+    }
+    if (mutationStarted && activeIdentity && typeof transcriptQuery.onMutationResolved === 'function') {
+      const acknowledged = typeof isAcknowledged === 'function'
+        ? isAcknowledged(result)
+        : (result?.sendReceipt?.acknowledged !== false);
+      await transcriptQuery.onMutationResolved(
+        activeIdentity,
+        acknowledged ? 'idle' : 'submission_uncertain'
+      ).catch(() => {});
+    }
+    return result;
+  } catch (error) {
+    const runRecord = runId && typeof runRecordForId === 'function' ? runRecordForId(runId) : null;
+    const submission = resolveErrorSubmission(error, runRecord);
+    if (!mutationStarted && submission !== 'not-submitted') {
+      await ensureMutationStarted(error?.data?.conversationUrl || null);
+    }
+    if (mutationStarted && activeIdentity && typeof transcriptQuery.onMutationResolved === 'function') {
+      await transcriptQuery.onMutationResolved(
+        activeIdentity,
+        submission === 'not-submitted' ? 'idle' : 'submission_uncertain'
+      ).catch(() => {});
+    }
+    throw error;
+  }
+}
+
+export function createQueryRun({
+  stateDir, tabs, transcriptSync, transcriptQuery = null, getPersistedKeyMeta, assertLiveContinuationTabInventory,
+  requireLiveContinuationBinding, publishRunTranscript, awaitRunTranscriptTerminal, persistKeyLocation,
+  markRunStatusUnconfirmed, runsReady, createRunRecord, patchRunRecord, runSubmissionRecorder, runRecordForId,
+  activeQueries, outcomeFromError, throwRunFailure, durableRunFinalizeFromOutcome, resolveRunTab, ensureRunLocation,
+  assertResearchTab, finalizeResearchOutputs, oneShotImageArgs, finalizeQueryOutputs, setActiveQuery,
+  scopesForListedTab, distinctScopes, reserveOperationScopes, releaseOperationScopes, assertTabNotBusy,
+  patchActiveQuery, setLastOutcome, clearActiveQuery, assertProviderSendAllowed, withProviderSlot,
+  getRunRecordOrThrow, talkDotAction
+}) {
+  const executeAndFinalizeQueryRun = async ({
+    op,
+    tabId,
+    tabMeta,
+    controller,
+    isChatGpt,
+    prompt,
+    attachments = [],
+    timeoutMs,
+    imageGeneration = false,
+    maxImages = undefined,
+    modeIntent = null,
+    modelIntent = null,
+    pickerFields = {},
+    entryTarget = null,
+    savedConversationUrl = null,
+    effectiveProjectUrl = null,
+    effectiveKey = null,
+    persistKeyLocationForRun = true,
+    hasLiveContinuation = false,
+    liveSourceId = null,
+    liveContinuationKey = null,
+    liveContinuationUrl = null,
+    liveContinuationSource = null,
+    profileScopeId = null,
+    mapLocationMismatchToLiveError = false
+  }) => {
+    const targetDocumentUrl = entryTarget?.chatUrl || liveContinuationUrl || savedConversationUrl || null;
+    const effectiveScopeId = liveContinuationSource?.identity?.profileScopeId || profileScopeId || null;
+    const execution = await runExclusive(controller, async () => {
+      const nonChatTargetChatUrl = !isChatGpt ? (entryTarget?.chatUrl || savedConversationUrl || null) : null;
+      if (isChatGpt) {
+        if (entryTarget) {
+          patchActiveQuery(tabId, {
+            phase: entryTarget.kind === 'shared-snapshot' ? 'opening_shared_chat' : 'resuming_conversation'
+          });
+          await controller.prepareChatEntry({ chatUrl: entryTarget.chatUrl, timeoutMs });
+        } else if (savedConversationUrl || effectiveProjectUrl) {
+          await ensureRunLocation({
+            controller,
+            tabId,
+            timeoutMs,
+            conversationUrl: savedConversationUrl,
+            projectUrl: effectiveProjectUrl
+          }).catch((error) => {
+            if (mapLocationMismatchToLiveError && hasLiveContinuation && error?.message === 'run_location_mismatch') {
+              throw liveContinuationError();
+            }
+            throw error;
+          });
+        }
+      } else if (hasLiveContinuation && entryTarget && typeof controller.prepareChatEntry === 'function') {
+        patchActiveQuery(tabId, { phase: 'resuming_conversation' });
+        await controller.prepareChatEntry({ chatUrl: entryTarget.chatUrl, timeoutMs });
+      } else if (hasLiveContinuation && savedConversationUrl) {
+        await ensureRunLocation({
+          controller,
+          tabId,
+          timeoutMs,
+          conversationUrl: savedConversationUrl,
+          projectUrl: null
+        }).catch((error) => {
+          if (mapLocationMismatchToLiveError && error?.message === 'run_location_mismatch') {
+            throw liveContinuationError();
+          }
+          throw error;
+        });
+      }
+      if (hasLiveContinuation) {
+        const preSendSource = await requireLiveContinuationBinding({
+          liveSourceId,
+          key: liveContinuationKey || effectiveKey,
+          conversationUrl: liveContinuationUrl
+        });
+        const servedUrl = typeof controller.getUrl === 'function'
+          ? await controller.getUrl().catch(() => null)
+          : null;
+        assertLiveContinuationServedRoute(preSendSource, liveContinuationUrl, servedUrl);
+      }
+      // A stop sent while the page loaded reached no controller run; honor it here.
+      assertProviderSendAllowed(op.id);
+      const liveDocumentUrl =
+        targetDocumentUrl ||
+        (transcriptQuery && typeof controller?.getUrl === 'function'
+          ? extractConversationUrl(await controller.getUrl().catch(() => null))
+          : null);
+      const queryResult = await withSubmissionMutationTracking({
+        controller,
+        runId: op.id,
+        identity: liveContinuationSource?.identity || null,
+        profileScopeId: effectiveScopeId,
+        documentUrl: liveDocumentUrl,
+        baseRecordSubmission: runSubmissionRecorder(op.id),
+        transcriptQuery,
+        runRecordForId,
+        extractResultConversationUrl: (res) => extractConversationUrl(res?.meta?.conversationUrl) || liveDocumentUrl
+      }, async (recordSubmission) => await controller.query({
+        prompt,
+        attachments,
+        timeoutMs,
+        onProgress: (patch) => patchActiveQuery(tabId, patch),
+        recordSubmission,
+        imageGeneration,
+        ...(await oneShotImageArgs({ runId: op.id, tabMeta, imageGeneration, maxImages })),
+        ...(!isChatGpt && nonChatTargetChatUrl ? { chatUrl: nonChatTargetChatUrl } : {}),
+        ...(effectiveScopeId ? { expectedProfileScopeId: effectiveScopeId } : {}),
+        modeIntent,
+        modelIntent,
+        ...pickerFields,
+        durableObservation: true
+      }));
+      noteProviderReturned(op);
+      const servedUrl = extractConversationUrl(queryResult?.meta?.conversationUrl) || (typeof controller.getUrl === 'function'
+        ? await controller.getUrl().catch(() => savedConversationUrl || null)
+        : savedConversationUrl || null);
+      return { result: queryResult, conversationUrl: servedUrl };
+    });
+    const result = execution.result;
+    const activeQuery = activeQueries.get(tabId);
+    if (isChatGpt) assertConfirmedModelIntent({ modelIntent, activeQuery });
+    const conversationUrl = execution.conversationUrl;
+    if (entryTarget?.kind === 'shared-snapshot' && !extractConversationUrl(conversationUrl)) {
+      const error = new Error('shared_chat_materialization_failed');
+      error.data = { sourceUrl: entryTarget.chatUrl, conversationUrl };
+      throw error;
+    }
+    if (hasLiveContinuation) {
+      assertLiveContinuationServedRoute(
+        liveContinuationSource,
+        liveContinuationUrl,
+        conversationUrl
+      );
+    }
+    if (persistKeyLocationForRun && effectiveKey && conversationUrl) {
+      await persistKeyLocation(effectiveKey, {
+        conversationUrl,
+        projectUrl: effectiveProjectUrl,
+        ...(entryTarget?.chatUrl ? { sourceUrl: entryTarget.chatUrl } : {})
+      });
+    }
+    let outputManifest;
+    let completionReceipt;
+    try {
+      outputManifest = await finalizeQueryOutputs({
+        runId: op.id,
+        tabId,
+        tabMeta,
+        result,
+        conversationUrl,
+        modeIntent,
+        modelIntent,
+        activeQuery,
+        transcriptState: imageGeneration || !effectiveKey || !conversationUrl || !transcriptSync || !isCanonicalConversationUrl(conversationUrl) ? 'not_applicable' : 'pending'
+      });
+      completionReceipt = await completionReceiptForManifest({ kind: 'assistant-response', outputManifest, conversationUrl });
+    } catch (error) {
+      await finalizeCompatibilityTerminal(controller, 'response', { mode: 'receipt-backed', status: 'failed' });
+      throw error;
+    }
+    await finalizeCompatibilityTerminal(controller, 'response', { mode: 'receipt-backed', status: 'satisfied' });
+    const outcome = successOutcomeForResult({ result, op, conversationUrl, outputManifest, completionReceipt });
+    const resultWithMeta = {
+      ...result,
+      meta: {
+        ...(result?.meta && typeof result.meta === 'object' ? result.meta : {}),
+        ...modeFieldsFromUsage(outputManifest),
+        // Only the saved, parsed list reaches the caller.
+        modeReadFailures: outputManifest.modeReadFailures,
+        modelUsed: outputManifest.modelUsed || null,
+        actualModeIntent: outputManifest.modeUsed || null,
+        actualModeLabel: outputManifest.modeUsed ? result?.meta?.actualModeLabel || null : null,
+        actualModeSource: outputManifest.responseModeEvidence ? 'response_metadata' : null,
+        outputManifest,
+        durationMs: outcome.durationMs
+      }
+    };
+    setLastOutcome(tabId, outcome);
+    await durableRunFinalizeFromOutcome(op.id, outcome);
+    return { result: resultWithMeta, conversationUrl };
+  };
+
   const executeResearchFlow = async ({
     op,
     tabId,
@@ -238,7 +584,8 @@ export function createQueryRun({
     outDir,
     existingConversationUrl = null,
     projectUrl = null,
-    effectiveKey = null
+    effectiveKey = null,
+    profileScopeId = null
   } = {}) => {
     let result;
     let conversationUrl;
@@ -258,14 +605,29 @@ export function createQueryRun({
       // so another public operation cannot change the tab between navigation and
       // research acquisition.
       assertProviderSendAllowed(op.id);
-      result = await controller.research({
+      const liveResearchUrl =
+        existingConversationUrl ||
+        (transcriptQuery && typeof controller?.getUrl === 'function'
+          ? extractConversationUrl(await controller.getUrl().catch(() => null))
+          : null);
+      result = await withSubmissionMutationTracking({
+        controller,
+        runId: op.id,
+        profileScopeId,
+        documentUrl: liveResearchUrl,
+        baseRecordSubmission: runSubmissionRecorder(op.id),
+        transcriptQuery,
+        runRecordForId,
+        extractResultConversationUrl: (res) =>
+          extractConversationUrl(res?.researchMeta?.activation?.conversationUrl) || liveResearchUrl
+      }, async (recordSubmission) => await controller.research({
         prompt,
         attachments,
         timeoutMs,
         outDir,
         onProgress: (patch) => patchActiveQuery(tabId, patch),
-        recordSubmission: runSubmissionRecorder(op.id)
-      });
+        recordSubmission
+      }));
       noteProviderReturned(op);
       conversationUrl = typeof controller.getUrl === 'function'
         ? await controller.getUrl().catch(() => existingConversationUrl || null)
@@ -274,7 +636,7 @@ export function createQueryRun({
       await finalizeCompatibilityTerminal(controller, 'research', { mode: 'receipt-backed', status: 'failed' });
       throw error;
     }
-    if (effectiveKey && conversationUrl) persistKeyLocation(effectiveKey, { conversationUrl, projectUrl });
+    if (effectiveKey && conversationUrl) await persistKeyLocation(effectiveKey, { conversationUrl, projectUrl });
     let outputManifest;
     try {
       outputManifest = await finalizeResearchOutputs({
@@ -319,7 +681,7 @@ export function createQueryRun({
     return { result, researchMeta, outputManifest, conversationUrl };
   };
 
-  const retryRunAction = async ({ runId, timeoutMs = null, fireAndForget = false, show = false, modeIntent, source = 'ui' } = {}) => {
+  const retryRunAction = async ({ runId, timeoutMs = null, fireAndForget = false, show = false, modeIntent, confirmResend = false, source = 'ui' } = {}) => {
     await runsReady;
     const original = getRunRecordOrThrow(runId);
     const modeIntentOverride = retryModeIntentOverride(modeIntent, { vendorId: original.vendorId });
@@ -329,6 +691,26 @@ export function createQueryRun({
       if (fields.dotSubmission.state !== 'not-submitted') throw new Error('dot_delivery_unconfirmed');
       if (!original.materializedReplay?.text) throw new Error('run_not_retryable');
       return await talkDotAction(parseDotOperationRequest({ key: original.key, ...(fields.dotBinding ? { dotUrl: fields.dotBinding.dotUrl } : {}), text: original.materializedReplay.text, ...(timeoutMs ? { timeoutMs } : {}), source }, 'talk', { allowSource: true }), fields.dotBinding);
+    }
+    if (original.status !== 'success') {
+      const recordedFailureSubmission = original.failure?.submission || null;
+      const recordedRunSubmission = savedRunSubmission(original);
+      const hasSubmissionEvidence = Boolean(recordedFailureSubmission || recordedRunSubmission);
+      const priorSubmission = original.status === 'running'
+        ? 'unknown'
+        : hasSubmissionEvidence
+          ? strongerSubmission(recordedFailureSubmission, recordedRunSubmission)
+          : 'unknown';
+      if (priorSubmission === 'unknown' && !confirmResend) {
+        const error = new Error('retry_submission_uncertain');
+        error.code = 'retry_submission_uncertain';
+        error.data = {
+          runId: original.id,
+          submission: priorSubmission,
+          status: original.status || null
+        };
+        throw error;
+      }
     }
     const savedMeta = getPersistedKeyMeta(original.key);
     const imageGeneration = !!original?.logicalRequest?.imageGeneration;
@@ -414,7 +796,7 @@ export function createQueryRun({
       reserveOperationScopes({ heldScopes, scopes: scopesForListedTab(tabId), operation: op, tabId });
       let tabMeta = getTabMeta(tabs, tabId);
       if (hasLiveContinuation) assertLiveContinuationTab(liveContinuationSource, tabMeta);
-      const retryTabPatch = chatGptTabMetaPatch({ projectUrl: originalProjectUrl, modeIntent: retryModeIntent, modelIntent: originalModelIntent });
+      const retryTabPatch = chatGptTabMetaPatch({ projectUrl: originalProjectUrl, modeIntent: retryModeIntent });
       if (Object.keys(retryTabPatch).length) tabs.updateTabMeta?.(tabId, retryTabPatch);
       op.tabId = tabId;
       if (nextKind === 'research') {
@@ -485,6 +867,14 @@ export function createQueryRun({
           : {})
       });
       const controller = tabs.getControllerById(tabId);
+      const effectiveVendorId = normalizeVendorToken(tabMeta?.vendorId || original.vendorId || 'chatgpt');
+      const isChatGpt = effectiveVendorId === 'chatgpt';
+      const retryPickerFields = parseQueryPickerFields(original.logicalRequest);
+      const retryProfileScopeId = resolveOptionalProfileScope(original.logicalRequest?.profileScopeId);
+      const retryTargetConversationUrl =
+        originalConversationUrl ||
+        (!isChatGpt ? trimOrNull(original.logicalRequest?.chatUrl) : null) ||
+        null;
       const executeRetry = async () => {
         const imageGeneration = !!original.logicalRequest?.imageGeneration;
         if (nextKind === 'research') {
@@ -497,106 +887,38 @@ export function createQueryRun({
             attachments: Array.isArray(replay.attachments) ? replay.attachments.map(String) : [],
             timeoutMs: effectiveTimeoutMs,
             outDir: outputDir,
-            existingConversationUrl: originalConversationUrl,
+            existingConversationUrl: retryTargetConversationUrl,
             projectUrl: originalProjectUrl,
-            effectiveKey
+            effectiveKey,
+            profileScopeId: retryProfileScopeId
           });
         }
-        const execution = await runExclusive(controller, async () => {
-          await ensureRunLocation({
-            controller,
-            tabId,
-            timeoutMs: effectiveTimeoutMs,
-            conversationUrl: originalConversationUrl,
-            projectUrl: originalProjectUrl
-          }).catch((error) => {
-            // Live-bound callers already receive route drift as their own contract error.
-            if (hasLiveContinuation && error?.message === 'run_location_mismatch') throw liveContinuationError();
-            throw error;
-          });
-          if (hasLiveContinuation) {
-            const preSendSource = await requireLiveContinuationBinding({
-              liveSourceId,
-              key: liveContinuationKey,
-              conversationUrl: liveContinuationUrl
-            });
-            const servedUrl = typeof controller.getUrl === 'function'
-              ? await controller.getUrl().catch(() => null)
-              : null;
-            assertLiveContinuationServedRoute(preSendSource, liveContinuationUrl, servedUrl);
-          }
-          assertProviderSendAllowed(op.id);
-          const queryResult = await controller.query({
-            prompt: String(replay.prompt || ''),
-            attachments: Array.isArray(replay.attachments) ? replay.attachments.map(String) : [],
-            timeoutMs: effectiveTimeoutMs,
-            onProgress: (patch) => patchActiveQuery(tabId, patch),
-            recordSubmission: runSubmissionRecorder(op.id),
-            imageGeneration,
-            ...(await oneShotImageArgs({ runId: op.id, tabMeta, imageGeneration, maxImages: original.logicalRequest?.maxImages })),
-            modeIntent: retryModeIntent,
-            modelIntent: originalModelIntent,
-            durableObservation: true
-          });
-          noteProviderReturned(op);
-          const servedUrl = extractConversationUrl(queryResult?.meta?.conversationUrl) || (typeof controller.getUrl === 'function'
-            ? await controller.getUrl().catch(() => originalConversationUrl || null)
-            : originalConversationUrl || null);
-          return { result: queryResult, conversationUrl: servedUrl };
+        return await executeAndFinalizeQueryRun({
+          op,
+          tabId,
+          tabMeta,
+          controller,
+          isChatGpt,
+          prompt: String(replay.prompt || ''),
+          attachments: Array.isArray(replay.attachments) ? replay.attachments.map(String) : [],
+          timeoutMs: effectiveTimeoutMs,
+          imageGeneration,
+          maxImages: original.logicalRequest?.maxImages,
+          modeIntent: retryModeIntent,
+          modelIntent: originalModelIntent,
+          pickerFields: retryPickerFields,
+          savedConversationUrl: retryTargetConversationUrl,
+          effectiveProjectUrl: isChatGpt ? originalProjectUrl : null,
+          effectiveKey,
+          persistKeyLocationForRun,
+          hasLiveContinuation,
+          liveSourceId,
+          liveContinuationKey,
+          liveContinuationUrl,
+          liveContinuationSource,
+          profileScopeId: retryProfileScopeId,
+          mapLocationMismatchToLiveError: true
         });
-        const result = execution.result;
-        const activeQuery = activeQueries.get(tabId);
-        assertConfirmedModelIntent({ modelIntent: originalModelIntent, activeQuery });
-        const conversationUrl = execution.conversationUrl;
-        if (hasLiveContinuation) {
-          assertLiveContinuationServedRoute(
-            liveContinuationSource,
-            liveContinuationUrl,
-            conversationUrl
-          );
-        }
-        if (persistKeyLocationForRun && effectiveKey && conversationUrl) {
-          persistKeyLocation(effectiveKey, { conversationUrl, projectUrl: originalProjectUrl });
-        }
-        let outputManifest;
-        let completionReceipt;
-        try {
-          outputManifest = await finalizeQueryOutputs({
-            runId: op.id,
-            tabId,
-            tabMeta,
-            result,
-            conversationUrl,
-            modeIntent: retryModeIntent,
-            modelIntent: originalModelIntent,
-            activeQuery,
-            transcriptState: imageGeneration || !effectiveKey || !conversationUrl || !transcriptSync || !isCanonicalConversationUrl(conversationUrl) ? 'not_applicable' : 'pending'
-          });
-          completionReceipt = await completionReceiptForManifest({ kind: 'assistant-response', outputManifest, conversationUrl });
-        } catch (error) {
-          await finalizeCompatibilityTerminal(controller, 'response', { mode: 'receipt-backed', status: 'failed' });
-          throw error;
-        }
-        await finalizeCompatibilityTerminal(controller, 'response', { mode: 'receipt-backed', status: 'satisfied' });
-        const outcome = successOutcomeForResult({ result, op, conversationUrl, outputManifest, completionReceipt });
-        const resultWithMeta = {
-          ...result,
-          meta: {
-            ...(result?.meta && typeof result.meta === 'object' ? result.meta : {}),
-            ...modeFieldsFromUsage(outputManifest),
-            // Only the saved, parsed list reaches the caller.
-            modeReadFailures: outputManifest.modeReadFailures,
-            modelUsed: outputManifest.modelUsed || null,
-            actualModeIntent: outputManifest.modeUsed || null,
-            actualModeLabel: outputManifest.modeUsed ? result?.meta?.actualModeLabel || null : null,
-            actualModeSource: outputManifest.responseModeEvidence ? 'response_metadata' : null,
-            outputManifest,
-            durationMs: outcome.durationMs
-          }
-        };
-        setLastOutcome(tabId, outcome);
-        await durableRunFinalizeFromOutcome(op.id, outcome);
-        return { result: resultWithMeta, conversationUrl };
       };
       const runRetryWithLease = async () => await withProviderSlot({
         op: {
@@ -620,9 +942,10 @@ export function createQueryRun({
               liveSourceId,
               key: effectiveKey,
               conversationUrl: completed?.conversationUrl || null,
+              profileScopeId: retryProfileScopeId,
               providerMessageId: completed?.result?.meta?.providerMessageId || null,
               operationId: op.id
-              });
+            });
           }
           return completed;
         }).catch((error) => {
@@ -643,9 +966,11 @@ export function createQueryRun({
           liveSourceId,
           key: effectiveKey,
           conversationUrl: completed?.conversationUrl || null,
+          profileScopeId: retryProfileScopeId,
           providerMessageId: completed?.result?.meta?.providerMessageId || null,
           operationId: op.id
-          });
+        });
+        await awaitRunTranscriptTerminal(op.id);
       }
       return { ok: true, tabId, runId: op.id, retryOf: original.id, result: completed?.result || null };
     } catch (error) {
@@ -663,5 +988,5 @@ export function createQueryRun({
     }
   };
 
-  return { executeResearchFlow, retryRunAction };
+  return { executeAndFinalizeQueryRun, executeResearchFlow, retryRunAction };
 }

@@ -49,6 +49,15 @@ async function httpJson({ port, method = 'POST', pth, body }) {
   return { status: res.status, data: await res.json().catch(() => ({})) };
 }
 
+async function closeServerAndRemoveState(server, stateDir) {
+  if (server.listening) {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+  }
+  await server.flushToolUsage?.();
+  await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+}
+
 function buildGeminiMockPage() {
   const options = [
     { id: 'bard-mode-option-1d44b34bcaa1c04d', label: 'Auto', sublabel: 'Adapts to your needs', short: 'Auto' },
@@ -378,7 +387,6 @@ function buildKimiMockPage() {
 
 test('http-real-stack-integration: real HTTP -> createProviderControllerFactory -> TabManager -> ProviderCore -> Gemini, Kimi, and ChatGPT adapters', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-real-stack-'));
-  t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 
   const geminiMock = buildGeminiMockPage();
   const kimiMock = buildKimiMockPage();
@@ -465,7 +473,7 @@ test('http-real-stack-integration: real HTTP -> createProviderControllerFactory 
     }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, blocked: false, promptVisible: true, tabs: tabs.listTabs() })
   });
-  t.after(() => server.close());
+  t.after(() => closeServerAndRemoveState(server, stateDir));
   const port = server.address().port;
 
   // Verify real factory created ChatGPTController on default tab and rejects conflicting picker before touching page.
@@ -645,4 +653,177 @@ test('http-real-stack-integration: real HTTP -> createProviderControllerFactory 
   });
   assert.equal(kimiDl.status, 400);
   assert.equal(kimiDl.data.error, 'conversation_artifacts_unsupported');
+});
+
+test('http-real-stack-integration: real ProviderCore continuation increments mutationGeneration once and unified capture port syncs Gemini and Kimi into Transcript v2', async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-real-stack-sync-'));
+
+  const geminiMock = buildGeminiMockPage();
+  const kimiMock = buildKimiMockPage();
+  const chatgptPage = createFakePage({ state: { visibilityState: 'visible', composerText: '' }, url: 'https://chatgpt.com/', render: () => [] });
+
+  const browserBackend = {
+    createSession: async ({ vendorId, onClosed }) => {
+      const page = vendorId === 'gemini' ? geminiMock.page : vendorId === 'kimi' ? kimiMock.page : chatgptPage;
+      return {
+        page,
+        presenter: { show: () => {}, minimize: () => {}, focus: () => {}, isMinimized: () => false },
+        close: async () => { onClosed?.(); }
+      };
+    }
+  };
+
+  let transcriptQuery = null;
+  const mutationStarts = [];
+  const tabs = new TabManager({
+    browserBackend,
+    maxTabs: 8,
+    createController: createProviderControllerFactory({
+      stateDir,
+      serverId: 'sid-real-stack-sync',
+      timings: FAST_TIMINGS,
+      onMutationStart: async ({ identity, documentUrl }) => {
+        mutationStarts.push({ provider: identity.provider, profileScopeId: identity.profileScopeId, documentUrl });
+        await transcriptQuery?.onMutationStart?.(identity, { expectedDocumentUrl: documentUrl || null });
+      },
+      onMutationResolved: async ({ identity, state }) => {
+        await transcriptQuery?.onMutationResolved?.(identity, state);
+      }
+    })
+  });
+
+  const blobs = createPrivateLibraryBlobStore({ stateDir });
+  const transcriptStore = createTranscriptStore({ stateDir, blobs });
+  await transcriptStore.load();
+  const tailCache = createTailCaptureCache();
+  const localArtifactIndex = createLocalArtifactIndex({ stateDir });
+  const providerTabOperations = createProviderTabOperationLeases();
+
+  const capturePort = createProviderTranscriptCapturePort({ tabs, providerTabOperations });
+  const transcriptSync = createTranscriptSyncService({
+    store: transcriptStore,
+    blobs,
+    capture: capturePort,
+    providerTabOperations,
+    tailCache,
+    localArtifactIndex,
+    onSourceForgotten: async ({ revokedLifetimeId, identityKey } = {}) => {
+      await transcriptQuery?.onSourceForgotten?.(revokedLifetimeId, identityKey);
+    }
+  });
+  transcriptQuery = createTranscriptQueryService({
+    store: transcriptStore,
+    blobs,
+    tailCache,
+    localArtifactIndex,
+    capturePort,
+    resolveSource: transcriptSync.resolveSource
+  });
+
+  const defaultTabId = await tabs.createTab({
+    key: 'default',
+    name: 'default',
+    url: 'https://chatgpt.com/',
+    protectedTab: true,
+    vendorId: 'chatgpt',
+    vendorName: 'ChatGPT'
+  });
+
+  const server = await startHttpApi({
+    providerTabOperations,
+    port: 0,
+    token: 'secret',
+    tabs,
+    vendors: VENDORS,
+    defaultTabId,
+    serverId: 'sid-real-stack-sync',
+    stateDir,
+    transcriptSync,
+    transcriptQuery,
+    localArtifactIndex,
+    getSettings: async () => ({
+      maxInflightQueries: 4,
+      maxQueriesPerMinute: 120,
+      minTabGapMs: 0,
+      minGlobalGapMs: 0,
+      showTabsByDefault: false
+    }),
+    getStatus: async ({ tabId }) => ({ ok: true, tabId, blocked: false, promptVisible: true, tabs: tabs.listTabs() })
+  });
+  t.after(() => closeServerAndRemoveState(server, stateDir));
+  const port = server.address().port;
+
+  // Create initial Gemini and Kimi conversations via real ProviderCore + adapters.
+  const gemQ1 = await httpJson({
+    port,
+    pth: '/query',
+    body: { vendorId: 'gemini', key: 'gem-sync', prompt: 'Seed Gemini conversation' }
+  });
+  assert.equal(gemQ1.status, 200, JSON.stringify(gemQ1.data));
+
+  const gemChatUrl = 'https://gemini.google.com/u/1/app/1111222233334444';
+  const gemIdentity = {
+    provider: 'gemini',
+    profileScopeId: 'profile-main:acct-1',
+    providerConversationId: '1111222233334444'
+  };
+
+  mutationStarts.length = 0;
+  const genBeforeCont = (await transcriptStore.getGenerationState(gemIdentity)).mutationGeneration;
+  const gemQ2 = await httpJson({
+    port,
+    pth: '/query',
+    body: { vendorId: 'gemini', key: 'gem-sync', chatUrl: gemChatUrl, prompt: 'Continuation should increment once' }
+  });
+  assert.equal(gemQ2.status, 200, JSON.stringify(gemQ2.data));
+  assert.equal(mutationStarts.length, 1, 'ProviderCore continuation must not double-increment onMutationStart');
+  assert.equal(
+    (await transcriptStore.getGenerationState(gemIdentity)).mutationGeneration,
+    genBeforeCont + 1
+  );
+
+  // Follow-up /send increments mutationGeneration by exactly 1 as well.
+  const gemSend = await httpJson({
+    port,
+    pth: '/send',
+    body: { vendorId: 'gemini', key: 'gem-sync', chatUrl: gemChatUrl, text: 'Send follow-up' }
+  });
+  assert.equal(gemSend.status, 200, JSON.stringify(gemSend.data));
+  assert.equal(
+    (await transcriptStore.getGenerationState(gemIdentity)).mutationGeneration,
+    genBeforeCont + 2
+  );
+
+  // Seed Kimi conversation too.
+  const kimiQ1 = await httpJson({
+    port,
+    pth: '/query',
+    body: { vendorId: 'kimi', key: 'kimi-sync', prompt: 'Seed Kimi conversation' }
+  });
+  assert.equal(kimiQ1.status, 200, JSON.stringify(kimiQ1.data));
+  const kimiChatUrl = 'https://www.kimi.com/chat/d5119f544a4282b90a070077';
+
+  // Resolve and sync BOTH Gemini and Kimi through the shared createProviderTranscriptCapturePort into Transcript v2.
+  const gemResolved = await transcriptSync.resolveSource({
+    key: 'gem-sync',
+    location: { kind: 'standalone-conversation', conversationUrl: gemChatUrl, accountIndex: 1 }
+  });
+  const kimiResolved = await transcriptSync.resolveSource({
+    key: 'kimi-sync',
+    location: { kind: 'standalone-conversation', conversationUrl: kimiChatUrl, origin: 'https://www.kimi.com' }
+  });
+  assert.equal(gemResolved.status, 'resolved');
+  assert.equal(kimiResolved.status, 'resolved');
+
+  const gemSynced = await transcriptSync.sync(gemResolved.source.id);
+  const kimiSynced = await transcriptSync.sync(kimiResolved.source.id);
+  assert.equal(gemSynced.status, 'complete');
+  assert.equal(kimiSynced.status, 'complete');
+
+  const gemSnap = await blobs.getSnapshot(gemSynced.outcome.snapshot);
+  const kimiSnap = await blobs.getSnapshot(kimiSynced.outcome.snapshot);
+  assert.equal(gemSnap.schemaVersion, 2);
+  assert.equal(gemSnap.turns.length, 6);
+  assert.equal(kimiSnap.schemaVersion, 2);
+  assert.equal(kimiSnap.turns.length, 2);
 });

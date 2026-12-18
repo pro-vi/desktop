@@ -21,10 +21,10 @@ import {
 } from '../provider-location.mjs';
 import {
   assertIdentityMatchesLocation,
-  canonicalIdentityKey,
-  identitiesEqual,
+  formatConversationIdentity,
   identityFromOwnedLocation,
-  parseConversationIdentity
+  parseConversationIdentity,
+  sameConversationIdentity
 } from '../conversation-identity.mjs';
 import { readProjects, writeProjects } from '../state.mjs';
 
@@ -98,17 +98,17 @@ test('conversation identity: canonical scoped identity separates Gemini slots an
   const gem1 = locationFromConversationUrl('https://gemini.google.com/u/1/app/sameid1234567890');
   const idGem0 = identityFromOwnedLocation('profile-main', gem0);
   const idGem1 = identityFromOwnedLocation('profile-main', gem1);
-  assert.equal(canonicalIdentityKey(idGem0), 'gemini/profile-main:acct-0/sameid1234567890');
-  assert.equal(canonicalIdentityKey(idGem1), 'gemini/profile-main:acct-1/sameid1234567890');
-  assert.equal(identitiesEqual(idGem0, idGem1), false);
+  assert.equal(formatConversationIdentity(idGem0), 'gemini/profile-main:acct-0/sameid1234567890');
+  assert.equal(formatConversationIdentity(idGem1), 'gemini/profile-main:acct-1/sameid1234567890');
+  assert.equal(sameConversationIdentity(idGem0, idGem1), false);
 
   const kimiAi = locationFromConversationUrl('https://www.kimi.ai/chat/same-id');
   const kimiCom = locationFromConversationUrl('https://www.kimi.com/chat/same-id');
   const idKimiAi = identityFromOwnedLocation('profile-main', kimiAi);
   const idKimiCom = identityFromOwnedLocation('profile-main', kimiCom);
-  assert.equal(canonicalIdentityKey(idKimiAi), 'kimi/profile-main:kimi-ai/same-id');
-  assert.equal(canonicalIdentityKey(idKimiCom), 'kimi/profile-main:kimi-com/same-id');
-  assert.equal(identitiesEqual(idKimiAi, idKimiCom), false);
+  assert.equal(formatConversationIdentity(idKimiAi), 'kimi/profile-main:kimi-ai/same-id');
+  assert.equal(formatConversationIdentity(idKimiCom), 'kimi/profile-main:kimi-com/same-id');
+  assert.equal(sameConversationIdentity(idKimiAi, idKimiCom), false);
 
   // Unscoped Gemini/Kimi identities fail closed at parseConversationIdentity.
   assert.throws(

@@ -8,7 +8,7 @@ import {
   revalidationMatchesFileDescriptor
 } from '../../conversation-artifact-contract.mjs';
 import {
-  canonicalIdentityKey,
+  formatConversationIdentity,
   parseConversationIdentity,
   sameConversationIdentity
 } from '../../conversation-identity.mjs';
@@ -102,8 +102,8 @@ export function revalidateChatGptFileDescriptor({
   const parsedExpectedIdentity = parseConversationIdentity(expectedIdentity);
   if (liveIdentity && !sameConversationIdentity(parsedExpectedIdentity, parseConversationIdentity(liveIdentity))) {
     throw artifactError('conversation_scope_mismatch', {
-      expectedIdentity: canonicalIdentityKey(parsedExpectedIdentity),
-      actualIdentity: canonicalIdentityKey(liveIdentity)
+      expectedIdentity: formatConversationIdentity(parsedExpectedIdentity),
+      actualIdentity: formatConversationIdentity(liveIdentity)
     });
   }
 
@@ -238,7 +238,7 @@ export async function downloadChatGptConversationFiles({
   }
 
   const outcome = {
-    identityKey: canonicalIdentityKey(parsedIdentity),
+    identityKey: formatConversationIdentity(parsedIdentity),
     results
   };
   assertNoForbiddenSecrets(outcome, { field: 'downloadChatGptConversationFiles' });

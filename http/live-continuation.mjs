@@ -1,4 +1,4 @@
-import { locationFromConversationUrl } from '../chatgpt-location.mjs';
+import { locationFromConversationUrl } from '../provider-location.mjs';
 import {
   LIBRARY_LOCAL_ID_PATTERN,
   identityFromOwnedLocation,
@@ -31,11 +31,13 @@ export function assertLiveContinuationSelectors(body, requestUrl) {
 }
 
 export function assertLiveContinuationTab(source, tabMeta) {
+  const expectedProvider = normalizeVendorToken(source?.identity?.provider || '');
   if (
     !source ||
     !tabMeta ||
+    !expectedProvider ||
     tabMeta.key !== source.key ||
-    normalizeVendorToken(tabMeta.vendorId || '') !== 'chatgpt'
+    normalizeVendorToken(tabMeta.vendorId || '') !== expectedProvider
   ) {
     throw liveContinuationError();
   }

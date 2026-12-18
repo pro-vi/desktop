@@ -1,12 +1,12 @@
 import {
   LIBRARY_LOCAL_ID_PATTERN,
-  parseChatGptConversationId,
   parseConversationIdentity,
   parseProfileScopeId,
+  parseProviderConversationId,
   providerConversationIdFromOwnedLocation,
   sameConversationIdentity
 } from './conversation-identity.mjs';
-import { locationFromConversationUrl, parseChatGptEntryTarget } from './chatgpt-location.mjs';
+import { locationFromConversationUrl, parseChatGptEntryTarget } from './providers/chatgpt/location.mjs';
 import { parseRawRecordRef, parseSnapshotRef } from './library-blob-store.mjs';
 
 export const CONVERSATION_CATALOG_SCHEMA_VERSION = 1;
@@ -217,7 +217,7 @@ export function parseCatalogRoute(value, identity = null) {
   if (!isRecord(value)) throw catalogContractError('expected_object', 'route');
   if (value.kind === 'unverified') {
     assertExactKeys(value, ['kind', 'claimedConversationId'], 'route');
-    const claimedConversationId = parseChatGptConversationId(value.claimedConversationId);
+    const claimedConversationId = parseProviderConversationId(value.claimedConversationId);
     if (identity && claimedConversationId !== parseConversationIdentity(identity).providerConversationId) {
       throw catalogContractError('route_identity_mismatch', 'route.claimedConversationId');
     }

@@ -3,7 +3,7 @@ import {
   decodePersistedChatGptLocation,
   projectUrlForLocation,
   resolveChatGptLocation
-} from './chatgpt-location.mjs';
+} from './providers/chatgpt/location.mjs';
 import { parseChatGptRecipient, parseDotKeyMeta } from './chatgpt-recipient.mjs';
 
 export const CHATGPT_MODE_INTENTS = ['extended-pro', 'thinking', 'instant'];

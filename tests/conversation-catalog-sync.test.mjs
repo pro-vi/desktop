@@ -10,7 +10,7 @@ import {
   createChatGptExportReader,
   createGrantedArchiveFromFileHandle
 } from '../chatgpt-export-reader.mjs';
-import { locationFromConversationUrl } from '../chatgpt-location.mjs';
+import { locationFromConversationUrl } from '../providers/chatgpt/location.mjs';
 import { createConversationCatalogService } from '../conversation-catalog-sync.mjs';
 import { createConversationCatalogStore } from '../conversation-catalog-store.mjs';
 import {

@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
 import { parseChatGptRecipient } from '../chatgpt-recipient.mjs';
 import { normalizeChatGptModeIntent } from '../chatgpt-mode-intent.mjs';
-import { chatGptProjectIdFromUrl } from '../chatgpt-location.mjs';
+import { chatGptProjectIdFromUrl } from '../providers/chatgpt/location.mjs';
 import { getTabIdFromUrl, normalizeVendorToken, trimOrNull } from './request-fields.mjs';
-import { assertServedLocation, conversationIdFromUrl } from './conversation-locations.mjs';
+import { assertServedLocation, scopedConversationKeyFromUrl } from './conversation-locations.mjs';
 
 // Chooses the vendor and tab for a request or a saved run, brings the tab to the
 // run's conversation or project, and runs work on the tab's controller.
@@ -56,13 +56,6 @@ export function defaultVendor(vendors = []) {
 }
 
 export function chatGptTabMetaPatch({ projectUrl, modeIntent } = {}) {
-  const patch = {};
-  if (projectUrl) patch.projectUrl = projectUrl;
-  if (modeIntent) patch.modeIntent = modeIntent;
-  return patch;
-}
-
-export function chatGptPersistedMetaPatch({ projectUrl, modeIntent } = {}) {
   const patch = {};
   if (projectUrl) patch.projectUrl = projectUrl;
   if (modeIntent) patch.modeIntent = modeIntent;
@@ -239,7 +232,7 @@ export function createTabTargets({
         await controller.navigate(targetConversation);
         if (typeof controller.ensureReady === 'function') await controller.ensureReady({ timeoutMs });
       }
-      await assertServedRunLocation(conversationIdFromUrl, targetConversation);
+      await assertServedRunLocation(scopedConversationKeyFromUrl, targetConversation);
       return;
     }
     if (targetProject) {
@@ -312,7 +305,7 @@ export function createTabTargets({
       tabId = await resolveRunTab({ run: resolvedRun, show: false });
       assertTabNotBusy(tabId);
       reserveOperationScopes({ heldScopes, scopes: scopesForListedTab(tabId), operation: op, tabId });
-      const patch = chatGptTabMetaPatch({ projectUrl: resolvedRun.projectUrl || null, modeIntent: resolvedRun.modeIntent || null, modelIntent: resolvedRun.modelIntent || null });
+      const patch = chatGptTabMetaPatch({ projectUrl: resolvedRun.projectUrl || null, modeIntent: resolvedRun.modeIntent || null });
       if (Object.keys(patch).length) tabs.updateTabMeta?.(tabId, patch);
       const controller = tabs.getControllerById(tabId);
       const value = await runExclusive(controller, async () => {
