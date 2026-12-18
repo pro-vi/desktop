@@ -91,7 +91,7 @@ export function extractConversationUrl(value) {
 // after the first. `unverifiedReason` is the last failed read's reason, or
 // `model_slug_unrecognized` when the evidence maps to no mode.
 export async function readAnswerMode(page, run, { conversationUrl, providerMessageId, onRepeat = async () => {}, modeReadRetryDelayMs = 2_000 } = {}) {
-    if (typeof page.raw.captureNetworkJson !== 'function' && typeof page.raw.readResponseMode !== 'function') {
+    if (typeof page.raw.captureNetworkJson !== 'function') {
       return { responseModeEvidence: null, unverifiedReason: 'response_metadata_unsupported' };
     }
     const modeReadFailures = [];

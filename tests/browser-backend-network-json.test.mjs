@@ -131,3 +131,108 @@ test('captureNetworkJsonOverCdp handles non-JSON without leaking body, oversized
   assert.equal(timedOut.reason, 'response_not_seen');
   assert.equal(cdpTimeout.listeners.size, 0);
 });
+
+test('captureNetworkJsonOverCdp bounds hung CDP commands to timeoutMs and always unsubscribes listeners', async (t) => {
+  for (const [hungMethod, expectedReason] of [
+    ['Network.enable', 'network_enable_failed'],
+    ['Page.reload', 'trigger_failed'],
+    ['Network.getResponseBody', 'response_body_timeout'],
+    ['Network.disable', null]
+  ]) {
+    await t.test(`hung ${hungMethod}`, async () => {
+      const cdp = makeFakeCdp();
+      const payload = { ok: true, id: 'done' };
+      const sendCommand = async (method, params = {}) => {
+        cdp.commands.push({ method, params });
+        if (method === hungMethod) {
+          return await new Promise(() => {});
+        }
+        if (method === 'Page.reload' && (hungMethod === 'Network.getResponseBody' || hungMethod === 'Network.disable')) {
+          cdp.emit('Network.responseReceived', {
+            requestId: 'req-hung',
+            response: { url: 'https://chatgpt.com/backend-api/conversations/c-hung', status: 200 }
+          });
+          cdp.emit('Network.loadingFinished', { requestId: 'req-hung' });
+        }
+        if (method === 'Network.getResponseBody') {
+          return { base64Encoded: false, body: JSON.stringify(payload) };
+        }
+        return {};
+      };
+
+      const startedAt = Date.now();
+      const result = await captureNetworkJsonOverCdp({
+        matchUrl: '/backend-api/conversations/c-hung',
+        trigger: 'reload',
+        sendCommand,
+        subscribe: cdp.subscribe,
+        timeoutMs: 40
+      });
+      const elapsedMs = Date.now() - startedAt;
+
+      assert.equal(elapsedMs < 500, true, `${hungMethod} hung for ${elapsedMs}ms`);
+      assert.equal(cdp.listeners.size, 0, 'all CDP listeners must be unsubscribed after timeout');
+      if (hungMethod === 'Network.disable') {
+        assert.equal(result.ok, true);
+        assert.deepEqual(result.body, payload);
+      } else {
+        assert.equal(result.ok, false);
+        assert.equal(result.reason, expectedReason);
+      }
+    });
+  }
+});
+
+test('captureNetworkJsonOverCdp ignores pre-reload and evicted getResponseBody failures until the reloaded response arrives', async () => {
+  const cdp = makeFakeCdp();
+  const payload = { conversation_id: 'c-reload', messages: [{ id: 'm-fresh' }] };
+  const sendCommand = async (method, params = {}) => {
+    cdp.commands.push({ method, params });
+    if (method === 'Network.enable') {
+      // A stale pre-reload response arrives before Page.reload begins.
+      cdp.emit('Network.responseReceived', {
+        requestId: 'req-pre',
+        response: { url: 'https://chatgpt.com/backend-api/conversations/c-reload', status: 200 }
+      });
+      cdp.emit('Network.loadingFinished', { requestId: 'req-pre' });
+      return {};
+    }
+    if (method === 'Page.reload') {
+      // First an evicted response from the outgoing document fails getResponseBody.
+      cdp.emit('Network.responseReceived', {
+        requestId: 'req-evicted',
+        response: { url: 'https://chatgpt.com/backend-api/conversations/c-reload', status: 200 }
+      });
+      cdp.emit('Network.loadingFinished', { requestId: 'req-evicted' });
+      // Then the reloaded document's response arrives shortly afterwards.
+      setTimeout(() => {
+        cdp.emit('Network.responseReceived', {
+          requestId: 'req-fresh',
+          response: { url: 'https://chatgpt.com/backend-api/conversations/c-reload', status: 200 }
+        });
+        cdp.emit('Network.loadingFinished', { requestId: 'req-fresh' });
+      }, 10);
+      return {};
+    }
+    if (method === 'Network.getResponseBody') {
+      if (params.requestId === 'req-evicted' || params.requestId === 'req-pre') {
+        throw new Error('No resource with given identifier found');
+      }
+      return { base64Encoded: false, body: JSON.stringify(payload) };
+    }
+    return {};
+  };
+
+  const result = await captureNetworkJsonOverCdp({
+    matchUrl: '/backend-api/conversations/c-reload',
+    trigger: 'reload',
+    sendCommand,
+    subscribe: cdp.subscribe,
+    timeoutMs: 500
+  });
+
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.body, payload);
+  assert.equal(cdp.listeners.size, 0);
+  assert.equal(cdp.commands.at(-1).method, 'Network.disable');
+});

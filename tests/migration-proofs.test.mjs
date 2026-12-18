@@ -14,7 +14,8 @@ import {
 import { loadChatGptCompatibilityProfile } from '../chatgpt-compatibility.mjs';
 import { evaluateChatGptAnchor } from '../chatgpt-compatibility-resolver.mjs';
 import { normalizePersistedChatGptKeyMeta, resolveChatGptChatProfile } from '../chatgpt-mode-intent.mjs';
-import { MODE_READ_LIMIT, modeIntentForResponseModeEvidence, readChatGptResponseMode } from '../chatgpt-response-mode.mjs';
+import { MODE_READ_LIMIT, modeIntentForResponseModeEvidence } from '../chatgpt-response-mode.mjs';
+import { readChatGptResponseMetadataFromPage } from '../providers/chatgpt/response-metadata.mjs';
 import { ChromeCdpBrowserBackend } from '../chrome-cdp-backend.mjs';
 import {
   freshRunAttempt,
@@ -313,7 +314,7 @@ function createChatGptVmPage({
   state = {},
   render,
   onNavigate = null,
-  readResponseMode = null
+  captureNetworkJson = null
 }) {
   const winStore = {};
   let currentUrl = url;
@@ -454,7 +455,7 @@ function createChatGptVmPage({
       if (key === 'Return' && modifiers.includes('shift')) state.promptText = `${state.promptText || ''}\n`;
       if (key === 'Return' && !modifiers.length && !state.disableEnterSend) state.onSend?.('enter');
     },
-    ...(readResponseMode ? { readResponseMode } : {})
+    ...(captureNetworkJson ? { captureNetworkJson } : {})
   };
   return page;
 }
@@ -865,15 +866,28 @@ test('migration proof: response mode read repeats retryable misses and refuses n
     selectors: SELECTORS,
     modeReadRetryDelayMs: 1,
     page: {
-      readResponseMode: async () => {
+      captureNetworkJson: async () => {
         reads += 1;
-        if (reads < MODE_READ_LIMIT) return { unavailable: 'answer_message_not_found' };
+        if (reads < MODE_READ_LIMIT) {
+          return {
+            ok: true,
+            status: 200,
+            body: { conversation_id: 'mode-repeat-proof', messages: [] }
+          };
+        }
         return {
-          source: 'response_metadata',
-          conversationId: 'mode-repeat-proof',
-          providerMessageId,
-          modelSlug: 'gpt-6.3-astra-wm',
-          thinkingEffort: 'ultra'
+          ok: true,
+          status: 200,
+          body: {
+            conversation_id: 'mode-repeat-proof',
+            messages: [
+              {
+                id: providerMessageId,
+                author: { role: 'assistant' },
+                metadata: { model_slug: 'gpt-6.3-astra-wm', thinking_effort: 'ultra' }
+              }
+            ]
+          }
         };
       }
     }
@@ -892,9 +906,22 @@ test('migration proof: response mode read repeats retryable misses and refuses n
     selectors: SELECTORS,
     modeReadRetryDelayMs: 1,
     page: {
-      readResponseMode: async () => {
+      captureNetworkJson: async () => {
         badReads += 1;
-        return { unavailable: 'answer_message_not_assistant' };
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            conversation_id: 'mode-repeat-proof',
+            messages: [
+              {
+                id: providerMessageId,
+                author: { role: 'user' },
+                metadata: { model_slug: 'gpt-6.3-astra-wm', thinking_effort: 'ultra' }
+              }
+            ]
+          }
+        };
       }
     }
   });
@@ -905,12 +932,18 @@ test('migration proof: response mode read repeats retryable misses and refuses n
 
   // Direct transport proof: unowned URL never reloads.
   let commands = 0;
-  const unowned = await readChatGptResponseMode({
-    conversationUrl: 'https://example.test/c/other',
-    providerMessageId,
-    subscribe: () => () => {},
-    sendCommand: async () => { commands += 1; return {}; }
-  });
+  const unowned = await readChatGptResponseMetadataFromPage(
+    {
+      captureNetworkJson: async () => {
+        commands += 1;
+        return { ok: true, status: 200, body: {} };
+      }
+    },
+    {
+      conversationUrl: 'https://example.test/c/other',
+      providerMessageId
+    }
+  );
   assert.deepEqual(unowned, { unavailable: 'conversation_url_unowned' });
   assert.equal(commands, 0);
 });

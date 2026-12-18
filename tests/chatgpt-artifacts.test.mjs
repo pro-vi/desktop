@@ -211,3 +211,144 @@ test('downloadChatGptFileViaPage executes in-page fetch script cleanly and write
   assert.deepEqual(await fs.readFile(saved.path), pngBytes);
   assert.equal(detectForbiddenSecret(JSON.stringify(saved)).forbidden, false);
 });
+
+test('downloadChatGptFileViaPage returns timeout on Strategy 1 abort without running Strategy 2, supports Strategy 2 fallback, and bounds hung evaluate calls', async (t) => {
+  const outDir = await tempDir(t, 'via-page-timeouts');
+
+  // 1. Strategy 1 AbortError returns timeout immediately without attempting Strategy 2.
+  const strategy1Urls = [];
+  const abortPage = {
+    evaluate: async (script) => vm.runInNewContext(script, {
+      AbortController,
+      setTimeout,
+      clearTimeout,
+      Uint8Array,
+      btoa: (str) => Buffer.from(str, 'binary').toString('base64'),
+      encodeURIComponent,
+      fetch: async (url, { signal } = {}) => {
+        strategy1Urls.push(String(url));
+        if (url === '/api/auth/session') {
+          return { ok: true, json: async () => ({ accessToken: 'tok' }) };
+        }
+        if (String(url).startsWith('/backend-api/estuary/content')) {
+          return await new Promise((_, reject) => {
+            const fail = () => {
+              const err = new Error('The operation was aborted');
+              err.name = 'AbortError';
+              reject(err);
+            };
+            if (signal?.aborted) fail();
+            else signal?.addEventListener?.('abort', fail, { once: true });
+          });
+        }
+        throw new Error('strategy_2_must_not_run_after_abort');
+      }
+    })
+  };
+  const timedOut1 = await downloadChatGptFileViaPage(abortPage, {
+    assetId: 'file_slow_1',
+    conversationId: CONV_ID,
+    fileName: 'slow.bin',
+    outDir,
+    timeoutMs: 30
+  });
+  assert.deepEqual(timedOut1, { ok: false, reason: 'timeout' });
+  assert.equal(strategy1Urls.some((u) => u.startsWith('/backend-api/files/download/')), false);
+
+  // 2. Strategy 2 succeeds when Strategy 1 returns 404, and never leaks the signed download URL.
+  const pdfBytes = Buffer.from('%PDF-1.7 sample');
+  const strategy2Page = {
+    evaluate: async (script) => vm.runInNewContext(script, {
+      AbortController,
+      setTimeout,
+      clearTimeout,
+      Uint8Array,
+      btoa: (str) => Buffer.from(str, 'binary').toString('base64'),
+      encodeURIComponent,
+      fetch: async (url) => {
+        if (url === '/api/auth/session') return { ok: true, json: async () => ({ accessToken: 'tok' }) };
+        if (String(url).startsWith('/backend-api/estuary/content')) return { ok: false, status: 404, headers: new Map() };
+        if (String(url).startsWith('/backend-api/files/download/')) {
+          return {
+            ok: true,
+            json: async () => ({
+              download_url: 'https://files.oaiusercontent.com/file?sig=SECRET_SIGNED_TOKEN',
+              file_name: 'summary.pdf'
+            })
+          };
+        }
+        if (String(url).startsWith('https://files.oaiusercontent.com/')) {
+          return {
+            ok: true,
+            headers: new Map([['content-type', 'application/pdf'], ['content-length', String(pdfBytes.length)]]),
+            arrayBuffer: async () => pdfBytes.buffer.slice(pdfBytes.byteOffset, pdfBytes.byteOffset + pdfBytes.byteLength)
+          };
+        }
+        return { ok: false, status: 404, headers: new Map() };
+      }
+    })
+  };
+  const fallbackSaved = await downloadChatGptFileViaPage(strategy2Page, {
+    assetId: 'file_fallback_2',
+    conversationId: CONV_ID,
+    fileName: 'fallback.bin',
+    outDir,
+    timeoutMs: 1_000
+  });
+  assert.equal(fallbackSaved.ok, true);
+  assert.equal(path.basename(fallbackSaved.path), 'summary.pdf');
+  assert.equal(fallbackSaved.mime, 'application/pdf');
+  assert.deepEqual(await fs.readFile(fallbackSaved.path), pdfBytes);
+  assert.equal(JSON.stringify(fallbackSaved).includes('SECRET_SIGNED_TOKEN'), false);
+
+  // 3. Strategy 2 AbortError also propagates as timeout rather than download_unavailable.
+  const strategy2TimeoutPage = {
+    evaluate: async (script) => vm.runInNewContext(script, {
+      AbortController,
+      setTimeout,
+      clearTimeout,
+      Uint8Array,
+      btoa: (str) => Buffer.from(str, 'binary').toString('base64'),
+      encodeURIComponent,
+      fetch: async (url, { signal } = {}) => {
+        if (url === '/api/auth/session') return { ok: true, json: async () => ({}) };
+        if (String(url).startsWith('/backend-api/estuary/content')) return { ok: false, status: 404, headers: new Map() };
+        if (String(url).startsWith('/backend-api/files/download/')) {
+          return await new Promise((_, reject) => {
+            const fail = () => {
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            };
+            if (signal?.aborted) fail();
+            else signal?.addEventListener?.('abort', fail, { once: true });
+          });
+        }
+        return { ok: false, status: 404, headers: new Map() };
+      }
+    })
+  };
+  const timedOut2 = await downloadChatGptFileViaPage(strategy2TimeoutPage, {
+    assetId: 'file_slow_2',
+    conversationId: CONV_ID,
+    fileName: 'slow2.bin',
+    outDir,
+    timeoutMs: 30
+  });
+  assert.deepEqual(timedOut2, { ok: false, reason: 'timeout' });
+
+  // 4. Host-side timeout guard bounds a hung page.evaluate call.
+  const hungPage = {
+    evaluate: async () => await new Promise(() => {})
+  };
+  const startedAt = Date.now();
+  const hostTimedOut = await downloadChatGptFileViaPage(hungPage, {
+    assetId: 'file_hung',
+    conversationId: CONV_ID,
+    fileName: 'hung.bin',
+    outDir,
+    timeoutMs: 30
+  });
+  assert.deepEqual(hostTimedOut, { ok: false, reason: 'timeout' });
+  assert.equal(Date.now() - startedAt < 500, true);
+});

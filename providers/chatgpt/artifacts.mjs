@@ -262,18 +262,24 @@ export async function downloadChatGptFileViaPage(page, {
   if (!page || typeof page.evaluate !== 'function') return { ok: false, reason: 'download_unavailable' };
 
   const cap = Math.max(1, Number(maxBytesPerFile) || 100 * 1024 * 1024);
-  const timeout = Math.max(1_000, Number(timeoutMs) || 20_000);
+  const timeout = Math.max(1, Math.floor(Number(timeoutMs) || 20_000));
+  const hostTimeoutMs = timeout + Math.min(2_000, Math.max(25, Math.floor(timeout * 0.25)));
 
-  const fetched = await page.evaluate(`(async () => {
+  const script = `(async () => {
     const assetId = ${JSON.stringify(cleanAssetId)};
     const convId = ${JSON.stringify(String(conversationId || ''))};
     const maxBytes = ${cap};
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), ${timeout});
     try {
-      const sess = await fetch('/api/auth/session', { credentials: 'include', signal: controller.signal })
-        .then((r) => (r.ok ? r.json() : null))
-        .catch(() => null);
+      let sess = null;
+      try {
+        const sessRes = await fetch('/api/auth/session', { credentials: 'include', signal: controller.signal });
+        if (sessRes?.ok) sess = await sessRes.json().catch(() => null);
+      } catch (error) {
+        if (controller.signal.aborted || error?.name === 'AbortError') throw error;
+      }
+      if (controller.signal.aborted) return { ok: false, reason: 'timeout' };
       const authHeaders = sess?.accessToken ? { Authorization: 'Bearer ' + sess.accessToken } : {};
 
       const readBinaryResponse = async (res) => {
@@ -309,7 +315,10 @@ export async function downloadChatGptFileViaPage(page, {
         const estRes = await fetch(estUrl, { credentials: 'include', headers: authHeaders, signal: controller.signal });
         const out = await readBinaryResponse(estRes);
         if (out) return out;
-      } catch {}
+      } catch (error) {
+        if (controller.signal.aborted || error?.name === 'AbortError') throw error;
+      }
+      if (controller.signal.aborted) return { ok: false, reason: 'timeout' };
 
       // Strategy 2: resolve temporary download metadata in-page and fetch binary without returning the signed URL.
       try {
@@ -322,20 +331,40 @@ export async function downloadChatGptFileViaPage(page, {
             ? meta.download_url
             : null;
           if (dlUrl) {
+            if (controller.signal.aborted) return { ok: false, reason: 'timeout' };
             const binRes = await fetch(dlUrl, { signal: controller.signal });
             const out = await readBinaryResponse(binRes);
             if (out) return { ...out, suggestedName: typeof meta?.file_name === 'string' ? meta.file_name : null };
           }
         }
-      } catch {}
+      } catch (error) {
+        if (controller.signal.aborted || error?.name === 'AbortError') throw error;
+      }
+      if (controller.signal.aborted) return { ok: false, reason: 'timeout' };
 
       return { ok: false, reason: 'download_unavailable' };
     } catch (error) {
-      return { ok: false, reason: error?.name === 'AbortError' ? 'timeout' : 'download_unavailable' };
+      return { ok: false, reason: controller.signal.aborted || error?.name === 'AbortError' ? 'timeout' : 'download_unavailable' };
     } finally {
       clearTimeout(timer);
     }
-  })()`);
+  })()`;
+
+  let hostTimer = null;
+  const fetched = await (async () => {
+    try {
+      const evalPromise = Promise.resolve().then(() => page.evaluate(script)).catch((error) => ({
+        ok: false,
+        reason: error?.name === 'AbortError' ? 'timeout' : 'download_unavailable'
+      }));
+      const hostTimeout = new Promise((resolve) => {
+        hostTimer = setTimeout(() => resolve({ ok: false, reason: 'timeout' }), hostTimeoutMs);
+      });
+      return await Promise.race([evalPromise, hostTimeout]);
+    } finally {
+      clearTimeout(hostTimer);
+    }
+  })();
 
   if (!fetched?.ok) {
     return {

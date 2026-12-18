@@ -64,6 +64,17 @@ export function sanitizeBrowserText(text) {
   return redactForbiddenSecrets(text, '[provider-file]');
 }
 
+export function redactStrings(value, transform = sanitizeBrowserText) {
+  if (typeof value === 'string') return transform(value);
+  if (Array.isArray(value)) return value.map((item) => redactStrings(item, transform));
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [key, redactStrings(item, transform)])
+    );
+  }
+  return value;
+}
+
 export function assertNoForbiddenSecrets(value, {
   field = 'payload',
   errorCode = 'privacy_projection_forbidden',

@@ -15,6 +15,36 @@ export const PROVIDER_REQUIRED_ANCHORS = Object.freeze([
   'composer', 'send-button', 'stop-button', 'idle-signal', 'file-input', 'attachment-item', 'user-turn', 'assistant-turn', 'answer-body'
 ]);
 
+const SHARED_SELECTOR_ALIASES = Object.freeze({
+  'signed-out-marker': 'signedOut',
+  'send-button': 'send',
+  'stop-button': 'stop',
+  'idle-signal': 'idle',
+  'blocking-notice': 'notice'
+});
+
+function selectorKeyForAnchor(anchorId) {
+  return SHARED_SELECTOR_ALIASES[anchorId] ||
+    String(anchorId).replace(/-(\w)/g, (_, letter) => letter.toUpperCase());
+}
+
+export function selectorsFromProfile(profile, overrides = {}, { anchorIds = null } = {}) {
+  const ids = Array.isArray(anchorIds)
+    ? anchorIds
+    : (profile?.anchors instanceof Map ? [...profile.anchors.keys()] : []);
+  const entries = ids.map((anchorId) => [
+    selectorKeyForAnchor(anchorId),
+    Object.freeze(typeof profile?.selectorsFor === 'function' ? [...profile.selectorsFor(anchorId)] : [])
+  ]);
+  const selectors = Object.fromEntries(entries);
+  if (overrides && typeof overrides === 'object') {
+    for (const [key, value] of Object.entries(overrides)) {
+      selectors[key] = Array.isArray(value) ? Object.freeze([...value]) : value;
+    }
+  }
+  return Object.freeze(selectors);
+}
+
 const BRANCH_KINDS = new Set(['canonical', 'legacy']);
 
 function profileError(reason, data = {}) {

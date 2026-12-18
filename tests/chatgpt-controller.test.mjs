@@ -17,7 +17,7 @@ import {
 import { normalizeLiveCapture } from '../transcript-contract.mjs';
 import { createConversationArtifactDescriptor } from '../conversation-artifact-contract.mjs';
 import { createProviderCompatibilityBridge, loadChatGptCompatibilityProfile } from '../chatgpt-compatibility.mjs';
-import { readChatGptResponseMode } from '../chatgpt-response-mode.mjs';
+import { captureNetworkJsonOverCdp } from '../network-json-capture.mjs';
 import { rendererEvaluationError } from '../browser-backend.mjs';
 
 function readyState() {
@@ -2611,9 +2611,23 @@ test('chatgpt-controller: final structured reconciliation recovers a selector-mi
     total + Buffer.byteLength(turn.role) + Buffer.byteLength(turn.text) + Buffer.byteLength(turn.providerMessageId), 0);
   let captureCalls = 0;
   const page = {
-    async readResponseMode({ providerMessageId }) {
-      assert.equal(providerMessageId, 'answer-1');
-      return { source: 'response_metadata', conversationId: 'reconcile-recovered', providerMessageId, modelSlug: 'gpt-5-6-pro', requestedModelSlug: 'gpt-5-6-pro' };
+    async captureNetworkJson({ matchUrl, trigger }) {
+      assert.equal(trigger, 'reload');
+      assert.equal(matchUrl('https://chatgpt.com/backend-api/conversations/reconcile-recovered'), true);
+      return {
+        ok: true,
+        status: 200,
+        body: {
+          conversation_id: 'reconcile-recovered',
+          messages: [
+            {
+              id: 'answer-1',
+              author: { role: 'assistant' },
+              metadata: { model_slug: 'gpt-5-6-pro', requested_model_slug: 'gpt-5-6-pro' }
+            }
+          ]
+        }
+      };
     },
     async navigate() {},
     async evaluate(js) {
@@ -6495,34 +6509,72 @@ test('chatgpt-controller: response mode comes from its message metadata rather t
   const beganVerification = new Promise((resolve) => { verificationStarted = resolve; });
   const enteredReader = new Promise((resolve) => { readerStarted = resolve; });
   const blockedCommand = new Promise((resolve) => { releaseCommand = resolve; });
+  const captureFromUnavailable = (entry) => {
+    if (entry.unavailable === 'conversation_body_unreadable') {
+      return { ok: false, reason: 'response_body_unreadable', ...(entry.detail ? { detail: entry.detail } : {}) };
+    }
+    if (entry.unavailable === 'page_reload_failed') return { ok: false, reason: 'trigger_failed' };
+    if (entry.unavailable === 'conversation_response_not_seen') return { ok: false, reason: 'response_not_seen' };
+    const statusMatch = /^conversation_response_status_(\d+)$/.exec(entry.unavailable || '');
+    if (statusMatch) return { ok: false, reason: 'http_error', status: Number(statusMatch[1]) };
+    if (entry.unavailable === 'answer_metadata_invalid') {
+      return {
+        ok: true,
+        status: 200,
+        body: {
+          conversation_id: 'wrong-conversation',
+          messages: [{ id: 'answer-message', author: { role: 'assistant' }, metadata: { model_slug: 'gpt-5-6-pro' } }]
+        }
+      };
+    }
+    return { ok: false, reason: entry.unavailable };
+  };
   const page = {
-    async readResponseMode({ conversationUrl, providerMessageId, timeoutMs }) {
+    async captureNetworkJson({ matchUrl, trigger, timeoutMs }) {
       metadataRead = true;
-      assert.equal(conversationUrl, 'https://chatgpt.com/c/instant-mode-run');
-      assert.equal(providerMessageId, 'answer-message');
+      assert.equal(trigger, 'reload');
+      assert.equal(matchUrl('https://chatgpt.com/backend-api/conversations/instant-mode-run'), true);
       readerStarted();
       metadataReads += 1;
       if (metadataReads === stopOnRead) await controller.requestStop();
-      if (metadataReads <= firstReads.length) return firstReads[metadataReads - 1];
+      if (metadataReads <= firstReads.length) return captureFromUnavailable(firstReads[metadataReads - 1]);
       if (readerShape === 'throws') throw new Error('reader_crashed');
-      if (stalledCommand || readerShape) {
+      if (stalledCommand) {
+        metadataOperation = (async () => {
+          const settled = await blockedCommand;
+          const body = settled?.body ? JSON.parse(settled.body) : {};
+          return { ok: true, status: 200, body };
+        })();
+        return await metadataOperation;
+      }
+      if (readerShape) {
         const handlers = new Map();
-        metadataOperation = readChatGptResponseMode({
-          conversationUrl, providerMessageId, timeoutMs,
+        metadataOperation = captureNetworkJsonOverCdp({
+          matchUrl,
+          trigger,
+          timeoutMs,
           subscribe(method, handler) { handlers.set(method, handler); return () => handlers.delete(method); },
           async sendCommand(method) {
-            if (method === stalledCommand) return await blockedCommand;
             if (method === 'Page.reload' && readerShape !== 'silent') {
-              handlers.get('Network.responseReceived')({ requestId: 'owned', response: { status: 200, url: 'https://chatgpt.com/backend-api/conversations/instant-mode-run' } });
-              if (readerShape !== 'unfinished') handlers.get('Network.loadingFinished')({ requestId: 'owned' });
+              handlers.get('Network.responseReceived')?.({ requestId: 'owned', response: { status: 200, url: 'https://chatgpt.com/backend-api/conversations/instant-mode-run' } });
+              if (readerShape !== 'unfinished') handlers.get('Network.loadingFinished')?.({ requestId: 'owned' });
             }
-            if (method === 'Network.getResponseBody') return { body: JSON.stringify({ conversation_id: 'instant-mode-run', messages: [{ id: providerMessageId, author: { role: 'assistant' }, metadata: { model_slug: modelSlug } }] }) };
+            if (method === 'Network.getResponseBody') return { body: JSON.stringify({ conversation_id: 'instant-mode-run', messages: [{ id: 'answer-message', author: { role: 'assistant' }, metadata: { model_slug: modelSlug } }] }) };
             return {};
           }
         });
         return await metadataOperation;
       }
-      return modelSlug ? { source: 'response_metadata', conversationId: 'instant-mode-run', providerMessageId, modelSlug, requestedModelSlug: 'gpt-5-6-pro' } : { unavailable: 'conversation_response_not_seen' };
+      return modelSlug
+        ? {
+            ok: true,
+            status: 200,
+            body: {
+              conversation_id: 'instant-mode-run',
+              messages: [{ id: 'answer-message', author: { role: 'assistant' }, metadata: { model_slug: modelSlug, requested_model_slug: 'gpt-5-6-pro' } }]
+            }
+          }
+        : { ok: false, reason: 'response_not_seen' };
     },
     async terminateEvaluation() { terminationCalls++; },
     async navigate() {},

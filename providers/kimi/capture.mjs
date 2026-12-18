@@ -2,8 +2,9 @@ import crypto from 'node:crypto';
 
 import { identityFromOwnedLocation } from '../../conversation-identity.mjs';
 import { captureAnswer as captureAnswerScript, readPageText as readPageTextScript } from '../../page-script.mjs';
-import { sanitizeBrowserText } from '../../privacy-projection.mjs';
-import { normalizeToolUse } from '../../provider-core.mjs';
+import { redactStrings, sanitizeBrowserText } from '../../privacy-projection.mjs';
+import { normalizeToolUse, waitFor as coreWaitFor } from '../../provider-core.mjs';
+import { selectorsFromProfile } from '../profile-schema.mjs';
 import { TRANSCRIPT_TURN_MAX_TEXT_CHARS, deriveWindowComplete, normalizeLiveCaptureV2 } from '../../transcript-contract.mjs';
 import { locationFromConversationUrl } from './location.mjs';
 
@@ -13,6 +14,18 @@ const DEFAULT_CAPTURE_MS = 120_000;
 const PROVIDER_FILE = '[provider-file]';
 const NOT_EXPANDED = 'historical_turn_not_expanded';
 const IMAGE_TYPE = /^(?:png|jpe?g|webp|gif|bmp|heic)$/;
+const HASH_CACHE_MAX = 512;
+const turnTextHashCache = new Map();
+
+const KIMI_CAPTURE_FALLBACK_ANCHORS = Object.freeze([
+  'composer', 'send-button', 'send-disabled', 'stop-button', 'file-input',
+  'attachment-area', 'attachment-item', 'attachment-pending', 'attachment-error', 'attachment-remove',
+  'turn-attachment-item', 'turn-unread-media', 'user-turn', 'assistant-turn', 'answer-body',
+  'answer-exclude', 'answer-skip', 'answer-error', 'code-language', 'citation',
+  'source-item', 'source-panel', 'reference-toggle', 'signed-out-marker', 'idle-signal',
+  'blocking-notice', 'tool-flow', 'tool-flow-toggle', 'tool-step', 'tool-step-thinking',
+  'tool-step-trigger', 'tool-step-title', 'tool-step-link', 'tool-step-link-title', 'tool-step-link-site'
+]);
 
 export function kimiError(code, data = {}) {
   const error = new Error(code);
@@ -21,16 +34,10 @@ export function kimiError(code, data = {}) {
   return error;
 }
 
-// Reads until accept() holds or timeoutMs passes; returns the last reading.
-export async function waitUntil(ctx, read, accept, timeoutMs) {
-  const start = Date.now();
-  let value = await read();
-  while (!accept(value) && Date.now() - start < timeoutMs) {
-    ctx.throwIfStopRequested();
-    await ctx.sleep(Math.min(250, ctx.timings.pollMs));
-    value = await read();
-  }
-  return value;
+export function waitUntil(ctx, read, accept, timeoutMs) {
+  return typeof ctx?.waitFor === 'function'
+    ? ctx.waitFor(read, accept, { timeoutMs })
+    : coreWaitFor(ctx, read, accept, { timeoutMs });
 }
 
 // The conversation a page address names, or null when it names none.
@@ -45,50 +52,84 @@ export function conversationAt(url) {
 const collapse = (text) => String(text || '').normalize('NFC').replace(/\s+/g, ' ').trim();
 
 export function hashTurnText(text) {
-  return crypto.createHash('sha256').update(collapse(text)).digest('hex');
+  const raw = String(text || '');
+  const cached = turnTextHashCache.get(raw);
+  if (cached !== undefined) return cached;
+  const digest = crypto.createHash('sha256').update(collapse(raw)).digest('hex');
+  if (turnTextHashCache.size >= HASH_CACHE_MAX) {
+    turnTextHashCache.delete(turnTextHashCache.keys().next().value);
+  }
+  turnTextHashCache.set(raw, digest);
+  return digest;
+}
+
+// Computes the longest suffix of `left` equal to a prefix of `right` in linear
+// time, and reports whether that overlap is the sole positive overlap.
+export function suffixPrefixOverlap(left, right) {
+  const maxOverlap = Math.min(left.length, right.length);
+  if (maxOverlap <= 0) return { longest: 0, unique: false };
+  const pi = new Int32Array(maxOverlap);
+  let k = 0;
+  for (let i = 1; i < maxOverlap; i += 1) {
+    while (k > 0 && right[k] !== right[i]) k = pi[k - 1];
+    if (right[k] === right[i]) k += 1;
+    pi[i] = k;
+  }
+  k = 0;
+  const start = left.length - maxOverlap;
+  for (let i = start; i < left.length; i += 1) {
+    const value = left[i];
+    while (k > 0 && right[k] !== value) k = pi[k - 1];
+    if (right[k] === value) k += 1;
+    if (k === maxOverlap && i + 1 < left.length) k = pi[k - 1];
+  }
+  return { longest: k, unique: k > 0 && pi[k - 1] === 0 };
+}
+
+// Finds start indices where `needle[needleStart .. needleStart + needleLen - 1]`
+// occurs in `haystack` in linear time without allocating slices.
+export function findSequencePlaces(haystack, needle, {
+  needleStart = 0,
+  needleLen = needle.length - needleStart,
+  maxMatches = Infinity
+} = {}) {
+  const places = [];
+  if (needleLen <= 0) {
+    for (let i = 0; i <= haystack.length && places.length < maxMatches; i += 1) places.push(i);
+    return places;
+  }
+  if (needleLen > haystack.length) return places;
+  const pi = new Int32Array(needleLen);
+  let k = 0;
+  for (let i = 1; i < needleLen; i += 1) {
+    while (k > 0 && needle[needleStart + k] !== needle[needleStart + i]) k = pi[k - 1];
+    if (needle[needleStart + k] === needle[needleStart + i]) k += 1;
+    pi[i] = k;
+  }
+  k = 0;
+  for (let i = 0; i < haystack.length; i += 1) {
+    const value = haystack[i];
+    while (k > 0 && needle[needleStart + k] !== value) k = pi[k - 1];
+    if (needle[needleStart + k] === value) k += 1;
+    if (k === needleLen) {
+      places.push(i - needleLen + 1);
+      if (places.length >= maxMatches) return places;
+      k = pi[k - 1];
+    }
+  }
+  return places;
 }
 
 export function kimiPageSelectors(profile) {
-  const sel = (anchorId) => profile.selectorsFor(anchorId);
-  return Object.freeze({
-    composer: sel('composer'),
-    send: sel('send-button'),
-    // While an answer is being written the Send container is the stop control,
-    // so a click meant to send would end that answer instead.
-    sendDisabled: [...sel('send-disabled'), ...sel('stop-button')],
-    stop: sel('stop-button'),
-    fileInput: sel('file-input'),
-    attachmentArea: sel('attachment-area'),
-    attachmentItem: sel('attachment-item'),
-    attachmentPending: sel('attachment-pending'),
-    attachmentError: sel('attachment-error'),
-    attachmentRemove: sel('attachment-remove'),
-    turnAttachmentItem: sel('turn-attachment-item'),
-    turnUnreadMedia: sel('turn-unread-media'),
-    userTurn: sel('user-turn'),
-    assistantTurn: sel('assistant-turn'),
-    answerBody: sel('answer-body'),
-    answerExclude: sel('answer-exclude'),
-    answerSkip: sel('answer-skip'),
-    answerError: sel('answer-error'),
-    codeLanguage: sel('code-language'),
-    citation: sel('citation'),
-    sourceItem: sel('source-item'),
-    sourcePanel: sel('source-panel'),
-    referenceToggle: sel('reference-toggle'),
-    signedOut: sel('signed-out-marker'),
-    idle: sel('idle-signal'),
-    notice: sel('blocking-notice'),
-    toolFlow: sel('tool-flow'),
-    toolFlowToggle: sel('tool-flow-toggle'),
-    toolStep: sel('tool-step'),
-    toolStepThinking: sel('tool-step-thinking'),
-    toolStepTrigger: sel('tool-step-trigger'),
-    toolStepTitle: sel('tool-step-title'),
-    toolStepLink: sel('tool-step-link'),
-    toolStepLinkTitle: sel('tool-step-link-title'),
-    toolStepLinkSite: sel('tool-step-link-site')
-  });
+  return selectorsFromProfile(
+    profile,
+    {
+      // While an answer is being written the Send container is the stop control,
+      // so a click meant to send would end that answer instead.
+      sendDisabled: [...profile.selectorsFor('send-disabled'), ...profile.selectorsFor('stop-button')]
+    },
+    profile?.anchors instanceof Map ? {} : { anchorIds: KIMI_CAPTURE_FALLBACK_ANCHORS }
+  );
 }
 
 // --- Functions below that take (a, h) run inside the page. ---
@@ -107,11 +148,41 @@ function readKimiTurns(a, h) {
   };
   visit(document.body);
 
-  const textWithout = (node, excluded) => {
-    if (node.nodeType === 3) return String(node.textContent || '');
-    if (node.nodeType !== 1 || h.matchesAny(node, excluded)) return '';
-    if (!excluded.some((selector) => node.querySelector(selector))) return h.textOf(node);
-    return Array.from(node.childNodes).map((child) => textWithout(child, excluded)).filter((part) => part.trim()).join('\n');
+  const textWithout = (root, excluded) => {
+    // Single bottom-up pass without per-ancestor querySelector scans: returns
+    // null for subtrees containing no excluded element so h.textOf() runs once
+    // at the highest clean ancestor.
+    const walk = (node) => {
+      if (node.nodeType !== 1) return null;
+      if (h.matchesAny(node, excluded)) return '';
+      const children = Array.from(node.childNodes || []);
+      let dirty = false;
+      let results = null;
+      for (let i = 0; i < children.length; i += 1) {
+        const res = walk(children[i]);
+        if (res !== null) {
+          if (!dirty) {
+            dirty = true;
+            results = new Array(children.length).fill(null);
+          }
+          results[i] = res;
+        }
+      }
+      if (!dirty) return null;
+      const parts = [];
+      for (let i = 0; i < children.length; i += 1) {
+        const child = children[i];
+        const text = results[i] !== null
+          ? results[i]
+          : (child.nodeType === 3 ? String(child.textContent || '') : child.nodeType === 1 ? h.textOf(child) : '');
+        if (text.trim()) parts.push(text);
+      }
+      return parts.join('\n');
+    };
+    const filtered = walk(root);
+    if (filtered !== null) return filtered;
+    if (root.nodeType === 3) return String(root.textContent || '');
+    return root.nodeType === 1 ? h.textOf(root) : '';
   };
   const cardsIn = (turn) => {
     const cards = h.all(a.turnAttachmentItem, turn);
@@ -301,30 +372,21 @@ function projectSource(source) {
     : { ...source, url: null, title, file: title || PROVIDER_FILE };
 }
 
-function sanitizeStrings(value) {
-  if (typeof value === 'string') return sanitizeBrowserText(value);
-  if (Array.isArray(value)) return value.map(sanitizeStrings);
-  if (value && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, sanitizeStrings(item)]));
-  }
-  return value;
-}
-
-const turnKey = (turn) => `${turn.role}:${hashTurnText(turn.text)}:${turn.cards.join('|')}`;
+const turnKey = (turn) => `${turn.role}:${turn.textHash || hashTurnText(turn.text)}:${(turn.cards || []).join('|')}`;
 const windowKey = (read) => JSON.stringify([read.turns.map(turnKey), read.scroll.top, read.scroll.max]);
 const atBottom = (read) => read.scroll.max - read.scroll.top <= 1;
 
 // Joins the next window of a list read top to bottom. Windows are less than a
 // screen apart, so they share at least one turn; when the shared run can be
 // placed in more than one way the join is ambiguous.
-function stitchWindows(merged, next) {
-  const left = merged.slice(-next.length).map(turnKey);
+export function stitchWindows(merged, next) {
+  const windowLen = Math.min(merged.length, next.length);
+  const left = new Array(windowLen);
+  const offset = merged.length - windowLen;
+  for (let i = 0; i < windowLen; i += 1) left[i] = turnKey(merged[offset + i]);
   const right = next.map(turnKey);
-  const overlaps = [];
-  for (let length = Math.min(left.length, right.length); length > 0; length -= 1) {
-    if (right.slice(0, length).every((key, index) => key === left[left.length - length + index])) overlaps.push(length);
-  }
-  return { turns: [...merged, ...next.slice(overlaps[0] || 0)], continuous: overlaps.length === 1 };
+  const { longest, unique } = suffixPrefixOverlap(left, right);
+  return { turns: [...merged, ...next.slice(longest)], continuous: unique };
 }
 
 function incompleteReason({ readable, projected, startsWithUserTurn, pageRead, completeness, timedOut }) {
@@ -577,7 +639,7 @@ export function createKimiCapture({ profile, selectors = kimiPageSelectors(profi
     return {
       markdown,
       sources,
-      meta: { plainText: text, sources, toolUse: normalizeToolUse(sanitizeStrings(toolUse)), captureNotes }
+      meta: { plainText: text, sources, toolUse: normalizeToolUse(redactStrings(toolUse)), captureNotes }
     };
   }
 

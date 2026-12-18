@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
 
 import { identityFromOwnedLocation } from '../conversation-identity.mjs';
 import { detectForbiddenSecret } from '../privacy-projection.mjs';
@@ -619,4 +620,199 @@ test('asset-only exchange deduplicates identical pending artifacts emitted acros
     ['chart-a.png', 'chart-b.png']
   );
   assert.equal(projected.turns[1].text, '[Generated files: chart-a.png, chart-b.png]');
+});
+
+test('captureChatGptBackendConversation honors byteLength without re-stringifying payloads', async () => {
+  const realStringify = JSON.stringify;
+  const stringified = [];
+  JSON.stringify = (value, ...rest) => {
+    stringified.push(value);
+    return realStringify(value, ...rest);
+  };
+  const firstBody = {
+    conversation_id: CONV_ID,
+    page_info: { has_previous_page: true, previous_cursor: 'cur-older' },
+    messages: [
+      { id: 'u2', parent_id: 'a1', author: { role: 'user' }, content: { content_type: 'text', parts: ['Second Q'] }, metadata: {} },
+      { id: 'a2', parent_id: 'u2', author: { role: 'assistant' }, content: { content_type: 'text', parts: ['Second A'] }, metadata: {} }
+    ]
+  };
+  const olderBody = {
+    conversation_id: CONV_ID,
+    page_info: { has_previous_page: false },
+    messages: [
+      { id: 'u1', parent_id: null, author: { role: 'user' }, content: { content_type: 'text', parts: ['First Q'] }, metadata: {} },
+      { id: 'a1', parent_id: 'u1', author: { role: 'assistant' }, content: { content_type: 'text', parts: ['First A'] }, metadata: {} }
+    ]
+  };
+  try {
+    const page = {
+      captureNetworkJson: async () => ({
+        ok: true,
+        status: 200,
+        byteLength: 512,
+        body: firstBody
+      })
+    };
+    const withinBudget = await captureChatGptBackendConversation({
+      page,
+      conversationUrl: CONV_URL,
+      identity: IDENTITY,
+      mode: 'full',
+      maxBytes: 1_024,
+      fetchOlderPage: async () => ({
+        ok: true,
+        status: 200,
+        byteLength: 400,
+        body: olderBody
+      })
+    });
+    assert.equal(withinBudget.ok, true);
+    assert.equal(withinBudget.complete, true);
+    assert.equal(withinBudget.turns.length, 4);
+    assert.equal(stringified.includes(firstBody), false, 'byteLength from captureNetworkJson must avoid JSON.stringify(first.body)');
+    assert.equal(stringified.includes(olderBody), false, 'byteLength from fetchOlderPage must avoid JSON.stringify(older.body)');
+
+    // Oversized byteLength trips byteBudgetExceeded even when the stub payload object is tiny.
+    const overBudget = await captureChatGptBackendConversation({
+      page: {
+        captureNetworkJson: async () => ({
+          ok: true,
+          status: 200,
+          byteLength: 2_000,
+          body: {
+            conversation_id: CONV_ID,
+            page_info: { has_previous_page: false },
+            messages: [
+              { id: 'u1', parent_id: null, author: { role: 'user' }, content: { content_type: 'text', parts: ['Hi'] }, metadata: {} }
+            ]
+          }
+        })
+      },
+      conversationUrl: CONV_URL,
+      identity: IDENTITY,
+      mode: 'full',
+      maxBytes: 1_024
+    });
+    assert.equal(overBudget.ok, true);
+    assert.equal(overBudget.completeness.byteBudgetExceeded, true);
+    assert.equal(overBudget.complete, false);
+  } finally {
+    JSON.stringify = realStringify;
+  }
+});
+
+test('captureChatGptConversationV2 wires default authenticated in-page pagination and falls back to DOM on non-2xx', async () => {
+  const olderPayload = {
+    conversation_id: CONV_ID,
+    page_info: { has_previous_page: false },
+    messages: [
+      { id: 'u1', parent_id: null, author: { role: 'user' }, content: { content_type: 'text', parts: ['Older Q'] }, metadata: {} },
+      { id: 'a1', parent_id: 'u1', author: { role: 'assistant' }, content: { content_type: 'text', parts: ['Older A'] }, metadata: {} }
+    ]
+  };
+  const newerPayload = {
+    conversation_id: CONV_ID,
+    page_info: { has_previous_page: true, previous_cursor: 'cur-page-1' },
+    messages: [
+      { id: 'u2', parent_id: 'a1', author: { role: 'user' }, content: { content_type: 'text', parts: ['Newer Q'] }, metadata: {} },
+      { id: 'a2', parent_id: 'u2', author: { role: 'assistant' }, content: { content_type: 'text', parts: ['Newer A'] }, metadata: {} }
+    ]
+  };
+
+  // 1. Default in-page fetchOlderPage authenticates via /api/auth/session and stitches older pages.
+  const fetchedCalls = [];
+  const paginatedPage = {
+    raw: {
+      getUrl: async () => CONV_URL,
+      captureNetworkJson: async () => ({ ok: true, status: 200, byteLength: 256, body: newerPayload }),
+      evaluate: async (script) => vm.runInNewContext(script, {
+        AbortController,
+        setTimeout,
+        clearTimeout,
+        TextEncoder,
+        encodeURIComponent,
+        fetch: async (url, init = {}) => {
+          fetchedCalls.push({ url: String(url), headers: init.headers || {} });
+          if (url === '/api/auth/session') {
+            return { ok: true, json: async () => ({ accessToken: 'session-jwt-secret' }) };
+          }
+          if (String(url) === `/backend-api/conversations/${CONV_ID}?cursor=cur-page-1`) {
+            return {
+              ok: true,
+              status: 200,
+              headers: new Map([['content-type', 'application/json']]),
+              text: async () => JSON.stringify(olderPayload)
+            };
+          }
+          return { ok: false, status: 404, headers: new Map(), text: async () => '' };
+        }
+      })
+    },
+    getUrl: async () => CONV_URL
+  };
+  const full = await captureChatGptConversationV2(paginatedPage, { mode: 'full', identity: IDENTITY });
+  assert.equal(full.captureSource, 'backend');
+  assert.equal(full.complete, true);
+  assert.deepEqual(full.turns.map((t) => t.text), ['Older Q', 'Older A', 'Newer Q', 'Newer A']);
+  assert.equal(fetchedCalls.some((c) => c.url === `/backend-api/conversations/${CONV_ID}?cursor=cur-page-1` && c.headers.Authorization === 'Bearer session-jwt-secret'), true);
+  assert.equal(JSON.stringify(full).includes('session-jwt-secret'), false);
+
+  // 2. Non-2xx from older-page fetch gracefully returns null and falls back to DOM capture.
+  let domFallbackUsed = false;
+  const failingOlderPage = {
+    raw: {
+      getUrl: async () => CONV_URL,
+      captureNetworkJson: async () => ({ ok: true, status: 200, byteLength: 256, body: newerPayload }),
+      evaluate: async (script) => vm.runInNewContext(script, {
+        AbortController,
+        setTimeout,
+        clearTimeout,
+        TextEncoder,
+        encodeURIComponent,
+        fetch: async (url) => {
+          if (url === '/api/auth/session') return { ok: true, json: async () => ({}) };
+          return { ok: false, status: 503, headers: new Map(), text: async () => 'unavailable' };
+        }
+      })
+    },
+    getUrl: async () => CONV_URL,
+    selectors: {},
+    transcriptDependencySelector: () => '[data-message-author-role]',
+    eval: async () => ({ status: 'served', visibleTurnCount: 2 }),
+    evalCapture: async () => {
+      domFallbackUsed = true;
+      const rawTurns = [
+        { ordinal: 0, providerMessageId: 'u1', role: 'user', text: 'DOM Older Q' },
+        { ordinal: 1, providerMessageId: 'a1', role: 'assistant', text: 'DOM Older A' }
+      ];
+      return {
+        status: 'complete',
+        conversationUrl: CONV_URL,
+        capturedAt: '2026-12-17T12:00:00.000Z',
+        rawTurns,
+        evidence: {
+          topBoundary: true,
+          bottomBoundary: true,
+          orderedWindowStitching: true,
+          scrollPasses: 1,
+          windowCount: 1,
+          messageCount: 2,
+          providerIdCount: 2,
+          byteCount: rawTurns.reduce((sum, t) => sum + Buffer.byteLength(t.role) + Buffer.byteLength(t.text) + Buffer.byteLength(t.providerMessageId), 0)
+        }
+      };
+    },
+    runCaptureWithHostDeadline: async (op) => await op(),
+    runCompatibilityCapability: async (_cap, fn) => await fn()
+  };
+  const fallback = await captureChatGptConversationV2(failingOlderPage, {
+    mode: 'full',
+    identity: IDENTITY,
+    firstMessageWaitMs: 0
+  });
+  assert.equal(domFallbackUsed, true);
+  assert.equal(fallback.captureSource, 'dom');
+  assert.equal(fallback.fallbackReason, 'older_page_fetch_failed');
+  assert.equal(fallback.complete, true);
 });

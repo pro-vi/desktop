@@ -4,9 +4,10 @@ import {
   isRetryableModeReadFailure,
   modeIntentForResponseModeEvidence,
   modeIntentForResponseModelSlug,
-  readChatGptResponseMode,
   responseModeFromConversation
 } from '../chatgpt-response-mode.mjs';
+import { captureNetworkJsonOverCdp } from '../network-json-capture.mjs';
+import { readChatGptResponseMetadataFromPage } from '../providers/chatgpt/response-metadata.mjs';
 
 const conversationUrl = 'https://chatgpt.com/c/conversation';
 const providerMessageId = 'answer';
@@ -133,9 +134,24 @@ function transport({ omitResponse = false, invalidBody = false, unfinishedBody =
   };
 }
 
+function readModeOverTransport(api, { conversationUrl: url, providerMessageId: messageId, timeoutMs = 30_000 }) {
+  const rawPage = {
+    captureNetworkJson: (options) => captureNetworkJsonOverCdp({
+      ...options,
+      sendCommand: api.sendCommand,
+      subscribe: api.subscribe
+    })
+  };
+  return readChatGptResponseMetadataFromPage(rawPage, {
+    conversationUrl: url,
+    providerMessageId: messageId,
+    timeoutMs
+  });
+}
+
 test('response metadata read reloads the completed conversation without submitting a prompt', async () => {
   const api = transport();
-  const evidence = await readChatGptResponseMode({ ...api, conversationUrl, providerMessageId });
+  const evidence = await readModeOverTransport(api, { conversationUrl, providerMessageId });
   assert.equal(evidence.modelSlug, 'gpt-5-6-pro');
   assert.deepEqual(api.calls.map(({ method }) => method), ['Network.enable', 'Page.reload', 'Network.getResponseBody', 'Network.disable']);
   assert.equal(api.calls.find(({ method }) => method === 'Network.getResponseBody').params.requestId, 'owned');
@@ -153,7 +169,7 @@ test('failed or missing response metadata stays unknown, names where it stopped,
     [{ failingCommand: 'Page.reload' }, { unavailable: 'page_reload_failed', detail: 'Debugger is not attached' }]
   ]) {
     const api = transport(options);
-    assert.deepEqual(await readChatGptResponseMode({ ...api, conversationUrl, providerMessageId, timeoutMs: 5 }), expected);
+    assert.deepEqual(await readModeOverTransport(api, { conversationUrl, providerMessageId, timeoutMs: 5 }), expected);
     assert.ok([...api.handlers.values()].every((group) => group.length === 0));
     assert.equal(api.calls.at(-1).method, 'Network.disable');
   }
@@ -162,15 +178,16 @@ test('failed or missing response metadata stays unknown, names where it stopped,
 test('response metadata read does not reload unowned or non-conversation locations', async () => {
   for (const url of ['https://example.test/c/conversation', 'https://chatgpt.com/', 'https://chatgpt.com/dots/home']) {
     const api = transport();
-    assert.deepEqual(await readChatGptResponseMode({ ...api, conversationUrl: url, providerMessageId }), { unavailable: 'conversation_url_unowned' });
+    assert.deepEqual(await readModeOverTransport(api, { conversationUrl: url, providerMessageId }), { unavailable: 'conversation_url_unowned' });
     assert.equal(api.calls.length, 0);
   }
 });
 
 test('a failed browser command keeps its message as bounded printable text, and a missing message as null', async () => {
-  const read = async (failure) => await readChatGptResponseMode({
-    ...transport({ failingCommand: 'Network.getResponseBody', failure }), conversationUrl, providerMessageId, timeoutMs: 5
-  });
+  const read = async (failure) => await readModeOverTransport(
+    transport({ failingCommand: 'Network.getResponseBody', failure }),
+    { conversationUrl, providerMessageId, timeoutMs: 5 }
+  );
   const long = await read(new Error('x'.repeat(250)));
   assert.equal(long.unavailable, 'conversation_body_unreadable');
   assert.equal(long.detail, 'x'.repeat(200));

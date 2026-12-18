@@ -256,6 +256,70 @@ export async function readPageText(page, { maxChars = 200_000, readDeepResearchT
     return { text, truncated: totalChars > cap, totalChars };
 }
 
+function createInPageChatGptOlderPageFetcher(rawPage) {
+  return async ({ conversationId, cursor, timeoutMs = 15_000, maxBodyBytes = 16 * 1024 * 1024 } = {}) => {
+    if (!conversationId || !cursor) return null;
+    const timeout = Math.max(1, Math.floor(Number(timeoutMs) || 15_000));
+    const maxBytes = Math.max(1, Math.floor(Number(maxBodyBytes) || 16 * 1024 * 1024));
+    const hostTimeoutMs = timeout + Math.min(2_000, Math.max(25, Math.floor(timeout * 0.25)));
+    const script = `(async () => {
+      const convId = ${JSON.stringify(String(conversationId))};
+      const cur = ${JSON.stringify(String(cursor))};
+      const cap = ${maxBytes};
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), ${timeout});
+      try {
+        let sess = null;
+        try {
+          const sessRes = await fetch('/api/auth/session', { credentials: 'include', signal: controller.signal });
+          if (sessRes?.ok) sess = await sessRes.json().catch(() => null);
+        } catch (error) {
+          if (controller.signal.aborted || error?.name === 'AbortError') return null;
+        }
+        if (controller.signal.aborted) return null;
+        const headers = { Accept: 'application/json' };
+        if (sess?.accessToken) headers.Authorization = 'Bearer ' + sess.accessToken;
+        const url = '/backend-api/conversations/' + encodeURIComponent(convId) +
+          '?cursor=' + encodeURIComponent(cur);
+        const res = await fetch(url, { credentials: 'include', headers, signal: controller.signal });
+        if (!res || !res.ok) return null;
+        const lenHeader = Number(res.headers?.get?.('content-length') || '0');
+        if (Number.isFinite(lenHeader) && lenHeader > cap) {
+          return { ok: false, reason: 'response_body_too_large', maxBodyBytes: cap, byteLength: lenHeader };
+        }
+        const text = await res.text();
+        const byteLength = typeof TextEncoder === 'function'
+          ? new TextEncoder().encode(text).byteLength
+          : text.length;
+        if (byteLength > cap) {
+          return { ok: false, reason: 'response_body_too_large', maxBodyBytes: cap, byteLength };
+        }
+        let body;
+        try {
+          body = JSON.parse(text);
+        } catch {
+          return null;
+        }
+        return { ok: true, status: res.status, body, byteLength };
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(timer);
+      }
+    })()`;
+    let hostTimer = null;
+    try {
+      const evalPromise = Promise.resolve().then(() => rawPage.evaluate(script)).catch(() => null);
+      const hostTimeout = new Promise((resolve) => {
+        hostTimer = setTimeout(() => resolve(null), hostTimeoutMs);
+      });
+      return await Promise.race([evalPromise, hostTimeout]);
+    } finally {
+      clearTimeout(hostTimer);
+    }
+  };
+}
+
 export async function captureChatGptConversationV2(page, {
   mode = 'full',
   identity = null,
@@ -274,6 +338,9 @@ export async function captureChatGptConversationV2(page, {
     const conversationUrl = typeof page?.getUrl === 'function'
       ? await page.getUrl().catch(() => '')
       : (typeof rawPage?.getUrl === 'function' ? await rawPage.getUrl().catch(() => '') : '');
+    const resolvedFetchOlderPage = typeof fetchOlderPage === 'function'
+      ? fetchOlderPage
+      : (typeof rawPage.evaluate === 'function' ? createInPageChatGptOlderPageFetcher(rawPage) : null);
     const backend = await captureChatGptBackendConversation({
       page: rawPage,
       conversationUrl,
@@ -282,7 +349,7 @@ export async function captureChatGptConversationV2(page, {
       timeoutMs,
       maxBytes: Math.max(maxCaptureBytes, 16 * 1024 * 1024),
       trigger,
-      fetchOlderPage,
+      fetchOlderPage: resolvedFetchOlderPage,
       domFileCardsByMessageId
     });
     if (backend?.ok && (mode !== 'full' || backend.complete)) {

@@ -1,4 +1,10 @@
-import crypto from 'node:crypto';
+import {
+  chatKeyFromCanonicalUrl,
+  hasExactKeys,
+  parseHttpsProviderUrl,
+  requireConversationUrl,
+  validateProviderConversationId
+} from '../location-helpers.mjs';
 
 const KIMI_HOST_TO_ORIGIN = Object.freeze({
   'www.kimi.ai': 'https://www.kimi.ai',
@@ -30,25 +36,11 @@ function scopeError(reason, extra = {}) {
 }
 
 function parseUrl(value, { field = 'chatUrl' } = {}) {
-  if (typeof value !== 'string' || !value.trim()) return null;
-  let parsed;
-  try {
-    parsed = new URL(value.trim());
-  } catch {
-    throw urlError(field, 'malformed_url');
-  }
-  const canonicalOrigin = KIMI_HOST_TO_ORIGIN[parsed.hostname.toLowerCase()] || null;
-  if (
-    parsed.protocol !== 'https:' ||
-    !canonicalOrigin ||
-    parsed.port ||
-    parsed.username ||
-    parsed.password
-  ) {
-    throw urlError(field, 'unsupported_origin');
-  }
-  const pathname = parsed.pathname.replace(/\/+$/, '') || '/';
-  return { origin: canonicalOrigin, pathname, url: `${canonicalOrigin}${pathname}` };
+  return parseHttpsProviderUrl(value, {
+    provider: 'kimi',
+    field,
+    hostToOrigin: KIMI_HOST_TO_ORIGIN
+  });
 }
 
 export function parseKimiEntryTarget(value) {
@@ -128,22 +120,10 @@ export function conversationUrlForLocation(location) {
 }
 
 export function providerConversationIdFromLocation(location) {
-  const conversationUrl = conversationUrlForLocation(location);
-  if (!conversationUrl) {
-    const error = new Error('owned_conversation_required');
-    error.code = 'owned_conversation_required';
-    error.data = { provider: 'kimi', field: 'location', reason: 'canonical_conversation_required' };
-    throw error;
-  }
+  const conversationUrl = requireConversationUrl(conversationUrlForLocation(location), { provider: 'kimi' });
   const canonical = locationFromConversationUrl(conversationUrl);
   const id = new URL(canonical.conversationUrl).pathname.slice('/chat/'.length);
-  if (!CONVERSATION_ID_PATTERN.test(id)) {
-    const error = new Error('invalid_provider_conversation_id');
-    error.code = 'invalid_provider_conversation_id';
-    error.data = { provider: 'kimi', field: 'providerConversationId', reason: 'invalid_format' };
-    throw error;
-  }
-  return id;
+  return validateProviderConversationId(id, { provider: 'kimi' });
 }
 
 export function canonicalProfileScopeId(location, { profileNamespace = 'profile-main' } = {}) {
@@ -188,9 +168,7 @@ export function assertLocationMatchesScope(location, profileScopeId) {
 export function parseStrictOwnedLocation(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   if (value.kind !== 'standalone-conversation') return null;
-  const actual = Object.keys(value).sort();
-  const expected = ['conversationUrl', 'kind', 'origin'];
-  if (actual.length !== expected.length || actual.some((k, i) => k !== expected[i])) return null;
+  if (!hasExactKeys(value, ['conversationUrl', 'kind', 'origin'])) return null;
   const canonical = locationFromConversationUrl(value.conversationUrl);
   if (canonical.conversationUrl !== value.conversationUrl || canonical.origin !== value.origin) {
     return null;
@@ -213,7 +191,7 @@ export function resolveKimiLocation({ chatUrl = null, projectUrl = null, savedMe
 
 export function derivedChatKey(chatUrl) {
   const target = parseKimiEntryTarget(chatUrl);
-  return `chat-${crypto.createHash('sha256').update(target.chatUrl).digest('hex').slice(0, 16)}`;
+  return chatKeyFromCanonicalUrl(target.chatUrl);
 }
 
 export function isValidKimiProfileScopeId(value) {

@@ -92,6 +92,22 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// Reads until accept() holds or timeoutMs passes; returns the last reading.
+// Cleanup passes stoppable: false so a stopped run still closes its menus.
+export async function waitFor(ctx, read, accept, options = {}) {
+  const opts = typeof options === 'number' ? { timeoutMs: options } : (options || {});
+  const timeoutMs = opts.timeoutMs ?? ctx.timings.menuMs;
+  const stoppable = opts.stoppable ?? true;
+  const start = Date.now();
+  let value = await read();
+  while (!accept(value) && Date.now() - start < timeoutMs) {
+    if (stoppable) ctx.throwIfStopRequested();
+    await ctx.sleep(Math.min(250, ctx.timings.pollMs));
+    value = await read();
+  }
+  return value;
+}
+
 function namedError(code, data = null) {
   const err = new Error(code);
   err.code = code;
@@ -364,6 +380,7 @@ export class ProviderCore {
     this.blocked = false;
     this.quarantined = false;
     this.quarantineReason = null;
+    this.quarantineToken = null;
     this.currentRun = null;
     this.activeAttemptId = null;
     this.lastSubmissionAttempt = null;
@@ -389,16 +406,21 @@ export class ProviderCore {
   }
 
   quarantine(reason = 'operation_quarantined') {
+    const token = Symbol('ProviderCore.quarantine');
     this.quarantined = true;
     this.quarantineReason = String(reason || 'operation_quarantined');
+    this.quarantineToken = token;
     // Revoke active attempt token so late callbacks from a timed-out or failed
     // operation can never advance or qualify a subsequent run.
     this.activeAttemptId = null;
+    return token;
   }
 
-  clearQuarantine() {
+  clearQuarantine(token = null) {
+    if (token !== null && this.quarantineToken !== token) return;
     this.quarantined = false;
     this.quarantineReason = null;
+    this.quarantineToken = null;
   }
 
   isQuarantined() {
@@ -439,15 +461,29 @@ export class ProviderCore {
   }
 
   async navigate(url) {
+    this.#assertNotQuarantined();
     let timer = null;
+    let timedOut = false;
+    const navPromise = Promise.resolve().then(() => this.page.navigate(url));
+    // Prevent an unhandled rejection if navigation rejects after timing out.
+    navPromise.catch(() => {});
     const deadline = new Promise((_, reject) => {
-      timer = setTimeout(
-        () => reject(namedError('timeout_waiting_for_navigation', { timeoutMs: this.timings.navigationMs })),
-        this.timings.navigationMs
-      );
+      timer = setTimeout(() => {
+        timedOut = true;
+        reject(namedError('timeout_waiting_for_navigation', { timeoutMs: this.timings.navigationMs }));
+      }, this.timings.navigationMs);
     });
     try {
-      await Promise.race([Promise.resolve().then(() => this.page.navigate(url)), deadline]);
+      await Promise.race([navPromise, deadline]);
+    } catch (error) {
+      if (timedOut) {
+        const token = this.quarantine('timeout_waiting_for_navigation');
+        void navPromise.then(
+          () => this.clearQuarantine(token),
+          () => this.clearQuarantine(token)
+        );
+      }
+      throw error;
     } finally {
       clearTimeout(timer);
     }
@@ -628,6 +664,255 @@ export class ProviderCore {
     });
   }
 
+  async #runAttempt({
+    kind,
+    onProgress = null,
+    recordSubmission = null,
+    onStageChange = null,
+    expectedProfileScopeId = null,
+    execute
+  }) {
+    const attemptId = crypto.randomUUID();
+    this.activeAttemptId = attemptId;
+    const submission = createSubmissionAttempt({
+      attemptId,
+      step: 'navigate',
+      recordSubmission,
+      onStageChange
+    });
+    const run = {
+      attemptId,
+      kind,
+      requested: false,
+      requestedAt: null,
+      reason: null,
+      onProgress,
+      sendClicked: false,
+      pageNotices: [],
+      submission
+    };
+    this.currentRun = run;
+    this.lastSubmissionAttempt = submission;
+
+    const state = {
+      scopedIdentity: null,
+      mutationStarted: false,
+      activeProfileScope: expectedProfileScopeId || this.profileNamespace
+    };
+    const resolveMutation = async (nextState) => {
+      if (state.scopedIdentity && state.mutationStarted) {
+        await this.onMutationResolved?.({
+          identity: state.scopedIdentity,
+          identityKey: formatConversationIdentity(state.scopedIdentity),
+          state: nextState,
+          attemptId
+        });
+      }
+    };
+    const baseRecordDispatchPossible = submission.recordDispatchPossible;
+    submission.recordDispatchPossible = async (details = null) => {
+      const prevStage = submission.stage;
+      const nextStage = await baseRecordDispatchPossible(details);
+      if (prevStage === 'not_submitted' && nextStage !== 'not_submitted' && !state.mutationStarted) {
+        if (!state.scopedIdentity) {
+          const candidateUrl = details?.documentUrl || submission.documentUrl || (await this.getUrl().catch(() => null));
+          if (candidateUrl) {
+            try {
+              const liveLoc = locationFromConversationUrl(candidateUrl, { provider: this.vendorId });
+              state.scopedIdentity = identityFromOwnedLocation(state.activeProfileScope, liveLoc);
+              submission.scopedIdentity = state.scopedIdentity;
+            } catch {}
+          }
+        }
+        if (state.scopedIdentity) {
+          state.mutationStarted = true;
+          await this.onMutationStart?.({
+            identity: state.scopedIdentity,
+            identityKey: formatConversationIdentity(state.scopedIdentity),
+            documentUrl: details?.documentUrl || submission.documentUrl || null,
+            attemptId
+          });
+        }
+      }
+      return nextStage;
+    };
+    const assertAttemptActive = () => {
+      if (this.activeAttemptId !== attemptId || this.quarantined) {
+        throw namedError('stale_attempt_ignored', { attemptId, activeAttemptId: this.activeAttemptId });
+      }
+    };
+
+    try {
+      const ctx = this.#adapterContext({ attemptId, submission, assertAttemptActive });
+      return await execute({ attemptId, submission, run, ctx, state, assertAttemptActive, resolveMutation });
+    } catch (error) {
+      if (error && typeof error === 'object') {
+        error.attemptId = attemptId;
+        error.submissionStage = submission.stage;
+        stampRunFailure(error, submission);
+      }
+      const nextMutationState = submission.stage === 'not_submitted' ? 'idle' : 'submission_uncertain';
+      try {
+        await resolveMutation(nextMutationState);
+      } catch {}
+      throw error;
+    } finally {
+      if (this.currentRun === run) this.currentRun = null;
+      if (this.activeAttemptId === attemptId) this.activeAttemptId = null;
+    }
+  }
+
+  async #prepareAndDispatch({
+    ctx,
+    submission,
+    run,
+    state,
+    assertAttemptActive,
+    prompt,
+    timeoutMs,
+    chatUrl = null,
+    projectUrl = null,
+    expectedProfileScopeId = null,
+    reuseOwnedCurrentUrl = false,
+    pickerIntent,
+    applyPicker = false,
+    research = false,
+    imageGeneration = false,
+    attachments = []
+  }) {
+    // 1. Entry & scope verification
+    const currentUrlBefore = await this.getUrl().catch(() => '');
+    let targetUrl = chatUrl || null;
+    if (reuseOwnedCurrentUrl && !targetUrl && !projectUrl && currentUrlBefore) {
+      try {
+        const liveLoc = locationFromConversationUrl(currentUrlBefore, { provider: this.vendorId });
+        if (liveLoc) targetUrl = currentUrlBefore;
+      } catch {}
+    }
+    if (targetUrl) {
+      const loc = locationFromConversationUrl(targetUrl, { provider: this.vendorId });
+      if (expectedProfileScopeId) {
+        assertLocationMatchesScope(loc, expectedProfileScopeId, { expectedProvider: this.vendorId });
+      }
+      state.scopedIdentity = identityFromOwnedLocation(state.activeProfileScope, loc);
+    } else if (!reuseOwnedCurrentUrl && projectUrl) {
+      targetUrl = projectUrl;
+    }
+
+    if (typeof this.adapter.entry.prepareEntry === 'function') {
+      await this.adapter.entry.prepareEntry(ctx, { chatUrl: targetUrl, projectUrl, timeoutMs });
+    } else if (reuseOwnedCurrentUrl) {
+      const dest = targetUrl || projectUrl || this.adapter.location.freshChatUrl(currentUrlBefore);
+      if (dest && currentUrlBefore !== dest) await this.navigate(dest);
+    } else {
+      const url = targetUrl || this.adapter.location.freshChatUrl(currentUrlBefore);
+      await this.navigate(url);
+    }
+
+    const ready = await this.ensureReady({ timeoutMs });
+    run.pageVisibility = ready.visibility;
+    submission.documentUrl = ready.url || (await this.getUrl().catch(() => null));
+    if (!state.scopedIdentity && submission.documentUrl) {
+      try {
+        const liveLoc = locationFromConversationUrl(submission.documentUrl, { provider: this.vendorId });
+        state.scopedIdentity = identityFromOwnedLocation(state.activeProfileScope, liveLoc);
+      } catch {}
+    }
+    submission.scopedIdentity = state.scopedIdentity;
+
+    // 2. Surface, picker confirmation, and mode capabilities (fail-closed before composer work)
+    submission.step = 'mode';
+    if (typeof this.adapter.entry.ensureSurface === 'function') {
+      await this.adapter.entry.ensureSurface(ctx, {
+        surface: pickerIntent.surface,
+        pickerIntent,
+        research,
+        imageGeneration
+      });
+    }
+    let confirmedPicker = null;
+    if (applyPicker && hasExplicitPickerRequest(pickerIntent) && !pickerIntent.optOut) {
+      await this.#emitProgress({ phase: 'applying_picker' });
+      confirmedPicker = await this.adapter.picker.applySelection(ctx, pickerIntent, {
+        research,
+        imageGeneration
+      });
+      if (!confirmedPicker?.confirmed) {
+        throw namedError('picker_confirmation_failed', {
+          vendorId: this.vendorId,
+          requested: pickerIntent,
+          availableOptions: confirmedPicker?.availableOptions || null
+        });
+      }
+      await this.#emitProgress({ phase: 'picker_confirmed' });
+    }
+    submission.confirmedPicker = confirmedPicker;
+
+    let imageTool = null;
+    if (imageGeneration) {
+      imageTool = await this.adapter.capabilities.imageGen.enableTool(ctx, { pickerIntent, confirmedPicker });
+    }
+    if (research) {
+      await this.adapter.capabilities.research.enableMode(ctx, { pickerIntent, confirmedPicker });
+    }
+
+    // 3. Attachments + pre-send baseline + prompt staging
+    submission.step = 'send';
+    const attachmentReport = attachments.length ? await this.#attachFiles(ctx, attachments) : [];
+    const baseline = await this.adapter.wait.readBaseline(ctx);
+    submission.preSendBaseline = baseline;
+
+    const typing = typeof this.adapter.composer.stagePrompt === 'function'
+      ? await this.adapter.composer.stagePrompt(ctx, { prompt, baseline })
+      : await this.stagePrompt(ctx, { prompt, baseline });
+
+    // 4. Wait for Send readiness, then re-confirm picker once right before dispatch
+    if (typeof this.adapter.composer.awaitSendReady === 'function') {
+      await this.adapter.composer.awaitSendReady(ctx, {
+        prompt,
+        baseline,
+        confirmedPicker,
+        attachmentReport,
+        imageTool
+      });
+    }
+    if (confirmedPicker && typeof this.adapter.picker.readConfirmationLabel === 'function') {
+      const reconfirmed = await this.adapter.picker.readConfirmationLabel(ctx, {
+        requested: pickerIntent,
+        confirmedPicker
+      });
+      if (reconfirmed?.ok === false) {
+        throw namedError('picker_confirmation_failed', {
+          vendorId: this.vendorId,
+          reason: reconfirmed.reason || 'picker_drifted_before_send',
+          availableOptions: reconfirmed.availableOptions || null
+        });
+      }
+    }
+    this.#throwIfStopRequested();
+    assertAttemptActive();
+
+    // 5. Monotonic dispatch gate: record dispatch_possible & mutation start BEFORE clickSend.
+    await submission.recordDispatchPossible({ documentUrl: submission.documentUrl });
+    this.#throwIfStopRequested();
+    assertAttemptActive();
+
+    const sendReceipt = await this.adapter.composer.clickSend(ctx, {
+      prompt,
+      baseline,
+      confirmedPicker,
+      attachmentReport,
+      imageTool
+    });
+    run.sendClicked = true;
+    assertAttemptActive();
+    if (sendReceipt?.acknowledged) {
+      submission.recordSubmissionObserved(sendReceipt);
+    }
+
+    return { baseline, typing, confirmedPicker, attachmentReport, imageTool, sendReceipt };
+  }
+
   async send(options = {}) {
     const {
       text = '',
@@ -646,192 +931,50 @@ export class ProviderCore {
     if (body.length > 200_000) throw namedError('prompt_too_large');
     this.#assertNotQuarantined();
 
-    const attemptId = crypto.randomUUID();
-    this.activeAttemptId = attemptId;
-    const submission = createSubmissionAttempt({
-      attemptId,
-      step: 'navigate',
-      recordSubmission,
-      onStageChange
-    });
-    const run = {
-      attemptId,
+    return await this.#runAttempt({
       kind: 'send',
-      requested: false,
-      requestedAt: null,
-      reason: null,
       onProgress,
-      sendClicked: false,
-      pageNotices: [],
-      submission
-    };
-    this.currentRun = run;
-    this.lastSubmissionAttempt = submission;
-
-    let scopedIdentity = null;
-    let mutationStarted = false;
-    const activeProfileScope = expectedProfileScopeId || this.profileNamespace;
-    const baseRecordDispatchPossible = submission.recordDispatchPossible;
-    submission.recordDispatchPossible = async (details = null) => {
-      const prevStage = submission.stage;
-      const nextStage = await baseRecordDispatchPossible(details);
-      if (prevStage === 'not_submitted' && nextStage !== 'not_submitted' && !mutationStarted) {
-        if (!scopedIdentity) {
-          const candidateUrl = details?.documentUrl || submission.documentUrl || (await this.getUrl().catch(() => null));
-          if (candidateUrl) {
-            try {
-              const liveLoc = locationFromConversationUrl(candidateUrl, { provider: this.vendorId });
-              scopedIdentity = identityFromOwnedLocation(activeProfileScope, liveLoc);
-              submission.scopedIdentity = scopedIdentity;
-            } catch {}
-          }
-        }
-        if (scopedIdentity) {
-          mutationStarted = true;
-          await this.onMutationStart?.({
-            identity: scopedIdentity,
-            identityKey: formatConversationIdentity(scopedIdentity),
-            documentUrl: details?.documentUrl || submission.documentUrl || null,
-            attemptId
-          });
-        }
-      }
-      return nextStage;
-    };
-    const assertAttemptActive = () => {
-      if (this.activeAttemptId !== attemptId || this.quarantined) {
-        throw namedError('stale_attempt_ignored', { attemptId, activeAttemptId: this.activeAttemptId });
-      }
-    };
-
-    try {
-      const ctx = this.#adapterContext({ attemptId, submission, assertAttemptActive });
-      const currentUrlBefore = await this.getUrl().catch(() => '');
-      let targetUrl = chatUrl || null;
-      if (!targetUrl && !projectUrl && currentUrlBefore) {
-        try {
-          const liveLoc = locationFromConversationUrl(currentUrlBefore, { provider: this.vendorId });
-          if (liveLoc) targetUrl = currentUrlBefore;
-        } catch {}
-      }
-      if (targetUrl) {
-        const loc = locationFromConversationUrl(targetUrl, { provider: this.vendorId });
-        if (expectedProfileScopeId) {
-          assertLocationMatchesScope(loc, expectedProfileScopeId, { expectedProvider: this.vendorId });
-        }
-        scopedIdentity = identityFromOwnedLocation(activeProfileScope, loc);
-      }
-
-      if (typeof this.adapter.entry.prepareEntry === 'function') {
-        await this.adapter.entry.prepareEntry(ctx, { chatUrl: targetUrl, projectUrl, timeoutMs });
-      } else {
-        const dest = targetUrl || projectUrl || this.adapter.location.freshChatUrl(currentUrlBefore);
-        if (dest && currentUrlBefore !== dest) await this.navigate(dest);
-      }
-      const ready = await this.ensureReady({ timeoutMs });
-      submission.documentUrl = ready.url || (await this.getUrl().catch(() => null));
-      if (!scopedIdentity && submission.documentUrl) {
-        try {
-          const liveLoc = locationFromConversationUrl(submission.documentUrl, { provider: this.vendorId });
-          scopedIdentity = identityFromOwnedLocation(activeProfileScope, liveLoc);
-        } catch {}
-      }
-      submission.scopedIdentity = scopedIdentity;
-
-      submission.step = 'mode';
-      if (typeof this.adapter.entry.ensureSurface === 'function') {
-        await this.adapter.entry.ensureSurface(ctx, {
-          surface: null,
-          pickerIntent: parsePickerRequest({}),
-          research: false,
-          imageGeneration: false
-        });
-      }
-
-      submission.step = 'send';
-      const baseline = await this.adapter.wait.readBaseline(ctx);
-      submission.preSendBaseline = baseline;
-      const typing = typeof this.adapter.composer.stagePrompt === 'function'
-        ? await this.adapter.composer.stagePrompt(ctx, { prompt: body, baseline })
-        : await this.#defaultStagePrompt(ctx, { prompt: body, baseline });
-
-      if (typeof this.adapter.composer.awaitSendReady === 'function') {
-        await this.adapter.composer.awaitSendReady(ctx, {
+      recordSubmission,
+      onStageChange,
+      expectedProfileScopeId,
+      execute: async ({ attemptId, submission, run, ctx, state, assertAttemptActive, resolveMutation }) => {
+        const { typing, sendReceipt } = await this.#prepareAndDispatch({
+          ctx,
+          submission,
+          run,
+          state,
+          assertAttemptActive,
           prompt: body,
-          baseline,
-          confirmedPicker: null,
-          attachmentReport: [],
-          imageTool: null
+          timeoutMs,
+          chatUrl,
+          projectUrl,
+          expectedProfileScopeId,
+          reuseOwnedCurrentUrl: true,
+          pickerIntent: parsePickerRequest({}),
+          applyPicker: false
         });
-      }
-      this.#throwIfStopRequested();
-      assertAttemptActive();
 
-      await submission.recordDispatchPossible({ documentUrl: submission.documentUrl });
-      this.#throwIfStopRequested();
-      assertAttemptActive();
-
-      const sendReceipt = await this.adapter.composer.clickSend(ctx, {
-        prompt: body,
-        baseline,
-        confirmedPicker: null,
-        attachmentReport: [],
-        imageTool: null
-      });
-      run.sendClicked = true;
-      assertAttemptActive();
-      if (sendReceipt?.acknowledged) {
-        submission.recordSubmissionObserved(sendReceipt);
+        let stopped = null;
+        if (stopAfterSend) {
+          stopped = await this.requestStop({ reason: 'stop_after_send' });
+        }
+        const conversationUrl = await this.getUrl().catch(() => submission.documentUrl);
+        await resolveMutation(sendReceipt?.acknowledged ? 'idle' : 'submission_uncertain');
+        const sendResult = {
+          ok: true,
+          sent: true,
+          vendorId: this.vendorId,
+          attemptId,
+          submissionStage: submission.stage,
+          conversationUrl,
+          sendReceipt,
+          typing,
+          ...(stopped ? { stopped } : {})
+        };
+        assertNoForbiddenSecrets(sendResult, { field: 'sendResult' });
+        return sendResult;
       }
-
-      let stopped = null;
-      if (stopAfterSend) {
-        stopped = await this.requestStop({ reason: 'stop_after_send' });
-      }
-      const conversationUrl = await this.getUrl().catch(() => submission.documentUrl);
-      if (scopedIdentity && mutationStarted) {
-        await this.onMutationResolved?.({
-          identity: scopedIdentity,
-          identityKey: formatConversationIdentity(scopedIdentity),
-          state: sendReceipt?.acknowledged ? 'idle' : 'submission_uncertain',
-          attemptId
-        });
-      }
-      const sendResult = {
-        ok: true,
-        sent: true,
-        vendorId: this.vendorId,
-        attemptId,
-        submissionStage: submission.stage,
-        conversationUrl,
-        sendReceipt,
-        typing,
-        ...(stopped ? { stopped } : {})
-      };
-      assertNoForbiddenSecrets(sendResult, { field: 'sendResult' });
-      return sendResult;
-    } catch (error) {
-      if (error && typeof error === 'object') {
-        error.attemptId = attemptId;
-        error.submissionStage = submission.stage;
-        stampRunFailure(error, submission);
-      }
-      if (scopedIdentity && mutationStarted) {
-        const nextMutationState = submission.stage === 'not_submitted' ? 'idle' : 'submission_uncertain';
-        try {
-          await this.onMutationResolved?.({
-            identity: scopedIdentity,
-            identityKey: formatConversationIdentity(scopedIdentity),
-            state: nextMutationState,
-            attemptId
-          });
-        } catch {}
-      }
-      throw error;
-    } finally {
-      if (this.currentRun === run) this.currentRun = null;
-      if (this.activeAttemptId === attemptId) this.activeAttemptId = null;
-    }
+    });
   }
 
   async downloadConversationArtifacts(options = {}) {
@@ -885,293 +1028,105 @@ export class ProviderCore {
 
     this.#assertNotQuarantined();
 
-    const attemptId = crypto.randomUUID();
-    this.activeAttemptId = attemptId;
-    const submission = createSubmissionAttempt({
-      attemptId,
-      step: 'navigate',
-      recordSubmission,
-      onStageChange
-    });
-    const run = {
-      attemptId,
+    return await this.#runAttempt({
       kind: 'query',
-      requested: false,
-      requestedAt: null,
-      reason: null,
       onProgress,
-      sendClicked: false,
-      pageNotices: [],
-      submission
-    };
-    this.currentRun = run;
-    this.lastSubmissionAttempt = submission;
-
-    let scopedIdentity = null;
-    let mutationStarted = false;
-    const activeProfileScope = expectedProfileScopeId || this.profileNamespace;
-    const baseRecordDispatchPossible = submission.recordDispatchPossible;
-    submission.recordDispatchPossible = async (details = null) => {
-      const prevStage = submission.stage;
-      const nextStage = await baseRecordDispatchPossible(details);
-      if (prevStage === 'not_submitted' && nextStage !== 'not_submitted' && !mutationStarted) {
-        if (!scopedIdentity) {
-          const candidateUrl = details?.documentUrl || submission.documentUrl || (await this.getUrl().catch(() => null));
-          if (candidateUrl) {
-            try {
-              const liveLoc = locationFromConversationUrl(candidateUrl, { provider: this.vendorId });
-              scopedIdentity = identityFromOwnedLocation(activeProfileScope, liveLoc);
-              submission.scopedIdentity = scopedIdentity;
-            } catch {}
-          }
-        }
-        if (scopedIdentity) {
-          mutationStarted = true;
-          await this.onMutationStart?.({
-            identity: scopedIdentity,
-            identityKey: formatConversationIdentity(scopedIdentity),
-            documentUrl: details?.documentUrl || submission.documentUrl || null,
-            attemptId
-          });
-        }
-      }
-      return nextStage;
-    };
-
-    const assertAttemptActive = () => {
-      if (this.activeAttemptId !== attemptId || this.quarantined) {
-        throw namedError('stale_attempt_ignored', { attemptId, activeAttemptId: this.activeAttemptId });
-      }
-    };
-
-    try {
-      const ctx = this.#adapterContext({ attemptId, submission, assertAttemptActive });
-
-      // 1. Entry & scope verification
-      let targetUrl = null;
-      if (chatUrl) {
-        const loc = locationFromConversationUrl(chatUrl, { provider: this.vendorId });
-        if (expectedProfileScopeId) {
-          assertLocationMatchesScope(loc, expectedProfileScopeId, { expectedProvider: this.vendorId });
-        }
-        scopedIdentity = identityFromOwnedLocation(activeProfileScope, loc);
-        targetUrl = chatUrl;
-      } else if (projectUrl) {
-        targetUrl = projectUrl;
-      }
-
-      if (typeof this.adapter.entry.prepareEntry === 'function') {
-        await this.adapter.entry.prepareEntry(ctx, { chatUrl: targetUrl, projectUrl, timeoutMs });
-      } else {
-        const currentUrl = await this.getUrl().catch(() => '');
-        const url = targetUrl || this.adapter.location.freshChatUrl(currentUrl);
-        await this.navigate(url);
-      }
-
-      const ready = await this.ensureReady({ timeoutMs });
-      run.pageVisibility = ready.visibility;
-      submission.documentUrl = ready.url || (await this.getUrl().catch(() => null));
-      if (!scopedIdentity && submission.documentUrl) {
-        try {
-          const liveLoc = locationFromConversationUrl(submission.documentUrl, { provider: this.vendorId });
-          scopedIdentity = identityFromOwnedLocation(activeProfileScope, liveLoc);
-        } catch {}
-      }
-      submission.scopedIdentity = scopedIdentity;
-
-      // 2. Surface & picker confirmation (fail-closed before composer work)
-      submission.step = 'mode';
-      if (typeof this.adapter.entry.ensureSurface === 'function') {
-        await this.adapter.entry.ensureSurface(ctx, {
-          surface: pickerIntent.surface,
-          pickerIntent,
-          research,
-          imageGeneration
-        });
-      }
-      let confirmedPicker = null;
-      if (hasExplicitPickerRequest(pickerIntent) && !pickerIntent.optOut) {
-        await this.#emitProgress({ phase: 'applying_picker' });
-        confirmedPicker = await this.adapter.picker.applySelection(ctx, pickerIntent, {
-          research,
-          imageGeneration
-        });
-        if (!confirmedPicker?.confirmed) {
-          throw namedError('picker_confirmation_failed', {
-            vendorId: this.vendorId,
-            requested: pickerIntent,
-            availableOptions: confirmedPicker?.availableOptions || null
-          });
-        }
-        await this.#emitProgress({ phase: 'picker_confirmed' });
-      }
-      submission.confirmedPicker = confirmedPicker;
-
-      let imageTool = null;
-      if (imageGeneration) {
-        imageTool = await this.adapter.capabilities.imageGen.enableTool(ctx, { pickerIntent, confirmedPicker });
-      }
-      if (research) {
-        await this.adapter.capabilities.research.enableMode(ctx, { pickerIntent, confirmedPicker });
-      }
-
-      // 3. Attachments + pre-send baseline + prompt staging
-      submission.step = 'send';
-      const attachmentReport = await this.#attachFiles(ctx, attachments);
-      const baseline = await this.adapter.wait.readBaseline(ctx);
-      submission.preSendBaseline = baseline;
-
-      let typing = null;
-      if (typeof this.adapter.composer.stagePrompt === 'function') {
-        typing = await this.adapter.composer.stagePrompt(ctx, { prompt, baseline });
-      } else {
-        typing = await this.#defaultStagePrompt(ctx, { prompt, baseline });
-      }
-
-      // 4. Final pre-send re-read confirmation of picker / surface / attachments
-      if (confirmedPicker && typeof this.adapter.picker.readConfirmationLabel === 'function') {
-        const reconfirmed = await this.adapter.picker.readConfirmationLabel(ctx, {
-          requested: pickerIntent,
-          confirmedPicker
-        });
-        if (reconfirmed?.ok === false) {
-          throw namedError('picker_confirmation_failed', {
-            vendorId: this.vendorId,
-            reason: reconfirmed.reason || 'picker_drifted_before_send',
-            availableOptions: reconfirmed.availableOptions || null
-          });
-        }
-      }
-      if (typeof this.adapter.composer.awaitSendReady === 'function') {
-        await this.adapter.composer.awaitSendReady(ctx, {
+      recordSubmission,
+      onStageChange,
+      expectedProfileScopeId,
+      execute: async ({ attemptId, submission, run, ctx, state, assertAttemptActive, resolveMutation }) => {
+        const { baseline, typing, confirmedPicker, attachmentReport, sendReceipt } = await this.#prepareAndDispatch({
+          ctx,
+          submission,
+          run,
+          state,
+          assertAttemptActive,
           prompt,
-          baseline,
-          confirmedPicker,
-          attachmentReport,
-          imageTool
-        });
-      }
-      this.#throwIfStopRequested();
-      assertAttemptActive();
-
-      // 5. Monotonic dispatch gate: record dispatch_possible & mutation start BEFORE clickSend.
-      await submission.recordDispatchPossible({ documentUrl: submission.documentUrl });
-      this.#throwIfStopRequested();
-      assertAttemptActive();
-
-      const sendReceipt = await this.adapter.composer.clickSend(ctx, {
-        prompt,
-        baseline,
-        confirmedPicker,
-        attachmentReport,
-        imageTool
-      });
-      run.sendClicked = true;
-      assertAttemptActive();
-      if (sendReceipt?.acknowledged) {
-        submission.recordSubmissionObserved(sendReceipt);
-      }
-
-      // 6. Wait for provider-specific new assistant turn + qualification evidence
-      submission.step = 'wait';
-      await this.#emitProgress({ phase: 'waiting_for_response' });
-      const waited = await this.#waitForQualification(ctx, {
-        baseline,
-        timeoutMs,
-        imageGeneration,
-        attemptId,
-        submission
-      });
-
-      // 7. Capture answer + prompt delivery + post-answer per-axis picker verification
-      submission.step = 'capture';
-      let captured;
-      if (typeof this.adapter.capture.captureAnswer === 'function') {
-        captured = await this.adapter.capture.captureAnswer(ctx, {
-          baseline,
-          waited,
-          imageGeneration,
-          imageOutDir,
-          maxImages
-        });
-      } else {
-        captured = await this.evalScript(captureAnswer, this.adapter.selectors || {});
-      }
-      const conversationUrl = await this.getUrl().catch(() => submission.documentUrl);
-      const lastUserText = typeof this.adapter.composer.readLastUserText === 'function'
-        ? await this.adapter.composer.readLastUserText(ctx).catch(() => null)
-        : null;
-      const promptDelivery = promptDeliveryFor(prompt, lastUserText);
-
-      let pickerVerification = null;
-      if (typeof this.adapter.picker.readAfterAnswer === 'function') {
-        const rawVerif = await this.adapter.picker.readAfterAnswer(ctx, {
-          requested: pickerIntent,
-          confirmedBeforeSend: confirmedPicker,
-          answerProof: submission.answerProof,
-          conversationUrl
-        });
-        pickerVerification = rawVerif ? createPickerVerification(rawVerif) : null;
-      }
-      const degradedFrom = degradedFromPickerVerification(pickerVerification);
-
-      if (scopedIdentity && mutationStarted) {
-        await this.onMutationResolved?.({
-          identity: scopedIdentity,
-          identityKey: formatConversationIdentity(scopedIdentity),
-          state: 'idle',
-          attemptId
-        });
-      }
-
-      await this.#emitProgress({ phase: 'answer_captured' });
-      const text = captured?.markdown ?? captured?.text ?? '';
-      const result = {
-        text: captured?.sources ? appendSourcesSection(text, captured.sources) : text,
-        meta: {
-          vendorId: this.vendorId,
-          attemptId,
-          submissionStage: submission.stage,
-          conversationUrl,
-          scopedIdentity,
-          completionEvidence: submission.completionEvidence,
-          answerProof: submission.answerProof,
+          timeoutMs,
+          chatUrl,
+          projectUrl,
+          expectedProfileScopeId,
+          reuseOwnedCurrentUrl: false,
           pickerIntent,
-          confirmedPicker,
-          pickerVerification,
-          ...(degradedFrom ? { degradedFrom } : {}),
-          attachments: attachmentReport,
-          promptDelivery,
-          typing,
-          sendReceipt,
-          ...(run.pageNotices?.length && !captured?.meta?.pageNotices ? { pageNotices: [...run.pageNotices] } : {}),
-          ...(captured?.meta || {})
-        }
-      };
-      assertNoForbiddenSecrets(result, { field: 'queryResult' });
-      return result;
-    } catch (error) {
-      if (error && typeof error === 'object') {
-        error.attemptId = attemptId;
-        error.submissionStage = submission.stage;
-        stampRunFailure(error, submission);
-      }
-      if (scopedIdentity && mutationStarted) {
-        const nextMutationState = submission.stage === 'not_submitted' ? 'idle' : 'submission_uncertain';
-        try {
-          await this.onMutationResolved?.({
-            identity: scopedIdentity,
-            identityKey: formatConversationIdentity(scopedIdentity),
-            state: nextMutationState,
-            attemptId
+          applyPicker: true,
+          research,
+          imageGeneration,
+          attachments
+        });
+
+        // 6. Wait for provider-specific new assistant turn + qualification evidence
+        submission.step = 'wait';
+        await this.#emitProgress({ phase: 'waiting_for_response' });
+        const waited = await this.#waitForQualification(ctx, {
+          baseline,
+          timeoutMs,
+          imageGeneration,
+          attemptId,
+          submission
+        });
+
+        // 7. Capture answer + prompt delivery + post-answer per-axis picker verification
+        submission.step = 'capture';
+        let captured;
+        if (typeof this.adapter.capture.captureAnswer === 'function') {
+          captured = await this.adapter.capture.captureAnswer(ctx, {
+            baseline,
+            waited,
+            imageGeneration,
+            imageOutDir,
+            maxImages
           });
-        } catch {}
+        } else {
+          captured = await this.evalScript(captureAnswer, this.adapter.selectors || {});
+        }
+        const conversationUrl = await this.getUrl().catch(() => submission.documentUrl);
+        const lastUserText = typeof this.adapter.composer.readLastUserText === 'function'
+          ? await this.adapter.composer.readLastUserText(ctx).catch(() => null)
+          : null;
+        const promptDelivery = promptDeliveryFor(prompt, lastUserText);
+
+        let pickerVerification = null;
+        if (typeof this.adapter.picker.readAfterAnswer === 'function') {
+          const rawVerif = await this.adapter.picker.readAfterAnswer(ctx, {
+            requested: pickerIntent,
+            confirmedBeforeSend: confirmedPicker,
+            answerProof: submission.answerProof,
+            conversationUrl
+          });
+          pickerVerification = rawVerif ? createPickerVerification(rawVerif) : null;
+        }
+        const degradedFrom = degradedFromPickerVerification(pickerVerification);
+
+        await resolveMutation('idle');
+
+        await this.#emitProgress({ phase: 'answer_captured' });
+        const text = captured?.markdown ?? captured?.text ?? '';
+        const result = {
+          text: captured?.sources ? appendSourcesSection(text, captured.sources) : text,
+          meta: {
+            vendorId: this.vendorId,
+            attemptId,
+            submissionStage: submission.stage,
+            conversationUrl,
+            scopedIdentity: state.scopedIdentity,
+            completionEvidence: submission.completionEvidence,
+            answerProof: submission.answerProof,
+            pickerIntent,
+            confirmedPicker,
+            pickerVerification,
+            ...(degradedFrom ? { degradedFrom } : {}),
+            attachments: attachmentReport,
+            promptDelivery,
+            typing,
+            sendReceipt,
+            ...(run.pageNotices?.length && !captured?.meta?.pageNotices ? { pageNotices: [...run.pageNotices] } : {}),
+            ...(captured?.meta || {})
+          }
+        };
+        assertNoForbiddenSecrets(result, { field: 'queryResult' });
+        return result;
       }
-      throw error;
-    } finally {
-      if (this.currentRun === run) this.currentRun = null;
-      if (this.activeAttemptId === attemptId) this.activeAttemptId = null;
-    }
+    });
   }
 
   async #waitForQualification(ctx, { baseline, timeoutMs, imageGeneration, attemptId, submission }) {
@@ -1296,7 +1251,7 @@ export class ProviderCore {
     throw namedError('attachment_not_shown', { expected: expected.map((i) => i.name) });
   }
 
-  async #defaultStagePrompt(ctx, { prompt, baseline }) {
+  async stagePrompt(ctx, { prompt, baseline }) {
     const selectors = this.adapter.selectors || {};
     this.#throwIfStopRequested();
     await this.#emitProgress({ phase: 'typing_prompt' });
@@ -1355,7 +1310,7 @@ export class ProviderCore {
   }
 
   #adapterContext({ attemptId = null, submission = null, assertAttemptActive = null } = {}) {
-    return {
+    const ctx = {
       core: this,
       page: this.page,
       vendorId: this.vendorId,
@@ -1372,6 +1327,8 @@ export class ProviderCore {
       throwIfStopRequested: () => this.#throwIfStopRequested(),
       sleep
     };
+    ctx.waitFor = (read, accept, options) => waitFor(ctx, read, accept, options);
+    return ctx;
   }
 
   #throwIfStopRequested() {

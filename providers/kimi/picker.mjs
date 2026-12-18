@@ -1,5 +1,6 @@
 import { createAxisVerification, normalizeOptionLabel, pickerError } from '../../picker-contract.mjs';
 import { sanitizeBrowserText } from '../../privacy-projection.mjs';
+import { selectorsFromProfile } from '../profile-schema.mjs';
 import { waitUntil } from './capture.mjs';
 
 // Named choices read from the signed-in www.kimi.ai composer on 2026-11-18.
@@ -15,19 +16,17 @@ export const KIMI_MODE_INTENTS = Object.freeze({
 const CHAT_SURFACE = Object.freeze({ id: 'chat', label: 'Chat', active: true, supported: true });
 const SUBMENU_LIST = Object.freeze({ more: 'moreOptions', effort: 'effortOptions' });
 
+const KIMI_PICKER_FALLBACK_ANCHORS = Object.freeze([
+  'mode-trigger', 'mode-trigger-model', 'mode-trigger-effort', 'mode-option',
+  'mode-option-label', 'mode-more', 'mode-more-option', 'mode-effort-item', 'mode-effort-option'
+]);
+
 export function kimiPickerSelectors(profile) {
-  const sel = (anchorId) => profile.selectorsFor(anchorId);
-  return Object.freeze({
-    modeTrigger: sel('mode-trigger'),
-    modeTriggerModel: sel('mode-trigger-model'),
-    modeTriggerEffort: sel('mode-trigger-effort'),
-    modeOption: sel('mode-option'),
-    modeOptionLabel: sel('mode-option-label'),
-    modeMore: sel('mode-more'),
-    modeMoreOption: sel('mode-more-option'),
-    modeEffortItem: sel('mode-effort-item'),
-    modeEffortOption: sel('mode-effort-option')
-  });
+  return selectorsFromProfile(
+    profile,
+    {},
+    profile?.anchors instanceof Map ? {} : { anchorIds: KIMI_PICKER_FALLBACK_ANCHORS }
+  );
 }
 
 // --- Functions below that take (a, h) run inside the page. ---

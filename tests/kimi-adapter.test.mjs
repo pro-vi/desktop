@@ -800,3 +800,69 @@ test('an answer to a prompt someone else sent during capture is not returned as 
   };
   await assert.rejects(ask(), (error) => error.code === 'answer_capture_failed' && error.data.reason === 'another_prompt_followed');
 });
+
+test('picker confirmation is re-read once after Send readiness instead of twice', async () => {
+  const base = createKimiAdapter();
+  let confirmationReads = 0;
+  const wrapped = Object.freeze({
+    ...base,
+    picker: Object.freeze({
+      ...base.picker,
+      readConfirmationLabel: async (...args) => {
+        confirmationReads += 1;
+        return await base.picker.readConfirmationLabel(...args);
+      }
+    })
+  });
+  const { page } = makeKimi();
+  const core = new ProviderCore({ page, adapter: wrapped, timings: FAST_TIMINGS });
+  const { text } = await core.query({ prompt: 'ping', modeIntent: 'k3', timeoutMs: 300 });
+  assert.equal(text, 'Answer');
+  assert.equal(confirmationReads, 1);
+});
+
+test('large conversations evaluate turn progression in linear time and cache turn hashes safely', () => {
+  const history = Array.from({ length: 500 }, (_, i) => (i % 2 === 0 ? user(`u-${i}`) : answer(`a-${i}`)));
+  const dropped = progression(history, [...history.slice(200), user('fresh-prompt'), answer('fresh-answer')], 'fresh-prompt');
+  assert.deepEqual([dropped.verified, dropped.droppedTurns, dropped.overlapTurns, dropped.assistantIndex], [true, 200, 300, 301]);
+
+  const collided = progression(history, [...history.slice(200), user('u-0'), answer('stale')], 'u-0');
+  assert.equal(collided.verified, false);
+  assert.equal(collided.reason, 'prompt_equals_a_dropped_turn');
+
+  const repeatedTail = [user('repeat-u'), answer('repeat-a')];
+  const ambiguousHistory = [...history.slice(0, 100), ...repeatedTail, ...history.slice(100, 200), ...repeatedTail];
+  const ambiguous = progression(ambiguousHistory, [...repeatedTail, user('fresh-prompt'), answer('fresh-answer')], 'fresh-prompt');
+  assert.equal(ambiguous.verified, false);
+  assert.equal(ambiguous.reason, 'earlier_turns_ambiguous');
+
+  // Repeated and high-cardinality texts produce stable hashes across cache eviction.
+  const firstHash = hashTurnText('cache-target-0');
+  for (let i = 0; i < 600; i += 1) {
+    assert.equal(hashTurnText(`cache-target-${i}`).length, 64);
+  }
+  assert.equal(hashTurnText('cache-target-0'), firstHash);
+});
+
+test('earlier turns disappearing completely before Send stops dispatch', async () => {
+  const history = [user('first'), answer('one')];
+  const { state: clearedState, page: clearedPage } = makeKimi({ history });
+  const clearedCore = new ProviderCore({ page: clearedPage, adapter: kimiAdapter, timings: FAST_TIMINGS });
+  const baseline = { turns: history.map((t) => ({ role: t.role, textHash: hashTurnText(t.text) })), userTurns: 1, expectedUserText: null };
+  clearedPage.url = 'https://www.kimi.ai/';
+  clearedState.composerText = 'ping';
+  clearedState.turns = [];
+  await assert.rejects(
+    kimiAdapter.composer.awaitSendReady({
+      page: clearedPage,
+      timings: FAST_TIMINGS,
+      profileNamespace: 'profile-main',
+      submission: { scopedIdentity: null },
+      evalScript: (fn, args) => clearedCore.evalScript(fn, args),
+      throwIfStopRequested: () => {},
+      sleep: async () => {}
+    }, { prompt: 'ping', baseline, attachmentReport: [] }),
+    (error) => error.code === 'conversation_navigation_changed' && error.data.reason === 'earlier_turns_changed_before_send'
+  );
+  assert.equal(clearedState.sent, 0);
+});

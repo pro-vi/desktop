@@ -1,7 +1,7 @@
 import { revalidationMatchesFileDescriptor } from '../../conversation-artifact-contract.mjs';
 import { identityFromOwnedLocation, sameConversationIdentity } from '../../conversation-identity.mjs';
 import { captureAnswer as convertLastAnswer } from '../../page-script.mjs';
-import { assertNoForbiddenSecrets, sanitizeBrowserText } from '../../privacy-projection.mjs';
+import { assertNoForbiddenSecrets, redactStrings, sanitizeBrowserText } from '../../privacy-projection.mjs';
 import { normalizeToolUse } from '../../provider-core.mjs';
 import {
   TRANSCRIPT_TURN_MAX_TEXT_CHARS,
@@ -9,7 +9,7 @@ import {
   normalizeLiveCaptureV2
 } from '../../transcript-contract.mjs';
 import { locationFromConversationUrl } from './location.mjs';
-import { geminiError, mapStrings, waitFor } from './picker.mjs';
+import { geminiError, waitFor } from './picker.mjs';
 
 const DEFAULT_TAIL_TURNS = 10;
 const HISTORY_TIMEOUT_MS = 60_000;
@@ -667,7 +667,7 @@ export function createGeminiCapture({ profile, selectors, images }) {
     if (!imageGeneration && !markdown) {
       throw geminiError('answer_capture_failed', { reason: answer?.reason || 'answer_empty' });
     }
-    const sources = answer?.found ? mapStrings(answer.sources, sanitizeBrowserText) : [];
+    const sources = answer?.found ? redactStrings(answer.sources) : [];
     const exchangeId = answer?.exchangeId ?? answerRef.exchangeId;
     const imageModel = waited?.state?.imageModel ?? null;
     // Angle brackets keep a path with spaces one Markdown link destination.
@@ -682,7 +682,7 @@ export function createGeminiCapture({ profile, selectors, images }) {
         providerMessageId: messageIdFor(exchangeId, 'assistant'),
         plainText,
         sources,
-        toolUse: mapStrings(normalizeToolUse(await readToolUse(ctx, answerRef)), sanitizeBrowserText),
+        toolUse: redactStrings(normalizeToolUse(await readToolUse(ctx, answerRef))),
         ...(captureNotes ? { captureNotes } : {}),
         ...(saved ? {
           images: saved.images,

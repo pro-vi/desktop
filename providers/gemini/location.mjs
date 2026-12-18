@@ -1,6 +1,13 @@
-import crypto from 'node:crypto';
+import {
+  chatKeyFromCanonicalUrl,
+  hasExactKeys,
+  parseHttpsProviderUrl,
+  requireConversationUrl,
+  validateProviderConversationId
+} from '../location-helpers.mjs';
 
 const GEMINI_HOST = 'gemini.google.com';
+const GEMINI_ALLOWED_HOSTS = Object.freeze([GEMINI_HOST]);
 const CONVERSATION_ID_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,255})$/;
 const ACCT_SCOPE_PATTERN = /^([A-Za-z0-9](?:[A-Za-z0-9._-]{0,115})):acct-(\d+)$/;
 const FOREIGN_SCOPE_PATTERN = /:kimi-(?:ai|com)$/;
@@ -20,26 +27,11 @@ function scopeError(reason, extra = {}) {
 }
 
 function parseUrl(value, { field = 'chatUrl' } = {}) {
-  if (typeof value !== 'string' || !value.trim()) return null;
-  let parsed;
-  try {
-    parsed = new URL(value.trim());
-  } catch {
-    throw urlError(field, 'malformed_url');
-  }
-  if (
-    parsed.protocol !== 'https:' ||
-    parsed.hostname !== GEMINI_HOST ||
-    parsed.port ||
-    parsed.username ||
-    parsed.password
-  ) {
-    throw urlError(field, 'unsupported_origin');
-  }
-  parsed.search = '';
-  parsed.hash = '';
-  parsed.pathname = parsed.pathname.replace(/\/+$/, '') || '/';
-  return parsed;
+  return parseHttpsProviderUrl(value, {
+    provider: 'gemini',
+    field,
+    allowedHosts: GEMINI_ALLOWED_HOSTS
+  });
 }
 
 function parseAccountSlot(pathname) {
@@ -64,7 +56,7 @@ export function parseGeminiEntryTarget(value) {
     }
     return {
       kind: 'canonical-conversation',
-      chatUrl: parsed.toString(),
+      chatUrl: parsed.url,
       accountIndex: matched.accountIndex
     };
   }
@@ -129,23 +121,11 @@ export function conversationUrlForLocation(location) {
 }
 
 export function providerConversationIdFromLocation(location) {
-  const conversationUrl = conversationUrlForLocation(location);
-  if (!conversationUrl) {
-    const error = new Error('owned_conversation_required');
-    error.code = 'owned_conversation_required';
-    error.data = { provider: 'gemini', field: 'location', reason: 'canonical_conversation_required' };
-    throw error;
-  }
+  const conversationUrl = requireConversationUrl(conversationUrlForLocation(location), { provider: 'gemini' });
   const canonical = locationFromConversationUrl(conversationUrl);
   const parsed = new URL(canonical.conversationUrl);
   const matched = parseAccountSlot(parsed.pathname);
-  if (!matched || !CONVERSATION_ID_PATTERN.test(matched.id)) {
-    const error = new Error('invalid_provider_conversation_id');
-    error.code = 'invalid_provider_conversation_id';
-    error.data = { provider: 'gemini', field: 'providerConversationId', reason: 'invalid_format' };
-    throw error;
-  }
-  return matched.id;
+  return validateProviderConversationId(matched?.id, { provider: 'gemini' });
 }
 
 export function canonicalProfileScopeId(location, { profileNamespace = 'profile-main' } = {}) {
@@ -188,9 +168,7 @@ export function assertLocationMatchesScope(location, profileScopeId) {
 export function parseStrictOwnedLocation(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   if (value.kind !== 'standalone-conversation') return null;
-  const actual = Object.keys(value).sort();
-  const expected = ['accountIndex', 'conversationUrl', 'kind'];
-  if (actual.length !== expected.length || actual.some((k, i) => k !== expected[i])) return null;
+  if (!hasExactKeys(value, ['accountIndex', 'conversationUrl', 'kind'])) return null;
   const canonical = locationFromConversationUrl(value.conversationUrl);
   if (canonical.conversationUrl !== value.conversationUrl || canonical.accountIndex !== value.accountIndex) {
     return null;
@@ -213,7 +191,7 @@ export function resolveGeminiLocation({ chatUrl = null, projectUrl = null, saved
 
 export function derivedChatKey(chatUrl) {
   const target = parseGeminiEntryTarget(chatUrl);
-  return `chat-${crypto.createHash('sha256').update(target.chatUrl).digest('hex').slice(0, 16)}`;
+  return chatKeyFromCanonicalUrl(target.chatUrl);
 }
 
 export function isValidGeminiProfileScopeId(value) {

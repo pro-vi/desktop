@@ -736,6 +736,18 @@ function matchesChatGptConversationEndpoint(urlStr, conversationId) {
   }
 }
 
+function resolvedByteLength(entry) {
+  if (entry?.byteLength !== null && entry?.byteLength !== undefined && entry?.byteLength !== '') {
+    const measured = Number(entry.byteLength);
+    if (Number.isFinite(measured) && measured >= 0) return measured;
+  }
+  if (entry?.bytes !== null && entry?.bytes !== undefined && entry?.bytes !== '') {
+    const legacy = Number(entry.bytes);
+    if (Number.isFinite(legacy) && legacy > 0) return legacy;
+  }
+  return Buffer.byteLength(JSON.stringify(entry.body), 'utf8');
+}
+
 export async function captureChatGptBackendConversation({
   page,
   conversationUrl,
@@ -784,7 +796,7 @@ export async function captureChatGptBackendConversation({
   }
 
   const pages = [first.body];
-  let totalBytes = Number(first.bytes) || Buffer.byteLength(JSON.stringify(first.body), 'utf8');
+  let totalBytes = resolvedByteLength(first);
   let byteBudgetExceeded = totalBytes > maxBytes;
 
   if (mode === 'full' && !byteBudgetExceeded && typeof fetchOlderPage === 'function') {
@@ -804,7 +816,7 @@ export async function captureChatGptBackendConversation({
       if (!older?.ok || !isRecord(older.body)) {
         return { ok: false, reason: older?.reason || 'older_page_fetch_failed' };
       }
-      const olderBytes = Number(older.bytes) || Buffer.byteLength(JSON.stringify(older.body), 'utf8');
+      const olderBytes = resolvedByteLength(older);
       totalBytes += olderBytes;
       if (totalBytes > maxBytes) {
         byteBudgetExceeded = true;

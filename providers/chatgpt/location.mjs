@@ -1,36 +1,22 @@
-import crypto from 'node:crypto';
+import {
+  chatKeyFromCanonicalUrl,
+  hasExactKeys,
+  parseHttpsProviderUrl,
+  requireConversationUrl,
+  validateProviderConversationId
+} from '../location-helpers.mjs';
 
 const CHATGPT_HOST = 'chatgpt.com';
-const CONVERSATION_ID_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,255})$/;
+const CHATGPT_ALLOWED_HOSTS = Object.freeze([CHATGPT_HOST]);
 const FOREIGN_SCOPE_SUFFIX = /:(?:acct-\d+|kimi-(?:ai|com))$/;
 
 function parseUrl(value, { field = 'chatUrl' } = {}) {
-  if (typeof value !== 'string' || !value.trim()) return null;
-  let parsed;
-  try {
-    parsed = new URL(value.trim());
-  } catch {
-    const error = new Error('invalid_chatgpt_url');
-    error.code = 'invalid_chatgpt_url';
-    error.data = { provider: 'chatgpt', field, reason: 'malformed_url' };
-    throw error;
-  }
-  if (
-    parsed.protocol !== 'https:' ||
-    parsed.hostname !== CHATGPT_HOST ||
-    parsed.port ||
-    parsed.username ||
-    parsed.password
-  ) {
-    const error = new Error('invalid_chatgpt_url');
-    error.code = 'invalid_chatgpt_url';
-    error.data = { provider: 'chatgpt', field, reason: 'unsupported_origin' };
-    throw error;
-  }
-  parsed.search = '';
-  parsed.hash = '';
-  parsed.pathname = parsed.pathname.replace(/\/+$/, '') || '/';
-  return parsed;
+  return parseHttpsProviderUrl(value, {
+    provider: 'chatgpt',
+    field,
+    errorCode: 'invalid_chatgpt_url',
+    allowedHosts: CHATGPT_ALLOWED_HOSTS
+  });
 }
 
 function projectUrlForConversation(parsed) {
@@ -42,10 +28,10 @@ export function parseChatGptEntryTarget(value) {
   const parsed = parseUrl(value);
   if (!parsed) return null;
   if (/^\/share\/[^/]+$/.test(parsed.pathname)) {
-    return { kind: 'shared-snapshot', chatUrl: parsed.toString() };
+    return { kind: 'shared-snapshot', chatUrl: parsed.url };
   }
   if (/^\/c\/[^/]+$/.test(parsed.pathname) || /^\/g\/g-p-[^/]+\/c\/[^/]+$/.test(parsed.pathname)) {
-    return { kind: 'canonical-conversation', chatUrl: parsed.toString() };
+    return { kind: 'canonical-conversation', chatUrl: parsed.url };
   }
   const error = new Error('invalid_chatgpt_url');
   error.code = 'invalid_chatgpt_url';
@@ -62,7 +48,7 @@ export function parseChatGptProjectUrl(value, { field = 'projectUrl' } = {}) {
     error.data = { provider: 'chatgpt', field, reason: 'unsupported_project_path', pathname: parsed.pathname };
     throw error;
   }
-  return parsed.toString();
+  return parsed.url;
 }
 
 // A project path segment is `g-p-<32 hex id>` plus an optional `-<slug>` that
@@ -143,24 +129,11 @@ export function freshChatUrl() {
 }
 
 export function providerConversationIdFromLocation(location) {
-  const conversationUrl = conversationUrlForLocation(location);
-  if (!conversationUrl) {
-    const error = new Error('owned_conversation_required');
-    error.code = 'owned_conversation_required';
-    error.data = { provider: 'chatgpt', field: 'location', reason: 'canonical_conversation_required' };
-    throw error;
-  }
+  const conversationUrl = requireConversationUrl(conversationUrlForLocation(location), { provider: 'chatgpt' });
   const canonicalLocation = locationFromConversationUrl(conversationUrl);
   const canonicalUrl = conversationUrlForLocation(canonicalLocation);
   const segments = new URL(canonicalUrl).pathname.split('/').filter(Boolean);
-  const id = segments.at(-1);
-  if (typeof id !== 'string' || !CONVERSATION_ID_PATTERN.test(id)) {
-    const error = new Error('invalid_provider_conversation_id');
-    error.code = 'invalid_provider_conversation_id';
-    error.data = { provider: 'chatgpt', field: 'providerConversationId', reason: 'invalid_format' };
-    throw error;
-  }
-  return id;
+  return validateProviderConversationId(segments.at(-1), { provider: 'chatgpt' });
 }
 
 export function canonicalProfileScopeId(location, { profileNamespace = 'profile-main' } = {}) {
@@ -193,9 +166,7 @@ export function parseStrictOwnedLocation(value) {
   const expectedKeys = value.kind === 'project-conversation'
     ? ['kind', 'projectUrl', 'conversationUrl', ...(value.sourceUrl === undefined ? [] : ['sourceUrl'])]
     : ['kind', 'conversationUrl', ...(value.sourceUrl === undefined ? [] : ['sourceUrl'])];
-  const actual = Object.keys(value).sort();
-  const expected = [...expectedKeys].sort();
-  if (actual.length !== expected.length || actual.some((k, i) => k !== expected[i])) return null;
+  if (!hasExactKeys(value, expectedKeys)) return null;
   let sourceUrl = null;
   if (value.sourceUrl !== undefined) {
     const sourceTarget = parseChatGptEntryTarget(value.sourceUrl);
@@ -240,7 +211,7 @@ export function resolveChatGptLocation({ chatUrl = null, projectUrl = null, save
 
 export function derivedChatKey(chatUrl) {
   const target = parseChatGptEntryTarget(chatUrl);
-  return `chat-${crypto.createHash('sha256').update(target.chatUrl).digest('hex').slice(0, 16)}`;
+  return chatKeyFromCanonicalUrl(target.chatUrl);
 }
 
 export const chatgptLocation = Object.freeze({

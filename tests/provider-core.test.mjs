@@ -8,11 +8,13 @@ import {
   normalizeToolUse,
   promptDeliveryFor,
   toolUseCounts,
-  verifyRetryAllowed
+  verifyRetryAllowed,
+  waitFor
 } from '../provider-core.mjs';
 import { createAxisVerification } from '../picker-contract.mjs';
 import { pageScript, readAttachments } from '../page-script.mjs';
-import { parseProviderProfile } from '../providers/profile-schema.mjs';
+import { redactForbiddenSecrets, redactStrings } from '../privacy-projection.mjs';
+import { parseProviderProfile, selectorsFromProfile } from '../providers/profile-schema.mjs';
 import { createDocument, createFakePage, el, runInDocument } from './fixtures/provider-fake-dom.mjs';
 
 function makeFakePage(initialUrl = 'https://chatgpt.com/c/6941a0b1-aaaa-4222-8333-444455556666') {
@@ -463,4 +465,194 @@ test('unacknowledged send resolves submission_uncertain and pre-send picker refu
     (err) => err?.message === 'picker_confirmation_failed' && err?.submissionStage === 'not_submitted'
   );
   assert.deepEqual(pickerEvents, []);
+});
+
+test('ProviderCore.navigate quarantines the tab on timeout until the underlying navigation settles', async () => {
+  let resolveNav = null;
+  let rejectNav = null;
+  let mode = 'hang-resolve';
+  let currentUrl = 'https://chatgpt.com/';
+  const page = {
+    ...makeFakePage(currentUrl),
+    getUrl: async () => currentUrl,
+    navigate: (url) => {
+      if (mode === 'hang-resolve') {
+        return new Promise((resolve) => {
+          resolveNav = () => {
+            currentUrl = url;
+            resolve();
+          };
+        });
+      }
+      if (mode === 'hang-reject') {
+        return new Promise((_resolve, reject) => {
+          rejectNav = (err) => reject(err);
+        });
+      }
+      currentUrl = url;
+      return Promise.resolve();
+    }
+  };
+  const core = new ProviderCore({
+    page,
+    adapter: makeStubAdapter(),
+    timings: { navigationMs: 25, pollMs: 5, uiCheckMs: 50 }
+  });
+
+  await assert.rejects(
+    () => core.navigate('https://chatgpt.com/c/11111111-2222-3333-4444-555555555555'),
+    (err) => err?.code === 'timeout_waiting_for_navigation'
+  );
+  assert.equal(core.isQuarantined(), true);
+  assert.equal(core.quarantineReason, 'timeout_waiting_for_navigation');
+
+  await assert.rejects(() => core.navigate('https://chatgpt.com/'), { code: 'tab_quarantined' });
+  await assert.rejects(() => core.send({ text: 'blocked while navigating' }), { code: 'tab_quarantined' });
+  await assert.rejects(() => core.query({ prompt: 'blocked while navigating' }), { code: 'tab_quarantined' });
+  await assert.rejects(() => core.listProviderOptions(), { code: 'tab_quarantined' });
+
+  // Settling the hung navigation clears the timeout quarantine automatically.
+  resolveNav();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(core.isQuarantined(), false);
+  assert.equal(core.quarantineReason, null);
+
+  mode = 'ok';
+  await core.navigate('https://chatgpt.com/');
+  assert.equal(await core.getUrl(), 'https://chatgpt.com/');
+
+  // A late rejection from a timed-out navigation also clears quarantine cleanly.
+  mode = 'hang-reject';
+  await assert.rejects(
+    () => core.navigate('https://chatgpt.com/c/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'),
+    { code: 'timeout_waiting_for_navigation' }
+  );
+  assert.equal(core.isQuarantined(), true);
+  rejectNav(new Error('late_navigation_failure'));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(core.isQuarantined(), false);
+
+  // Settling an older timed-out navigation does not clear a newer quarantine.
+  mode = 'hang-resolve';
+  await assert.rejects(
+    () => core.navigate('https://chatgpt.com/c/99999999-8888-7777-6666-555555555555'),
+    { code: 'timeout_waiting_for_navigation' }
+  );
+  core.quarantine('manual_hold');
+  resolveNav();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(core.isQuarantined(), true);
+  assert.equal(core.quarantineReason, 'manual_hold');
+});
+
+test('shared adapter context exposes waitFor and stagePrompt, plus selectorsFromProfile and redactStrings', async () => {
+  // 1. waitFor polls until accepted and respects stoppable: false during cleanup.
+  let reads = 0;
+  let stopped = false;
+  const ctxStub = {
+    timings: { menuMs: 100, pollMs: 5 },
+    throwIfStopRequested: () => {
+      if (stopped) {
+        const err = new Error('query_aborted');
+        err.code = 'query_aborted';
+        throw err;
+      }
+    },
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+  };
+  const settled = await waitFor(ctxStub, async () => ++reads, (n) => n >= 3, { timeoutMs: 200 });
+  assert.equal(settled, 3);
+
+  stopped = true;
+  reads = 0;
+  await assert.rejects(
+    () => waitFor(ctxStub, async () => ++reads, (n) => n >= 2, { timeoutMs: 200 }),
+    { code: 'query_aborted' }
+  );
+  reads = 0;
+  const cleanupRead = await waitFor(ctxStub, async () => ++reads, (n) => n >= 2, { timeoutMs: 200, stoppable: false });
+  assert.equal(cleanupRead, 2);
+
+  // 2. Adapter stagePrompt delegates to ctx.core.stagePrompt and trims trailing duplicate chars.
+  const pageState = {
+    composerText: '',
+    selectAll: false,
+    dropText: (text) => `${text}${text.at(-1)}`
+  };
+  const fakePage = createFakePage({
+    state: pageState,
+    url: 'https://chatgpt.com/c/6941a0b1-aaaa-4222-8333-444455556666',
+    render: (st) => [
+      el('div', {
+        matches: ['#prompt-textarea'],
+        text: st.composerText,
+        rect: { x: 10, y: 10, w: 200, h: 40 }
+      })
+    ]
+  });
+  let sawWaitFor = false;
+  const adapter = makeStubAdapter({
+    composer: {
+      stagePrompt: async (ctx, args) => {
+        sawWaitFor = typeof ctx.waitFor === 'function';
+        return await ctx.core.stagePrompt(ctx, args);
+      }
+    }
+  });
+  adapter.selectors = { composer: ['#prompt-textarea'], userTurn: ['[data-role="user"]'], assistantTurn: ['[data-role="assistant"]'] };
+  const core = new ProviderCore({ page: fakePage, adapter, timings: { pollMs: 5, uiCheckMs: 50 } });
+  const result = await core.send({ text: 'hello world' });
+  assert.equal(sawWaitFor, true);
+  assert.equal(pageState.composerText, 'hello world');
+  assert.equal(result.typing.trimmedTrailingChars, 1);
+
+  // 3. selectorsFromProfile maps aliases, camelCase keys, overrides, and stub anchorIds fallback.
+  const parsed = parseProviderProfile({
+    schemaVersion: 1,
+    vendorId: 'example',
+    contractVersion: '2026-12-01',
+    anchors: [
+      { id: 'composer', branches: [{ id: 'composer-main', kind: 'canonical', source: 'live-page', selector: '.composer' }] },
+      { id: 'signed-out-marker', branches: [{ id: 'login-main', kind: 'canonical', source: 'live-page', selector: '.login' }] },
+      { id: 'send-button', branches: [{ id: 'send-main', kind: 'canonical', source: 'live-page', selector: '.send' }] },
+      { id: 'stop-button', branches: [{ id: 'stop-main', kind: 'canonical', source: 'live-page', selector: '.stop' }] },
+      { id: 'idle-signal', branches: [{ id: 'idle-main', kind: 'canonical', source: 'live-page', selector: '.idle' }] },
+      { id: 'blocking-notice', branches: [{ id: 'notice-main', kind: 'canonical', source: 'live-page', selector: '.notice' }] },
+      { id: 'mode-trigger', branches: [{ id: 'mode-main', kind: 'canonical', source: 'live-page', selector: '.mode' }] }
+    ]
+  }, { vendorId: 'example', requiredAnchorIds: ['composer'] });
+  const mapped = selectorsFromProfile(parsed, { sendDisabled: ['.send[disabled]', '.stop'] });
+  assert.deepEqual(mapped.composer, ['.composer']);
+  assert.deepEqual(mapped.signedOut, ['.login']);
+  assert.deepEqual(mapped.send, ['.send']);
+  assert.deepEqual(mapped.stop, ['.stop']);
+  assert.deepEqual(mapped.idle, ['.idle']);
+  assert.deepEqual(mapped.notice, ['.notice']);
+  assert.deepEqual(mapped.modeTrigger, ['.mode']);
+  assert.deepEqual(mapped.sendDisabled, ['.send[disabled]', '.stop']);
+
+  const stubMapped = selectorsFromProfile(
+    { selectorsFor: (id) => [`[data-anchor="${id}"]`] },
+    {},
+    { anchorIds: ['send-button', 'mode-trigger'] }
+  );
+  assert.deepEqual(stubMapped, {
+    send: ['[data-anchor="send-button"]'],
+    modeTrigger: ['[data-anchor="mode-trigger"]']
+  });
+
+  // 4. redactStrings walks nested objects and arrays without disturbing primitives.
+  const dirty = {
+    url: 'https://files.oaiusercontent.com/file-1?sig=abcdef123456',
+    nested: [{ note: 'Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.body', count: 2, ok: true, empty: null }]
+  };
+  const sanitized = redactStrings(dirty);
+  assert.equal(sanitized.url, '[provider-file]');
+  assert.equal(sanitized.nested[0].note, 'Authorization: [provider-file]');
+  assert.equal(sanitized.nested[0].count, 2);
+  assert.equal(sanitized.nested[0].ok, true);
+  assert.equal(sanitized.nested[0].empty, null);
+
+  const custom = redactStrings(dirty, redactForbiddenSecrets);
+  assert.equal(custom.nested[0].note, 'Authorization: [redacted-secret]');
 });

@@ -9,7 +9,7 @@ import { makeTranscriptSnapshot } from '../library-blob-store.mjs';
 import { createTailCaptureCache } from '../tail-capture-cache.mjs';
 import { parseNormalizedTranscriptV2 } from '../transcript-contract.mjs';
 import { kimiAdapter } from '../providers/kimi/adapter.mjs';
-import { createKimiCapture, describeFileCard } from '../providers/kimi/capture.mjs';
+import { createKimiCapture, describeFileCard, stitchWindows, suffixPrefixOverlap } from '../providers/kimi/capture.mjs';
 import { createDocument, el, FAST_TIMINGS } from './fixtures/provider-fake-dom.mjs';
 
 const profile = JSON.parse(await fs.readFile(new URL('../providers/kimi/profile.json', import.meta.url), 'utf8'));
@@ -332,4 +332,97 @@ test('a reference panel that does not open keeps the answer and says its sources
   const { markdown, meta } = await finishedAnswer({ panelOpens: false }).read();
   assert.equal(markdown, 'Answer');
   assert.deepEqual(meta.captureNotes, { references: 'did_not_open', sourcesComplete: false });
+});
+
+test('readTurns strips nested excluded elements in a single pass without per-ancestor querySelector scans', async () => {
+  let innerQuerySelectorCalls = 0;
+  const wrapSpy = (node) => {
+    const orig = node.querySelector;
+    node.querySelector = (selector) => {
+      innerQuerySelectorCalls += 1;
+      return orig.call(node, selector);
+    };
+    for (const child of node.childNodes || []) {
+      if (child.nodeType === 1) wrapSpy(child);
+    }
+    return node;
+  };
+  const commentNode = { nodeType: 8, textContent: 'ignored comment', parentElement: null };
+  const bodyNode = wrapSpy(el('div', {
+    matches: [sel('answer-body')],
+    children: [
+      el('div', { children: [el('p', { text: 'Clean lead paragraph.' }), el('span', { text: ' Kept inline.' })] }),
+      commentNode,
+      el('div', {
+        children: [
+          el('div', { matches: [sel('answer-skip')], text: 'python Copy' }),
+          el('pre', { text: 'x = 1' }),
+          el('button', { text: 'Run' })
+        ]
+      }),
+      el('p', { text: 'Final line.' })
+    ]
+  }));
+  const userContent = wrapSpy(el('div', {
+    children: [
+      el('div', { matches: [sel('turn-attachment-item')], text: 'spec PDF 10 KB' }),
+      el('div', { children: [el('span', { text: 'Prompt body' }), el('button', { text: 'Edit' })] })
+    ]
+  }));
+  const doc = createDocument({
+    url: CHAT,
+    body: [
+      el('div', { matches: [sel('user-turn')], children: [userContent] }),
+      el('div', { matches: [sel('assistant-turn')], children: [bodyNode] })
+    ]
+  });
+  const ctx = {
+    timings: FAST_TIMINGS,
+    throwIfStopRequested: () => {},
+    sleep: async () => {},
+    evalScript: async (fn, args) => JSON.parse(JSON.stringify(vm.runInNewContext(pageScript(fn, args), {
+      document: doc,
+      location: new URL(CHAT),
+      URL,
+      window: { getComputedStyle: () => ({ visibility: 'visible', display: 'block', overflowY: 'visible' }) }
+    })))
+  };
+  const read = await createKimiCapture({ profile: { selectorsFor } }).readTurns(ctx);
+  assert.equal(innerQuerySelectorCalls, 0);
+  assert.deepEqual(read.turns.map((turn) => [turn.role, turn.text]), [
+    ['user', 'Prompt body'],
+    ['assistant', 'Clean lead paragraph. Kept inline.\nx = 1\nFinal line.']
+  ]);
+});
+
+test('stitchWindows joins overlapping windows in linear time and flags ambiguous or disjoint joins', () => {
+  const turn = (role, text, cards = []) => ({ role, text, cards });
+  const a = [turn('user', 'q1'), turn('assistant', 'a1'), turn('user', 'q2'), turn('assistant', 'a2')];
+  const b = [turn('user', 'q2'), turn('assistant', 'a2'), turn('user', 'q3'), turn('assistant', 'a3')];
+  const unique = stitchWindows(a, b);
+  assert.equal(unique.continuous, true);
+  assert.deepEqual(unique.turns.map((t) => t.text), ['q1', 'a1', 'q2', 'a2', 'q3', 'a3']);
+
+  const repeated = [turn('user', 'ping'), turn('assistant', 'ok'), turn('user', 'ping'), turn('assistant', 'ok')];
+  const ambiguous = stitchWindows(repeated, repeated);
+  assert.equal(ambiguous.continuous, false);
+  assert.equal(ambiguous.turns.length, 4);
+
+  const disjoint = stitchWindows([turn('user', 'q1')], [turn('user', 'q2')]);
+  assert.equal(disjoint.continuous, false);
+  assert.deepEqual(disjoint.turns.map((t) => t.text), ['q1', 'q2']);
+
+  assert.deepEqual(stitchWindows([], [turn('user', 'q1')]), { turns: [turn('user', 'q1')], continuous: false });
+  assert.deepEqual(suffixPrefixOverlap(['a', 'b', 'a'], ['a', 'b', 'a']), { longest: 3, unique: false });
+  assert.deepEqual(suffixPrefixOverlap(['x', 'a', 'b'], ['a', 'b', 'c']), { longest: 2, unique: true });
+
+  // Large overlapping windows stitch accurately without quadratic work.
+  const all = Array.from({ length: 600 }, (_, i) => turn(i % 2 === 0 ? 'user' : 'assistant', `turn-${i}`));
+  const firstHalf = all.slice(0, 400);
+  const secondHalf = all.slice(200, 600);
+  const large = stitchWindows(firstHalf, secondHalf);
+  assert.equal(large.continuous, true);
+  assert.equal(large.turns.length, 600);
+  assert.equal(large.turns[0].text, 'turn-0');
+  assert.equal(large.turns[599].text, 'turn-599');
 });

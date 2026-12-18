@@ -1,5 +1,7 @@
 import { normalizeOptionLabel, pickerError } from '../../picker-contract.mjs';
-import { redactForbiddenSecrets } from '../../privacy-projection.mjs';
+import { redactForbiddenSecrets, redactStrings } from '../../privacy-projection.mjs';
+import { waitFor as coreWaitFor } from '../../provider-core.mjs';
+import { selectorsFromProfile } from '../profile-schema.mjs';
 
 // Gemini's picker lists options by purpose, with a model name under each, and the
 // options depend on the account's plan. Seen on a free account (2026-11-18):
@@ -25,35 +27,13 @@ const CANVAS_LABEL = /^canvas$/i;
 const AFTER_ANSWER_MENU = 'mode-picker-menu-after-answer';
 const AFTER_ANSWER_TRIGGER = 'mode-picker-trigger-after-answer';
 
-// The names the shared page functions give four of the anchors; every other
-// anchor is read under its own id in camel case.
-const SHARED_SELECTOR_NAMES = Object.freeze({
-  'signed-out-marker': 'signedOut',
-  'send-button': 'send',
-  'stop-button': 'stop',
-  'idle-signal': 'idle'
-});
-
 export function geminiSelectors(profile) {
-  const nameOf = (anchorId) => SHARED_SELECTOR_NAMES[anchorId] || anchorId.replace(/-(\w)/g, (_, letter) => letter.toUpperCase());
-  return Object.freeze(Object.fromEntries(
-    [...profile.anchors.keys()].map((anchorId) => [nameOf(anchorId), Object.freeze(profile.selectorsFor(anchorId))])
-  ));
-}
-
-// The same value with change() applied to every string in it.
-export function mapStrings(value, change) {
-  if (typeof value === 'string') return change(value);
-  if (Array.isArray(value)) return value.map((item) => mapStrings(item, change));
-  if (value && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, mapStrings(item, change)]));
-  }
-  return value;
+  return selectorsFromProfile(profile);
 }
 
 // Error data can quote the page, so no secret address or token in it survives.
 export function geminiError(code, data = {}) {
-  return pickerError(code, mapStrings({ vendorId: 'gemini', ...data }, (text) => redactForbiddenSecrets(text)));
+  return pickerError(code, redactStrings({ vendorId: 'gemini', ...data }, (text) => redactForbiddenSecrets(text)));
 }
 
 // Chrome gives a minimized window no clicks, so a menu that stayed shut on a
@@ -62,17 +42,10 @@ export function hiddenPageData(state) {
   return state?.visibility === 'hidden' ? { pageVisibility: 'hidden' } : {};
 }
 
-// Reads until accept() holds or timeoutMs passes; returns the last reading.
-// Cleanup passes stoppable: false, so a stopped run still closes its menus.
-export async function waitFor(ctx, read, accept, { timeoutMs = ctx.timings.menuMs, stoppable = true } = {}) {
-  const start = Date.now();
-  let value = await read();
-  while (!accept(value) && Date.now() - start < timeoutMs) {
-    if (stoppable) ctx.throwIfStopRequested();
-    await ctx.sleep(Math.min(250, ctx.timings.pollMs));
-    value = await read();
-  }
-  return value;
+export function waitFor(ctx, read, accept, options) {
+  return typeof ctx?.waitFor === 'function'
+    ? ctx.waitFor(read, accept, options)
+    : coreWaitFor(ctx, read, accept, options);
 }
 
 // Everything the composer's two menus show: the mode picker with its Thinking

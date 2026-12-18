@@ -1,8 +1,7 @@
 import { readFileSync } from 'node:fs';
 
-import { PROVIDER_REQUIRED_ANCHORS, parseProviderProfile } from '../profile-schema.mjs';
+import { PROVIDER_REQUIRED_ANCHORS, parseProviderProfile, selectorsFromProfile } from '../profile-schema.mjs';
 import {
-  focusComposer,
   readAttachments,
   readComposer,
   readPageState,
@@ -13,7 +12,7 @@ import { compareStagedPrompt } from '../../provider-core.mjs';
 import { createGeminiCapture, geminiPageFunction, messageIdFor } from './capture.mjs';
 import { createGeminiImages } from './images.mjs';
 import { geminiLocation, locationFromConversationUrl } from './location.mjs';
-import { closeGeminiMenus, createGeminiPicker, geminiError, geminiSelectors, openGeminiToolsMenu, readMenus, waitFor } from './picker.mjs';
+import { closeGeminiMenus, createGeminiPicker, geminiError, openGeminiToolsMenu, readMenus, waitFor } from './picker.mjs';
 
 // Google's rate check ("unusual traffic") answers on google.com/sorry/; a
 // script that loaded ten chats in about 40 seconds was sent there (2026-12-09).
@@ -56,16 +55,6 @@ const readLastUserText = geminiPageFunction((a, h, dom) => {
   const turn = dom.turns().filter((item) => item.role === 'user').at(-1);
   return turn ? dom.userText(turn.node) : null;
 });
-
-// Chrome on macOS gives a page no "select all" for a Command+A that arrives
-// through DevTools (Chrome 159.0.8154.107, 2026-12-17), so the text is
-// selected here too.
-function selectComposerText(a, h) {
-  const composer = h.first(a.composer);
-  if (!composer) return;
-  if (composer.matches('textarea, input')) composer.select();
-  else window.getSelection?.()?.selectAllChildren(composer);
-}
 
 function clickStopButton(a, h) {
   const stop = h.first(a.stop);
@@ -117,7 +106,7 @@ export function isNewAssistantTurn(state, baseline) {
 
 export function createGeminiAdapter({ profile: givenProfile } = {}) {
   const profile = loadProfile(givenProfile);
-  const selectors = geminiSelectors(profile);
+  const selectors = selectorsFromProfile(profile);
   const picker = createGeminiPicker({ profile, selectors });
   const images = createGeminiImages({ selectors });
   const capture = createGeminiCapture({ profile, selectors, images });
@@ -209,44 +198,6 @@ export function createGeminiAdapter({ profile: givenProfile } = {}) {
     return state.tools.length ? { close: () => closeGeminiMenus(ctx, selectors) } : null;
   }
 
-  async function typePrompt(ctx, { prompt, baseline }) {
-    const composer = await ctx.evalScript(readComposer, selectors);
-    if (!composer?.found) throw geminiError('prompt_focus_failed', { reason: 'composer_not_found' });
-    await ctx.clickRect(composer.rect);
-    const focus = await ctx.evalScript(focusComposer, selectors);
-    if (!focus?.found) throw geminiError('prompt_focus_failed', { reason: 'composer_not_found' });
-    let mismatch = null;
-    for (let attempt = 1; attempt <= 2; attempt += 1) {
-      await ctx.page.sendKey('A', { modifiers: [process.platform === 'darwin' ? 'meta' : 'control'] });
-      await ctx.evalScript(selectComposerText, selectors);
-      await ctx.page.sendKey('Backspace');
-      const lines = prompt.split('\n');
-      for (const [index, line] of lines.entries()) {
-        ctx.throwIfStopRequested();
-        if (line) await ctx.page.insertText(line);
-        if (index === lines.length - 1) break;
-        // Shift+Enter is meant to add a line, but a page can send on it. The
-        // key is named Enter because the Chrome backend knows no "Return" and
-        // would give the page a key without a name.
-        await ctx.submission.recordDispatchPossible({ reason: 'shift_enter_newline' });
-        ctx.throwIfStopRequested();
-        await ctx.page.sendKey('Enter', { modifiers: ['shift'] });
-      }
-      // A user turn that appeared while typing holds part of this prompt if
-      // the page sent it; older history that loaded late does not.
-      const after = await readTurns(ctx);
-      if (after.userTurns > Number(baseline?.userTurns || 0) && oneLine(prompt).includes(oneLine(await lastUserText(ctx)))) {
-        ctx.submission.recordSubmissionObserved({ observedBy: 'early_user_turn' });
-        throw geminiError('prompt_sent_early', { userTurns: after.userTurns });
-      }
-      const staged = await ctx.evalScript(readComposer, selectors);
-      if (!staged?.found) throw geminiError('missing_staged_prompt', { reason: 'composer_not_found' });
-      mismatch = compareStagedPrompt(prompt, staged.text, { usesValue: staged.usesValue });
-      if (!mismatch) return { attempts: attempt };
-    }
-    throw geminiError('prompt_staging_failed', mismatch);
-  }
-
   function requireSendReady(send) {
     if (send.found && send.enabled) return;
     throw geminiError('send_not_triggered', { sendDebug: { found: send.found, enabled: !!send.enabled, clicked: false } });
@@ -257,10 +208,9 @@ export function createGeminiAdapter({ profile: givenProfile } = {}) {
   // already recorded as possibly sent, from its first Shift+Enter.)
   async function stagePrompt(ctx, { prompt, baseline }) {
     await images.confirmToolStillOn(ctx, 'before_typing');
-    await ctx.emitProgress({ phase: 'typing_prompt' });
     const files = () => ctx.evalScript(readAttachments, selectors);
     const filesBefore = (await files()).items.map((item) => item.text);
-    const typing = await typePrompt(ctx, { prompt, baseline });
+    const typing = await ctx.core.stagePrompt(ctx, { prompt, baseline });
     requireSendReady(await waitFor(ctx, () => ctx.evalScript(readSendButton, selectors), (value) => value.found && value.enabled, { timeoutMs: ctx.timings.sendEnableMs }));
     await images.confirmToolStillOn(ctx, 'before_send');
     const staged = await ctx.evalScript(readComposer, selectors);

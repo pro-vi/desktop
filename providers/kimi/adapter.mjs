@@ -1,13 +1,21 @@
 import { readFileSync } from 'node:fs';
 
 import { sameConversationIdentity, identityFromOwnedLocation } from '../../conversation-identity.mjs';
-import { PROVIDER_REQUIRED_ANCHORS, parseProviderProfile } from '../profile-schema.mjs';
+import { PROVIDER_REQUIRED_ANCHORS, parseProviderProfile, selectorsFromProfile } from '../profile-schema.mjs';
 import { readAttachments, readComposer, readLastUserText, readPageState, readSendButton } from '../../page-script.mjs';
-import { pickerError } from '../../picker-contract.mjs';
 import { sanitizeBrowserText } from '../../privacy-projection.mjs';
 import { compareStagedPrompt, matchAttachments, promptDeliveryFor } from '../../provider-core.mjs';
 import { getProviderDescriptor } from '../descriptors.mjs';
-import { conversationAt, createKimiCapture, hashTurnText, kimiError, kimiPageSelectors, waitUntil } from './capture.mjs';
+import {
+  conversationAt,
+  createKimiCapture,
+  findSequencePlaces,
+  hashTurnText,
+  kimiError,
+  kimiPageSelectors,
+  suffixPrefixOverlap,
+  waitUntil
+} from './capture.mjs';
 import { kimiLocation } from './location.mjs';
 import { createKimiPicker, kimiPickerSelectors } from './picker.mjs';
 
@@ -30,16 +38,8 @@ const kimiProfile = parseProviderProfile(
   { vendorId: 'kimi', requiredAnchorIds: KIMI_REQUIRED_ANCHORS }
 );
 
-const asSequenceTurn = ({ role, text }) => ({ role, textHash: hashTurnText(text) });
-const sameTurn = (left, right) => left.role === right.role && left.textHash === right.textHash;
-
-function placesOf(part, whole) {
-  const places = [];
-  for (let start = 0; start + part.length <= whole.length; start += 1) {
-    if (part.every((turn, index) => sameTurn(turn, whole[start + index]))) places.push(start);
-  }
-  return places;
-}
+const asSequenceTurn = (turn) => ({ role: turn.role, textHash: turn.textHash || hashTurnText(turn.text) });
+const turnSignature = (turn) => `${turn.role}:${turn.textHash}`;
 
 // Prompt delivery compares letters and digits only, so a prompt with neither
 // ("???") is compared whole.
@@ -64,22 +64,38 @@ export function evaluateKimiTurnProgression({ baseline, currentTurns = [], expec
   const now = currentTurns.map(asSequenceTurn);
   const unproved = (reason, extra = {}) => ({ verified: false, reason, promptShown: false, ...extra });
 
-  let overlap = Math.min(before.length, now.length);
-  while (overlap > 0 && !before.slice(-overlap).every((turn, index) => sameTurn(turn, now[index]))) overlap -= 1;
+  const beforeKeys = before.map(turnSignature);
+  const nowKeys = now.map(turnSignature);
+  const { longest: overlap } = suffixPrefixOverlap(beforeKeys, nowKeys);
   if (before.length && !overlap) return unproved('earlier_turns_changed');
-  if (overlap < before.length && placesOf(before.slice(-overlap), before).length > 1) return unproved('earlier_turns_ambiguous');
+  if (overlap < before.length && findSequencePlaces(beforeKeys, beforeKeys, {
+    needleStart: before.length - overlap,
+    needleLen: overlap,
+    maxMatches: 2
+  }).length > 1) {
+    return unproved('earlier_turns_ambiguous');
+  }
   const placed = { overlapTurns: overlap, droppedTurns: before.length - overlap };
 
   const prompt = String(expectedUserText || '');
-  const added = currentTurns.slice(overlap);
-  if (!added.length) return unproved('prompt_not_shown', placed);
+  const addedCount = currentTurns.length - overlap;
+  if (addedCount <= 0) return unproved('prompt_not_shown', placed);
+  const firstAdded = currentTurns[overlap];
   // One prompt was sent, so its turn comes directly after the earlier ones.
-  if (!prompt.trim() || added[0].role !== 'user' || !showsPrompt(added[0].text, prompt)) return unproved('next_turn_is_not_the_prompt', placed);
-  if (before.slice(0, before.length - overlap).some((turn) => sameTurn(turn, now[overlap]))) return unproved('prompt_equals_a_dropped_turn', placed);
+  if (!prompt.trim() || firstAdded.role !== 'user' || !showsPrompt(firstAdded.text, prompt)) {
+    return unproved('next_turn_is_not_the_prompt', placed);
+  }
+  const droppedCount = before.length - overlap;
+  const promptKey = nowKeys[overlap];
+  for (let i = 0; i < droppedCount; i += 1) {
+    if (beforeKeys[i] === promptKey) return unproved('prompt_equals_a_dropped_turn', placed);
+  }
   const shown = { ...placed, promptShown: true, userIndex: overlap };
-  if (added.slice(1).some((turn) => turn.role === 'user')) return unproved('another_prompt_followed', shown);
-  if (added.length === 1) return unproved('answer_not_shown', shown);
-  return { verified: true, reason: null, ...shown, assistantIndex: now.length - 1, answerTextHash: now.at(-1).textHash };
+  for (let i = overlap + 1; i < currentTurns.length; i += 1) {
+    if (currentTurns[i].role === 'user') return unproved('another_prompt_followed', shown);
+  }
+  if (addedCount === 1) return unproved('answer_not_shown', shown);
+  return { verified: true, reason: null, ...shown, assistantIndex: now.length - 1, answerTextHash: now[now.length - 1].textHash };
 }
 
 const sequenceOf = (read) => ({
@@ -90,7 +106,11 @@ const sequenceOf = (read) => ({
 const refusalIn = (notice) => (notice && KIMI_REFUSAL_NOTICES.some((pattern) => pattern.test(notice)) ? sanitizeBrowserText(notice) : null);
 
 export function createKimiAdapter({ profile = kimiProfile } = {}) {
-  const selectors = Object.freeze({ ...kimiPageSelectors(profile), ...kimiPickerSelectors(profile) });
+  const selectors = profile?.anchors instanceof Map
+    ? selectorsFromProfile(profile, {
+        sendDisabled: [...profile.selectorsFor('send-disabled'), ...profile.selectorsFor('stop-button')]
+      })
+    : Object.freeze({ ...kimiPageSelectors(profile), ...kimiPickerSelectors(profile) });
   const picker = createKimiPicker({ profile, selectors });
   const capture = createKimiCapture({ profile, selectors });
 
@@ -155,18 +175,15 @@ export function createKimiAdapter({ profile = kimiProfile } = {}) {
   };
 
   // Kimi keeps Send disabled while it processes files, which took longer than
-  // a few seconds live. The composer, its files, the picker and the page
-  // itself can change in that time, so each is read again before the click.
-  async function awaitSendReady(ctx, { prompt, baseline, confirmedPicker, attachmentReport }) {
+  // a few seconds live. The composer, its files and the page itself can change
+  // in that time, so each is read again before the click (picker confirmation
+  // runs once immediately afterwards in ProviderCore).
+  async function awaitSendReady(ctx, { prompt, baseline, attachmentReport }) {
     requireSend(await waitUntil(ctx, () => readSend(ctx), usableSend, ctx.timings.sendEnableMs));
     const identity = ctx.submission?.scopedIdentity;
     const location = conversationAt(await ctx.page.getUrl());
     if (identity && !(location && sameConversationIdentity(identityFromOwnedLocation(ctx.profileNamespace, location), identity))) {
       throw kimiError('conversation_scope_mismatch', { reason: 'page_left_the_conversation' });
-    }
-    if (confirmedPicker) {
-      const picked = await picker.readConfirmationLabel(ctx, { confirmedPicker });
-      if (!picked.ok) throw pickerError('picker_confirmation_failed', { vendorId: 'kimi', reason: picked.reason, availableOptions: picked.availableOptions });
     }
     const staged = await ctx.evalScript(readComposer, selectors);
     const mismatch = compareStagedPrompt(prompt, staged.text, { usesValue: staged.usesValue });
@@ -187,9 +204,19 @@ export function createKimiAdapter({ profile = kimiProfile } = {}) {
     // dropped turns from the top adds nothing to it, and one that changed no
     // longer says what came before this prompt.
     const latest = await readBaseline(ctx);
-    if (placesOf(baseline.turns, latest.turns).length) Object.assign(baseline, latest);
-    else if (!placesOf(latest.turns, baseline.turns).includes(baseline.turns.length - latest.turns.length)) {
-      throw kimiError('conversation_navigation_changed', { reason: 'earlier_turns_changed_before_send' });
+    const baseKeys = baseline.turns.map(turnSignature);
+    const latestKeys = latest.turns.map(turnSignature);
+    if (findSequencePlaces(latestKeys, baseKeys, { maxMatches: 1 }).length) {
+      Object.assign(baseline, latest);
+    } else {
+      const offset = baseKeys.length - latestKeys.length;
+      let isSuffix = latestKeys.length > 0 && offset >= 0;
+      for (let i = 0; isSuffix && i < latestKeys.length; i += 1) {
+        if (baseKeys[offset + i] !== latestKeys[i]) isSuffix = false;
+      }
+      if (!isSuffix) {
+        throw kimiError('conversation_navigation_changed', { reason: 'earlier_turns_changed_before_send' });
+      }
     }
     baseline.expectedUserText = prompt;
     baseline._awaitSendReadyDone = true;

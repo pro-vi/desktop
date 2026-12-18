@@ -189,19 +189,6 @@ export function readTurns(a, h) {
       error: !!h.first(a.answerError, last),
       idle: !!h.first(a.idle, last)
     };
-    if (a.withImages) {
-      lastAssistant.images = h.all(a.imageOutput, last).map((item) => {
-        const img = h.all(a.imageOutputImg, item)[0] || null;
-        const width = Number(img?.naturalWidth || 0);
-        return {
-          loaded: !!img && !!String(img.getAttribute('src') || '').trim() && !!img.complete && width > 0,
-          width,
-          height: Number(img?.naturalHeight || 0),
-          download: h.all(a.imageDownload, item).length > 0
-        };
-      });
-      if (a.withTurnText) lastAssistant.turnText = h.textOf(last).slice(0, 2000);
-    }
   }
   const notice = h.first(a.notice);
   return {
@@ -250,15 +237,6 @@ export function readAttachments(a, h) {
   return { items, errorTexts };
 }
 
-export function readLastUserAttachments(a, h) {
-  const users = h.all(a.userTurn);
-  const turn = users[users.length - 1];
-  if (!turn) return { items: [] };
-  const nodes = h.all(a.turnAttachmentItem, turn);
-  const outermost = nodes.filter((node) => !nodes.some((other) => other !== node && other.contains(node)));
-  return { items: outermost.map((node) => ({ text: h.textOf(node).replace(/\s+/g, ' ').trim().slice(0, 200) })) };
-}
-
 export function injectFiles(a, h) {
   const inputs = h.all(a.fileInput).filter((node) => String(node.getAttribute('type') || '').toLowerCase() === 'file');
   if (!inputs.length) return { ok: false, reason: 'file_input_not_found' };
@@ -273,21 +251,6 @@ export function injectFiles(a, h) {
   input.dispatchEvent(new Event('input', { bubbles: true }));
   input.dispatchEvent(new Event('change', { bubbles: true }));
   return { ok: true };
-}
-
-export function locateImageDownload(a, h) {
-  const turns = h.all(a.assistantTurn);
-  const turn = turns[turns.length - 1];
-  const item = turn ? h.all(a.imageOutput, turn)[a.index] : null;
-  if (!item) return { found: false };
-  item.scrollIntoView?.({ block: 'center' });
-  const img = h.all(a.imageOutputImg, item)[0] || null;
-  const button = h.first(a.imageDownload, item);
-  return {
-    found: !!button,
-    rect: button ? h.rectOf(button) : null,
-    image: img && h.visible(img) ? h.rectOf(img) : null
-  };
 }
 
 export function readPageText(a) {

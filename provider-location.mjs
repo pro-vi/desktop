@@ -1,10 +1,24 @@
-import crypto from 'node:crypto';
 import {
   PROVIDER_DESCRIPTORS,
   detectProviderFromUrl,
   getProviderDescriptor,
   isSupportedProviderId
 } from './providers/descriptors.mjs';
+import {
+  chatKeyFromCanonicalUrl,
+  hasExactKeys,
+  parseHttpsProviderUrl,
+  requireConversationUrl,
+  validateProviderConversationId
+} from './providers/location-helpers.mjs';
+
+export {
+  chatKeyFromCanonicalUrl,
+  hasExactKeys,
+  parseHttpsProviderUrl,
+  requireConversationUrl,
+  validateProviderConversationId
+};
 
 function locationError(code, data = {}) {
   const error = new Error(code);
@@ -212,5 +226,5 @@ export function derivedChatKey(chatUrl, { provider = null } = {}) {
   if (!target) {
     throw locationError('invalid_provider_url', { field: 'chatUrl', reason: 'missing_url' });
   }
-  return `chat-${crypto.createHash('sha256').update(target.chatUrl).digest('hex').slice(0, 16)}`;
+  return chatKeyFromCanonicalUrl(target.chatUrl);
 }
