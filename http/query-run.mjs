@@ -162,8 +162,7 @@ export const logicalQueryRequest = ({
   modeIntent,
   modelIntent,
   pickerIntent = null,
-  oneShot = false,
-  isChatGpt = !oneShot
+  isChatGpt = true
 }) => {
   const normalizedMode = !isChatGpt ? trimOrNull(modeIntent) : normalizeChatGptModeIntent(modeIntent, { fallback: null });
   const normalizedModel = trimOrNull(modelIntent ?? pickerIntent?.model);
@@ -412,7 +411,7 @@ export function createQueryRun({
   requireLiveContinuationBinding, publishRunTranscript, awaitRunTranscriptTerminal, persistKeyLocation,
   markRunStatusUnconfirmed, runsReady, createRunRecord, patchRunRecord, runSubmissionRecorder, runRecordForId,
   activeQueries, outcomeFromError, throwRunFailure, durableRunFinalizeFromOutcome, resolveRunTab, ensureRunLocation,
-  assertResearchTab, finalizeResearchOutputs, oneShotImageArgs, finalizeQueryOutputs, setActiveQuery,
+  assertResearchTab, finalizeResearchOutputs, providerImageArgs, finalizeQueryOutputs, setActiveQuery,
   scopesForListedTab, distinctScopes, reserveOperationScopes, releaseOperationScopes, assertTabNotBusy,
   patchActiveQuery, setLastOutcome, clearActiveQuery, assertProviderSendAllowed, withProviderSlot,
   getRunRecordOrThrow, talkDotAction
@@ -520,7 +519,7 @@ export function createQueryRun({
         onProgress: (patch) => patchActiveQuery(tabId, patch),
         recordSubmission,
         imageGeneration,
-        ...(await oneShotImageArgs({ runId: op.id, tabMeta, imageGeneration, maxImages })),
+        ...(await providerImageArgs({ runId: op.id, tabMeta, imageGeneration, maxImages })),
         ...(!isChatGpt && nonChatTargetChatUrl ? { chatUrl: nonChatTargetChatUrl } : {}),
         ...(effectiveScopeId ? { expectedProfileScopeId: effectiveScopeId } : {}),
         modeIntent,

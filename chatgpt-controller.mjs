@@ -601,7 +601,7 @@ export class ChatGPTController {
       }
       throw new Error('dot_delivery_unconfirmed');
     } catch (error) {
-      // http-api.mjs takes this run's submission from its saved checkpoint.
+      // http/dot-messages.mjs and http/run-outcomes.mjs take this run's submission from its saved checkpoint.
       throw stampRunFailure(error, run);
     } finally {
       this.currentRun = null;

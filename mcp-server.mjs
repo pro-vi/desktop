@@ -7,7 +7,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 
 import { locationFromConversationUrl } from './provider-location.mjs';
-import { SUPPORTED_PROVIDER_IDS } from './providers/descriptors.mjs';
+import { PROVIDER_DESCRIPTORS, SUPPORTED_PROVIDER_IDS } from './providers/descriptors.mjs';
 import { assertNoForbiddenSecrets, detectForbiddenSecret, sanitizeBrowserText } from './privacy-projection.mjs';
 import { DOT_OPERATION_SCHEMAS, parseDotOperationRequest, parseDotMessageBatch, parseDotDelivery, parseDotRunFields } from './chatgpt-recipient.mjs';
 import { waitForDotMessages } from './dot-message-waiter.mjs';
@@ -1035,17 +1035,17 @@ registerTool(
       model: z.string().optional().describe('Target vendor hint for tab selection (e.g., "chatgpt" or "claude"); does not switch the provider UI model picker.'),
       tabId: z.string().optional().describe('Tab/session id to use (for parallel jobs).'),
       key: z.string().optional().describe('Stable tab key (e.g., project name); creates a tab if missing.'),
-      chatUrl: z.string().optional().describe('ChatGPT conversation or shared-chat URL to continue. Mutually exclusive with projectUrl; suppresses saved/default project routing.'),
+      chatUrl: z.string().optional().describe('ChatGPT, Gemini, or Kimi conversation URL to continue (shared-chat /share/... URLs are ChatGPT-only). Mutually exclusive with projectUrl; suppresses saved/default project routing.'),
       liveSourceId: z.string().regex(LIBRARY_LOCAL_ID_PATTERN).optional()
         .describe('Tracked Transcript Library source id returned with sourceKey and conversationUrl; enables fail-closed live continuation validation.'),
       projectUrl: z.string().optional().describe('ChatGPT Project URL (e.g., https://chatgpt.com/g/g-p-{id}/project). Routes conversations into the project.'),
       modeIntent: z.string().optional().describe('Legacy reasoning/mode alias (ChatGPT: extended-pro, thinking, instant, none; Gemini: fast, thinking, pro, deeper, code; Kimi: instant, k2.8-preview, k3, k3.1-pro). Prefer explicit modelIntent/effort/surface/fast discovered via agentify_provider_options for exact control.'),
-      modelIntent: z.string().optional().describe('Explicit provider UI model label for this query (discovered live via agentify_provider_options across ChatGPT, Gemini, and Kimi, plus legacy aliases gpt-5.5-pro / gpt-5.4-pro). Fails closed before sending if unavailable or unconfirmed.'),
+      modelIntent: z.string().optional().describe('Explicit provider UI model label for this query (discovered live via agentify_provider_options across ChatGPT, Gemini, and Kimi). Fails closed before sending if unavailable or unconfirmed.'),
       effort: z.union([z.string(), z.number().int().min(0).max(20)]).optional().describe('Explicit thinking/power effort level or zero-based slider index (e.g. 0 for Instant, "High", "Light", "Pro", "Minimal", "Medium"). Fails closed if ambiguous or incompatible with the chosen model.'),
       surface: z.enum(['chat', 'work']).optional().describe('ChatGPT workspace surface pin ("chat" or "work"). Fails closed if incompatible with the selected model or Deep Research.'),
-      fast: z.boolean().optional().describe('Explicit ChatGPT Fast checkbox toggle (true or false). Fails closed on models/providers that do not support Fast.'),
+      fast: z.boolean().optional().describe('Explicit ChatGPT Fast checkbox toggle (true or false). Passing fast=true fails closed on models/providers without a Fast control; fast=false is allowed as a no-op with unverified/no_fast_control provenance.'),
       bundleName: z.string().optional().describe('Named context bundle to merge into this query before sending.'),
-      prompt: z.string().describe('Prompt to send to ChatGPT.'),
+      prompt: z.string().describe('Prompt to send to the selected provider (ChatGPT, Gemini, or Kimi).'),
       promptPrefix: z.string().optional().describe('Optional reusable instruction block prepended before packed context and prompt.'),
       attachments: z.array(z.string()).optional().describe('Local file paths to upload before sending the prompt.'),
       contextPaths: z.array(z.string()).optional().describe('Local files/folders to pack into the prompt and/or attach automatically.'),
@@ -1391,12 +1391,12 @@ registerTool(
   'agentify_read_conversation',
   {
     description:
-      'Read a complete ChatGPT conversation into Agentify private storage and return its local transcriptPath, integrity metadata, and a bounded inline preview. Pass chatUrl to read a specific conversation; Agentify navigates there read-only and never sends a prompt, so reading cannot add a turn. Without chatUrl the active tab is read. servedUrl is the page the tab served after the capture. When chatUrl names a conversation (not a shared link), the read fails with read_location_mismatch and saves nothing unless the tab is confirmed to have ended on that conversation. complete describes browser capture completeness; previewTruncated describes only the inline preview. artifactInventory has its own complete/partial status because file-card coverage is independent from transcript text coverage. An incomplete read (complete=false) is returned as an error with no inline preview: its capture, which can lack turns, is saved at transcriptPath when it holds any text.',
+      'Read a complete ChatGPT, Gemini, or Kimi conversation into Agentify private storage and return its local transcriptPath, integrity metadata, and a bounded inline preview. Pass chatUrl to read a specific conversation; Agentify navigates there read-only and never sends a prompt, so reading cannot add a turn. Without chatUrl the active tab is read. servedUrl is the page the tab served after the capture. When chatUrl names a conversation (not a ChatGPT shared link), the read fails with read_location_mismatch and saves nothing unless the tab is confirmed to have ended on that conversation. complete describes browser capture completeness; previewTruncated describes only the inline preview. On ChatGPT, artifactInventory has its own complete/partial status because file-card coverage is independent from transcript text coverage. An incomplete read (complete=false) is returned as an error with no inline preview: its capture, which can lack turns, is saved at transcriptPath when it holds any text.',
     inputSchema: {
-      model: z.string().optional().describe('Target vendor hint for tab selection. Use ChatGPT for complete conversation capture.'),
+      model: z.string().optional().describe('Target vendor hint for tab selection ("chatgpt", "gemini", or "kimi").'),
       tabId: z.string().optional().describe('Tab/session id to use.'),
       key: z.string().optional().describe('Stable tab key; creates a tab if missing.'),
-      chatUrl: z.string().optional().describe('ChatGPT conversation or shared-chat URL to read. Navigates the tab before capturing, without sending anything to the conversation.'),
+      chatUrl: z.string().optional().describe('ChatGPT, Gemini, or Kimi conversation URL (or ChatGPT shared-chat /share/... URL) to read. Navigates the tab before capturing, without sending anything to the conversation.'),
       maxChars: z.number().optional().describe('Maximum inline preview characters to return for a complete read. Defaults to 20000; an incomplete read returns no preview. The rendered capture remains available at transcriptPath.')
     }
   },
@@ -1422,9 +1422,9 @@ registerTool(
   'agentify_download_conversation_artifacts',
   {
     description:
-      'Download selected user attachments or assistant file/image artifacts from a ChatGPT, Gemini, or Kimi conversation. Pass fileKey/artifactKey values (ca2_ or legacy ca1_) returned by agentify_query_transcript or agentify_read_conversation. Agentify revalidates conversation identity and assetFingerprint against the live page, downloads through the authenticated browser session without opening a native Save dialog, updates the local artifact index without mutating immutable snapshot hashes, and returns one outcome per requested key.',
+      'Download selected conversation files/images from ChatGPT (user attachments and assistant files/images) or Gemini (generated assistant images only; Gemini user attachments and all Kimi conversations are unsupported). Pass fileKey/artifactKey values (ca2_ or legacy ChatGPT ca1_) returned by agentify_query_transcript or agentify_read_conversation. Agentify revalidates conversation identity and assetFingerprint against the live page, downloads through the authenticated browser session without opening a native Save dialog, updates the local artifact index without mutating immutable snapshot hashes, and returns one outcome per requested key.',
     inputSchema: {
-      model: z.string().optional().describe('Target vendor hint for tab selection ("chatgpt", "gemini", "kimi").'),
+      model: z.string().optional().describe('Target vendor hint for tab selection ("chatgpt" or "gemini").'),
       tabId: z.string().optional().describe('Tab/session id to use.'),
       key: z.string().optional().describe('Stable tab key; creates a tab if missing.'),
       chatUrl: z.string().optional().describe('Canonical conversation URL containing the inventoried files.'),
@@ -1615,12 +1615,12 @@ registerTool(
 registerTool(
   'agentify_track_transcript',
   {
-    description: 'Track the exact owned ChatGPT conversation already open on an existing keyed tab.',
+    description: 'Track the exact owned ChatGPT, Gemini, or Kimi conversation already open on an existing keyed tab.',
     inputSchema: z.object({
       label: transcriptSourceLabelSchema.describe('Local display label. It is never returned through MCP.'),
       tags: transcriptSourceTagsSchema.describe('Local tags. They are never returned through MCP.'),
       key: transcriptSourceKeySchema.describe('Existing Agentify tab key for the open owned conversation.'),
-      profileScopeId: z.string().regex(PROFILE_SCOPE_ID_PATTERN).describe('Stable local ChatGPT profile scope id.')
+      profileScopeId: z.string().regex(PROFILE_SCOPE_ID_PATTERN).describe('Stable local provider profile scope id.')
     }).strict()
   },
   async ({ label, tags, key, profileScopeId }) => {
@@ -2128,10 +2128,14 @@ registerTool(
       runId,
       next: 'call agentify_wait_run with this runId; on Gemini its outputManifest.images lists the saved images, on ChatGPT then call agentify_download_images on the same tab or key'
     })).catch(rethrowRunError);
-    // A one-shot site (Gemini) saved its full-size images during the run;
-    // its tab has no latest-image download to call afterwards.
-    if (q.result?.meta?.oneShot) {
-      const manifest = q.result.meta.outputManifest || {};
+    // Providers that save full-size images inline during the run (e.g. Gemini)
+    // list them in outputManifest.images and have no latest-image download afterwards.
+    const inlineVendor = String(q.result?.meta?.vendorId || model || '').trim().toLowerCase();
+    const manifest = q.result?.meta?.outputManifest || {};
+    if (
+      (Object.hasOwn(PROVIDER_DESCRIPTORS, inlineVendor) && PROVIDER_DESCRIPTORS[inlineVendor].savesRunImagesInline) ||
+      Array.isArray(manifest.images)
+    ) {
       const structuredContent = {
         runId: q.runId || runId,
         text: q.result?.text || '',

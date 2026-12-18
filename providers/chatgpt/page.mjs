@@ -27,7 +27,7 @@ export function chatSurfaceActivationError(surface, attempts = []) {
     reason: surface?.reason || 'chat_surface_unconfirmed',
     attempts,
     state: surface || null,
-    hint: 'Agentify sends only in Chat. Use a Chat conversation or start a new one.'
+    hint: 'Agentify sends only on a ChatGPT surface (Chat or unified Work under ChatGPT mode, not Codex or legacy Composer-mode Work). Use a ChatGPT conversation or start a new one.'
   };
   return error;
 }

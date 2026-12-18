@@ -71,7 +71,6 @@ function engineController(queryImpl) {
   const calls = { query: [], send: [], navigate: [] };
   return {
     calls,
-    engine: 'oneshot',
     runExclusive: async (fn) => await fn(),
     navigate: async (url) => { calls.navigate.push(url); },
     ensureReady: async () => ({ promptVisible: true }),
@@ -91,7 +90,6 @@ test('oneshot-http: a Kimi query writes the Markdown answer, plain text, sources
   const controller = engineController(async () => ({
     text: 'Answer with [a link](https://example.org/a).\n\n## Sources\n\n2. [News](https://news.example.com/b)',
     meta: {
-      oneShot: true,
       completionEvidence: { source: 'assistant-node', observedAt: 1 },
       conversationUrl: 'https://www.kimi.ai/chat/d4ofake',
       freshChatUrl: 'https://www.kimi.ai/',
@@ -189,7 +187,7 @@ test('oneshot-http: a mode the Kimi page could not confirm ends the run as Mode 
 });
 
 test('oneshot-http: a Kimi result without completion evidence is not saved as an answer', async (t) => {
-  const controller = engineController(async () => ({ text: 'Looks like an answer', meta: { oneShot: true, plainText: 'x', sources: [] } }));
+  const controller = engineController(async () => ({ text: 'Looks like an answer', meta: { plainText: 'x', sources: [] } }));
   const { port } = await startWithController(t, controller);
   const response = await req({ port, method: 'POST', pth: '/query', body: { prompt: 'p', vendorId: 'kimi', key: 'bench-kimi' } });
   assert.notEqual(response.status, 200);
@@ -217,7 +215,6 @@ test('oneshot-http: a Kimi answer whose model the page did not show is labeled m
   const controller = engineController(async () => ({
     text: 'Answer',
     meta: {
-      oneShot: true,
       completionEvidence: { source: 'assistant-node', observedAt: 1 },
       plainText: 'Answer',
       sources: [],
@@ -237,7 +234,7 @@ test('oneshot-http: a Kimi answer whose model the page did not show is labeled m
 test('oneshot-http: an unread tool use is saved as unread with its reason, never as an empty list', async (t) => {
   const controller = engineController(async () => ({
     text: 'Answer',
-    meta: { oneShot: true, completionEvidence: { source: 'assistant-node', observedAt: 1 }, plainText: 'Answer', sources: [], toolUse: { state: 'unread', reason: 'tool_flow_did_not_expand', steps: null } }
+    meta: { completionEvidence: { source: 'assistant-node', observedAt: 1 }, plainText: 'Answer', sources: [], toolUse: { state: 'unread', reason: 'tool_flow_did_not_expand', steps: null } }
   }));
   const { port } = await startWithController(t, controller);
   const response = await req({ port, method: 'POST', pth: '/query', body: { prompt: 'p', vendorId: 'kimi', key: 'bench-kimi' } });
@@ -251,7 +248,6 @@ test('oneshot-http: a model that changed after Send is labeled mode downgraded',
   const controller = engineController(async () => ({
     text: 'Answer',
     meta: {
-      oneShot: true,
       completionEvidence: { source: 'assistant-node', observedAt: 1 },
       plainText: 'Answer',
       sources: [],
@@ -300,7 +296,6 @@ test('oneshot-http: the record keeps the engine\'s repairs and capture notes, an
   const controller = engineController(async () => ({
     text: 'Answer',
     meta: {
-      oneShot: true,
       completionEvidence: { source: 'assistant-node', observedAt: 1 },
       plainText: 'Answer',
       sources: [],
@@ -384,7 +379,6 @@ function imageResult({ images }) {
   return {
     text: images.map((image) => `![${image.name}](<${image.path}>)`).join('\n'),
     meta: {
-      oneShot: true,
       completionEvidence: { source: 'image-output', observedAt: 1 },
       conversationUrl: 'https://gemini.google.com/app/25456718fcb2c7ae',
       freshChatUrl: 'https://gemini.google.com/app',

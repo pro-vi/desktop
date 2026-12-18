@@ -53,21 +53,22 @@ removed. Live journeys send to ChatGPT and need the maintainer's consent per pro
   restart the app, and retrieve identical diagnostics through MCP. This checks
   failure evidence only. [Probe](probes/2026-10-22-attachment-failure-evidence.md).
 
-- **LIVE-ONESHOT** — one fresh-chat `agentify_query` per site on the one-shot engine
-  (ADR 0017), sent and awaited through public MCP (`agentify_query`, then
+- **LIVE-ONESHOT** — one fresh-chat `agentify_query` per non-ChatGPT site on `ProviderCore`
+  (ADR 0020; Gemini and Kimi), sent and awaited through public MCP (`agentify_query`, then
   `agentify_wait_run`), with the strongest mode the page will serve, eight attached
   synthetic case files and a multi-line prompt. Pass: `success` with an `assistant-node`
   receipt; every attachment matched; prompt delivery complete; Markdown answer,
   `sources.json` and `tool_use.json` saved; the page's model and mode recorded. A mode
   the site does not offer is refused before any page work.
   [Probe](probes/2026-11-18-oneshot-gemini-kimi-live.md).
-- **LIVE-ONESHOT-IMAGE** — `agentify_image_gen` with `model: "gemini"` through public
-  MCP on a signed-in Gemini account: three illustration prompts plus one reference-image
-  request with the image attached. Pass: `success` with an `image-output` receipt; the
-  "Create image" tool confirmed on before typing and before Send; at least one full-size
-  image saved in the run's artifacts and listed in `outputManifest.images` with the
-  pixel size read from the file; prompt delivery complete; the reference matched as an
-  attachment. [Probe](probes/2026-12-09-gemini-image-generation.md).
+- **LIVE-ONESHOT-IMAGE** — `agentify_image_gen` with `model: "gemini"` on `ProviderCore`
+  (ADR 0020) through public MCP on a signed-in Gemini account: three illustration prompts
+  plus one reference-image request with the image attached. Pass: `success` with an
+  `image-output` receipt; the "Create image" tool confirmed on before typing and before
+  Send; at least one full-size image saved in the run's artifacts and listed in
+  `outputManifest.images` with the pixel size read from the file; prompt delivery
+  complete; the reference matched as an attachment.
+  [Probe](probes/2026-12-09-gemini-image-generation.md).
 
 ## Method matrix
 
@@ -127,9 +128,9 @@ removed. Live journeys send to ChatGPT and need the maintainer's consent per pro
 | `agentify_shutdown` | LOCAL-ADMIN | 1 | The desktop exits cleanly; a later authenticated MCP method starts a different server id. | ✅ | 2026-11-30 at `46f9974`: `e2e-mcp-local-state` receipt verified again, 12 of 12 assertions, once the script compared the listed methods with the catalog and not with a stale count of 47; a public shutdown of the idle app was followed by a status call under a new server id. [Evidence](probes/2026-11-30-answer-mode-read-repeats.md). `e2e-mcp-local-state` receipt; 2026-10-12: immediate public status relaunched twice while the old process was still exiting. New server identities verified. [Restart evidence](probes/2026-10-11-response-mode-metadata.md#native-editing-and-immediate-restart--2026-10-12). |
 | `agentify_rotate_token` | LOCAL-ADMIN | 1 | Rotation succeeds; the old token receives 401 and a fresh MCP connection succeeds with the new token. | ✅ | `e2e-mcp-local-state` receipt |
 
-## One-shot sites
+## Multi-provider sites (Gemini and Kimi)
 
-`agentify_query` on the one-shot engine has one row per site. It is still a single
+`agentify_query` on `ProviderCore` (ADR 0020) has one row per non-ChatGPT site. It is still a single
 method in the matrix above, whose row covers ChatGPT.
 
 | Site | Journey | Observable pass condition | 2026-11-18 | Evidence |

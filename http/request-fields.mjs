@@ -66,7 +66,7 @@ export function normalizeVendorToken(value) {
 // The mode a retry is asked to use instead of the run's own; undefined when
 // none is named. For ChatGPT, none skips selection as on a query, and a value
 // naming no ChatGPT mode is refused before anything is reserved, with the code
-// a one-shot site gives a mode it does not offer. Other vendors take their own
+// a non-ChatGPT provider gives a mode it does not offer. Other vendors take their own
 // mode names, lowercased as their queries take them.
 export function retryModeIntentOverride(value, { vendorId = null } = {}) {
   const token = trimOrNull(value);

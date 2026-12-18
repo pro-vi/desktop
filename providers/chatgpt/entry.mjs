@@ -245,7 +245,9 @@ export async function ensureReady(page, run, blockedState, options = {}) {
   );
 }
 
-// Every ChatGPT send requires Chat, independently of reasoning selection.
+// Every ChatGPT send requires a ChatGPT surface (Chat or unified Work under
+// ChatGPT mode, never Codex or legacy Composer-mode Work), independently of
+// reasoning selection.
 export async function ensureChat(
   page,
   run,

@@ -28,7 +28,7 @@ One shared parser (`parsePickerRequest` in `picker-contract.mjs`) serves HTTP, M
 - **`surface`:** workspace surface (`ChatGPT`: `"chat" | "work"`; `Gemini` / `Kimi`: `"chat"`). Tool workflows (`imageGeneration`, `research` / Deep Research, `canvas`) remain explicit workflow/tool flags rather than overloaded into Chat vs Work surface state:
   - On ChatGPT, omitting `surface` allows either Chat or Work (refusing Codex). Explicit `surface: "chat"` requires `isWorkConversation === false`; explicit `surface: "work"` requires `isWorkConversation === true`. Any incompatible combination (e.g. `surface: "chat"` with Work-only `GPT-6.3 Astra`, or `research` combined with an explicit Work-only `modelIntent` or `surface: "work"` pin where Work-to-Instant switching would violate the caller's pin) **fails closed before Send** with `surface_incompatible_with_model`.
   - On Gemini, Deep Research stays refused until a final-report completion contract exists (ADR 0017).
-- **`fast`:** optional boolean (`true` or explicit `false`, never coerced away) for ChatGPT's `Fast` checkbox. Passing `fast` where no `Fast` control exists fails closed with `fast_toggle_unsupported`.
+- **`fast`:** optional boolean (`true` or explicit `false`, never coerced away) for ChatGPT's `Fast` checkbox. Passing `fast: true` where no `Fast` control exists fails closed with `fast_toggle_unsupported`; passing `fast: false` where no `Fast` control exists is allowed as a no-op and recorded with `status: 'unverified', source: 'no_fast_control'`.
 
 ### 2. Conditionally aware live discovery (`listOptions`)
 
@@ -82,7 +82,7 @@ Negative:
 
 ## References
 
-- `picker-contract.mjs`, `providers/chatgpt/picker-v2.mjs`, `providers/chatgpt/picker.mjs`, `providers/gemini/picker.mjs`, `providers/kimi/picker.mjs`
+- `picker-contract.mjs`, `providers/chatgpt/picker.mjs`, `providers/gemini/picker.mjs`, `providers/kimi/picker.mjs`
 - `chatgpt-mode-intent.mjs`, `chatgpt-response-mode.mjs`, `chatgpt-ui-primitives.mjs`, `mcp-server.mjs`, `mcp-tool-profile.mjs`
 - Superseded ADR: `docs/adr/0005-pin-only-the-chatgpt-intelligence-axis.md`
 - Related ADRs: ADR 0004, ADR 0018, ADR 0020

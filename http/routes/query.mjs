@@ -533,7 +533,6 @@ export function createQueryRoutes({
             modeIntent,
             modelIntent,
             pickerIntent: effectivePickerIntent,
-            oneShot: !isChatGpt,
             isChatGpt
           })
         });

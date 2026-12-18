@@ -1,11 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import {
   ALL_MCP_TOOL_NAMES,
   MCP_TOOL_PROFILES,
   resolveMcpToolProfile
 } from '../mcp-tool-profile.mjs';
+
+const repoDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 test('mcp tool profiles default to the full compatibility surface', () => {
   const resolved = resolveMcpToolProfile({ argv: [], env: {} });
@@ -78,4 +83,13 @@ test('mcp tool profiles fail fast with valid choices', () => {
     () => resolveMcpToolProfile({ argv: ['--tool-profile', 'mystery'], env: {} }),
     /invalid_tool_profile:mystery; valid=full,core,library,browser,context,operations,media,admin/
   );
+});
+
+test('mcp tool profiles: README core profile inventory lists every core tool', async () => {
+  const readme = await fs.readFile(path.join(repoDir, 'README.md'), 'utf8');
+  const coreLine = readme.split('\n').find((line) => /^- `core`(?:\s|:)/.test(line.trim()));
+  assert.ok(coreLine, 'expected a `- `core`` profile line in README.md');
+  const listedTools = [...coreLine.matchAll(/`(agentify_[a-z0-9_]+)`/g)].map((match) => match[1]);
+  assert.deepEqual(new Set(listedTools), new Set(MCP_TOOL_PROFILES.core));
+  assert.equal(listedTools.length, MCP_TOOL_PROFILES.core.length);
 });

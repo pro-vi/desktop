@@ -10992,7 +10992,7 @@ test('http-api: a Chat surface refusal names its reason and the page it saw', as
         reason: 'chat_surface_unconfirmed',
         attempts: [],
         state: { active: false, action: 'none', reason: 'chat_surface_unconfirmed', mode: null, composerLabel: 'New chat in Agentify' },
-        hint: 'Agentify sends only in Chat. Use a Chat conversation or start a new one.'
+        hint: 'Agentify sends only on a ChatGPT surface (Chat or unified Work under ChatGPT mode, not Codex or legacy Composer-mode Work). Use a ChatGPT conversation or start a new one.'
       };
       throw err;
     },
@@ -11006,7 +11006,7 @@ test('http-api: a Chat surface refusal names its reason and the page it saw', as
   const runId = (await req({ port, token: 'secret', method: 'POST', pth: '/runs/list', body: {} })).data.runs[0].id;
   const run = (await req({ port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId } })).data.run;
   assert.equal(run.label, 'Chat mode required');
-  assert.equal(run.detail, 'Agentify sends only in Chat. Use a Chat conversation or start a new one. (chat_surface_unconfirmed; composer=New chat in Agentify)');
+  assert.equal(run.detail, 'Agentify sends only on a ChatGPT surface (Chat or unified Work under ChatGPT mode, not Codex or legacy Composer-mode Work). Use a ChatGPT conversation or start a new one. (chat_surface_unconfirmed; composer=New chat in Agentify)');
 });
 
 // A real TabManager over stub windows, wired to the server as main.mjs wires

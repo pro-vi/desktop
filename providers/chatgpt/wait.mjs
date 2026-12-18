@@ -48,13 +48,13 @@ const IMAGE_THINKING_LINE_RE = /(^|(?:\\n)|\n)\s*thinking(?:\s*(?:\\n|\n|$))/i;
 
 // Completion evidence: the controller's decision that a captured provider
 // surface is final output for this run, not transient progress. HTTP accepts
-// query/research output only when this is present (O1/O2). The closed source
+// query/research output only when this is present. The closed source
 // set names where finality came from; transient, error, and timeout paths
 // never construct one.
 // Progress-only assistant labels: surfaces whose entire text is a known
 // provider progress state. Exact equality after whitespace collapse (with an
 // optional trailing ellipsis) — an answer that merely discusses "thinking" or
-// "reasoning" at length stays final (R3). Mirrors the chrome-banner words the
+// "reasoning" at length stays final. Mirrors the chrome-banner words the
 // wait loop already treats as thinking outside the assistant node.
 const PROGRESS_ONLY_ASSISTANT_LABELS = new Set(['pro thinking', 'thinking', 'extended pro', 'reasoning']);
 

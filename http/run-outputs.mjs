@@ -50,9 +50,9 @@ async function writeQueryResponseFile({ outDir, text }) {
   return responsePath;
 }
 
-// A one-shot answer keeps its plain text and its structured sources beside the
-// Markdown answer, so a caller can grade either without re-parsing Markdown.
-async function writeOneShotAnswerFiles({ outDir, meta }) {
+// A non-ChatGPT provider answer keeps its plain text and structured sources
+// beside the Markdown answer, so a caller can grade either without re-parsing Markdown.
+async function writeProviderAnswerFiles({ outDir, meta }) {
   const sources = Array.isArray(meta?.sources) ? meta.sources : [];
   const toolUse = normalizeToolUse(meta?.toolUse);
   const responseTextPath = path.join(outDir, 'assistant_response.txt');
@@ -261,7 +261,7 @@ export function createRunOutputs({ stateDir }) {
 
   // Providers that save full-size images inline during the run (e.g. Gemini)
   // receive an explicit run folder so their outputs register afterwards.
-  const oneShotImageArgs = async ({ runId, tabMeta, imageGeneration, maxImages }) => {
+  const providerImageArgs = async ({ runId, tabMeta, imageGeneration, maxImages }) => {
     const id = String(tabMeta?.vendorId || '').trim().toLowerCase();
     const descriptor = Object.hasOwn(PROVIDER_DESCRIPTORS, id) ? PROVIDER_DESCRIPTORS[id] : null;
     if (!imageGeneration || !descriptor || !descriptor.savesRunImagesInline) return {};
@@ -295,17 +295,15 @@ export function createRunOutputs({ stateDir }) {
     const outDir = await queryOutDir({ runId, tabMeta });
     const vendorIdNorm = String(tabMeta?.vendorId || '').trim().toLowerCase();
     const isNonChatGpt = Boolean(vendorIdNorm && vendorIdNorm !== 'chatgpt');
-    const structuredAnswer = result?.meta?.oneShot === true || (
-      isNonChatGpt && (
-        result?.meta?.plainText !== undefined ||
-        Array.isArray(result?.meta?.sources) ||
-        Array.isArray(result?.meta?.images)
-      )
+    const structuredAnswer = isNonChatGpt && (
+      result?.meta?.plainText !== undefined ||
+      Array.isArray(result?.meta?.sources) ||
+      Array.isArray(result?.meta?.images)
     );
     const baseUsage = queryUsageForResult({ result, conversationUrl, modeIntent, modelIntent, activeQuery });
     const usage = {
       ...baseUsage,
-      ...(isNonChatGpt || result?.meta?.oneShot === true
+      ...(isNonChatGpt
         ? {
           modeIntent: trimOrNull(modeIntent),
           modelIntent: trimOrNull(modelIntent),
@@ -328,7 +326,7 @@ export function createRunOutputs({ stateDir }) {
       throw err;
     }
     const responsePath = await writeQueryResponseFile({ outDir, text: result?.text || '' });
-    const oneShotRecord = structuredAnswer ? await writeOneShotAnswerFiles({ outDir, meta: result.meta }) : null;
+    const providerAnswerFiles = structuredAnswer ? await writeProviderAnswerFiles({ outDir, meta: result.meta }) : null;
     // The registered artifact keeps the file's real path, so the record does too.
     const images = savedImages
       ? await Promise.all(savedImages.map(async (image) => ({ ...image, path: await fs.realpath(image.path).catch(() => image.path) })))
@@ -350,7 +348,7 @@ export function createRunOutputs({ stateDir }) {
         ...modeFieldsFromUsage(usage),
         completionEvidence: { source: completionEvidence.source, observedAt: completionEvidence.observedAt },
         responsePath,
-        ...(oneShotRecord || {}),
+        ...(providerAnswerFiles || {}),
         ...(images ? { images } : {}),
         capturedAt: new Date().toISOString()
       }, null, 2)}\n`,
@@ -380,10 +378,10 @@ export function createRunOutputs({ stateDir }) {
           source: 'agentify_query',
           meta: { role: 'metadata' }
         },
-        ...(oneShotRecord ? [
-          { kind: 'file', filePath: oneShotRecord.responseTextPath, originalName: path.basename(oneShotRecord.responseTextPath), mime: 'text/plain', source: 'agentify_query', meta: { role: 'assistant_response_text' } },
-          { kind: 'file', filePath: oneShotRecord.sourcesPath, originalName: path.basename(oneShotRecord.sourcesPath), mime: 'application/json', source: 'agentify_query', meta: { role: 'sources' } },
-          { kind: 'file', filePath: oneShotRecord.toolUsePath, originalName: path.basename(oneShotRecord.toolUsePath), mime: 'application/json', source: 'agentify_query', meta: { role: 'tool_use' } }
+        ...(providerAnswerFiles ? [
+          { kind: 'file', filePath: providerAnswerFiles.responseTextPath, originalName: path.basename(providerAnswerFiles.responseTextPath), mime: 'text/plain', source: 'agentify_query', meta: { role: 'assistant_response_text' } },
+          { kind: 'file', filePath: providerAnswerFiles.sourcesPath, originalName: path.basename(providerAnswerFiles.sourcesPath), mime: 'application/json', source: 'agentify_query', meta: { role: 'sources' } },
+          { kind: 'file', filePath: providerAnswerFiles.toolUsePath, originalName: path.basename(providerAnswerFiles.toolUsePath), mime: 'application/json', source: 'agentify_query', meta: { role: 'tool_use' } }
         ] : []),
         ...(images ? images.map((image) => ({
           kind: 'image',
@@ -399,7 +397,7 @@ export function createRunOutputs({ stateDir }) {
       dir: outDir,
       responsePath,
       metadataPath,
-      ...(oneShotRecord || {}),
+      ...(providerAnswerFiles || {}),
       ...(images ? { images } : {}),
       modelUsed: usage.modelUsed || null,
       ...(pickerVerification ? { pickerVerification } : {}),
@@ -421,5 +419,5 @@ export function createRunOutputs({ stateDir }) {
     return outputManifest;
   };
 
-  return { finalizeResearchOutputs, oneShotImageArgs, finalizeQueryOutputs };
+  return { finalizeResearchOutputs, providerImageArgs, finalizeQueryOutputs };
 }

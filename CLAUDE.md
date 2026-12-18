@@ -24,21 +24,19 @@ Claude Code session
 
 Changes to an MCP tool schema (for example, adding `chatUrl` to `agentify_query` or `agentify_read_conversation`) require both reloads: restart the MCP server so the client sees the new tool schema, then run `agentify_shutdown` so Electron reloads the HTTP routing/controller implementation.
 
-One Electron app serves every MCP client, and `agentify_shutdown` ends all of their in-flight runs as `interrupted`. Before a reload, read both `runtime.activeQueries` from `/status` and the `running` entries from `/runs/list`; treat a run in either as another caller's work, and wait for it or ask before reloading. On 2026-10-14 run `93e05e8e` was missing from the first while its record still said `running`, and a reload ended it although ChatGPT had finished its answer.
+One Electron app serves every MCP client, and `agentify_shutdown` ends all of their in-flight runs as `interrupted`. Before a reload, read both `runtime.activeQueries` from `/status` and the `running` entries from `/runs/list`; treat a run in either as another caller's work, and wait for it or ask before reloading.
 
-The app never reloads on its own, so it can run for days on code older than the checkout. Before reading its behavior as the current code's, compare `startedAt` in `~/.agentify-desktop/state.json` with the last Electron-side commit. Observed 2026-10-14: an app started 2026-10-06 ran none of the 2026-10-08–12 fixes, and a staging check added on 2026-10-12 first ran live at the next restart.
+The app never reloads on its own, so it can run for days on code older than the checkout. Before reading its behavior as the current code's, compare `startedAt` in `~/.agentify-desktop/state.json` with the last Electron-side commit.
 
-### Do not trust the first call after `agentify_shutdown` — largely fixed 2026-09-17
+### Cold-start capture after `agentify_shutdown`
 
-The respawned Electron needs a few seconds before its pages finish hydrating, and historically nothing blocked a capture until they were. Observed 2026-08-03: an `agentify_read_conversation` issued ~3s after tab creation returned `messageCount: 0` while `agentify_status` showed the right conversation URL and `readiness` recorded `fail` / `anchor-postcondition-failed`; observed again 2026-09-17 (probe run 1): the first query after spawn captured whole-section chrome (prompt echo + timing + footer + answer) as the assistant node text.
-
-As of `0d80911` (plan `2026-09-17-002`) both shapes are gated at the capture surfaces and verified live on the first post-spawn calls (`docs/probes/2026-09-17-cold-start-capture-probe.md`): the capture bundle waits (bounded ~10s) on canonical conversations for a role-bearing message that has text (the text condition since 2026-12-13, after a read found 6 message nodes with no text), and the wait loop completes only on a role-qualified assistant node (`meta.nodeBasis`) — never on a hydrating broad container — with no completion channel firing while a stop control is visible. Readiness itself still proves only the composer (by design: send paths must not block on transcript hydration).
+Readiness checks the composer only (send paths do not block on transcript hydration). On canonical conversations, capture waits boundedly (~10s) for a non-empty role-bearing message, and the wait loop completes only on a role-qualified assistant node (`meta.nodeBasis`) — never on a hydrating broad container or while a stop control is visible.
 
 Residual advice: a cold capture can still take longer (the bounded wait) and unqualified pages run to their existing timeout/recovery instead of completing on a container — if a first result looks wrong, check `meta.nodeBasis` and the run's `responseDebug` before suspecting your change, and prefer a warm run for evidence you intend to report.
 
 ## Transcript by default (2026-09-17)
 
-Every successful keyed text query on a canonical conversation auto-tracks a Transcript Library source (idempotent by conversation identity) and publishes a whole-conversation `Transcript v2` snapshot after finalize, detached from the response (ADR 0011, amended by ADR 0022). Callers on `core` or `library` can query any provider's conversation (ChatGPT, Gemini, Kimi) by tail, role filter, `turnId + includeReply`, or `anchorTurnId` (`before`/`after`/`around`) with per-turn `attachments[]`/`artifacts[]` via `agentify_query_transcript`, and inspect live available models/efforts/surfaces/tools via `agentify_provider_options` (ADR 0021). The run record's `outputManifest.transcript` carries the lifecycle — `pending` at finalize, `ready` only when the committed snapshot verifiably contains the run's answer turn (`meta.providerMessageId`), `failed`/`not_applicable` with explicit reasons otherwise; stranded pendings reconcile at startup. The snapshot is a local JSON file (`~/.agentify-desktop/transcript-library/blobs/snapshot/…`) — agents read/grep it directly; `transcript=`/`turn=` lines ride wait/get results. Its shape is `.turns[]`, each `{ role: "user"|"assistant", text, identity: { providerMessageId }, turnId, ordinal, filesState, attachments, artifacts }`; the answer turn is `jq -r --arg id "$TURN" '.turns[] | select(.identity.providerMessageId == $id) | .text' "$TRANSCRIPT"`, and a phrase check on a user turn is `jq -r '.turns[] | select(.role == "user") | .text' "$TRANSCRIPT" | grep -F '<phrase>'` (user turns keep their line breaks from `c40cfb0` on, so grep returns the matching line). Blocking paths grace-wait ≤2s; a `pending` after that settles in the record shortly.
+Every successful keyed text query on a canonical conversation auto-tracks a Transcript Library source (idempotent by conversation identity) and publishes a whole-conversation `Transcript v2` snapshot after finalize, detached from the response (ADR 0011, amended by ADR 0022). Callers on `core` or `library` can query any provider's conversation (ChatGPT, Gemini, Kimi) by tail, role filter, `turnId + includeReply`, or `anchorTurnId` (`before`/`after`/`around`) with per-turn `attachments[]`/`artifacts[]` via `agentify_query_transcript`, and inspect live available models/efforts/surfaces/tools via `agentify_provider_options` (ADR 0021). The run record's `outputManifest.transcript` carries the lifecycle — `pending` at finalize, `ready` only when the committed snapshot verifiably contains the run's answer turn (`meta.providerMessageId`), `failed`/`not_applicable` with explicit reasons otherwise; stranded pendings reconcile at startup. The snapshot is a local JSON file (`~/.agentify-desktop/transcript-library/blobs/snapshot/…`) — agents read/grep it directly; `transcript=`/`turn=` lines ride wait/get results. Its shape is `.turns[]`, each `{ role: "user"|"assistant", text, identity: { providerMessageId }, turnId, ordinal, attachments, artifacts }`, with per-turn file state at `.observation.filesStateByTurn[turnId]` in the snapshot JSON (and projected onto `turns[]` by `agentify_query_transcript`); the answer turn is `jq -r --arg id "$TURN" '.turns[] | select(.identity.providerMessageId == $id) | .text' "$TRANSCRIPT"`, and a phrase check on a user turn is `jq -r '.turns[] | select(.role == "user") | .text' "$TRANSCRIPT" | grep -F '<phrase>'` (user turns keep their line breaks from `c40cfb0` on, so grep returns the matching line). Blocking paths grace-wait ≤2s; a `pending` after that settles in the record shortly.
 
 ## Tool usage counter
 
@@ -73,7 +71,8 @@ Probes against the real ChatGPT surface need explicit scoped consent from the us
 ## Ops gotchas
 
 - Raw HTTP `/runs/wait` waits until the run's revision passes the body's `afterRevision`, the run ends, or `waitTimeoutMs` runs out (not `timeoutMs`; default 25 s, at most 30 s). Pass back the `run.revision` from the last response as `afterRevision`: without it, or with an older one, the call returns at once and a loop around it spins. Loop until the run is terminal, as `run-waiter.mjs` does.
-- An unused non-default tab closes after 15 minutes (`closeIdleTabs()` in `http-api.mjs`): a hidden Electron window renders at the display's refresh rate with or without background throttling, so idle tabs cost GPU until closed. The key's conversation URL is persisted and a later call on that key reopens it; a stale `tabId` returns `tab_not_found`.
+- For long queries, submit with `fireAndForget`, then call `agentify_wait_run` or spawn `npm run wait-run -- <runId>`. The waiter succeeds only after receipt-backed output completion; its deadline does not mutate the run.
+- An unused non-default tab closes after 15 minutes (`closeIdleTabs()` in `http/active-queries.mjs`): a hidden Electron window renders at the display's refresh rate with or without background throttling, so idle tabs cost GPU until closed. The key's conversation URL is persisted and a later call on that key reopens it; a stale `tabId` returns `tab_not_found`.
 - `gh` in this fork resolves to the upstream `agentify-sh/desktop` by default; a bare `gh run watch <id>` 404s against it. Use `-R pro-vi/desktop` on every command, or `gh repo set-default pro-vi/desktop` once per clone (done on this machine; fresh clones are not).
 
 ## Chat location vs coding workspace
@@ -82,44 +81,3 @@ Probes against the real ChatGPT surface need explicit scoped consent from the us
 - `orchestrator/workspaces.json` controls the filesystem directory where Codex runs.
 - Never derive or replace a coding workspace from a ChatGPT URL.
 - A `/share/...` URL is a source snapshot. Only the resulting validated `/c/...` URL becomes durable conversation affinity after the first successful reply.
-
-## GPT Pro Extended Thinking Fix (shipped 2026-09-14; turn-identity race closed 2026-09-17)
-
-`agentify_query` returns after ~5 seconds during GPT Pro's "Extended Pro" thinking mode instead of waiting for the full response (~20 min). Three compounding bugs in `chatgpt-controller.mjs`:
-
-### Root cause
-
-1. **`sendEnabled` defaults to `true` when send button not found** (line 729). During Pro thinking, the send button is hidden — but the code treats "not found" as "enabled", so the done condition fires.
-
-2. **No thinking state detection**. The code has zero awareness of GPT Pro's thinking UI. The "Pro thinking" banner text is stable, so the stability check passes immediately.
-
-3. **`generating` only checks stop button selector**. Pro thinking may use a different stop/cancel control that doesn't match `selectors.stopButton`. With `generating = false` and `sendEnabled = true`, the done condition triggers.
-
-### Patches applied
-
-Two stages:
-
-**Stage 1 — wait-loop thinking awareness** (`#waitForAssistantStable` in `chatgpt-controller.mjs`):
-
-- `sendEnabled` default changed from `true` to `false` when send button not found
-- Added `sendFound` boolean to distinguish "found and enabled" from "not found"
-- Added `isThinking` regex detection over UI chrome outside the assistant node: `/\bpro thinking\b|\bthinking\.\.\.\b|\bextended pro\b|\breasoning\b/i`
-- `generating` true when: (stop visible + send not enabled), thinking detected, or (stop visible + send missing)
-- Missing send button alone does NOT block completion — only when paired with stop button or thinking
-- Added `sendReady` flag: accepts completion when send missing but no stop/thinking evidence
-- Fallback done path guarded with `!snap?.isThinking`
-- Timeout floor raised to 25 min (`Math.max(timeoutMs, 25 * 60_000)`)
-
-**Stage 2 — final-output qualification** (2026-09-14, `8a4f65e` + `7e8654e`; ADR 0007): Stage 1 still let a stabilized `Pro thinking` label inside the assistant node, a changed Deep Research planning panel, or a progress-only recovered tail become receipt-backed success. The controller now emits completion evidence with a closed source set (`assistant-node`, `image-output`, `deep-research-report`, `structured-recovery`); HTTP writes no artifact/receipt/success without it. Exact progress-only labels stay transient (`isProgressOnlyAssistantText`), Deep Research needs its native `research completed in` marker, and `/read-page` returns provenance (`tabId`, `key`, `servedUrl`) and rejects a contradictory `tabId`+`key` pair with 400 `selector_conflict`.
-
-### Spike test results
-
-- [x] Verify that normal (non-Pro) ChatGPT queries still complete correctly — **PASS** (got "4" for "2+2")
-- [x] Regression found & fixed: initial patch treated missing send button as generating, blocking all normal queries
-- [x] Test with a real GPT Pro extended thinking query — **PASS** (waited ~7min, "Thought for 6m 52s", returned full response)
-- [x] `sendVisible: false` after Pro completion is expected — `sendReady` fallback handles it correctly
-- [x] Stage 2 deterministic coverage: controller 177/177, http-api 157/157, full repo `npm test` 862/862 (2026-09-14)
-- [x] Live probe (2026-09-14, `docs/probes/2026-09-14-completion-qualification-probe.md`): qualification pipeline, receipt, and read-page provenance verified live at `fdce09e`. The pre-existing defect that probe found — the wait loop completing on the *previous* assistant reply on project-routed conversations (turn-identity race) — was closed 2026-09-17 by the pre-send provider-message-id baseline in the wait loop (plan `2026-09-17-001`, ADR 0009, live-probed). `Pro thinking` transience live check still not run (deterministic tests only).
-- [ ] If working, open PR upstream at agentify-sh/desktop
-- [ ] Consider adding `isThinking` to the response metadata so callers know thinking is in progress
-- For long queries, submit with `fireAndForget`, then call `agentify_wait_run` or spawn `npm run wait-run -- <runId>`. The waiter succeeds only after receipt-backed output completion; its deadline does not mutate the run.

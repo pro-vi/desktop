@@ -64,9 +64,9 @@ function literalThrownCodes(source, builders) {
   return codes;
 }
 
-// Where codes that can end a created run come from. The one-shot engine's
-// `fail(...)` builds image_download_failed from a reason, so only its
-// `namedError` names codes; chatgpt-dot-ui.mjs's `fail(code)` names one.
+// Additional files holding codes that can end a created run (provider and
+// HTTP modules are scanned via listProviderModules and listHttpModules);
+// chatgpt-dot-ui.mjs's `fail(code)` names a code directly.
 const CODE_SOURCES = [
   { file: 'chatgpt-dot-ui.mjs', builders: ['new Error', 'fail'] },
   { file: 'tab-manager.mjs', builders: ['new Error'] }
@@ -368,4 +368,87 @@ test('run-failure: a restart takes the submission the record saved, and unknown 
   assert.equal(savedRunSubmission({ dotSubmission: { state: 'unknown' } }), 'unknown');
   assert.equal(savedRunSubmission({ submission: 'not-submitted' }), 'not-submitted');
   for (const record of [null, {}, { submission: 'sideways' }]) assert.equal(savedRunSubmission(record), null);
+});
+
+async function listProductionModules() {
+  const rootEntries = await fs.readdir(repoDir, { withFileTypes: true });
+  const rootFiles = rootEntries
+    .filter((entry) => entry.isFile() && entry.name.endsWith('.mjs'))
+    .map((entry) => entry.name);
+  const nested = await Promise.all([
+    listModulesIn('http'),
+    listModulesIn('providers'),
+    listModulesIn('orchestrator'),
+    listModulesIn('bin')
+  ]);
+  return [...new Set([...rootFiles, ...nested.flat()])].sort();
+}
+
+function extractCommentLines(source) {
+  const comments = [];
+  let inBlockComment = false;
+  for (const [index, line] of source.split('\n').entries()) {
+    const lineNo = index + 1;
+    if (inBlockComment) {
+      comments.push({ lineNo, text: line });
+      if (line.includes('*/')) inBlockComment = false;
+      continue;
+    }
+    if (/^\s*\/\*/.test(line)) {
+      comments.push({ lineNo, text: line });
+      if (!line.includes('*/')) inBlockComment = true;
+      continue;
+    }
+    if (/^\s*\/\//.test(line)) {
+      comments.push({ lineNo, text: line });
+      continue;
+    }
+    const inlineMatch = /(?:^|[\s;})])(\/\/.*)$/.exec(line);
+    if (inlineMatch) comments.push({ lineNo, text: inlineMatch[1] });
+  }
+  return comments;
+}
+
+test('source-hygiene: production modules contain no retired single-shot engine or meta.oneShot references', async () => {
+  const files = await listProductionModules();
+  assert.ok(files.length >= 40, `expected at least 40 production modules, found ${files.length}`);
+  const retiredPatterns = [
+    /\boneshot-engine\b/,
+    /\bmeta\??\.oneShot\b/,
+    /\bengine\s*:\s*['"]oneshot['"]/
+  ];
+  const hits = [];
+  for (const file of files) {
+    const source = await read(file);
+    for (const [index, line] of source.split('\n').entries()) {
+      for (const pattern of retiredPatterns) {
+        if (pattern.test(line)) hits.push(`${file}:${index + 1}: ${line.trim()}`);
+      }
+    }
+  }
+  assert.deepEqual(hits, []);
+});
+
+test('source-hygiene: production module comments contain no internal plan or requirement matrix shorthand', async () => {
+  const files = await listProductionModules();
+  assert.ok(files.length >= 40, `expected at least 40 production modules, found ${files.length}`);
+  const shorthandPatterns = [
+    /\([OR][1-9](?:\/[OR][1-9])*\)/,
+    /\bC[1-9]\s+(?:State|guards)\b/i,
+    /\bStates?\s+[1-9](?:\s*(?:,|&)\s*[1-9])*\s*:/,
+    /\bU[1-9]\s+(?:sidebar|periodic)\b/i
+  ];
+  let commentLineCount = 0;
+  const hits = [];
+  for (const file of files) {
+    const comments = extractCommentLines(await read(file));
+    commentLineCount += comments.length;
+    for (const { lineNo, text } of comments) {
+      for (const pattern of shorthandPatterns) {
+        if (pattern.test(text)) hits.push(`${file}:${lineNo}: ${text.trim()}`);
+      }
+    }
+  }
+  assert.ok(commentLineCount >= 200, `expected comment scan to read production comments, read ${commentLineCount}`);
+  assert.deepEqual(hits, []);
 });

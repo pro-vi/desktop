@@ -22,7 +22,7 @@ const code = (step, label, flags = {}) => Object.freeze({ step, label, ...flags 
 const NOTHING_SENT = Object.freeze({ nothingSent: true });
 
 // Every code either producer (chatgpt-controller.mjs, provider-core.mjs, and
-// providers/**) throws, and the codes a run meets in http-api.mjs while it is
+// providers/**) throws, and the codes a run meets in http/** while it is
 // admitted or finalized: its own, and those of the modules it calls there (the
 // context packer, the tab manager, the provider slots). A code's step is where
 // it is raised when nothing stamped a step on the error; the code that runs a
@@ -79,7 +79,7 @@ export const RUN_FAILURE_CODES = Object.freeze({
   // navigate: reaching the chat and waiting for its composer
   timeout_waiting_for_navigation: code('navigate', 'Navigation timed out'),
   // The outcome's label names the blocked kind (blockedLabelForKind in
-  // http-api.mjs); a timeout with no kind gets this one there.
+  // http/run-outcomes.mjs); a timeout with no kind gets this one there.
   timeout_waiting_for_prompt: code('navigate', 'Access blocked'),
   navigation_document_not_replaced: code('navigate', 'Page did not reload'),
   navigation_document_epoch_unavailable: code('navigate', 'Page not readable'),
@@ -155,7 +155,7 @@ export const RUN_FAILURE_CODES = Object.freeze({
   conversation_artifacts_unsupported: code('capture', 'Conversation artifacts unsupported'),
   image_download_failed: code('capture', 'Image not saved'),
   file_reader_error: code('capture', 'File not read'),
-  // finalize: what http-api.mjs checks and writes after the provider answered
+  // finalize: what http/** checks and writes after the provider answered
   completion_evidence_missing: code('finalize', 'Response not qualified as final'),
   research_output_incomplete: code('finalize', 'Research output incomplete'),
   image_output_missing: code('finalize', 'No image saved'),
@@ -168,7 +168,7 @@ export const RUN_FAILURE_CODES = Object.freeze({
 });
 
 // Which step each live phase belongs to. Every phase the producers and
-// http-api.mjs write is here, and `retyping_prompt`, which older builds wrote.
+// http/** write is here, and `retyping_prompt`, which older builds wrote.
 const RUN_STEP_BY_PHASE = Object.freeze({
   queued: 'admission',
   resolving_tab: 'admission',
@@ -386,7 +386,7 @@ export function recordSendAcknowledged(attempt) {
   attempt.recordSubmission('submitted').catch(() => {});
 }
 
-// Marks an error (or http-api.mjs's run) with the step it failed in and the
+// Marks an error (or an HTTP run) with the step it failed in and the
 // submission evidence held when it failed; pass the attempt itself. The first
 // step stamped stays, because the innermost code that ran the step stamps
 // first.

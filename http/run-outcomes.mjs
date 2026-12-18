@@ -197,8 +197,8 @@ const errorOutcome = (error, op, failure) => {
     return {
       ...base,
       status: 'error',
-      // The ChatGPT controller raises this after a send gesture, the
-      // one-shot engine when it clicked nothing.
+      // The ChatGPT controller raises this after a send gesture,
+      // ProviderCore adapters when they clicked nothing.
       detail: failure.submission === 'not-submitted'
         ? 'The send action was never issued. No prompt was sent.'
         : 'The send action was issued, and the provider UI never acknowledged it. The prompt may have reached the provider: check the conversation before sending again.',
@@ -260,8 +260,9 @@ const errorOutcome = (error, op, failure) => {
     };
   }
   if (message === 'chat_surface_activation_failed') {
-    // Name why Chat was not confirmed and what the page showed, so a changed
-    // page can be told apart from a conversation that really is outside Chat.
+    // Name why a ChatGPT surface (Chat or unified Work under ChatGPT mode) was
+    // not confirmed and what the page showed, so a changed page can be told
+    // apart from a Codex or legacy Composer-mode Work page.
     const why = [
       detail?.reason || 'chat_surface_unconfirmed',
       detail?.state?.mode ? `mode=${trimPreview(detail.state.mode, 40)}` : null,
@@ -273,7 +274,7 @@ const errorOutcome = (error, op, failure) => {
     return {
       ...base,
       status: 'error',
-      detail: `Agentify sends only in Chat. Use a Chat conversation or start a new one. (${why})`
+      detail: `Agentify sends only on a ChatGPT surface (Chat or unified Work under ChatGPT mode, not Codex or legacy Composer-mode Work). Use a ChatGPT conversation or start a new one. (${why})`
     };
   }
   if (message === 'mode_intent_activation_failed') {
@@ -417,7 +418,7 @@ export const successLabel = ({ promptDelivery, modeVerification, degradedFrom = 
   if (promptDelivery?.checked === true && promptDelivery.complete === false) notices.push('prompt incomplete');
   if (modeVerification === 'unverified') notices.push('mode unverified');
   if (degradedFrom) notices.push('mode downgraded');
-  // A one-shot capture that could not read every citation saved fewer sources.
+  // A non-ChatGPT provider capture that could not read every citation saved fewer sources.
   if (captureNotes?.sourcesComplete === false) notices.push('sources incomplete');
   return `Response received${notices.length ? ` (${notices.join('; ')})` : ''}`;
 };
