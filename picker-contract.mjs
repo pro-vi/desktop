@@ -11,6 +11,7 @@ export const PICKER_VERIFICATION_STATUSES = Object.freeze([
 export const PICKER_AXES = Object.freeze(['model', 'effort', 'surface', 'fast']);
 
 const SUNSET_BADGE_PATTERN = /\s+leaving\s+on\s+[a-z]+\s+\d{1,2}\s*$/i;
+const OPT_OUT_MODE_ALIASES = new Set(['none', 'off', 'skip']);
 
 export function pickerError(code, data = {}) {
   const err = new Error(code);
@@ -130,12 +131,21 @@ export function parsePickerRequest(input = {}) {
     throw pickerError('picker_intent_conflict', { axis: 'fast', fields: ['fast', 'pickerIntent.fast'] });
   }
 
-  const rawModeIntent = typeof input.modeIntent === 'string' && input.modeIntent.trim()
+  const topModeIntent = typeof input.modeIntent === 'string' && input.modeIntent.trim()
     ? input.modeIntent.trim().toLowerCase()
     : null;
+  const nestedModeRaw = nested ? (nested.modeIntent ?? nested.legacyModeIntent) : null;
+  const nestedModeIntent = typeof nestedModeRaw === 'string' && nestedModeRaw.trim()
+    ? nestedModeRaw.trim().toLowerCase()
+    : null;
+  if (valuesConflict(topModeIntent, nestedModeIntent)) {
+    throw pickerError('picker_intent_conflict', { axis: 'mode', fields: ['modeIntent', 'pickerIntent.modeIntent'] });
+  }
+  const rawModeIntent = topModeIntent !== null ? topModeIntent : nestedModeIntent;
+  const isModeOptOut = rawModeIntent !== null && OPT_OUT_MODE_ALIASES.has(rawModeIntent);
   const nestedOptOut = nested?.optOut === true;
-  const optOut = rawModeIntent === 'none' || nestedOptOut;
-  const legacyModeIntent = rawModeIntent && rawModeIntent !== 'none' ? rawModeIntent : null;
+  const optOut = isModeOptOut || nestedOptOut;
+  const legacyModeIntent = rawModeIntent && !isModeOptOut ? rawModeIntent : null;
 
   const model = topModel !== null ? topModel : nestedModel;
   const effort = topEffort !== null ? topEffort : nestedEffort;
@@ -201,6 +211,7 @@ export function mergeResolvedLegacyAliases(intent, aliasPatch = null) {
 
 export function createAxisVerification({
   requested = null,
+  actual = undefined,
   confirmedBeforeSend = null,
   afterAnswer = null,
   status = 'unverified',
@@ -211,6 +222,7 @@ export function createAxisVerification({
   }
   return Object.freeze({
     requested: requested ?? null,
+    ...(actual !== undefined ? { actual } : {}),
     confirmedBeforeSend: confirmedBeforeSend ?? null,
     afterAnswer: afterAnswer ?? null,
     status,

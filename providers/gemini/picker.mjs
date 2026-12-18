@@ -1,4 +1,4 @@
-import { normalizeOptionLabel, pickerError } from '../../picker-contract.mjs';
+import { createAxisVerification, normalizeOptionLabel, pickerError } from '../../picker-contract.mjs';
 import { redactForbiddenSecrets, redactStrings } from '../../privacy-projection.mjs';
 import { waitFor as coreWaitFor } from '../../provider-core.mjs';
 import { selectorsFromProfile } from '../profile-schema.mjs';
@@ -453,7 +453,16 @@ export function createGeminiPicker({ profile, selectors = geminiSelectors(profil
         ? null
         : axis('effort', options?.current.effort ?? null, wantedEffort, !drifted({ effort: wantedEffort })),
       surface: requested?.surface ? axis('surface', 'chat', requested.surface, true) : null,
-      fast: requested?.fast === false ? axis('fast', false, false, true) : null
+      fast: requested?.fast === false
+        ? createAxisVerification({
+            requested: false,
+            actual: false,
+            confirmedBeforeSend: false,
+            afterAnswer: false,
+            status: 'unverified',
+            source: 'no_fast_control'
+          })
+        : null
     };
   }
 

@@ -2,21 +2,21 @@ import {
   modeIntentForResponseModeEvidence,
   responseModeEvidenceForMessage
 } from '../chatgpt-response-mode.mjs';
-import { normalizeChatGptModeIntent, normalizeChatGptModelIntent } from '../chatgpt-mode-intent.mjs';
+import { normalizeChatGptModeIntent } from '../chatgpt-mode-intent.mjs';
+import { trimOrNull } from './request-fields.mjs';
 import { parseModeReadFailures } from '../run-store.mjs';
 
 // Compares the mode and model an answer used with the ones the run asked for.
 
 export const assertConfirmedModelIntent = ({ modelIntent, activeQuery }) => {
-  const targetIntent = normalizeChatGptModelIntent(modelIntent, { fallback: null });
+  const targetIntent = trimOrNull(modelIntent);
   if (!targetIntent) return;
   if (activeQuery?.pickerConfirmation?.confirmed === true) return;
   const provenance = activeQuery?.modelIntentProvenance || null;
-  const provenanceIntent = normalizeChatGptModelIntent(
-    provenance?.requestedIntent || provenance?.targetIntent || provenance?.activeIntent,
-    { fallback: null }
+  const provenanceIntent = trimOrNull(
+    provenance?.requestedIntent || provenance?.targetIntent || provenance?.activeIntent
   );
-  if (provenance?.confirmed === true && provenanceIntent === targetIntent) return;
+  if (provenance?.confirmed === true && provenanceIntent && provenanceIntent.toLowerCase() === targetIntent.toLowerCase()) return;
   const err = new Error('model_intent_activation_failed');
   err.data = {
     reason: 'model_intent_unconfirmed_after_query',
@@ -34,12 +34,13 @@ export const queryUsageForResult = ({ result, conversationUrl, modeIntent = null
   const modelProvenance = activeQuery?.modelIntentProvenance || null;
   const responseModeEvidence = responseModeEvidenceForMessage(resultMeta.responseModeEvidence, { conversationUrl, providerMessageId: resultMeta.providerMessageId });
   const modeUsed = modeIntentForResponseModeEvidence(responseModeEvidence);
-  const modelUsed = normalizeChatGptModelIntent(
+  const modelUsed = trimOrNull(
     resultMeta.modelUsed ||
       resultMeta.actualModelIntent ||
+      resultMeta.confirmedPicker?.model ||
+      activeQuery?.pickerConfirmation?.model ||
       modelProvenance?.activeIntent ||
-      (modelIntent ? modelProvenance?.requestedIntent || modelIntent : null),
-    { fallback: null }
+      (modelIntent ? modelProvenance?.requestedIntent || modelIntent : null)
   );
   const targetIntent = normalizeChatGptModeIntent(modeIntent, { fallback: null });
   const degradedFrom = responseModeEvidence && targetIntent && modeUsed && modeUsed !== targetIntent
@@ -48,7 +49,7 @@ export const queryUsageForResult = ({ result, conversationUrl, modeIntent = null
   const modeVerification = responseModeEvidence && modeUsed ? 'observed' : resultMeta.modeVerification != null || resultMeta.responseModeEvidence != null ? 'unverified' : null;
   return {
     modeIntent: normalizeChatGptModeIntent(modeIntent, { fallback: null }),
-    modelIntent: normalizeChatGptModelIntent(modelIntent, { fallback: null }),
+    modelIntent: trimOrNull(modelIntent),
     modeUsed,
     modelUsed,
     degradedFrom,

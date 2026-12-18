@@ -116,6 +116,83 @@ test('chatgpt-controller: timed-out navigation quarantines its tab until navigat
   assert.equal(await controller.runExclusive(async () => 'released'), 'released');
 });
 
+test('chatgpt-controller: listProviderOptions rejects with tab_busy during exclusiveQuarantine and serializes with runExclusive', async () => {
+  let evals = 0;
+  const page = {
+    async evaluate(js) {
+      evals += 1;
+      if (String(js || '').includes('const hasTurnstile')) {
+        return {
+          url: 'https://chatgpt.com/',
+          title: 'ChatGPT',
+          readyState: 'complete',
+          blocked: false,
+          promptVisible: true,
+          kind: null
+        };
+      }
+      return {
+        url: 'https://chatgpt.com/',
+        activeMode: 'chatgpt',
+        trigger: { text: '6.3 Astra Pro', reasoningAttr: 'ultra', rect: { x: 40, y: 40, w: 100, h: 28 } },
+        menuOpen: true,
+        slider: { min: 0, max: 5, value: 5, statusText: 'Pro, 6 of 6.', rect: { x: 100, y: 200, w: 250, h: 28 }, thumbRect: { x: 336, y: 200, w: 28, h: 28 } },
+        fastToggle: null,
+        viewToggle: null,
+        olderTrigger: null,
+        modelItems: []
+      };
+    },
+    async getUrl() { return 'https://chatgpt.com/'; },
+    async moveMouse() {},
+    async mouseDown() {},
+    async mouseUp() {},
+    async sendKey() {}
+  };
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  // 1. Active runExclusive holds off listProviderOptions until release.
+  let enteredHold;
+  let releaseHold;
+  const holdStarted = new Promise((resolve) => { enteredHold = resolve; });
+  const holdGate = new Promise((resolve) => { releaseHold = resolve; });
+  const holdPromise = controller.runExclusive(async () => {
+    enteredHold();
+    await holdGate;
+    return 'held';
+  });
+  await holdStarted;
+  const serializedOptions = controller.listProviderOptions();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(evals, 0, 'listProviderOptions must not run while runExclusive is held');
+  releaseHold();
+  assert.equal(await holdPromise, 'held');
+  const snapshot = await serializedOptions;
+  assert.equal(snapshot.vendorId, 'chatgpt');
+  assert.equal(evals > 0, true);
+
+  // 2. Reentrant runExclusive -> listProviderOptions does not deadlock.
+  const nestedSnapshot = await controller.runExclusive(async () => await controller.listProviderOptions());
+  assert.equal(nestedSnapshot.vendorId, 'chatgpt');
+
+  // 3. Active exclusiveQuarantine rejects listProviderOptions immediately with tab_busy.
+  const evalsBeforeQuarantine = evals;
+  let settleQuarantine;
+  const pendingWork = new Promise((resolve) => { settleQuarantine = resolve; });
+  controller.quarantineExclusiveUntil(pendingWork);
+  await assert.rejects(
+    controller.listProviderOptions(),
+    (error) => error?.code === 'tab_busy'
+  );
+  assert.equal(evals, evalsBeforeQuarantine, 'quarantined listProviderOptions must not evaluate the page');
+
+  settleQuarantine();
+  await pendingWork;
+  await new Promise((resolve) => setImmediate(resolve));
+  const afterRelease = await controller.listProviderOptions();
+  assert.equal(afterRelease.vendorId, 'chatgpt');
+});
+
 function virtualizedConversationPage(messages, {
   initialStart = 0,
   initialEnd = messages.length,
@@ -2632,15 +2709,8 @@ test('chatgpt-controller: final structured reconciliation recovers a selector-mi
     async navigate() {},
     async evaluate(js) {
       if (js.includes('const hasTurnstile')) return readyState();
-      if (js.includes('mode_controls_not_found') && js.includes('clicked_mode_trigger')) {
-        return {
-          active: true,
-          action: 'none',
-          reason: 'mode_power_active',
-          targetIntent: 'extended-pro',
-          activeIntent: 'extended-pro',
-          label: 'Pro'
-        };
+      if (js.includes('function readChatGptTwoViewPickerDom(')) {
+        return twoViewPickerSnapshot({ step: 5 });
       }
       if (js.includes('missing_prompt_textarea')) return { ok: true, rect: { x: 10, y: 10, w: 240, h: 48 } };
       if (js.includes("already_generating")) return { ok: true, rect: { x: 320, y: 320, w: 30, h: 30 }, host: 'chatgpt.com', promptLen: 8 };
@@ -3253,51 +3323,84 @@ test('chatgpt-controller: query does not block completion on a pre-existing stop
   }
 });
 
+const TWO_VIEW_STEP_STATUS = [
+  'Instant, 1 of 6.',
+  'Medium, 2 of 6.',
+  'High, 3 of 6.',
+  'Light, 4 of 6.',
+  'Medium, 5 of 6.',
+  'Pro, 6 of 6. Consumes usage faster'
+];
+
+function twoViewPickerSnapshot({
+  url = 'https://chatgpt.com/',
+  activeMode = 'chatgpt',
+  menuOpen = true,
+  view = 1,
+  olderOpen = false,
+  step = 5,
+  max = 5,
+  fast = false,
+  selectedModel = 'Default',
+  includeView2 = false,
+  includeOlderTrigger = includeView2,
+  includeTrigger = true,
+  includeSlider = true
+} = {}) {
+  const thumbX = 100 + Math.round((step / Math.max(1, max)) * 222);
+  const view2Models = [
+    { optionId: 'default', rawLabel: 'Default', group: 'primary', selected: selectedModel === 'Default', disabled: false, impliedSurface: null, supportsFast: null, rect: { x: 100, y: 100, w: 160, h: 28 } },
+    { optionId: 'gpt-6.3-astra', rawLabel: 'GPT-6.3 Astra', group: 'primary', selected: selectedModel === 'GPT-6.3 Astra', disabled: false, impliedSurface: 'work', supportsFast: true, rect: { x: 100, y: 132, w: 160, h: 28 } },
+    { optionId: 'gpt-6.2-sol', rawLabel: 'GPT-6.2 Sol', group: 'primary', selected: selectedModel === 'GPT-6.2 Sol', disabled: false, impliedSurface: null, supportsFast: false, rect: { x: 100, y: 164, w: 160, h: 28 } }
+  ];
+  const olderModels = olderOpen
+    ? [{ optionId: 'gpt-5.2-pro', rawLabel: 'GPT-5.2 Pro leaving on Dec 23', group: 'older', selected: selectedModel === 'GPT-5.2 Pro', disabled: false, impliedSurface: null, supportsFast: false, rect: { x: 300, y: 320, w: 160, h: 28 } }]
+    : [];
+  return {
+    url,
+    activeMode,
+    trigger: includeTrigger ? { text: `Select ChatGPT model ${selectedModel}`, reasoningAttr: null, rect: { x: 40, y: 40, w: 100, h: 28 } } : null,
+    menuOpen,
+    slider: menuOpen && view === 1 && includeSlider
+      ? {
+          min: 0,
+          max,
+          value: step,
+          statusText: TWO_VIEW_STEP_STATUS[step] || `Level ${step + 1}`,
+          rect: { x: 100, y: 200, w: 250, h: 28 },
+          thumbRect: { x: thumbX, y: 200, w: 28, h: 28 }
+        }
+      : null,
+    fastToggle: menuOpen && view === 1 && step >= 3
+      ? { checked: fast, disabled: false, rect: { x: 100, y: 240, w: 160, h: 28 } }
+      : null,
+    viewToggle: menuOpen && includeView2
+      ? { label: view === 1 ? 'Choose model' : 'Back', rect: { x: 100, y: 280, w: 160, h: 28 } }
+      : null,
+    olderTrigger: menuOpen && view === 2 && includeOlderTrigger
+      ? { label: 'Older models', expanded: olderOpen, rect: { x: 100, y: 320, w: 160, h: 28 } }
+      : null,
+    modelItems: menuOpen && view === 2 && includeView2 ? [...view2Models, ...olderModels] : []
+  };
+}
+
 test('chatgpt-controller: query applies the requested mode intent before sending', async () => {
   const progress = [];
   const pointerEvents = [];
   const events = [];
-  let modeChecks = 0;
+  let pickerReads = 0;
+  let menuOpen = false;
+  let step = 1;
 
   const page = {
     async navigate() {},
     async evaluate(js) {
       if (js.includes('const hasTurnstile')) return readyState();
-      if (js.includes('mode_controls_not_found') && js.includes('clicked_mode_trigger') && js.includes('clicked_mode_option')) {
-        modeChecks += 1;
-        if (modeChecks === 1) {
-          return {
-            active: false,
-            action: 'pointer_trigger',
-            reason: 'clicked_mode_trigger',
-            targetIntent: 'extended-pro',
-            activeIntent: 'thinking',
-            label: 'Thinking',
-            rect: { x: 40, y: 40, w: 100, h: 28 },
-            menuOpen: false
-          };
-        }
-        if (modeChecks === 2) {
-          return {
-            active: false,
-            action: 'pointer_option',
-            reason: 'clicked_mode_option',
-            targetIntent: 'extended-pro',
-            activeIntent: 'thinking',
-            label: 'Extended Pro',
-            rect: { x: 60, y: 80, w: 120, h: 28 },
-            menuOpen: true
-          };
-        }
-        return {
-          active: true,
-          action: 'none',
-          reason: 'mode_already_active',
-          targetIntent: 'extended-pro',
-          activeIntent: 'extended-pro',
-          label: 'Extended Pro'
-        };
+      if (js.includes('function readChatGptTwoViewPickerDom(')) {
+        pickerReads += 1;
+        return twoViewPickerSnapshot({ menuOpen, step });
       }
+      if (js.includes('function focusActiveSlider(')) return true;
       if (js.includes('missing_prompt_textarea')) return { ok: true, rect: { x: 10, y: 10, w: 240, h: 48 } };
       if (js.includes("already_generating")) {
         return { ok: true, rect: { x: 320, y: 320, w: 30, h: 30 }, host: 'chatgpt.com', promptLen: 8 };
@@ -3331,14 +3434,25 @@ test('chatgpt-controller: query applies the requested mode intent before sending
     async getUrl() {
       return 'https://chatgpt.com/g/g-p-test/c/mode-thread';
     },
-    async sendKey() {},
+    async sendKey(key) {
+      if (key === 'Escape') menuOpen = false;
+    },
     async insertText() {},
     async moveMouse(x, y) {
       pointerEvents.push(`move:${x},${y}`);
     },
     async mouseDown(x, y) {
       pointerEvents.push(`down:${x},${y}`);
-      events.push(x > 300 ? 'mouseDown:send' : 'mouseDown:mode');
+      if (x >= 40 && x <= 140 && y >= 40 && y <= 68) {
+        menuOpen = !menuOpen;
+        events.push('mouseDown:mode');
+      } else if (menuOpen && y >= 200 && y <= 228 && x >= 100 && x <= 350) {
+        const frac = Math.max(0, Math.min(1, (x - 114) / 222));
+        step = Math.round(frac * 5);
+        events.push('mouseDown:mode');
+      } else if (x >= 320 && y >= 320) {
+        events.push('mouseDown:send');
+      }
     },
     async mouseUp(x, y) {
       pointerEvents.push(`up:${x},${y}`);
@@ -3371,15 +3485,15 @@ test('chatgpt-controller: query applies the requested mode intent before sending
   });
 
   assert.equal(result.text, 'Final answer');
-  assert.equal(modeChecks >= 3, true);
-  assert.equal(pointerEvents.filter((item) => item.startsWith('down:')).length, 4);
-  assert.equal(progress.some((patch) => patch?.phase === 'activating_mode_intent' && patch?.modeIntent === 'extended-pro'), true);
+  assert.equal(step, 5);
+  assert.equal(pickerReads >= 3, true);
+  assert.equal(progress.some((patch) => patch?.phase === 'picker_confirmed' && patch?.pickerConfirmation?.sliderIndex === 5), true);
   const provenancePatch = progress.find((patch) => patch?.phase === 'mode_intent_confirmed');
   assert.equal(provenancePatch?.modeIntent, 'extended-pro');
   assert.equal(provenancePatch?.modeIntentProvenance?.confirmed, true);
-  assert.equal(provenancePatch?.modeIntentProvenance?.clicked, true);
+  assert.equal(provenancePatch?.modeIntentProvenance?.activeIntent, 'extended-pro');
   assert.equal(provenancePatch?.modeIntentProvenance?.stage, 'before_send');
-  assert.equal(provenancePatch?.modeIntentProvenance?.attempts?.length, 2);
+  assert.equal(provenancePatch?.modeIntentProvenance?.powerIndex, 5);
   assert.equal(
     events.indexOf('progress:mode_intent_confirmed') > -1 &&
       events.indexOf('progress:mode_intent_confirmed') < events.indexOf('progress:sending_prompt') &&
@@ -3389,60 +3503,19 @@ test('chatgpt-controller: query applies the requested mode intent before sending
 });
 
 test('chatgpt-controller: query selects Pro through the compact power picker', async () => {
-  const realNow = Date.now;
-  let fakeNow = 5_500_000;
-  Date.now = () => {
-    fakeNow += 1_000;
-    return fakeNow;
-  };
-
   const progress = [];
   const pointerEvents = [];
-  let pickerPhase = 'closed';
+  let menuOpen = false;
+  let step = 0;
 
   const page = {
     async navigate() {},
     async evaluate(js) {
       if (js.includes('const hasTurnstile')) return readyState();
-      if (js.includes('mode_controls_not_found') && js.includes('clicked_mode_trigger') && js.includes('clicked_mode_option')) {
-        if (pickerPhase === 'closed') {
-          return {
-            active: false,
-            action: 'pointer_trigger',
-            reason: 'clicked_mode_trigger',
-            targetIntent: 'extended-pro',
-            activeIntent: 'instant',
-            label: 'Instant',
-            rect: { x: 40, y: 40, w: 100, h: 28 },
-            signature: '40:40:100:28:instant',
-            menuOpen: false
-          };
-        }
-        if (pickerPhase === 'instant') {
-          return {
-            active: false,
-            action: 'pointer_power',
-            reason: 'clicked_mode_power',
-            targetIntent: 'extended-pro',
-            activeIntent: 'instant',
-            label: 'Instant',
-            rect: { x: 174, y: 74, w: 12, h: 12 },
-            menuOpen: true,
-            powerIndex: 0,
-            targetPowerIndex: 4
-          };
-        }
-        return {
-          active: true,
-          action: 'none',
-          reason: 'mode_power_active',
-          targetIntent: 'extended-pro',
-          activeIntent: 'extended-pro',
-          label: 'Pro',
-          menuOpen: true,
-          powerIndex: 4
-        };
+      if (js.includes('function readChatGptTwoViewPickerDom(')) {
+        return twoViewPickerSnapshot({ menuOpen, step });
       }
+      if (js.includes('function focusActiveSlider(')) return true;
       if (js.includes('missing_prompt_textarea')) return { ok: true, rect: { x: 10, y: 10, w: 240, h: 48 } };
       if (js.includes("already_generating")) {
         return { ok: true, rect: { x: 320, y: 320, w: 30, h: 30 }, host: 'chatgpt.com', promptLen: 8 };
@@ -3469,15 +3542,20 @@ test('chatgpt-controller: query selects Pro through the compact power picker', a
     async getUrl() {
       return 'https://chatgpt.com/g/g-p-test/c/power-picker-thread';
     },
-    async sendKey() {},
+    async sendKey(key) {
+      if (key === 'Escape') menuOpen = false;
+    },
     async insertText() {},
     async moveMouse(x, y) {
       pointerEvents.push(`move:${x},${y}`);
     },
     async mouseDown(x, y) {
       pointerEvents.push(`down:${x},${y}`);
-      if (pickerPhase === 'closed' && x < 150) pickerPhase = 'instant';
-      else if (pickerPhase === 'instant' && x >= 150 && x < 300) pickerPhase = 'pro';
+      if (x >= 40 && x <= 140 && y >= 40 && y <= 68) menuOpen = !menuOpen;
+      else if (menuOpen && y >= 200 && y <= 228 && x >= 100 && x <= 350) {
+        const frac = Math.max(0, Math.min(1, (x - 114) / 222));
+        step = Math.round(frac * 5);
+      }
     },
     async mouseUp(x, y) {
       pointerEvents.push(`up:${x},${y}`);
@@ -3498,109 +3576,46 @@ test('chatgpt-controller: query selects Pro through the compact power picker', a
     }
   });
 
-  try {
-    const result = await controller.query({
-      prompt: 'agentify',
-      timeoutMs: 20_000,
-      modeIntent: 'extended-pro',
-      onProgress: async (patch) => progress.push(patch)
-    });
+  const result = await controller.query({
+    prompt: 'agentify',
+    timeoutMs: 20_000,
+    modeIntent: 'extended-pro',
+    onProgress: async (patch) => progress.push(patch)
+  });
 
-    assert.equal(result.text, 'Final answer');
-    assert.equal(pickerPhase, 'pro');
-    assert.equal(pointerEvents.some((item) => item === 'down:180,80'), true);
-    const provenancePatch = progress.find((patch) => patch?.phase === 'mode_intent_confirmed');
-    assert.equal(provenancePatch?.modeIntentProvenance?.activeIntent, 'extended-pro');
-    assert.deepEqual(
-      provenancePatch?.modeIntentProvenance?.attempts?.map((item) => item.action),
-      ['pointer_trigger', 'pointer_power']
-    );
-  } finally {
-    Date.now = realNow;
-  }
+  assert.equal(result.text, 'Final answer');
+  assert.equal(step, 5);
+  assert.equal(pointerEvents.some((item) => item === 'down:336,214'), true);
+  const provenancePatch = progress.find((patch) => patch?.phase === 'mode_intent_confirmed');
+  assert.equal(provenancePatch?.modeIntentProvenance?.activeIntent, 'extended-pro');
+  assert.equal(provenancePatch?.modeIntentProvenance?.powerIndex, 5);
 });
 
 function freshTabPowerPage({
   escapeRoute,
-  targetIntent = 'extended-pro',
-  startIntent = 'instant',
-  startLabel = 'Instant',
   startIndex = 0,
   targetLabel = 'Pro',
-  targetIndex = 4
+  targetIndex = 5,
+  menuInitiallyOpen = false
 }) {
-  // Fresh tab: trigger opens the menu, the power slider sits on Instant
-  // (index 0) and only the chosen escape route moves it to Pro.
+  // Fresh tab: trigger opens the two-view Power slider menu at startIndex and
+  // only the chosen escape route moves the slider to targetIndex.
   const progress = [];
   const pointerEvents = [];
   const keys = [];
-  let pickerPhase = 'closed';
+  let menuOpen = menuInitiallyOpen;
+  let step = startIndex;
   let dragArmed = false;
-  let menuShowsOptions = false;
-  const powerSnap = () => ({
-    active: false,
-    action: 'pointer_power',
-    reason: 'clicked_mode_power',
-    targetIntent,
-    activeIntent: startIntent,
-    label: startLabel,
-    rect: { x: 174, y: 74, w: 12, h: 12 },
-    thumbRect: { x: 90, y: 74, w: 12, h: 12 },
-    trackRect: { x: 60, y: 74, w: 240, h: 12 },
-    menuOpen: true,
-    powerIndex: startIndex,
-    powerMin: 0,
-    powerMax: 4,
-    targetPowerIndex: targetIndex
-  });
-  const optionSnap = {
-    active: false,
-    action: 'pointer_option',
-    reason: 'clicked_mode_option',
-    targetIntent,
-    activeIntent: null,
-    label: targetLabel,
-    rect: { x: 200, y: 140, w: 120, h: 32 },
-    menuOpen: true
-  };
-  const activeSnap = {
-    active: true,
-    action: 'none',
-    reason: 'mode_power_active',
-    targetIntent,
-    activeIntent: targetIntent,
-    label: targetLabel,
-    evidenceKind: 'supported_power_slider',
-    menuOpen: true,
-    powerIndex: targetIndex
-  };
+  let customSendKey = null;
+
   const page = {
     async navigate() {},
     async evaluate(js) {
       if (js.includes('const hasTurnstile')) return readyState();
-      if (js.includes('mode_controls_not_found') && js.includes('clicked_mode_trigger') && js.includes('clicked_mode_option')) {
-        if (pickerPhase === 'closed') {
-          return {
-            active: false,
-            action: 'pointer_trigger',
-            reason: 'clicked_mode_trigger',
-            targetIntent,
-            activeIntent: startIntent,
-            label: startLabel,
-            rect: { x: 40, y: 40, w: 100, h: 28 },
-            signature: '40:40:100:28:instant',
-            menuOpen: false
-          };
-        }
-        if (pickerPhase === 'instant') {
-          if (escapeRoute === 'options' && js.includes('powerPathDismissed = true')) {
-            menuShowsOptions = true;
-            return optionSnap;
-          }
-          return powerSnap();
-        }
-        return activeSnap;
+      if (js.includes('function readChatGptTwoViewPickerDom(')) {
+        return twoViewPickerSnapshot({ menuOpen, step });
       }
+      if (js.includes('function focusActiveSlider(')) return true;
       if (js.includes('missing_prompt_textarea')) return { ok: true, rect: { x: 10, y: 10, w: 240, h: 48 } };
       if (js.includes("already_generating")) {
         return { ok: true, rect: { x: 320, y: 320, w: 30, h: 30 }, host: 'chatgpt.com', promptLen: 8 };
@@ -3625,21 +3640,40 @@ function freshTabPowerPage({
       throw new Error(`unexpected_eval:${js.slice(0, 80)}`);
     },
     async getUrl() { return 'https://chatgpt.com/c/fresh-tab-power'; },
-    async sendKey(key) { keys.push(key); },
+    async sendKey(key) {
+      if (customSendKey) return await customSendKey(key);
+      keys.push(key);
+      if (key === 'Escape') menuOpen = false;
+      if (escapeRoute === 'keyboard') {
+        if (key === 'ArrowRight') step = Math.min(5, step + 1);
+        if (key === 'ArrowLeft') step = Math.max(0, step - 1);
+      }
+    },
     async insertText() {},
     async moveMouse(x, y) { pointerEvents.push(`move:${x},${y}`); },
     async mouseDown(x, y) {
       pointerEvents.push(`down:${x},${y}`);
-      if (pickerPhase === 'closed' && x < 150) pickerPhase = 'instant';
-      else if (pickerPhase === 'instant' && x < 150 && !menuShowsOptions) dragArmed = true;
-      else if (menuShowsOptions && x >= 150) pickerPhase = 'pro';
+      if (x >= 40 && x <= 140 && y >= 40 && y <= 68) {
+        menuOpen = !menuOpen;
+        return;
+      }
+      if (menuOpen && y >= 200 && y <= 228 && x >= 100 && x <= 350) {
+        const thumbX = 100 + Math.round((step / 5) * 222);
+        if (escapeRoute === 'click') {
+          const frac = Math.max(0, Math.min(1, (x - 114) / 222));
+          step = Math.round(frac * 5);
+        } else if (escapeRoute === 'drag' && x >= thumbX && x <= thumbX + 28) {
+          dragArmed = true;
+        }
+      }
     },
     async mouseUp(x, y) {
       pointerEvents.push(`up:${x},${y}`);
-      if (pickerPhase === 'instant' && dragArmed && x >= 150) {
-        if (escapeRoute === 'drag') pickerPhase = 'pro';
-        dragArmed = false;
+      if (menuOpen && dragArmed && y >= 200 && y <= 228 && x >= 100 && x <= 350) {
+        const frac = Math.max(0, Math.min(1, (x - 114) / 222));
+        step = Math.round(frac * 5);
       }
+      dragArmed = false;
     },
     async setFileInputFiles() {}
   };
@@ -3648,19 +3682,15 @@ function freshTabPowerPage({
     progress,
     pointerEvents,
     keys,
-    setPickerPhase(phase) { pickerPhase = phase; },
-    setSendKeyHandler(handler) { page.sendKey = handler; }
+    getStep() { return step; },
+    setStep(next) { step = next; },
+    setMenuOpen(open) { menuOpen = open; },
+    setSendKeyHandler(handler) { customSendKey = handler; }
   };
 }
 
 test('chatgpt-controller: a fresh-tab power slider that ignores track clicks is dragged to Pro', async () => {
-  const realNow = Date.now;
-  let fakeNow = 6_100_000;
-  Date.now = () => {
-    fakeNow += 1_000;
-    return fakeNow;
-  };
-  const harness = freshTabPowerPage({ escapeRoute: 'drag' });
+  const harness = freshTabPowerPage({ escapeRoute: 'drag', startIndex: 0, targetIndex: 5 });
   const controller = new ChatGPTController({
     page: harness.page,
     selectors: {
@@ -3671,47 +3701,26 @@ test('chatgpt-controller: a fresh-tab power slider that ignores track clicks is 
     }
   });
 
-  try {
-    const result = await controller.query({
-      prompt: 'agentify',
-      timeoutMs: 60_000,
-      modeIntent: 'extended-pro',
-      onProgress: (patch) => harness.progress.push(patch)
-    });
-    assert.equal(result.text, 'Final answer');
-    // Rung 1 clicked the track target (180,80) and it did not move; rung 2
-    // pressed the thumb (96,80) and released at the target.
-    assert.equal(harness.pointerEvents.some((item) => item === 'down:180,80'), true);
-    assert.equal(harness.pointerEvents.some((item) => item === 'down:96,80'), true);
-    assert.equal(harness.pointerEvents.some((item) => item === 'up:180,80'), true);
-    const provenancePatch = harness.progress.find((patch) => patch?.phase === 'mode_intent_confirmed');
-    assert.equal(provenancePatch?.modeIntentProvenance?.activeIntent, 'extended-pro');
-    assert.deepEqual(
-      provenancePatch?.modeIntentProvenance?.attempts?.map((item) => item.action),
-      ['pointer_trigger', 'pointer_power', 'pointer_power']
-    );
-  } finally {
-    Date.now = realNow;
-  }
+  const result = await controller.query({
+    prompt: 'agentify',
+    timeoutMs: 20_000,
+    modeIntent: 'extended-pro',
+    onProgress: (patch) => harness.progress.push(patch)
+  });
+  assert.equal(result.text, 'Final answer');
+  assert.equal(harness.getStep(), 5);
+  // Stage 1 clicked the track target (336,214) and it did not move; stage 2
+  // pressed the thumb (114,214) and released at the target (336,214).
+  assert.equal(harness.pointerEvents.some((item) => item === 'down:336,214'), true);
+  assert.equal(harness.pointerEvents.some((item) => item === 'down:114,214'), true);
+  assert.equal(harness.pointerEvents.some((item) => item === 'up:336,214'), true);
+  const provenancePatch = harness.progress.find((patch) => patch?.phase === 'mode_intent_confirmed');
+  assert.equal(provenancePatch?.modeIntentProvenance?.activeIntent, 'extended-pro');
+  assert.equal(provenancePatch?.modeIntentProvenance?.powerIndex, 5);
 });
 
 test('chatgpt-controller: a power slider immune to pointer input is set by keyboard', async () => {
-  const realNow = Date.now;
-  let fakeNow = 6_350_000;
-  Date.now = () => {
-    fakeNow += 1_000;
-    return fakeNow;
-  };
-  const harness = freshTabPowerPage({ escapeRoute: 'keyboard' });
-  harness.setPickerPhase('instant');
-  // ChatGPT's current slider (live 2026-12-13) moves one level per arrow key
-  // and ignores End.
-  let rights = 0;
-  harness.setSendKeyHandler(async (key) => {
-    harness.keys.push(key);
-    if (key === 'ArrowRight') rights += 1;
-    if (rights === 4) harness.setPickerPhase('pro');
-  });
+  const harness = freshTabPowerPage({ escapeRoute: 'keyboard', startIndex: 0, targetIndex: 5, menuInitiallyOpen: true });
   const controller = new ChatGPTController({
     page: harness.page,
     selectors: {
@@ -3722,52 +3731,30 @@ test('chatgpt-controller: a power slider immune to pointer input is set by keybo
     }
   });
 
-  try {
-    const result = await controller.query({
-      prompt: 'agentify',
-      timeoutMs: 60_000,
-      modeIntent: 'extended-pro',
-      onProgress: (patch) => harness.progress.push(patch)
-    });
-    assert.equal(result.text, 'Final answer');
-    assert.deepEqual(
-      harness.keys.filter((key) => /^Arrow|^Home$|^End$/.test(key)),
-      ['ArrowRight', 'ArrowRight', 'ArrowRight', 'ArrowRight']
-    );
-    const provenancePatch = harness.progress.find((patch) => patch?.phase === 'mode_intent_confirmed');
-    assert.deepEqual(
-      provenancePatch?.modeIntentProvenance?.attempts?.map((item) => item.action),
-      ['pointer_power', 'pointer_power', 'pointer_power']
-    );
-  } finally {
-    Date.now = realNow;
-  }
+  const result = await controller.query({
+    prompt: 'agentify',
+    timeoutMs: 20_000,
+    modeIntent: 'extended-pro',
+    onProgress: (patch) => harness.progress.push(patch)
+  });
+  assert.equal(result.text, 'Final answer');
+  assert.equal(harness.getStep(), 5);
+  assert.deepEqual(
+    harness.keys.filter((key) => /^Arrow|^Home$|^End$/.test(key)),
+    ['ArrowRight', 'ArrowRight', 'ArrowRight', 'ArrowRight', 'ArrowRight']
+  );
+  const provenancePatch = harness.progress.find((patch) => patch?.phase === 'mode_intent_confirmed');
+  assert.equal(provenancePatch?.modeIntentProvenance?.confirmed, true);
+  assert.equal(provenancePatch?.modeIntentProvenance?.powerIndex, 5);
 });
 
 test('chatgpt-controller: a power slider at Pro is moved down to Medium by keyboard', async () => {
-  // Live 2026-09-26: an image request needing Thinking found the slider on
-  // Pro; the keyboard step only ever pressed keys toward the right.
-  const realNow = Date.now;
-  let fakeNow = 6_375_000;
-  Date.now = () => {
-    fakeNow += 1_000;
-    return fakeNow;
-  };
   const harness = freshTabPowerPage({
     escapeRoute: 'keyboard',
-    targetIntent: 'thinking',
-    startIntent: 'extended-pro',
-    startLabel: 'Pro',
-    startIndex: 4,
+    startIndex: 5,
     targetLabel: 'Medium',
-    targetIndex: 1
-  });
-  harness.setPickerPhase('instant');
-  let lefts = 0;
-  harness.setSendKeyHandler(async (key) => {
-    harness.keys.push(key);
-    if (key === 'ArrowLeft') lefts += 1;
-    if (lefts === 3) harness.setPickerPhase('pro');
+    targetIndex: 1,
+    menuInitiallyOpen: true
   });
   const controller = new ChatGPTController({
     page: harness.page,
@@ -3779,24 +3766,19 @@ test('chatgpt-controller: a power slider at Pro is moved down to Medium by keybo
     }
   });
 
-  try {
-    const result = await controller.query({ prompt: 'agentify', timeoutMs: 60_000, modeIntent: 'thinking' });
-    assert.equal(result.text, 'Final answer');
-    assert.deepEqual(harness.keys.filter((key) => /^Arrow|^Home$|^End$/.test(key)), ['ArrowLeft', 'ArrowLeft', 'ArrowLeft']);
-  } finally {
-    Date.now = realNow;
-  }
+  const result = await controller.query({ prompt: 'agentify', timeoutMs: 20_000, modeIntent: 'thinking' });
+  assert.equal(result.text, 'Final answer');
+  assert.equal(harness.getStep(), 1);
+  assert.deepEqual(
+    harness.keys.filter((key) => /^Arrow|^Home$|^End$/.test(key)),
+    ['ArrowLeft', 'ArrowLeft', 'ArrowLeft', 'ArrowLeft']
+  );
 });
 
-test('chatgpt-controller: an unmovable power slider falls back to the menu option', async () => {
-  const realNow = Date.now;
-  let fakeNow = 6_600_000;
-  Date.now = () => {
-    fakeNow += 1_000;
-    return fakeNow;
-  };
-  const harness = freshTabPowerPage({ escapeRoute: 'options' });
-  harness.setPickerPhase('instant');
+test('chatgpt-controller: an unmovable power slider fails closed, dismisses its menu, and never touches the composer', async () => {
+  const harness = freshTabPowerPage({ escapeRoute: 'none', startIndex: 0, targetIndex: 5 });
+  let typed = 0;
+  harness.page.insertText = async () => { typed += 1; };
   const controller = new ChatGPTController({
     page: harness.page,
     selectors: {
@@ -3807,108 +3789,73 @@ test('chatgpt-controller: an unmovable power slider falls back to the menu optio
     }
   });
 
-  try {
-    const result = await controller.query({
-      prompt: 'agentify',
-      timeoutMs: 90_000,
-      modeIntent: 'extended-pro',
-      onProgress: (patch) => harness.progress.push(patch)
-    });
-    assert.equal(result.text, 'Final answer');
-    // After the dismiss, the option row was clicked and the menu dismissed.
-    assert.equal(harness.pointerEvents.some((item) => item === 'down:260,156'), true);
-    assert.equal(harness.keys.includes('Escape'), true);
-    const provenancePatch = harness.progress.find((patch) => patch?.phase === 'mode_intent_confirmed');
-    assert.deepEqual(
-      provenancePatch?.modeIntentProvenance?.attempts?.map((item) => item.action),
-      ['pointer_power', 'pointer_power', 'pointer_power', 'pointer_option']
-    );
-  } finally {
-    Date.now = realNow;
-  }
+  await assert.rejects(
+    controller.query({ prompt: 'agentify', timeoutMs: 3_000, modeIntent: 'extended-pro' }),
+    (error) => {
+      assert.equal(error?.code, 'picker_confirmation_failed');
+      assert.equal(error?.data?.axis, 'effort');
+      assert.equal(error?.data?.expected, 5);
+      assert.equal(error?.data?.observed, 0);
+      assert.equal(error?.failureStep, 'mode');
+      assert.equal(error?.failureSubmission, 'not-submitted');
+      return true;
+    }
+  );
+  assert.equal(harness.keys.includes('Escape'), true);
+  assert.equal(typed, 0);
 });
 
-test('chatgpt-controller: a slider that will not move fails as the slider, not as the last menu click', async () => {
-  // Live 2026-12-13: after the power path gave up, the current menu offered
-  // no Pro option row, the fallback clicked the composer trigger until the
-  // window ended, and the error named clicked_mode_trigger.
-  const realNow = Date.now;
-  let fakeNow = 6_700_000;
-  Date.now = () => {
-    fakeNow += 1_000;
-    return fakeNow;
-  };
-  const harness = freshTabPowerPage({ escapeRoute: 'none' });
-  harness.setPickerPhase('instant');
-  const originalEvaluate = harness.page.evaluate;
-  harness.page.evaluate = async (js) => {
-    if (js.includes('mode_controls_not_found') && js.includes('powerPathDismissed = true')) {
-      return {
-        active: false,
-        action: 'pointer_trigger',
-        reason: 'clicked_mode_trigger',
-        targetIntent: 'extended-pro',
-        activeIntent: 'thinking',
-        label: 'select chatgpt model thinking effort',
-        rect: { x: 40, y: 40, w: 100, h: 28 },
-        signature: '40:40:100:28:effort',
-        menuOpen: true
-      };
-    }
-    return await originalEvaluate(js);
-  };
-  const controller = new ChatGPTController({
-    page: harness.page,
-    selectors: {
-      promptTextarea: '#prompt-textarea',
-      sendButton: 'button[data-testid="send-button"]',
-      stopButton: 'button[data-testid="stop-button"]',
-      assistantMessage: '[data-message-author-role="assistant"]'
-    }
-  });
-  try {
-    await assert.rejects(
-      controller.query({ prompt: 'agentify', timeoutMs: 60_000, modeIntent: 'extended-pro' }),
-      (error) => {
-        assert.equal(error?.data?.reason, 'mode_power_click_ineffective');
-        return true;
-      }
-    );
-  } finally {
-    Date.now = realNow;
-  }
-});
-
-test('chatgpt-controller: already-selected supported Pro slider confirms without a trigger candidate', async () => {
-  const realNow = Date.now;
-  let fakeNow = 5_750_000;
-  Date.now = () => {
-    fakeNow += 1_000;
-    return fakeNow;
-  };
-  const progress = [];
-  const pointerDown = [];
-  let modeChecks = 0;
+test('chatgpt-controller: a missing slider fails closed with picker_confirmation_failed and availableOptions', async () => {
   const page = {
     async navigate() {},
     async evaluate(js) {
       if (js.includes('const hasTurnstile')) return readyState();
-      if (js.includes('mode_controls_not_found') && js.includes('clicked_mode_trigger') && js.includes('clicked_mode_option')) {
-        modeChecks += 1;
-        return {
-          active: true,
-          action: 'none',
-          reason: 'mode_power_active',
-          targetIntent: 'extended-pro',
-          activeIntent: 'extended-pro',
-          label: 'Pro',
-          evidenceKind: 'supported_power_slider',
-          menuOpen: true,
-          powerMin: 0,
-          powerMax: 4,
-          powerIndex: 4,
-          targetPowerIndex: 4
-        };
+      if (js.includes('function readChatGptTwoViewPickerDom(')) {
+        return twoViewPickerSnapshot({ menuOpen: true, includeSlider: false, includeView2: false });
+      }
+      throw new Error(`unexpected_eval:${js.slice(0, 80)}`);
+    },
+    async getUrl() { return 'https://chatgpt.com/c/missing-slider'; },
+    async sendKey() {},
+    async insertText() { throw new Error('must_not_type'); },
+    async moveMouse() {},
+    async mouseDown() {},
+    async mouseUp() {},
+    async setFileInputFiles() {}
+  };
+  const controller = new ChatGPTController({
+    page,
+    selectors: {
+      promptTextarea: '#prompt-textarea',
+      sendButton: 'button[data-testid="send-button"]',
+      stopButton: 'button[data-testid="stop-button"]',
+      assistantMessage: '[data-message-author-role="assistant"]'
+    }
+  });
+
+  await assert.rejects(
+    controller.query({ prompt: 'agentify', timeoutMs: 1_500, modeIntent: 'extended-pro' }),
+    (error) => {
+      assert.equal(error?.code, 'picker_confirmation_failed');
+      assert.equal(error?.data?.axis, 'effort');
+      assert.match(String(error?.data?.reason || ''), /^slider_missing:/);
+      assert.ok(error?.data?.availableOptions);
+      return true;
+    }
+  );
+});
+
+test('chatgpt-controller: already-selected supported Pro slider confirms without moving the slider', async () => {
+  const progress = [];
+  const pointerDown = [];
+  let pickerReads = 0;
+  const page = {
+    async navigate() {},
+    async evaluate(js) {
+      if (js.includes('const hasTurnstile')) return readyState();
+      if (js.includes('function readChatGptTwoViewPickerDom(')) {
+        pickerReads += 1;
+        return twoViewPickerSnapshot({ menuOpen: true, step: 5 });
       }
       if (js.includes('missing_prompt_textarea')) return { ok: true, rect: { x: 10, y: 10, w: 240, h: 48 } };
       if (js.includes("already_generating")) return { ok: true, rect: { x: 320, y: 320, w: 30, h: 30 }, host: 'chatgpt.com', promptLen: 8 };
@@ -3950,146 +3897,37 @@ test('chatgpt-controller: already-selected supported Pro slider confirms without
     }
   });
 
-  try {
-    const result = await controller.query({
-      prompt: 'agentify',
-      timeoutMs: 20_000,
-      modeIntent: 'extended-pro',
-      onProgress: (patch) => progress.push(patch)
-    });
-    assert.equal(result.text, 'Confirmed without a second slider click');
-  } finally {
-    Date.now = realNow;
-  }
-  assert.equal(modeChecks, 1);
-  assert.equal(pointerDown.some((event) => event.y === 74), false);
-  assert.equal(pointerDown.some((event) => event.x > 300), true);
-  const provenance = progress.find((patch) => patch.phase === 'mode_intent_confirmed')?.modeIntentProvenance;
-  assert.equal(provenance?.evidenceKind, 'supported_power_slider');
-  assert.equal(provenance?.powerMin, 0);
-  assert.equal(provenance?.powerMax, 4);
-  assert.equal(provenance?.powerIndex, 4);
-  assert.equal(provenance?.targetPowerIndex, 4);
-});
-
-test('chatgpt-controller: mode option clicks that never take effect fail fast after dismissing the menu', async () => {
-  // Observed on chatgpt.com 2026-09-25: the mode menu (renamed Pro option,
-  // usage meter, in-menu slider) stayed open while the option was clicked for
-  // the whole 20s timeout, failing as clicked_mode_option. The loop must stop
-  // clicking, dismiss the menu once, and name the real failure.
-  const realNow = Date.now;
-  let fakeNow = 8_250_000;
-  Date.now = () => {
-    fakeNow += 1_000;
-    return fakeNow;
-  };
-
-  const keysSent = [];
-  const pointerDown = [];
-  const page = {
-    async navigate() {},
-    async evaluate(js) {
-      if (js.includes('const hasTurnstile')) return readyState();
-      if (js.includes('missing_prompt_textarea')) return { ok: true, rect: { x: 10, y: 10, w: 240, h: 48 } };
-      if (js.includes('mode_controls_not_found') && js.includes('clicked_mode_trigger') && js.includes('clicked_mode_option')) {
-        return {
-          active: false,
-          action: 'pointer_option',
-          reason: 'clicked_mode_option',
-          targetIntent: 'extended-pro',
-          activeIntent: null,
-          label: '6 Pro',
-          rect: { x: 40, y: 40, w: 200, h: 48 },
-          menuOpen: true,
-          menuText: '6 Pro Consumes usage limits faster Pro, 5 of 5',
-          optionHints: ['6 pro', 'instant', 'thinking']
-        };
-      }
-      throw new Error(`unexpected_eval:${js.slice(0, 80)}`);
-    },
-    async getUrl() {
-      return 'https://chatgpt.com/c/menu-never-closes';
-    },
-    async sendKey(key) {
-      keysSent.push(key);
-    },
-    async insertText() {},
-    async moveMouse() {},
-    async mouseDown(x, y) {
-      pointerDown.push({ x, y });
-    },
-    async mouseUp() {},
-    async setFileInputFiles() {}
-  };
-
-  const controller = new ChatGPTController({
-    page,
-    selectors: {
-      promptTextarea: '#prompt-textarea',
-      sendButton: 'button[data-testid="send-button"]',
-      stopButton: 'button[data-testid="stop-button"]',
-      assistantMessage: '[data-message-author-role="assistant"]'
-    }
+  const result = await controller.query({
+    prompt: 'agentify',
+    timeoutMs: 20_000,
+    modeIntent: 'extended-pro',
+    onProgress: (patch) => progress.push(patch)
   });
-
-  try {
-    await assert.rejects(
-      controller.query({ prompt: 'agentify', timeoutMs: 20_000, modeIntent: 'extended-pro' }),
-      (error) => {
-        assert.equal(error?.message, 'mode_intent_activation_failed');
-        assert.equal(error?.data?.reason, 'mode_option_click_ineffective');
-        assert.equal(error?.data?.targetIntent, 'extended-pro');
-        assert.equal(error?.data?.attempts.length, 2);
-        assert.equal(error?.data?.attempts.every((item) => item.action === 'pointer_option'), true);
-        return true;
-      }
-    );
-  } finally {
-    Date.now = realNow;
-  }
-  assert.deepEqual(keysSent, ['Escape']);
-  assert.equal(pointerDown.length, 2);
+  assert.equal(result.text, 'Confirmed without a second slider click');
+  assert.equal(pickerReads >= 2, true);
+  assert.equal(pointerDown.some((event) => event.y >= 200 && event.y <= 228), false, 'must not click slider when Pro is already active');
+  assert.equal(pointerDown.some((event) => event.x > 300 && event.y > 300), true);
+  const provenance = progress.find((patch) => patch.phase === 'mode_intent_confirmed')?.modeIntentProvenance;
+  assert.equal(provenance?.confirmed, true);
+  assert.equal(provenance?.powerMin, 0);
+  assert.equal(provenance?.powerMax, 5);
+  assert.equal(provenance?.powerIndex, 5);
+  assert.equal(provenance?.targetPowerIndex, 5);
 });
 
-test('chatgpt-controller: escaping the stuck mode menu lets the closed-menu trigger confirm', async () => {
-  const realNow = Date.now;
-  let fakeNow = 8_500_000;
-  Date.now = () => {
-    fakeNow += 1_000;
-    return fakeNow;
-  };
-
+test('chatgpt-controller: a cold-start dropped trigger click retries once and confirms Pro', async () => {
   const progress = [];
-  const keysSent = [];
-  let modeSnaps = 0;
+  let triggerClicks = 0;
+  let menuOpen = false;
+  let step = 1;
   const page = {
     async navigate() {},
     async evaluate(js) {
       if (js.includes('const hasTurnstile')) return readyState();
-      if (js.includes('mode_controls_not_found') && js.includes('clicked_mode_trigger') && js.includes('clicked_mode_option')) {
-        modeSnaps += 1;
-        if (modeSnaps <= 3) {
-          return {
-            active: false,
-            action: 'pointer_option',
-            reason: 'clicked_mode_option',
-            targetIntent: 'extended-pro',
-            activeIntent: null,
-            label: '6 Pro',
-            rect: { x: 40, y: 40, w: 200, h: 48 },
-            menuOpen: true,
-            menuText: '6 Pro Consumes usage limits faster Pro, 5 of 5'
-          };
-        }
-        return {
-          active: true,
-          action: 'none',
-          reason: 'mode_visible_trigger_active',
-          targetIntent: 'extended-pro',
-          activeIntent: 'extended-pro',
-          label: '6 Pro'
-        };
+      if (js.includes('function readChatGptTwoViewPickerDom(')) {
+        return twoViewPickerSnapshot({ menuOpen, step });
       }
+      if (js.includes('function focusActiveSlider(')) return true;
       if (js.includes('missing_prompt_textarea')) return { ok: true, rect: { x: 10, y: 10, w: 240, h: 48 } };
       if (js.includes("already_generating")) return { ok: true, rect: { x: 320, y: 320, w: 30, h: 30 }, host: 'chatgpt.com', promptLen: 8 };
       if (js.includes('return { count: nodes.length')) return { count: 0, lastText: '', pageText: '' };
@@ -4106,21 +3944,26 @@ test('chatgpt-controller: escaping the stuck mode menu lets the closed-menu trig
           hasContinue: false,
           hasRegenerate: false,
           isThinking: false,
-          pageText: 'Final answer\n6 Pro\nChatGPT can make mistakes. Check important info.'
+          pageText: 'Final answer'
         };
       }
       if (js.includes('const codes = Array.from')) return { codeBlocks: [] };
       throw new Error(`unexpected_eval:${js.slice(0, 80)}`);
     },
-    async getUrl() {
-      return 'https://chatgpt.com/c/escape-recovers';
-    },
-    async sendKey(key) {
-      keysSent.push(key);
-    },
+    async getUrl() { return 'https://chatgpt.com/c/cold-start-retry'; },
+    async sendKey(key) { if (key === 'Escape') menuOpen = false; },
     async insertText() {},
     async moveMouse() {},
-    async mouseDown() {},
+    async mouseDown(x, y) {
+      if (x >= 40 && x <= 140 && y >= 40 && y <= 68) {
+        triggerClicks += 1;
+        // Drop the very first trigger click to exercise cold-start retry.
+        if (triggerClicks >= 2) menuOpen = true;
+      } else if (menuOpen && y >= 200 && y <= 228 && x >= 100 && x <= 350) {
+        const frac = Math.max(0, Math.min(1, (x - 114) / 222));
+        step = Math.round(frac * 5);
+      }
+    },
     async mouseUp() {},
     async setFileInputFiles() {}
   };
@@ -4135,51 +3978,29 @@ test('chatgpt-controller: escaping the stuck mode menu lets the closed-menu trig
     }
   });
 
-  try {
-    const result = await controller.query({
-      prompt: 'agentify',
-      timeoutMs: 20_000,
-      modeIntent: 'extended-pro',
-      onProgress: (patch) => progress.push(patch)
-    });
-    assert.equal(result.text, 'Final answer');
-  } finally {
-    Date.now = realNow;
-  }
-  assert.equal(keysSent[0], 'Escape');
-  assert.equal(keysSent.filter((key) => key === 'Escape').length, 1);
+  const result = await controller.query({
+    prompt: 'agentify',
+    timeoutMs: 2_000,
+    modeIntent: 'extended-pro',
+    onProgress: (patch) => progress.push(patch)
+  });
+  assert.equal(result.text, 'Final answer');
+  assert.equal(triggerClicks >= 2, true);
+  assert.equal(step, 5);
   const provenancePatch = progress.find((patch) => patch?.phase === 'mode_intent_confirmed');
   assert.equal(provenancePatch?.modeIntentProvenance?.confirmed, true);
-  assert.equal(provenancePatch?.modeIntentProvenance?.label, '6 Pro');
-  assert.equal(provenancePatch?.modeIntentProvenance?.attempts.length, 2);
 });
 
 test('chatgpt-controller: the mode picker browser eval stays parseable', async () => {
-  // The mode loop's DOM logic lives in a template string executed in the page;
-  // the stubbed-suite tests never parse it, so a syntax error there would reach
-  // production unnoticed. Capture the string and parse it.
-  const realNow = Date.now;
-  let fakeNow = 8_750_000;
-  Date.now = () => {
-    fakeNow += 5_000;
-    return fakeNow;
-  };
-
+  // Capture the serialized two-view picker page script and verify it parses cleanly.
   let modeEvalJs = null;
   const page = {
     async navigate() {},
     async evaluate(js) {
       if (js.includes('const hasTurnstile')) return readyState();
-      if (js.includes('missing_prompt_textarea')) return { ok: true, rect: { x: 10, y: 10, w: 240, h: 48 } };
-      if (js.includes('mode_controls_not_found') && js.includes('clicked_mode_trigger') && js.includes('clicked_mode_option')) {
+      if (js.includes('function readChatGptTwoViewPickerDom(')) {
         modeEvalJs = js;
-        return {
-          active: false,
-          action: 'none',
-          reason: 'mode_controls_not_found',
-          targetIntent: 'extended-pro',
-          menuOpen: false
-        };
+        return twoViewPickerSnapshot({ menuOpen: false, includeTrigger: false, includeSlider: false });
       }
       throw new Error(`unexpected_eval:${js.slice(0, 80)}`);
     },
@@ -4204,69 +4025,22 @@ test('chatgpt-controller: the mode picker browser eval stays parseable', async (
     }
   });
 
-  try {
-    await assert.rejects(controller.query({ prompt: 'agentify', timeoutMs: 20_000, modeIntent: 'extended-pro' }));
-  } finally {
-    Date.now = realNow;
-  }
+  await assert.rejects(controller.query({ prompt: 'agentify', timeoutMs: 400, modeIntent: 'extended-pro' }));
   assert.equal(typeof modeEvalJs, 'string');
   assert.doesNotThrow(() => {
     new Function(modeEvalJs);
   });
-  assert.match(modeEvalJs, /modeOptionLooksSelected/);
+  assert.match(modeEvalJs, /readChatGptTwoViewPickerDom/);
 });
 
-// Two trigger clicks that never open the menu, then no mode control at all, as
-// a ChatGPT conversation behaved on 2026-12-14. The failure carries the same
-// provenance record a confirmed selection leaves, plus the picker's last state,
-// so a failed run keeps at least the evidence a confirmed one does.
-test('chatgpt-controller: a failed mode selection keeps its attempts and the picker state', async () => {
-  const realNow = Date.now;
-  let fakeNow = 9_100_000;
-  const script = [
-    { signature: 'S1', y: 600 },
-    { signature: 'S1', y: 600 },
-    { signature: 'S2', y: 604 },
-    { signature: 'S2', y: 604 }
-  ];
-  let served = 0;
-  Date.now = () => {
-    fakeNow += served > script.length ? 30_000 : 1;
-    return fakeNow;
-  };
-  const composerHints = ['project sidebar options', 'add new project', 'project actions for alpha'];
+test('chatgpt-controller: a failed mode selection keeps failure diagnostics and never submits', async () => {
+  let typed = 0;
   const page = {
     async navigate() {},
     async evaluate(js) {
       if (js.includes('const hasTurnstile')) return readyState();
-      if (js.includes('missing_prompt_textarea')) return { ok: true, rect: { x: 10, y: 10, w: 240, h: 48 } };
-      if (js.includes('mode_controls_not_found') && js.includes('clicked_mode_trigger') && js.includes('clicked_mode_option')) {
-        const step = script[served];
-        served += 1;
-        if (step) {
-          return {
-            active: false,
-            action: 'pointer_trigger',
-            reason: 'clicked_mode_trigger',
-            targetIntent: 'extended-pro',
-            label: 'select chatgpt model medium',
-            rect: { x: 400, y: step.y, w: 90, h: 32 },
-            signature: step.signature,
-            menuOpen: false,
-            menuText: '',
-            optionHints: []
-          };
-        }
-        return {
-          active: false,
-          action: 'none',
-          reason: 'mode_controls_not_found',
-          targetIntent: 'extended-pro',
-          menuOpen: false,
-          menuText: '',
-          optionHints: [],
-          composerHints
-        };
+      if (js.includes('function readChatGptTwoViewPickerDom(')) {
+        return twoViewPickerSnapshot({ menuOpen: false, includeTrigger: true, includeSlider: false });
       }
       throw new Error(`unexpected_eval:${js.slice(0, 80)}`);
     },
@@ -4274,7 +4048,7 @@ test('chatgpt-controller: a failed mode selection keeps its attempts and the pic
       return 'https://chatgpt.com/c/failed-mode-selection';
     },
     async sendKey() {},
-    async insertText() {},
+    async insertText() { typed += 1; },
     async moveMouse() {},
     async mouseDown() {},
     async mouseUp() {},
@@ -4292,50 +4066,29 @@ test('chatgpt-controller: a failed mode selection keeps its attempts and the pic
 
   let failure = null;
   try {
-    await controller.query({ prompt: 'agentify', timeoutMs: 20_000, modeIntent: 'extended-pro' });
+    await controller.query({ prompt: 'agentify', timeoutMs: 400, modeIntent: 'extended-pro' });
   } catch (error) {
     failure = error;
-  } finally {
-    Date.now = realNow;
   }
-  assert.equal(failure?.message, 'mode_intent_activation_failed');
-  assert.equal(failure.data.stage, 'before_send');
-  const provenance = failure.data?.modeIntentProvenance;
-  assert.equal(provenance?.requestedIntent, 'extended-pro');
-  assert.equal(provenance.confirmed, false);
-  assert.equal(provenance.reason, 'mode_controls_not_found');
-  assert.equal(provenance.stage, 'before_send');
-  assert.equal(provenance.clicked, true);
-  assert.deepEqual(provenance.attempts.map((item) => item.label), ['select chatgpt model medium', 'select chatgpt model medium']);
-  assert.equal(typeof provenance.failedAt, 'string');
-  assert.equal('confirmedAt' in provenance, false);
-  assert.deepEqual(provenance.lastState, { action: 'none', menuOpen: false, menuText: null, composerHints });
+  assert.equal(failure?.code, 'picker_confirmation_failed');
+  assert.equal(failure?.data?.axis, 'effort');
+  assert.ok(failure?.data?.availableOptions);
+  assert.equal(failure?.failureStep, 'mode');
+  assert.equal(failure?.failureSubmission, 'not-submitted');
+  assert.equal(typed, 0);
 });
 
-const modePickerEvalJsCache = new Map();
-async function modePickerEvalJs(modeIntent = 'extended-pro') {
-  if (modePickerEvalJsCache.has(modeIntent)) return modePickerEvalJsCache.get(modeIntent);
-  const realNow = Date.now;
-  let fakeNow = 8_900_000;
-  Date.now = () => {
-    fakeNow += 10_000;
-    return fakeNow;
-  };
+let cachedTwoViewEvalJs = null;
+async function modePickerEvalJs() {
+  if (cachedTwoViewEvalJs) return cachedTwoViewEvalJs;
   let captured = null;
   const page = {
     async navigate() {},
     async evaluate(js) {
       if (js.includes('const hasTurnstile')) return readyState();
-      if (js.includes('missing_prompt_textarea')) return { ok: true, rect: { x: 10, y: 10, w: 240, h: 48 } };
-      if (js.includes('mode_controls_not_found') && js.includes('clicked_mode_trigger') && js.includes('clicked_mode_option')) {
+      if (js.includes('function readChatGptTwoViewPickerDom(')) {
         captured = js;
-        return {
-          active: false,
-          action: 'none',
-          reason: 'mode_controls_not_found',
-          targetIntent: modeIntent,
-          menuOpen: false
-        };
+        return twoViewPickerSnapshot({ menuOpen: false, includeTrigger: false, includeSlider: false });
       }
       throw new Error(`unexpected_eval:${js.slice(0, 80)}`);
     },
@@ -4355,20 +4108,12 @@ async function modePickerEvalJs(modeIntent = 'extended-pro') {
       promptTextarea: '#prompt-textarea',
       sendButton: 'button[data-testid="send-button"]',
       stopButton: 'button[data-testid="stop-button"]',
-      assistantMessage: '[data-message-author-role="assistant"]',
-      chatModeButton: '[data-testid="mode-trigger"]',
-      chatModeMenu: '[role="menu"]',
-      chatModeOption: '[role="menuitem"]',
-      chatModeActive: '[aria-pressed="true"]'
+      assistantMessage: '[data-message-author-role="assistant"]'
     }
   });
-  try {
-    await assert.rejects(controller.query({ prompt: 'agentify', timeoutMs: 20_000, modeIntent }));
-  } finally {
-    Date.now = realNow;
-  }
+  await assert.rejects(controller.query({ prompt: 'agentify', timeoutMs: 400, modeIntent: 'extended-pro' }));
   assert.equal(typeof captured, 'string');
-  modePickerEvalJsCache.set(modeIntent, captured);
+  cachedTwoViewEvalJs = captured;
   return captured;
 }
 
@@ -4384,6 +4129,7 @@ function modePickerPartMatches(node, part) {
 
 function makeModePickerNode({ tag = 'div', text = '', attrs = {}, rect = { x: 0, y: 0, w: 0, h: 0 }, tokens = [], parent = null } = {}) {
   const node = {
+    nodeType: 1,
     tagName: tag,
     textContent: text,
     innerText: text,
@@ -4402,11 +4148,14 @@ function makeModePickerNode({ tag = 'div', text = '', attrs = {}, rect = { x: 0,
       return type || 'text';
     },
     get form() { return this.closest('form'); },
+    hasAttribute(name) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, name);
+    },
     getAttribute(name) {
       return Object.prototype.hasOwnProperty.call(this.attrs, name) ? String(this.attrs[name]) : null;
     },
     getBoundingClientRect() {
-      return { x: rect.x, y: rect.y, width: rect.w, height: rect.h };
+      return { x: rect.x, y: rect.y, left: rect.x, top: rect.y, width: rect.w, height: rect.h, right: rect.x + rect.w, bottom: rect.y + rect.h };
     },
     matches(part) {
       return modePickerPartMatches(this, String(part).trim());
@@ -4639,7 +4388,7 @@ test('chatgpt-controller: no reasoning intent still switches a new Work page to 
   let reasoningEvaluations = 0;
   harness.page.evaluate = async (js) => {
     if (js.includes('const hasTurnstile')) return vm.runInNewContext(js, dom);
-    if (js.includes('mode_controls_not_found')) reasoningEvaluations += 1;
+    if (js.includes('function readChatGptTwoViewPickerDom(')) reasoningEvaluations += 1;
     return await originalEvaluate(js);
   };
   harness.page.mouseDown = async (x, y) => {
@@ -5109,12 +4858,13 @@ test('chatgpt-controller: unified ChatGPT mode confirms Work threads even with a
   assert.equal(hiddenSwitcherWork.reason, 'chat_surface_required');
 });
 
-test('chatgpt-controller: follow-up query sends on a Work with ChatGPT thread and confirms closed 6.3 Astra Pro without clicking', async () => {
+test('chatgpt-controller: follow-up query sends on a Work with ChatGPT thread and confirms 6.3 Astra Pro without moving the slider', async () => {
   modePickerNodes = [];
-  const dom = buildModePickerDom({ composerLabel: 'Work with ChatGPT', headerMode: 'ChatGPT' });
-  // Remove the open menu from buildModePickerDom so the closed composer button
-  // itself must confirm Pro.
-  modePickerNodes = modePickerNodes.filter((n) => n.attrs?.role !== 'menu');
+  const dom = buildModePickerDom({
+    composerLabel: 'Work with ChatGPT',
+    headerMode: 'ChatGPT',
+    slider: { max: 5, now: 5, status: 'Pro, 6 of 6. Consumes usage faster' }
+  });
   const prompt = modePickerNodes.find((n) => n.tagName === 'textarea');
   const form = makeModePickerNode({ tag: 'form', rect: { x: 360, y: 690, w: 420, h: 52 }, parent: dom.document.body });
   prompt.parent = form;
@@ -5123,26 +4873,27 @@ test('chatgpt-controller: follow-up query sends on a Work with ChatGPT thread an
     text: '6.3 Astra Pro',
     attrs: {
       'aria-label': 'Select ChatGPT model',
+      'aria-expanded': 'true',
       'data-composer-navigation-target': 'reasoning',
       'data-selected-reasoning-effort': 'ultra'
     },
     rect: { x: 562, y: 700, w: 122, h: 36 },
-    tokens: ['button', 'button[data-composer-navigation-target="reasoning"]'],
+    tokens: ['button[data-composer-navigation-target="reasoning"]'],
     parent: form
   });
   modePickerNodes.push(form, modelBtn);
 
-  const modeJs = await modePickerEvalJs('extended-pro');
+  const modeJs = await modePickerEvalJs();
   const modeSnap = vm.runInNewContext(modeJs, dom);
-  assert.equal(modeSnap.active, true);
-  assert.equal(modeSnap.reason, 'mode_visible_trigger_active');
-  assert.equal(modeSnap.activeIntent, 'extended-pro');
+  assert.equal(modeSnap.menuOpen, true);
+  assert.equal(modeSnap.slider?.value, 5);
+  assert.equal(modeSnap.trigger?.text, '6.3 Astra Pro');
 
-  const harness = freshTabPowerPage({ escapeRoute: 'drag' });
+  const harness = freshTabPowerPage({ escapeRoute: 'drag', startIndex: 5, menuInitiallyOpen: true });
   const originalEvaluate = harness.page.evaluate;
   harness.page.evaluate = async (js) => {
     if (js.includes('const hasTurnstile')) return vm.runInNewContext(js, dom);
-    if (js.includes('mode_controls_not_found')) return vm.runInNewContext(js, dom);
+    if (js.includes('function readChatGptTwoViewPickerDom(')) return vm.runInNewContext(js, dom);
     return await originalEvaluate(js);
   };
   const controller = new ChatGPTController({ page: harness.page, selectors: {
@@ -5158,7 +4909,7 @@ test('chatgpt-controller: follow-up query sends on a Work with ChatGPT thread an
 });
 
 test('chatgpt-controller: mode picker ignores a prompt holding a draft and selects the model button', async () => {
-  const js = await modePickerEvalJs('extended-pro');
+  const js = await modePickerEvalJs();
   modePickerNodes = [];
   const dom = buildModePickerDom({ composerLabel: 'New chat in Agentify', headerMode: 'ChatGPT' });
   modePickerNodes = modePickerNodes.filter((n) => n.attrs?.role !== 'menu');
@@ -5178,48 +4929,41 @@ test('chatgpt-controller: mode picker ignores a prompt holding a draft and selec
       'data-selected-reasoning-effort': 'medium'
     },
     rect: { x: 818, y: 140, w: 140, h: 36 },
-    tokens: ['button', 'button[data-composer-navigation-target="reasoning"]'],
+    tokens: ['button[data-composer-navigation-target="reasoning"]'],
     parent: form
   });
   modePickerNodes.push(form, modelBtn);
   const snap = vm.runInNewContext(js, dom);
-  assert.equal(snap.action, 'pointer_trigger');
-  assert.equal(snap.rect.x, 818);
-  assert.equal(snap.rect.y, 140);
+  assert.equal(snap.trigger?.text, '6.2 Sol Medium');
+  assert.equal(snap.trigger?.rect.x, 818);
+  assert.equal(snap.trigger?.rect.y, 140);
 });
 
-test('chatgpt-controller: 6.3 Astra Fast checkbox never falsely confirms Instant mode', async () => {
-  const js = await modePickerEvalJs('instant');
+test('chatgpt-controller: 6.3 Astra Fast checkbox is read separately from the Power slider and never confirms Instant', async () => {
+  const js = await modePickerEvalJs();
   modePickerNodes = [];
-  const dom = buildModePickerDom({ composerLabel: 'New chat in Agentify', headerMode: 'ChatGPT' });
+  const dom = buildModePickerDom({
+    composerLabel: 'New chat in Agentify',
+    headerMode: 'ChatGPT',
+    slider: { max: 5, now: 5, status: 'Pro, 6 of 6. Consumes usage faster' }
+  });
   const menu = modePickerNodes.find((n) => n.attrs?.role === 'menu');
   const fastCheckbox = makeModePickerNode({
     tag: 'div',
-    text: 'Increased usage',
+    text: 'Fast Increased usage',
     attrs: { role: 'menuitemcheckbox', 'aria-label': 'Fast', 'aria-checked': 'true' },
     rect: { x: 400, y: 560, w: 260, h: 40 },
-    tokens: ['div', '[aria-checked]'],
+    tokens: ['div', '[role="menuitemcheckbox"][aria-label="Fast"]', '[role="menuitemcheckbox"]', '[aria-checked]'],
     parent: menu
   });
-  const fastChild = makeModePickerNode({
-    tag: 'span',
-    text: 'Fast',
-    attrs: {},
-    rect: { x: 410, y: 568, w: 60, h: 20 },
-    tokens: ['span'],
-    parent: fastCheckbox
-  });
-  modePickerNodes.push(fastCheckbox, fastChild);
+  modePickerNodes.push(fastCheckbox);
   const snap = vm.runInNewContext(js, dom);
-  assert.equal(snap.active, false);
-  assert.notEqual(snap.reason, 'mode_option_marked_selected');
-  assert.notEqual(snap.action, 'pointer_option');
+  assert.equal(snap.fastToggle?.checked, true);
+  assert.equal(snap.slider?.value, 5);
+  assert.equal(snap.modelItems.length, 0);
 });
 
 test('chatgpt-controller: Deep Research on a Work-model tab switches to Instant so the + menu exposes Deep research', async () => {
-  const realNow = Date.now;
-  let fakeNow = 14_000_000;
-  Date.now = () => { fakeNow += 1_000; return fakeNow; };
   modePickerNodes = [];
   const dom = buildModePickerDom({ composerLabel: 'New chat in Agentify', headerMode: 'ChatGPT' });
   modePickerNodes = modePickerNodes.filter((n) => n.attrs?.role !== 'menu');
@@ -5236,6 +4980,8 @@ test('chatgpt-controller: Deep Research on a Work-model tab switches to Instant 
   });
   plusBtn.matches = (selectorList) => String(selectorList).split(',').some((part) => modePickerPartMatches(plusBtn, part.trim()));
   let plusMenuOpen = false;
+  let pickerMenuOpen = false;
+  let sliderStep = 5;
   let isInstant = false;
   let deepResearchActive = false;
   const overlay = makeModePickerNode({
@@ -5270,7 +5016,16 @@ test('chatgpt-controller: Deep Research on a Work-model tab switches to Instant 
     async getUrl() { return 'https://chatgpt.com/g/g-p-69c9d0b3c3b88191872d6b59cb5adfb8-agentify/project'; },
     async moveMouse() {},
     async mouseDown(x, y) {
-      if (x >= 412 && x <= 448 && y >= 140 && y <= 176) {
+      if (x >= 40 && x <= 140 && y >= 40 && y <= 68) {
+        pickerMenuOpen = !pickerMenuOpen;
+      } else if (pickerMenuOpen && y >= 200 && y <= 228 && x >= 100 && x <= 350) {
+        const frac = Math.max(0, Math.min(1, (x - 114) / 222));
+        sliderStep = Math.round(frac * 5);
+        if (sliderStep === 0 && !isInstant) {
+          isInstant = true;
+          actions.push('switch_to_instant');
+        }
+      } else if (x >= 412 && x <= 448 && y >= 140 && y <= 176) {
         plusMenuOpen = !plusMenuOpen;
         actions.push(`plus:${isInstant ? 'instant' : 'work'}:${plusMenuOpen ? 'open' : 'close'}`);
       } else if (x >= 413 && x <= 1027 && y >= 340 && y <= 376 && plusMenuOpen && isInstant) {
@@ -5281,17 +5036,22 @@ test('chatgpt-controller: Deep Research on a Work-model tab switches to Instant 
     },
     async mouseUp() {},
     async sendKey(key) {
-      actions.push(`key:${key}`);
-      if (key === 'Escape') plusMenuOpen = false;
+      if (key === 'Escape') {
+        if (pickerMenuOpen) {
+          pickerMenuOpen = false;
+        } else {
+          plusMenuOpen = false;
+          actions.push('key:Escape');
+        }
+      }
     },
     async evaluate(js) {
       if (js.includes('const hasTurnstile')) return vm.runInNewContext(js, dom);
       if (js.includes('research_option_absent_in_menu')) return vm.runInNewContext(js, dom);
-      if (js.includes('mode_controls_not_found')) {
-        isInstant = true;
-        actions.push('switch_to_instant');
-        return { active: true, action: 'none', reason: 'mode_power_active', targetIntent: 'instant', activeIntent: 'instant', label: 'Instant', menuOpen: true, powerMin: 0, powerMax: 5, powerIndex: 0 };
+      if (js.includes('function readChatGptTwoViewPickerDom(')) {
+        return twoViewPickerSnapshot({ menuOpen: pickerMenuOpen, step: sliderStep });
       }
+      if (js.includes('function focusActiveSlider(')) return true;
       if (js.includes('research_activation_pending')) {
         return deepResearchActive
           ? { active: true, action: 'none', reason: 'active_selector_visible', label: 'deep research', inlinePromptSelection: true }
@@ -5317,30 +5077,27 @@ test('chatgpt-controller: Deep Research on a Work-model tab switches to Instant 
   });
   let researchActivated = false;
   page.insertText = async () => { throw new Error('stop_after_research_activation'); };
-  try {
-    await assert.rejects(
-      controller.research({
-        prompt: 'probe research',
-        timeoutMs: 10_000,
-        outDir: os.tmpdir(),
-        onProgress: async (patch) => {
-          if (patch?.researchMeta?.activation?.activated) researchActivated = true;
-        }
-      }),
-      /stop_after_research_activation/
-    );
-    assert.equal(researchActivated, true);
-    assert.deepEqual(actions, [
-      'plus:work:open',
-      'key:Escape',
-      'switch_to_instant',
-      'key:Escape',
-      'plus:instant:open',
-      'click_deep_research'
-    ]);
-  } finally {
-    Date.now = realNow;
-  }
+  await assert.rejects(
+    controller.research({
+      prompt: 'probe research',
+      timeoutMs: 10_000,
+      outDir: os.tmpdir(),
+      onProgress: async (patch) => {
+        if (patch?.researchMeta?.activation?.activated) researchActivated = true;
+      }
+    }),
+    /stop_after_research_activation/
+  );
+  assert.equal(researchActivated, true);
+  assert.equal(isInstant, true);
+  assert.equal(sliderStep, 0);
+  assert.deepEqual(actions, [
+    'plus:work:open',
+    'key:Escape',
+    'switch_to_instant',
+    'plus:instant:open',
+    'click_deep_research'
+  ]);
 });
 
 // The header chooses between ChatGPT and Codex, not Chat and Work, so it alone
@@ -5384,15 +5141,17 @@ test('chatgpt-controller: a query sends on a new project chat whose header says 
   assert.ok(harness.pointerEvents.includes('down:335,335'));
 });
 
-test('chatgpt-controller: selected Chat still confirms Pro on its five-position slider', async () => {
+test('chatgpt-controller: selected Chat still reads Pro on its five-position slider', async () => {
   const js = await modePickerEvalJs();
   modePickerNodes = [];
   const snap = vm.runInNewContext(js, buildModePickerDom({
     composerMode: 'chat', surfaceSwitcher: true, slider: true
   }));
-  assert.equal(snap.active, true);
-  assert.equal(snap.reason, 'mode_power_active');
-  assert.equal(snap.activeIntent, 'extended-pro');
+  assert.equal(snap.menuOpen, true);
+  assert.equal(snap.slider?.min, 0);
+  assert.equal(snap.slider?.max, 4);
+  assert.equal(snap.slider?.value, 4);
+  assert.equal(snap.slider?.statusText, 'Pro, 5 of 5.');
 });
 
 for (const scenario of ['ignored Chat click', 'inconsistent surface selection', 'existing Work conversation']) {
@@ -5440,174 +5199,48 @@ for (const scenario of ['ignored Chat click', 'inconsistent surface selection', 
   });
 }
 
-test('chatgpt-controller: mode picker eval proposes the clickable option row, not its bare label span', async () => {
+test('chatgpt-controller: two-view picker DOM reader reads slider bounds, status text, and ignores header Codex/ChatGPT switch as trigger', async () => {
   const js = await modePickerEvalJs();
+
+  // 1. Six-level Power slider at Pro (step 5) reads bounds and status text.
   modePickerNodes = [];
-  const snap = vm.runInNewContext(js, buildModePickerDom({ checked: false }));
-  assert.equal(snap.action, 'pointer_option');
-  assert.equal(snap.reason, 'clicked_mode_option');
-  assert.equal(snap.label, '6 pro');
-  assert.equal(snap.rect.x, 390);
-  assert.equal(snap.rect.y, 540);
-  assert.equal(snap.rect.w, 300);
-  assert.equal(snap.rect.h, 130);
-  assert.equal(snap.menuOpen, true);
-  assert.equal(snap.active, false);
-});
+  const sixPro = vm.runInNewContext(js, buildModePickerDom({ slider: { max: 5, now: 5, status: 'Pro, 6 of 6. Consumes usage faster' } }));
+  assert.equal(sixPro.slider?.min, 0);
+  assert.equal(sixPro.slider?.max, 5);
+  assert.equal(sixPro.slider?.value, 5);
+  assert.equal(sixPro.slider?.statusText, 'Pro, 6 of 6. Consumes usage faster');
 
-test('chatgpt-controller: mode picker eval confirms a menu-marked selected option with the menu still open', async () => {
-  const js = await modePickerEvalJs();
+  // 2. Six-level Power slider at Medium (step 1) reads value and Power row track rect.
   modePickerNodes = [];
-  const snap = vm.runInNewContext(js, buildModePickerDom({ checked: true }));
-  assert.equal(snap.active, true);
-  assert.equal(snap.reason, 'mode_option_marked_selected');
-  assert.equal(snap.activeIntent, 'extended-pro');
-  assert.equal(snap.label, '6 pro');
-  assert.equal(snap.evidenceKind, 'checked_menu_option');
-  assert.equal(snap.menuOpen, true);
-});
+  const sixMedium = vm.runInNewContext(js, buildModePickerDom({ slider: { max: 5, now: 1, status: 'Medium, 2 of 6.' } }));
+  assert.equal(sixMedium.slider?.value, 1);
+  assert.equal(sixMedium.slider?.rect.w, 256);
 
-test('chatgpt-controller: mode picker eval confirms the effort slider found without the legacy Power wrapper', async () => {
-  const js = await modePickerEvalJs();
-  modePickerNodes = [];
-  const snap = vm.runInNewContext(js, buildModePickerDom({ slider: true }));
-  assert.equal(snap.active, true);
-  assert.equal(snap.reason, 'mode_power_active');
-  assert.equal(snap.activeIntent, 'extended-pro');
-  assert.equal(snap.evidenceKind, 'supported_power_slider');
-  assert.equal(snap.powerMin, 0);
-  assert.equal(snap.powerMax, 4);
-  assert.equal(snap.powerIndex, 4);
-  assert.equal(snap.targetPowerIndex, 4);
-  assert.equal(snap.menuOpen, true);
-});
-
-test('chatgpt-controller: mode picker eval confirms Pro at the top of the six-level slider', async () => {
-  const js = await modePickerEvalJs();
-  modePickerNodes = [];
-  const snap = vm.runInNewContext(js, buildModePickerDom({ slider: { max: 5, now: 5, status: 'Pro, 6 of 6. Consumes usage faster' } }));
-  assert.equal(snap.active, true);
-  assert.equal(snap.reason, 'mode_power_active');
-  assert.equal(snap.activeIntent, 'extended-pro');
-  assert.equal(snap.label, 'Pro');
-  assert.equal(snap.powerMax, 5);
-  assert.equal(snap.targetPowerIndex, 5);
-});
-
-test('chatgpt-controller: mode picker eval aims Pro at the top mark of the six-level slider', async () => {
-  const js = await modePickerEvalJs();
-  modePickerNodes = [];
-  const snap = vm.runInNewContext(js, buildModePickerDom({ slider: { max: 5, now: 1, status: 'Medium, 2 of 6.' } }));
-  assert.equal(snap.action, 'pointer_power');
-  assert.equal(snap.activeIntent, 'thinking');
-  assert.equal(snap.label, 'Medium');
-  assert.equal(snap.powerIndex, 1);
-  assert.equal(snap.targetPowerIndex, 5);
-  // The live Pro mark sits at x 919; the click lands within a pixel of it.
-  assert.ok(Math.abs(snap.rect.x + snap.rect.w / 2 - 919) <= 1, String(snap.rect.x));
-});
-
-test('chatgpt-controller: the top level is not Pro unless its status names Pro', async () => {
-  const js = await modePickerEvalJs();
-  for (const [status, settled] of [['Extra High, 6 of 6.', true], ['Medium, 2 of 6.', false]]) {
-    modePickerNodes = [];
-    const snap = vm.runInNewContext(js, buildModePickerDom({ slider: { max: 5, now: 5, status } }));
-    assert.equal(snap.active, false, status);
-    assert.equal(snap.action, 'none', status);
-    assert.equal(snap.reason, 'mode_power_level_unconfirmed', status);
-    assert.equal(snap.settled, settled, status);
-  }
-});
-
-test('chatgpt-controller: either level named Medium on the six-level slider is thinking, as on the closed button', async () => {
-  const js = await modePickerEvalJs('thinking');
-  modePickerNodes = [];
-  const snap = vm.runInNewContext(js, buildModePickerDom({ slider: { max: 5, now: 4, status: 'Medium, 5 of 6.' } }));
-  assert.equal(snap.active, true);
-  assert.equal(snap.reason, 'mode_power_active');
-  assert.equal(snap.activeIntent, 'thinking');
-  assert.equal(snap.powerIndex, 4);
-});
-
-test('chatgpt-controller: a slider whose status line names no level is not moved', async () => {
-  const js = await modePickerEvalJs();
-  for (const status of [null, 'Medium, 2 of 5.']) {
-    modePickerNodes = [];
-    const snap = vm.runInNewContext(js, buildModePickerDom({ slider: { max: 5, now: 1, status } }));
-    assert.notEqual(snap.action, 'pointer_power', String(status));
-    assert.equal(snap.active, false, String(status));
-  }
-});
-
-test('chatgpt-controller: a level that settles on another name fails at once, without a click, and names it', async () => {
-  const realNow = Date.now;
-  let fakeNow = 7_100_000;
-  Date.now = () => { fakeNow += 1_000; return fakeNow; };
-  const pointerEvents = [];
-  let modeReads = 0;
-  const page = {
-    async navigate() {},
-    async evaluate(js) {
-      if (js.includes('const hasTurnstile')) return readyState();
-      if (js.includes('missing_prompt_textarea')) return { ok: true, rect: { x: 10, y: 10, w: 240, h: 48 } };
-      if (js.includes('mode_controls_not_found') && js.includes('clicked_mode_trigger') && js.includes('clicked_mode_option')) {
-        modeReads += 1;
-        return {
-          active: false, action: 'none', reason: 'mode_power_level_unconfirmed', targetIntent: 'extended-pro',
-          activeIntent: null, label: 'Extra High', settled: true, menuOpen: true, powerMin: 0, powerMax: 5, powerIndex: 5, targetPowerIndex: 5
-        };
-      }
-      throw new Error(`unexpected_eval:${js.slice(0, 80)}`);
-    },
-    async getUrl() { return 'https://chatgpt.com/c/level-unconfirmed'; },
-    async sendKey(key) { pointerEvents.push(`key:${key}`); },
-    async insertText() { throw new Error('insert_not_expected'); },
-    async moveMouse() {},
-    async mouseDown(x, y) { pointerEvents.push(`down:${x},${y}`); },
-    async mouseUp() {},
-    async setFileInputFiles() {}
-  };
-  const controller = new ChatGPTController({ page, selectors: {
-    promptTextarea: '#prompt-textarea', sendButton: 'button[data-testid="send-button"]',
-    stopButton: 'button[data-testid="stop-button"]', assistantMessage: '[data-message-author-role="assistant"]'
-  } });
-  try {
-    await assert.rejects(controller.query({ prompt: 'probe', timeoutMs: 20_000, modeIntent: 'extended-pro' }), (error) => {
-      assert.equal(error.message, 'mode_intent_activation_failed');
-      assert.equal(error.data.reason, 'mode_power_level_unconfirmed');
-      assert.equal(error.data.state.label, 'Extra High');
-      assert.deepEqual(error.data.attempts, []);
-      return true;
-    });
-    assert.deepEqual(pointerEvents, []);
-    assert.equal(modeReads, 1);
-  } finally {
-    Date.now = realNow;
-  }
-});
-
-test('chatgpt-controller: mode picker eval opens the model button, not the header switch between ChatGPT and Codex', async () => {
-  const js = await modePickerEvalJs();
+  // 3. Closed composer selects the model button, never the sidebar header switch between ChatGPT and Codex.
   modePickerNodes = [];
   const dom = buildModePickerDom({ promptRect: { x: 300, y: 200, w: 600, h: 48 } });
-  // Keep only body and prompt: no menu is open.
   modePickerNodes.splice(2);
   const body = modePickerNodes[0];
   modePickerNodes.push(
     makeModePickerNode({
       tag: 'button', text: 'ChatGPT',
       attrs: { 'aria-label': 'Switch mode, current mode: ChatGPT', 'aria-haspopup': 'menu' },
-      rect: { x: 10, y: 10, w: 112, h: 32 }, tokens: ['button'], parent: body
+      rect: { x: 10, y: 10, w: 112, h: 32 },
+      tokens: ['button[aria-label^="Switch mode, current mode:"]'],
+      parent: body
     }),
     makeModePickerNode({
       tag: 'button', text: '6.2 Sol Medium',
       attrs: { 'aria-label': 'Select ChatGPT model', 'aria-haspopup': 'menu' },
-      rect: { x: 804, y: 256, w: 140, h: 36 }, tokens: ['button'], parent: body
+      rect: { x: 804, y: 256, w: 140, h: 36 },
+      tokens: ['button[aria-label^="Select ChatGPT model"]'],
+      parent: body
     })
   );
-  const snap = vm.runInNewContext(js, dom);
-  assert.equal(snap.action, 'pointer_trigger');
-  assert.equal(snap.label, 'select chatgpt model 6.2 sol medium');
+  const closedSnap = vm.runInNewContext(js, dom);
+  assert.equal(closedSnap.activeMode, 'chatgpt');
+  assert.equal(closedSnap.trigger?.text, '6.2 Sol Medium');
+  assert.equal(closedSnap.trigger?.rect.x, 804);
 });
 
 test('chatgpt-controller: the composer slider label does not read as a downgraded mode', async () => {
@@ -5624,21 +5257,8 @@ test('chatgpt-controller: the composer slider label does not read as a downgrade
     async navigate() {},
     async evaluate(js) {
       if (js.includes('const hasTurnstile')) return readyState();
-      if (js.includes('mode_controls_not_found') && js.includes('clicked_mode_trigger') && js.includes('clicked_mode_option')) {
-        return {
-          active: true,
-          action: 'none',
-          reason: 'mode_power_active',
-          targetIntent: 'extended-pro',
-          activeIntent: 'extended-pro',
-          label: 'Pro',
-          evidenceKind: 'supported_power_slider',
-          menuOpen: true,
-          powerMin: 0,
-          powerMax: 4,
-          powerIndex: 4,
-          targetPowerIndex: 4
-        };
+      if (js.includes('function readChatGptTwoViewPickerDom(')) {
+        return twoViewPickerSnapshot({ step: 5 });
       }
       if (js.includes('missing_prompt_textarea')) return { ok: true, rect: { x: 10, y: 10, w: 240, h: 48 } };
       if (js.includes("already_generating")) return { ok: true, rect: { x: 320, y: 320, w: 30, h: 30 }, host: 'chatgpt.com', promptLen: 8 };
@@ -5697,68 +5317,25 @@ test('chatgpt-controller: query applies the requested model intent before sendin
   const progress = [];
   const pointerEvents = [];
   const events = [];
-  let modelChecks = 0;
+  let menuOpen = false;
+  let view = 1;
+  let step = 1;
+  let selectedModel = 'Default';
 
   const page = {
     async navigate() {},
     async evaluate(js) {
       if (js.includes('const hasTurnstile')) return readyState();
-      if (js.includes('model_controls_not_found') && js.includes('clicked_model_trigger') && js.includes('clicked_model_option')) {
-        modelChecks += 1;
-        if (modelChecks === 1) {
-          return {
-            active: false,
-            action: 'pointer_trigger',
-            reason: 'clicked_model_trigger',
-            targetIntent: 'gpt-5.4-pro',
-            activeIntent: 'gpt-5.5-pro',
-            label: 'Model selector GPT-5.5 Pro',
-            rect: { x: 40, y: 32, w: 140, h: 32 },
-            signature: '40:32:140:32:Model selector GPT-5.5 Pro',
-            menuOpen: false
-          };
-        }
-        if (modelChecks === 2) {
-          return {
-            active: false,
-            action: 'pointer_option',
-            reason: 'clicked_model_option',
-            targetIntent: 'gpt-5.4-pro',
-            activeIntent: 'gpt-5.5-pro',
-            label: 'GPT-5.4 Pro legacy',
-            rect: { x: 44, y: 92, w: 180, h: 32 },
-            menuOpen: true
-          };
-        }
-        return {
-          active: true,
-          action: 'none',
-          reason: 'model_already_active',
-          targetIntent: 'gpt-5.4-pro',
-          activeIntent: 'gpt-5.4-pro',
-          label: 'GPT-5.4 Pro'
-        };
+      if (js.includes('function readChatGptTwoViewPickerDom(')) {
+        return twoViewPickerSnapshot({ menuOpen, view, step, selectedModel, includeView2: true, includeOlderTrigger: false });
       }
-      if (js.includes('mode_controls_not_found') && js.includes('clicked_mode_trigger') && js.includes('clicked_mode_option')) {
-        return {
-          active: true,
-          action: 'none',
-          reason: 'mode_already_active',
-          targetIntent: 'extended-pro',
-          activeIntent: 'extended-pro',
-          label: 'Extended Pro'
-        };
-      }
+      if (js.includes('function focusActiveSlider(')) return true;
       if (js.includes('missing_prompt_textarea')) return { ok: true, rect: { x: 10, y: 10, w: 240, h: 48 } };
       if (js.includes("already_generating")) {
         return { ok: true, rect: { x: 320, y: 320, w: 30, h: 30 }, host: 'chatgpt.com', promptLen: 8 };
       }
-      if (js.includes('return { count: nodes.length')) {
-        return { count: 0, lastText: '', pageText: '' };
-      }
-      if (js.includes('promptLen')) {
-        return { stopVisible: false, sendDisabled: true, promptLen: 0 };
-      }
+      if (js.includes('return { count: nodes.length')) return { count: 0, lastText: '', pageText: '' };
+      if (js.includes('promptLen')) return { stopVisible: false, sendDisabled: true, promptLen: 0 };
       if (js.includes('fallbackMainText')) {
         return {
           stop: false,
@@ -5774,22 +5351,38 @@ test('chatgpt-controller: query applies the requested model intent before sendin
           pageText: 'Final answer'
         };
       }
-      if (js.includes('const codes = Array.from')) {
-        return { codeBlocks: [] };
-      }
+      if (js.includes('const codes = Array.from')) return { codeBlocks: [] };
       throw new Error(`unexpected_eval:${js.slice(0, 80)}`);
     },
     async getUrl() {
       return 'https://chatgpt.com/g/g-p-test/c/model-thread';
     },
-    async sendKey() {},
+    async sendKey(key) {
+      if (key === 'Escape') { menuOpen = false; view = 1; }
+    },
     async insertText() {},
     async moveMouse(x, y) {
       pointerEvents.push(`move:${x},${y}`);
     },
     async mouseDown(x, y) {
       pointerEvents.push(`down:${x},${y}`);
-      events.push(x > 300 ? 'mouseDown:send' : 'mouseDown:model');
+      if (x >= 40 && x <= 140 && y >= 40 && y <= 68) {
+        menuOpen = !menuOpen;
+        if (!menuOpen) view = 1;
+        events.push('mouseDown:model');
+      } else if (menuOpen && x >= 100 && x <= 260 && y >= 280 && y <= 308) {
+        view = view === 1 ? 2 : 1;
+        events.push('mouseDown:model');
+      } else if (menuOpen && view === 2 && x >= 100 && x <= 260 && y >= 132 && y <= 160) {
+        selectedModel = 'GPT-6.3 Astra';
+        events.push('mouseDown:model');
+      } else if (menuOpen && view === 1 && y >= 200 && y <= 228 && x >= 100 && x <= 350) {
+        const frac = Math.max(0, Math.min(1, (x - 114) / 222));
+        step = Math.round(frac * 5);
+        events.push('mouseDown:model');
+      } else if (x >= 320 && y >= 320) {
+        events.push('mouseDown:send');
+      }
     },
     async mouseUp(x, y) {
       pointerEvents.push(`up:${x},${y}`);
@@ -5815,7 +5408,7 @@ test('chatgpt-controller: query applies the requested model intent before sendin
     prompt: 'agentify',
     timeoutMs: 20_000,
     modeIntent: 'extended-pro',
-    modelIntent: 'gpt-5.4-pro',
+    modelIntent: 'GPT-6.3 Astra',
     onProgress: async (patch) => {
       progress.push(patch);
       if (patch?.phase) events.push(`progress:${patch.phase}`);
@@ -5823,12 +5416,11 @@ test('chatgpt-controller: query applies the requested model intent before sendin
   });
 
   assert.equal(result.text, 'Final answer');
-  assert.equal(modelChecks >= 3, true);
-  assert.equal(pointerEvents.filter((item) => item.startsWith('down:')).length >= 3, true);
+  assert.equal(selectedModel, 'GPT-6.3 Astra');
+  assert.equal(step, 5);
   const provenancePatch = progress.find((patch) => patch?.phase === 'model_intent_confirmed');
-  assert.equal(provenancePatch?.modelIntent, 'gpt-5.4-pro');
+  assert.equal(provenancePatch?.modelIntent, 'GPT-6.3 Astra');
   assert.equal(provenancePatch?.modelIntentProvenance?.confirmed, true);
-  assert.equal(provenancePatch?.modelIntentProvenance?.clicked, true);
   assert.equal(provenancePatch?.modelIntentProvenance?.stage, 'before_prompt');
   assert.equal(
     events.indexOf('progress:model_intent_confirmed') > -1 &&
@@ -5891,196 +5483,30 @@ test('chatgpt-controller: an unsupported model intent fails before the composer 
   assert.equal(otherClicks, 0, 'no composer or send click may happen when model is unsupported');
 });
 
-test('chatgpt-controller: model intent ignores pure Extended Pro mode chips', async () => {
-  const realNow = Date.now;
-  let fakeNow = 6_250_000;
-  Date.now = () => {
-    fakeNow += 5_000;
-    return fakeNow;
-  };
-
-  let modelChecks = 0;
-  let pointerClicks = 0;
-  let sendAttempted = false;
-
-  const page = {
-    async navigate() {},
-    async evaluate(js) {
-      if (js.includes('const hasTurnstile')) return readyState();
-      if (js.includes('missing_prompt_textarea')) return { ok: true, rect: { x: 10, y: 10, w: 240, h: 48 } };
-      if (js.includes("already_generating")) {
-        sendAttempted = true;
-        return { ok: true, rect: { x: 320, y: 320, w: 30, h: 30 }, host: 'chatgpt.com', promptLen: 8 };
-      }
-      if (js.includes('model_controls_not_found') && js.includes('clicked_model_trigger') && js.includes('clicked_model_option')) {
-        modelChecks += 1;
-        return {
-          active: false,
-          action: 'none',
-          reason: 'model_controls_not_found',
-          targetIntent: 'gpt-5.4-pro',
-          activeIntent: null,
-          menuOpen: false,
-          optionHints: ['extended pro', 'extended pro, click to remove'],
-          composerHints: ['extended pro', 'extended pro, click to remove']
-        };
-      }
-      if (js.includes('mode_controls_not_found') && js.includes('clicked_mode_trigger') && js.includes('clicked_mode_option')) {
-        return {
-          active: true,
-          action: 'none',
-          reason: 'mode_already_active',
-          targetIntent: 'extended-pro',
-          activeIntent: 'extended-pro',
-          label: 'Extended Pro'
-        };
-      }
-      throw new Error(`unexpected_eval:${js.slice(0, 80)}`);
-    },
-    async getUrl() {
-      return 'https://chatgpt.com/g/g-p-test/c/project-model-thread';
-    },
-    async sendKey() {},
-    async insertText() {},
-    async moveMouse() {},
-    async mouseDown() {
-      pointerClicks += 1;
-    },
-    async mouseUp() {},
-    async setFileInputFiles() {}
-  };
-
-  const controller = new ChatGPTController({
-    page,
-    selectors: {
-      promptTextarea: '#prompt-textarea',
-      sendButton: 'button[data-testid="send-button"]',
-      stopButton: 'button[data-testid="stop-button"]',
-      assistantMessage: '[data-message-author-role="assistant"]',
-      chatModeButton: '[data-testid="model-switcher-dropdown-button"], [data-testid="mode-trigger"]',
-      chatModeMenu: '[role="menu"]',
-      chatModeOption: '[role="menuitem"]',
-      chatModeActive: '[aria-pressed="true"]'
-    }
-  });
-
-  try {
-    await assert.rejects(
-      controller.query({
-        prompt: 'agentify',
-        timeoutMs: 20_000,
-        modeIntent: 'extended-pro',
-        modelIntent: 'gpt-5.4-pro'
-      }),
-      (error) => {
-        assert.equal(error?.message, 'model_intent_activation_failed');
-        assert.equal(error?.data?.reason, 'model_controls_not_found');
-        assert.deepEqual(error?.data?.attempts || [], []);
-        return true;
-      }
-    );
-  } finally {
-    Date.now = realNow;
-  }
-
-  assert.equal(modelChecks >= 1, true);
-  assert.equal(pointerClicks, 0);
-  assert.equal(sendAttempted, false);
-});
-
-test('chatgpt-controller: model intent can traverse Configure and Legacy models before selecting 5.4', async () => {
+test('chatgpt-controller: model intent traverses View 2 and Older models submenu to select GPT-5.2 Pro', async () => {
   const progress = [];
-  const events = [];
-  let modelChecks = 0;
+  let menuOpen = false;
+  let view = 1;
+  let olderOpen = false;
+  let selectedModel = 'Default';
 
   const page = {
     async navigate() {},
     async evaluate(js) {
       if (js.includes('const hasTurnstile')) return readyState();
-      if (js.includes('clicked_model_configure') && js.includes('clicked_legacy_models')) {
-        modelChecks += 1;
-        if (modelChecks === 1) {
-          return {
-            active: false,
-            action: 'pointer_trigger',
-            reason: 'clicked_model_trigger',
-            targetIntent: 'gpt-5.4-pro',
-            activeIntent: null,
-            label: 'ChatGPT model-switcher-dropdown-button',
-            rect: { x: 56, y: 30, w: 132, h: 36 },
-            signature: '56:30:132:36:ChatGPT model-switcher-dropdown-button',
-            menuOpen: false
-          };
+      if (js.includes('function readChatGptTwoViewPickerDom(')) {
+        if (js.includes('"focusOlderTrigger":true')) {
+          olderOpen = true;
+          return true;
         }
-        if (modelChecks === 2) {
-          return {
-            active: false,
-            action: 'pointer_configure',
-            reason: 'clicked_model_configure',
-            targetIntent: 'gpt-5.4-pro',
-            activeIntent: null,
-            label: 'Configure...',
-            rect: { x: 60, y: 510, w: 150, h: 40 },
-            menuOpen: true,
-            menuText: 'Latest Instant For everyday chats Thinking For complex questions Pro Research-grade intelligence Configure...',
-            optionHints: ['latest', 'instant', 'thinking', 'pro', 'configure']
-          };
-        }
-        if (modelChecks === 3) {
-          return {
-            active: false,
-            action: 'pointer_legacy_models',
-            reason: 'clicked_legacy_models',
-            targetIntent: 'gpt-5.4-pro',
-            activeIntent: null,
-            label: 'Legacy models',
-            rect: { x: 64, y: 380, w: 210, h: 38 },
-            menuOpen: true,
-            menuText: 'Models Auto Latest Legacy models',
-            optionHints: ['legacy models']
-          };
-        }
-        if (modelChecks === 4) {
-          return {
-            active: false,
-            action: 'pointer_option',
-            reason: 'clicked_model_option',
-            targetIntent: 'gpt-5.4-pro',
-            activeIntent: null,
-            label: 'GPT-5.4 Pro legacy',
-            rect: { x: 64, y: 430, w: 220, h: 36 },
-            menuOpen: true
-          };
-        }
-        return {
-          active: true,
-          action: 'none',
-          reason: 'model_latched_after_click',
-          targetIntent: 'gpt-5.4-pro',
-          activeIntent: 'gpt-5.4-pro',
-          label: 'GPT-5.4 Pro'
-        };
-      }
-      if (js.includes('mode_controls_not_found') && js.includes('clicked_mode_trigger') && js.includes('clicked_mode_option')) {
-        return {
-          active: true,
-          action: 'none',
-          reason: 'mode_already_active',
-          targetIntent: 'extended-pro',
-          activeIntent: 'extended-pro',
-          label: 'Extended Pro'
-        };
+        return twoViewPickerSnapshot({ menuOpen, view, olderOpen, step: 5, selectedModel, includeView2: true });
       }
       if (js.includes('missing_prompt_textarea')) return { ok: true, rect: { x: 10, y: 10, w: 240, h: 48 } };
       if (js.includes("already_generating")) {
         return { ok: true, rect: { x: 320, y: 320, w: 30, h: 30 }, host: 'chatgpt.com', promptLen: 8 };
       }
-      if (js.includes('return { count: nodes.length')) {
-        return { count: 0, lastText: '', pageText: '' };
-      }
-      if (js.includes('promptLen')) {
-        return { stopVisible: false, sendDisabled: true, promptLen: 0 };
-      }
+      if (js.includes('return { count: nodes.length')) return { count: 0, lastText: '', pageText: '' };
+      if (js.includes('promptLen')) return { stopVisible: false, sendDisabled: true, promptLen: 0 };
       if (js.includes('fallbackMainText')) {
         return {
           stop: false,
@@ -6096,180 +5522,38 @@ test('chatgpt-controller: model intent can traverse Configure and Legacy models 
           pageText: 'Final answer'
         };
       }
-      if (js.includes('const codes = Array.from')) {
-        return { codeBlocks: [] };
-      }
+      if (js.includes('const codes = Array.from')) return { codeBlocks: [] };
       throw new Error(`unexpected_eval:${js.slice(0, 80)}`);
     },
     async getUrl() {
-      return 'https://chatgpt.com/g/g-p-test/c/configure-legacy-thread';
+      return 'https://chatgpt.com/g/g-p-test/c/older-models-thread';
     },
     async sendKey(key) {
-      events.push(`key:${key}`);
+      if (key === 'ArrowRight' && menuOpen && view === 2) olderOpen = true;
+      if (key === 'Escape') {
+        if (olderOpen) olderOpen = false;
+        else { menuOpen = false; view = 1; }
+      }
     },
     async insertText() {},
-    async moveMouse() {},
-    async mouseDown(x) {
-      events.push(x > 300 ? 'mouseDown:send' : 'mouseDown:model');
+    async moveMouse(x, y) {
+      if (menuOpen && view === 2 && x >= 100 && x <= 260 && y >= 320 && y <= 348) {
+        olderOpen = true;
+      }
     },
-    async mouseUp() {},
-    async setFileInputFiles() {}
-  };
-
-  const controller = new ChatGPTController({
-    page,
-    selectors: {
-      promptTextarea: '#prompt-textarea',
-      sendButton: 'button[data-testid="send-button"]',
-      stopButton: 'button[data-testid="stop-button"]',
-      assistantMessage: '[data-message-author-role="assistant"]',
-      chatModeButton: '[data-testid="model-switcher-dropdown-button"]',
-      chatModeMenu: '[role="menu"], [role="dialog"]',
-      chatModeOption: '[role="menuitem"], button'
-    }
-  });
-
-  const result = await controller.query({
-    prompt: 'agentify',
-    timeoutMs: 20_000,
-    modeIntent: 'extended-pro',
-    modelIntent: 'gpt-5.4-pro',
-    onProgress: async (patch) => progress.push(patch)
-  });
-
-  assert.equal(result.text, 'Final answer');
-  assert.equal(modelChecks >= 5, true);
-  assert.equal(events.filter((item) => item === 'mouseDown:model').length >= 4, true);
-  const provenancePatch = progress.find((patch) => patch?.phase === 'model_intent_confirmed');
-  assert.equal(provenancePatch?.modelIntent, 'gpt-5.4-pro');
-  assert.equal(provenancePatch?.modelIntentProvenance?.confirmed, true);
-  assert.deepEqual(
-    provenancePatch?.modelIntentProvenance?.attempts?.map((item) => item.action).slice(1, 3),
-    ['pointer_configure', 'pointer_legacy_models']
-  );
-});
-
-test('chatgpt-controller: model intent can select 5.4 from the Configure model dropdown', async () => {
-  const progress = [];
-  const pointerEvents = [];
-  let modelChecks = 0;
-
-  const page = {
-    async navigate() {},
-    async evaluate(js) {
-      if (js.includes('const hasTurnstile')) return readyState();
-      if (js.includes('pointer_model_version_dropdown')) {
-        modelChecks += 1;
-        if (modelChecks === 1) {
-          return {
-            active: false,
-            action: 'pointer_trigger',
-            reason: 'clicked_model_trigger',
-            targetIntent: 'gpt-5.4-pro',
-            activeIntent: null,
-            label: 'ChatGPT model-switcher-dropdown-button',
-            rect: { x: 56, y: 30, w: 132, h: 36 },
-            signature: '56:30:132:36:ChatGPT model-switcher-dropdown-button',
-            menuOpen: false
-          };
-        }
-        if (modelChecks === 2) {
-          return {
-            active: false,
-            action: 'pointer_configure',
-            reason: 'clicked_model_configure',
-            targetIntent: 'gpt-5.4-pro',
-            activeIntent: null,
-            label: 'Configure...',
-            rect: { x: 60, y: 510, w: 150, h: 40 },
-            menuOpen: true,
-            menuText: 'Latest Instant For everyday chats Thinking For complex questions Pro Research-grade intelligence Configure...',
-            optionHints: ['latest', 'instant', 'thinking', 'pro', 'configure']
-          };
-        }
-        if (modelChecks === 3) {
-          return {
-            active: false,
-            action: 'pointer_model_version_dropdown',
-            reason: 'clicked_model_version_dropdown',
-            targetIntent: 'gpt-5.4-pro',
-            activeIntent: null,
-            label: 'Latest',
-            rect: { x: 744, y: 176, w: 112, h: 40 },
-            menuOpen: true,
-            menuText: 'Intelligence Model Latest Instant 5.3 For everyday chats Thinking 5.5 For complex questions Pro 5.5 Research-grade intelligence',
-            optionHints: ['latest', 'instant 5.3', 'thinking 5.5', 'pro 5.5']
-          };
-        }
-        if (modelChecks === 4) {
-          return {
-            active: false,
-            action: 'pointer_option',
-            reason: 'clicked_model_option',
-            targetIntent: 'gpt-5.4-pro',
-            activeIntent: null,
-            label: '5.4',
-            rect: { x: 750, y: 340, w: 220, h: 36 },
-            menuOpen: true
-          };
-        }
-        return {
-          active: true,
-          action: 'none',
-          reason: 'model_option_latched_after_click',
-          targetIntent: 'gpt-5.4-pro',
-          activeIntent: 'gpt-5.4-pro',
-          label: '5.4'
-        };
-      }
-      if (js.includes('mode_controls_not_found') && js.includes('clicked_mode_trigger') && js.includes('clicked_mode_option')) {
-        return {
-          active: true,
-          action: 'none',
-          reason: 'mode_already_active',
-          targetIntent: 'extended-pro',
-          activeIntent: 'extended-pro',
-          label: 'Extended Pro'
-        };
-      }
-      if (js.includes('missing_prompt_textarea')) return { ok: true, rect: { x: 10, y: 10, w: 240, h: 48 } };
-      if (js.includes("already_generating")) {
-        return { ok: true, rect: { x: 320, y: 320, w: 30, h: 30 }, host: 'chatgpt.com', promptLen: 8 };
-      }
-      if (js.includes('return { count: nodes.length')) {
-        return { count: 0, lastText: '', pageText: '' };
-      }
-      if (js.includes('promptLen')) {
-        return { stopVisible: false, sendDisabled: true, promptLen: 0 };
-      }
-      if (js.includes('fallbackMainText')) {
-        return {
-          stop: false,
-          sendEnabled: true,
-          sendFound: true,
-          txt: 'Final answer',
-          count: 1,
-          usedFallback: false,
-          hasError: false,
-          hasContinue: false,
-          hasRegenerate: false,
-          isThinking: false,
-          pageText: 'Final answer'
-        };
-      }
-      if (js.includes('const codes = Array.from')) {
-        return { codeBlocks: [] };
-      }
-      throw new Error(`unexpected_eval:${js.slice(0, 80)}`);
-    },
-    async getUrl() {
-      return 'https://chatgpt.com/g/g-p-test/c/configure-dropdown-thread';
-    },
-    async sendKey() {},
-    async insertText() {},
-    async moveMouse() {},
     async mouseDown(x, y) {
-      pointerEvents.push(`mouseDown:${Math.round(x)}:${Math.round(y)}`);
+      if (x >= 40 && x <= 140 && y >= 40 && y <= 68) {
+        menuOpen = !menuOpen;
+        if (!menuOpen) { view = 1; olderOpen = false; }
+      } else if (menuOpen && x >= 100 && x <= 260 && y >= 280 && y <= 308) {
+        view = view === 1 ? 2 : 1;
+        olderOpen = false;
+      } else if (menuOpen && view === 2 && olderOpen && x >= 300 && x <= 460 && y >= 320 && y <= 348) {
+        selectedModel = 'GPT-5.2 Pro';
+        menuOpen = false;
+        view = 1;
+        olderOpen = false;
+      }
     },
     async mouseUp() {},
     async setFileInputFiles() {}
@@ -6281,34 +5565,26 @@ test('chatgpt-controller: model intent can select 5.4 from the Configure model d
       promptTextarea: '#prompt-textarea',
       sendButton: 'button[data-testid="send-button"]',
       stopButton: 'button[data-testid="stop-button"]',
-      assistantMessage: '[data-message-author-role="assistant"]',
-      chatModeButton: '[data-testid="model-switcher-dropdown-button"]',
-      chatModeMenu: '[role="menu"], [role="dialog"]',
-      chatModeOption: '[role="menuitem"], button'
+      assistantMessage: '[data-message-author-role="assistant"]'
     }
   });
 
   const result = await controller.query({
     prompt: 'agentify',
     timeoutMs: 20_000,
-    modeIntent: 'extended-pro',
-    modelIntent: 'gpt-5.4-pro',
+    modelIntent: 'GPT-5.2 Pro',
     onProgress: async (patch) => progress.push(patch)
   });
 
   assert.equal(result.text, 'Final answer');
-  assert.equal(modelChecks >= 5, true);
-  assert.equal(pointerEvents.length >= 4, true);
+  assert.equal(selectedModel, 'GPT-5.2 Pro');
   const provenancePatch = progress.find((patch) => patch?.phase === 'model_intent_confirmed');
-  assert.equal(provenancePatch?.modelIntent, 'gpt-5.4-pro');
+  assert.equal(provenancePatch?.modelIntent, 'GPT-5.2 Pro');
   assert.equal(provenancePatch?.modelIntentProvenance?.confirmed, true);
-  assert.deepEqual(
-    provenancePatch?.modelIntentProvenance?.attempts?.map((item) => item.action).slice(1, 4),
-    ['pointer_configure', 'pointer_model_version_dropdown', 'pointer_option']
-  );
+  assert.equal(progress.some((patch) => patch?.phase === 'picker_confirmed' && patch?.pickerConfirmation?.model === 'GPT-5.2 Pro'), true);
 });
 
-test('chatgpt-controller: query does not click mode controls when the requested intent is already active', async () => {
+test('chatgpt-controller: query does not move the slider when the requested intent is already active', async () => {
   let modeChecks = 0;
   const pointerEvents = [];
 
@@ -6316,16 +5592,9 @@ test('chatgpt-controller: query does not click mode controls when the requested 
     async navigate() {},
     async evaluate(js) {
       if (js.includes('const hasTurnstile')) return readyState();
-      if (js.includes('mode_controls_not_found') && js.includes('clicked_mode_trigger') && js.includes('clicked_mode_option')) {
+      if (js.includes('function readChatGptTwoViewPickerDom(')) {
         modeChecks += 1;
-        return {
-          active: true,
-          action: 'none',
-          reason: 'mode_already_active',
-          targetIntent: 'thinking',
-          activeIntent: 'thinking',
-          label: 'Medium'
-        };
+        return twoViewPickerSnapshot({ menuOpen: true, step: 1 });
       }
       if (js.includes('missing_prompt_textarea')) return { ok: true, rect: { x: 10, y: 10, w: 240, h: 48 } };
       if (js.includes("already_generating")) {
@@ -6394,33 +5663,17 @@ test('chatgpt-controller: query does not click mode controls when the requested 
   assert.equal(result.text, 'Done');
   assert.equal(result.meta?.modeUsed, null);
   assert.equal(result.meta?.modeVerification, 'unverified');
-  assert.equal(modeChecks, 1);
+  assert.equal(modeChecks >= 2, true);
   assert.equal(pointerEvents.filter((item) => item.startsWith('down:')).length, 2);
 });
 
 test('chatgpt-controller: query fails closed when mode intent cannot be confirmed', async () => {
-  const realNow = Date.now;
-  let fakeNow = 6_000_000;
-  Date.now = () => {
-    fakeNow += 5_000;
-    return fakeNow;
-  };
-
   const page = {
     async navigate() {},
     async evaluate(js) {
       if (js.includes('const hasTurnstile')) return readyState();
-      if (js.includes('missing_prompt_textarea')) return { ok: true, rect: { x: 10, y: 10, w: 240, h: 48 } };
-      if (js.includes('mode_controls_not_found') && js.includes('clicked_mode_trigger') && js.includes('clicked_mode_option')) {
-        return {
-          active: false,
-          action: 'none',
-          reason: 'mode_controls_not_found',
-          targetIntent: 'extended-pro',
-          activeIntent: 'thinking',
-          menuOpen: false,
-          composerHints: ['thinking']
-        };
+      if (js.includes('function readChatGptTwoViewPickerDom(')) {
+        return twoViewPickerSnapshot({ menuOpen: false, includeTrigger: false, includeSlider: false });
       }
       throw new Error(`unexpected_eval:${js.slice(0, 80)}`);
     },
@@ -6445,19 +5698,14 @@ test('chatgpt-controller: query fails closed when mode intent cannot be confirme
     }
   });
 
-  try {
-    await assert.rejects(
-      controller.query({ prompt: 'agentify', timeoutMs: 20_000, modeIntent: 'extended-pro' }),
-      (error) => {
-        assert.equal(error?.message, 'mode_intent_activation_failed');
-        assert.equal(error?.data?.reason, 'mode_controls_not_found');
-        assert.equal(error?.data?.targetIntent, 'extended-pro');
-        return true;
-      }
-    );
-  } finally {
-    Date.now = realNow;
-  }
+  await assert.rejects(
+    controller.query({ prompt: 'agentify', timeoutMs: 400, modeIntent: 'extended-pro' }),
+    (error) => {
+      assert.equal(error?.code, 'picker_confirmation_failed');
+      assert.equal(error?.data?.axis, 'effort');
+      return true;
+    }
+  );
 });
 
 test('chatgpt-controller: response mode comes from its message metadata rather than the next prompt setting', async (t) => {
@@ -6581,16 +5829,9 @@ test('chatgpt-controller: response mode comes from its message metadata rather t
     async evaluate(js) {
       if (js.includes('const hasTurnstile')) return readyState();
       if (js.includes('missing_prompt_textarea')) return { ok: true, rect: { x: 10, y: 10, w: 240, h: 48 } };
-      if (js.includes('mode_controls_not_found') && js.includes('clicked_mode_trigger') && js.includes('clicked_mode_option')) {
+      if (js.includes('function readChatGptTwoViewPickerDom(')) {
         modeChecks += 1;
-        return {
-          active: true,
-          action: 'none',
-          reason: 'mode_already_active',
-          targetIntent: 'extended-pro',
-          activeIntent: 'extended-pro',
-          label: 'Extended Pro'
-        };
+        return twoViewPickerSnapshot({ step: 5 });
       }
       if (js.includes("already_generating")) {
         sendAttempted = true;
@@ -6702,14 +5943,7 @@ test('chatgpt-controller: response mode comes from its message metadata rather t
   }
 });
 
-test('chatgpt-controller: query fails closed when model intent cannot be confirmed', async () => {
-  const realNow = Date.now;
-  let fakeNow = 6_500_000;
-  Date.now = () => {
-    fakeNow += 5_000;
-    return fakeNow;
-  };
-
+test('chatgpt-controller: query fails closed when requested model is absent from live two-view options', async () => {
   let sendAttempted = false;
   const page = {
     async navigate() {},
@@ -6720,16 +5954,8 @@ test('chatgpt-controller: query fails closed when model intent cannot be confirm
         sendAttempted = true;
         return { ok: true, rect: { x: 320, y: 320, w: 30, h: 30 }, host: 'chatgpt.com', promptLen: 8 };
       }
-      if (js.includes('model_controls_not_found') && js.includes('clicked_model_trigger') && js.includes('clicked_model_option')) {
-        return {
-          active: false,
-          action: 'none',
-          reason: 'model_controls_not_found',
-          targetIntent: 'gpt-5.4-pro',
-          activeIntent: 'gpt-5.5-pro',
-          menuOpen: false,
-          composerHints: ['gpt-5.5 pro']
-        };
+      if (js.includes('function readChatGptTwoViewPickerDom(')) {
+        return twoViewPickerSnapshot({ menuOpen: true, view: 2, includeView2: true, includeOlderTrigger: false });
       }
       throw new Error(`unexpected_eval:${js.slice(0, 80)}`);
     },
@@ -6751,116 +5977,25 @@ test('chatgpt-controller: query fails closed when model intent cannot be confirm
       sendButton: 'button[data-testid="send-button"]',
       stopButton: 'button[data-testid="stop-button"]',
       assistantMessage: '[data-message-author-role="assistant"]'
-    }
-  });
-
-  try {
-    await assert.rejects(
-      controller.query({ prompt: 'agentify', timeoutMs: 20_000, modelIntent: 'gpt-5.4-pro' }),
-      (error) => {
-        assert.equal(error?.message, 'model_intent_activation_failed');
-        assert.equal(error?.data?.reason, 'model_controls_not_found');
-        assert.equal(error?.data?.targetIntent, 'gpt-5.4-pro');
-        return true;
-      }
-    );
-    assert.equal(sendAttempted, false);
-  } finally {
-    Date.now = realNow;
-  }
-});
-
-test('chatgpt-controller: model intent fails fast when no generation or Configure control is actionable', async () => {
-  let modelChecks = 0;
-  let modelClicks = 0;
-  let sendAttempted = false;
-  const page = {
-    async navigate() {},
-    async evaluate(js) {
-      if (js.includes('const hasTurnstile')) return readyState();
-      if (js.includes('missing_prompt_textarea')) return { ok: true, rect: { x: 10, y: 10, w: 240, h: 48 } };
-      if (js.includes("already_generating")) {
-        sendAttempted = true;
-        return { ok: true, rect: { x: 320, y: 320, w: 30, h: 30 }, host: 'chatgpt.com', promptLen: 8 };
-      }
-      if (js.includes('model_generation_picker_unavailable') && js.includes('isModeOnlyModelPickerState')) {
-        modelChecks += 1;
-        if (modelChecks === 1) {
-          return {
-            active: false,
-            action: 'pointer_trigger',
-            reason: 'clicked_model_trigger',
-            targetIntent: 'gpt-5.4-pro',
-            activeIntent: null,
-            label: 'ChatGPT model-switcher-dropdown-button',
-            rect: { x: 56, y: 30, w: 132, h: 36 },
-            signature: '56:30:132:36:ChatGPT model-switcher-dropdown-button',
-            menuOpen: false
-          };
-        }
-        return {
-          active: false,
-          action: 'unavailable',
-          reason: 'model_generation_picker_unavailable',
-          targetIntent: 'gpt-5.4-pro',
-          activeIntent: null,
-          menuOpen: true,
-          menuText: 'Latest Instant For everyday chats Thinking For complex questions Pro Research-grade intelligence',
-          optionHints: ['latest', 'instant for everyday chats', 'thinking for complex questions', 'pro research-grade intelligence']
-        };
-      }
-      throw new Error(`unexpected_eval:${js.slice(0, 80)}`);
-    },
-    async getUrl() {
-      return 'https://chatgpt.com/';
-    },
-    async sendKey() {},
-    async insertText() {},
-    async moveMouse() {},
-    async mouseDown() {
-      modelClicks += 1;
-    },
-    async mouseUp() {},
-    async setFileInputFiles() {}
-  };
-
-  const controller = new ChatGPTController({
-    page,
-    selectors: {
-      promptTextarea: '#prompt-textarea',
-      sendButton: 'button[data-testid="send-button"]',
-      stopButton: 'button[data-testid="stop-button"]',
-      assistantMessage: '[data-message-author-role="assistant"]',
-      chatModeButton: '[data-testid="model-switcher-dropdown-button"]',
-      chatModeMenu: '[role="menu"]',
-      chatModeOption: '[role="menuitem"]'
     }
   });
 
   await assert.rejects(
-    controller.query({ prompt: 'agentify', timeoutMs: 20_000, modelIntent: 'gpt-5.4-pro' }),
+    controller.query({ prompt: 'agentify', timeoutMs: 2_000, modelIntent: 'gpt-5.4-pro' }),
     (error) => {
-      assert.equal(error?.message, 'model_intent_activation_failed');
-      assert.equal(error?.data?.reason, 'model_generation_picker_unavailable');
-      assert.equal(error?.data?.targetIntent, 'gpt-5.4-pro');
-      assert.match(error?.data?.state?.menuText || '', /Latest Instant/);
+      assert.equal(error?.code, 'model_intent_unsupported');
+      assert.equal(error?.data?.axis, 'model');
+      assert.equal(error?.data?.requested, 'gpt-5.4-pro');
+      assert.ok(Array.isArray(error?.data?.availableOptions?.models));
       return true;
     }
   );
-  assert.equal(modelChecks, 2);
-  assert.equal(modelClicks, 1);
   assert.equal(sendAttempted, false);
 });
 
-test('chatgpt-controller: query rejects unrelated Pro-labeled UI as mode confirmation', async () => {
-  const realNow = Date.now;
-  let fakeNow = 7_000_000;
-  Date.now = () => {
-    fakeNow += 5_000;
-    return fakeNow;
-  };
-
+test('chatgpt-controller: mode-only View 1 menu without model list fails fast on explicit modelIntent', async () => {
   let sendAttempted = false;
+  let menuOpen = false;
   const page = {
     async navigate() {},
     async evaluate(js) {
@@ -6870,15 +6005,73 @@ test('chatgpt-controller: query rejects unrelated Pro-labeled UI as mode confirm
         sendAttempted = true;
         return { ok: true, rect: { x: 320, y: 320, w: 30, h: 30 }, host: 'chatgpt.com', promptLen: 8 };
       }
-      if (js.includes('mode_controls_not_found') && js.includes('clicked_mode_trigger') && js.includes('clicked_mode_option')) {
-        return {
-          active: true,
-          action: 'none',
-          reason: 'mode_latched_after_click',
-          targetIntent: 'extended-pro',
-          activeIntent: 'extended-pro',
-          label: 'pro feedback'
-        };
+      if (js.includes('function readChatGptTwoViewPickerDom(')) {
+        return twoViewPickerSnapshot({ menuOpen, step: 5, includeView2: false });
+      }
+      throw new Error(`unexpected_eval:${js.slice(0, 80)}`);
+    },
+    async getUrl() {
+      return 'https://chatgpt.com/';
+    },
+    async sendKey(key) { if (key === 'Escape') menuOpen = false; },
+    async insertText() {},
+    async moveMouse() {},
+    async mouseDown(x, y) {
+      if (x >= 40 && x <= 140 && y >= 40 && y <= 68) menuOpen = true;
+    },
+    async mouseUp() {},
+    async setFileInputFiles() {}
+  };
+
+  const controller = new ChatGPTController({
+    page,
+    selectors: {
+      promptTextarea: '#prompt-textarea',
+      sendButton: 'button[data-testid="send-button"]',
+      stopButton: 'button[data-testid="stop-button"]',
+      assistantMessage: '[data-message-author-role="assistant"]'
+    }
+  });
+
+  await assert.rejects(
+    controller.query({ prompt: 'agentify', timeoutMs: 2_000, modelIntent: 'gpt-5.4-pro' }),
+    (error) => {
+      assert.equal(error?.code, 'model_intent_unsupported');
+      assert.equal(error?.data?.requested, 'gpt-5.4-pro');
+      assert.ok(error?.data?.availableOptions);
+      return true;
+    }
+  );
+  assert.equal(sendAttempted, false);
+});
+
+test('chatgpt-controller: query ignores unrelated Pro-labeled UI and fails closed without sending', async () => {
+  let sendAttempted = false;
+  modePickerNodes = [];
+  const dom = buildModePickerDom({ composerLabel: 'Ask ChatGPT', headerMode: 'ChatGPT' });
+  modePickerNodes.splice(2);
+  const body = modePickerNodes[0];
+  modePickerNodes.push(
+    makeModePickerNode({
+      tag: 'button',
+      text: 'pro feedback',
+      attrs: { 'aria-label': 'pro feedback' },
+      rect: { x: 50, y: 50, w: 120, h: 32 },
+      tokens: ['button[aria-label="pro feedback"]'],
+      parent: body
+    })
+  );
+
+  const page = {
+    async navigate() {},
+    async evaluate(js) {
+      if (js.includes('const hasTurnstile')) return readyState();
+      if (js.includes("already_generating")) {
+        sendAttempted = true;
+        return { ok: true, rect: { x: 320, y: 320, w: 30, h: 30 }, host: 'chatgpt.com', promptLen: 8 };
+      }
+      if (js.includes('function readChatGptTwoViewPickerDom(')) {
+        return vm.runInNewContext(js, dom);
       }
       throw new Error(`unexpected_eval:${js.slice(0, 80)}`);
     },
@@ -6903,19 +6096,15 @@ test('chatgpt-controller: query rejects unrelated Pro-labeled UI as mode confirm
     }
   });
 
-  try {
-    await assert.rejects(
-      controller.query({ prompt: 'agentify', timeoutMs: 20_000, modeIntent: 'extended-pro' }),
-      (error) => {
-        assert.equal(error?.message, 'mode_intent_activation_failed');
-        assert.equal(error?.data?.reason, 'mode_activation_untrusted');
-        return true;
-      }
-    );
-    assert.equal(sendAttempted, false);
-  } finally {
-    Date.now = realNow;
-  }
+  await assert.rejects(
+    controller.query({ prompt: 'agentify', timeoutMs: 400, modeIntent: 'extended-pro' }),
+    (error) => {
+      assert.equal(error?.code, 'picker_confirmation_failed');
+      assert.equal(error?.data?.axis, 'effort');
+      return true;
+    }
+  );
+  assert.equal(sendAttempted, false);
 });
 
 test('chatgpt-controller: query treats creating-image placeholders as still generating until the final response arrives', async () => {

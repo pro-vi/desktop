@@ -7,8 +7,9 @@ import {
   applyChatGptTwoViewPicker,
   buildChatGptPickerVerification,
   discoverChatGptProviderOptions,
-  resolveChatGptPickerPlan
-} from '../providers/chatgpt/picker-v2.mjs';
+  resolveChatGptPickerPlan,
+  resolveLegacyAliases
+} from '../providers/chatgpt/picker.mjs';
 
 // Realistic in-memory fake DOM modelling ChatGPT's two-view merged picker:
 // - View 1 holds the 6-level Power slider + `Fast` checkbox (only on Astra levels 3-5)
@@ -330,6 +331,14 @@ test('chatgpt_surface_guard_non_firing_cases and firing incompatibilities', asyn
     /surface_incompatible_with_model/
   );
   assert.throws(
+    () => resolveChatGptPickerPlan({ pickerIntent: parsePickerRequest({ effort: 5 }), options, research: true }),
+    /surface_incompatible_with_model/
+  );
+  assert.throws(
+    () => resolveChatGptPickerPlan({ pickerIntent: parsePickerRequest({ modeIntent: 'extended-pro' }), options, research: true }),
+    /surface_incompatible_with_model/
+  );
+  assert.throws(
     () => resolveChatGptPickerPlan({ pickerIntent: parsePickerRequest({ effort: 0, fast: true }), options }),
     /fast_toggle_unsupported/
   );
@@ -341,7 +350,57 @@ test('chatgpt_surface_guard_non_firing_cases and firing incompatibilities', asyn
   // Adjacent non-firing cases (MUST PASS):
   assert.doesNotThrow(() => resolveChatGptPickerPlan({ pickerIntent: parsePickerRequest({ modelIntent: 'GPT-6.3 Astra' }), options }));
   assert.doesNotThrow(() => resolveChatGptPickerPlan({ pickerIntent: parsePickerRequest({ surface: 'chat', effort: 0 }), options }));
+  assert.doesNotThrow(() => resolveChatGptPickerPlan({ pickerIntent: parsePickerRequest({ effort: 0, fast: false }), options }));
+  assert.doesNotThrow(() => resolveChatGptPickerPlan({ pickerIntent: parsePickerRequest({ modeIntent: 'instant' }), options, research: true }));
   assert.doesNotThrow(() => resolveChatGptPickerPlan({ pickerIntent: parsePickerRequest({}), options, research: true }));
+});
+
+test('resolveLegacyAliases rejects contradictory mode/axis combinations and composes thinking with Astra', async () => {
+  assert.throws(
+    () => resolveLegacyAliases(parsePickerRequest({ modeIntent: 'extended-pro', effort: 0 })),
+    (err) => err.code === 'picker_intent_conflict' && err.data.axis === 'effort'
+  );
+  assert.throws(
+    () => resolveLegacyAliases(parsePickerRequest({ modeIntent: 'instant', modelIntent: 'GPT-6.3 Astra' })),
+    (err) => err.code === 'picker_intent_conflict' && err.data.axis === 'model'
+  );
+
+  const composed = resolveLegacyAliases(parsePickerRequest({ modeIntent: 'thinking', modelIntent: 'GPT-6.3 Astra' }));
+  assert.deepEqual(composed, { model: 'GPT-6.3 Astra', effort: 'medium' });
+
+  const page = createFakeTwoViewChatGptPage({ initialStep: 5, initialFast: false });
+  const { snapshot: options } = await discoverChatGptProviderOptions(page);
+  const plan = resolveChatGptPickerPlan({
+    pickerIntent: parsePickerRequest({ modeIntent: 'thinking', modelIntent: 'GPT-6.3 Astra' }),
+    options
+  });
+  assert.equal(plan.targetModel?.label, 'GPT-6.3 Astra');
+  assert.equal(plan.targetStep?.sliderIndex, 4);
+  assert.equal(plan.targetStep?.label, 'Medium');
+});
+
+test('fast: false on a non-Astra step succeeds as a no-op with honest no_fast_control provenance', async () => {
+  const page = createFakeTwoViewChatGptPage({ initialStep: 5, initialFast: true });
+  const requested = parsePickerRequest({ effort: 0, fast: false });
+  const applied = await applyChatGptTwoViewPicker(page, { pickerIntent: requested });
+  assert.equal(applied.confirmed, true);
+  assert.strictEqual(applied.sliderIndex, 0);
+  assert.strictEqual(applied.fast, false);
+  assert.strictEqual(applied.hasFastControl, false);
+
+  const verified = buildChatGptPickerVerification({
+    requested,
+    confirmedBeforeSend: applied,
+    responseModeEvidence: { source: 'response_metadata', modelSlug: 'gpt-6-2', thinkingEffort: null }
+  });
+  assert.deepEqual(verified.fast, {
+    requested: false,
+    actual: false,
+    confirmedBeforeSend: false,
+    afterAnswer: false,
+    status: 'unverified',
+    source: 'no_fast_control'
+  });
 });
 
 test('buildChatGptPickerVerification reports observed backend provenance and keeps fast composer_confirmed', () => {
@@ -611,7 +670,7 @@ test('buildChatGptPickerVerification verifies live-observed -wm extended (High) 
 
 test('floating thread composer nested in pointer-events: none wrapper stays actionable', async () => {
   const { pageScript } = await import('../page-script.mjs');
-  const { readChatGptTwoViewPickerDom } = await import('../providers/chatgpt/picker-v2.mjs');
+  const { readChatGptTwoViewPickerDom } = await import('../providers/chatgpt/picker.mjs');
 
   const overlay = {
     nodeType: 1, tagName: 'DIV', parentElement: null,

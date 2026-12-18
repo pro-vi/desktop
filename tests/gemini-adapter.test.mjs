@@ -406,11 +406,18 @@ test('gemini adapter: the Work surface, Fast and Deep Research are refused befor
     (error) => error.code === 'research_requires_chatgpt' && error.data.availableOptions.models.length === 4
   );
 
-  // What Gemini already is needs no refusal.
+  // What Gemini already is needs no refusal; fast: false records honest no_fast_control provenance.
   const plain = makeGemini();
   const result = await ask(plain.page, { surface: 'chat', fast: false });
   assert.equal(result.meta.pickerVerification.surface.status, 'composer_confirmed');
-  assert.equal(result.meta.pickerVerification.fast.afterAnswer, false);
+  assert.deepEqual(result.meta.pickerVerification.fast, {
+    requested: false,
+    actual: false,
+    confirmedBeforeSend: false,
+    afterAnswer: false,
+    status: 'unverified',
+    source: 'no_fast_control'
+  });
 });
 
 function contextFor(page) {

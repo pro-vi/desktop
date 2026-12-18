@@ -18,6 +18,7 @@ import { privateFileSystem } from '../private-filesystem.mjs';
 import { assertNoForbiddenSecrets } from '../privacy-projection.mjs';
 import { locationFromConversationUrl, parseEntryTarget } from '../provider-location.mjs';
 import { validateProviderAdapter } from '../provider-core.mjs';
+import { createChatGptAdapter } from '../providers/chatgpt/adapter.mjs';
 import {
   BUILTIN_PROVIDER_ADAPTERS,
   registerBuiltinProviderAdapters
@@ -399,4 +400,73 @@ test('provider-conformance: Transcript v2 query, per-turn files, cursors, and pr
     assert.equal(page2.nextCursor, null);
     assert.ok(tracked);
   }
+});
+
+test('provider-conformance: ChatGPT adapter fails closed when unbound and forwards real page, blocked state, and progress when bound', async () => {
+  const unbound = createChatGptAdapter();
+  const baseCtx = {
+    page: idlePage('https://chatgpt.com/'),
+    core: { navigate: async () => {} },
+    throwIfStopRequested: () => {},
+    emitProgress: async () => {}
+  };
+  for (const call of [
+    () => unbound.entry.detectPageState(baseCtx),
+    () => unbound.entry.prepareEntry(baseCtx, { chatUrl: SAMPLE_CONVERSATIONS.chatgpt[0] }),
+    () => unbound.entry.ensureSurface(baseCtx, { timeoutMs: 200 }),
+    () => unbound.composer.attachFiles(baseCtx, []),
+    () => unbound.composer.stagePrompt(baseCtx, { prompt: 'hi' }),
+    () => unbound.composer.clickSend(baseCtx),
+    () => unbound.composer.readLastUserText(baseCtx),
+    () => unbound.wait.readBaseline(baseCtx),
+    () => unbound.wait.pollTurnState(baseCtx, {}),
+    () => unbound.capture.captureConversation(baseCtx),
+    () => unbound.capture.readPageText(baseCtx)
+  ]) {
+    await assert.rejects(call, (err) => err?.code === 'provider_adapter_invalid' && err?.data?.reason === 'chatgpt_page_required');
+  }
+
+  // Bound adapter passes (page, run, blockedState, options) to ensureChat and
+  // bridges run.progress -> ctx.emitProgress cleanly.
+  const emitted = [];
+  const fakeChatPage = {
+    vendorId: 'chatgpt',
+    selectors: { promptTextarea: '#prompt-textarea', sendButton: 'button[data-testid="send-button"]' },
+    runCompatibilityCapability: async (_cap, fn) => await fn(),
+    eval: async (js) => {
+      if (js.includes('const hasTurnstile')) {
+        return {
+          url: 'https://chatgpt.com/',
+          title: 'ChatGPT',
+          readyState: 'complete',
+          blocked: false,
+          promptVisible: true,
+          kind: null,
+          chatSurface: { active: true, action: 'none', reason: 'chat_surface_confirmed', surface: 'chat' }
+        };
+      }
+      if (js.includes('expandUserMessages')) return 'Recorded prompt text';
+      return null;
+    }
+  };
+  const bound = createChatGptAdapter({ chatPage: fakeChatPage });
+  const boundCtx = {
+    page: idlePage('https://chatgpt.com/'),
+    core: { navigate: async () => {}, onBlocked: null, onUnblocked: null },
+    throwIfStopRequested: () => {},
+    emitProgress: async (patch) => { emitted.push(patch); }
+  };
+  const surface = await bound.entry.ensureSurface(boundCtx, { timeoutMs: 500 });
+  assert.equal(surface.promptVisible, true);
+  assert.equal(surface.chatSurface.active, true);
+  assert.ok(emitted.some((patch) => patch.phase === 'waiting_for_ready'), 'ensureSurface must bridge run.progress to ctx.emitProgress');
+
+  const lastUser = await bound.composer.readLastUserText(boundCtx);
+  assert.equal(lastUser, 'Recorded prompt text');
+
+  assert.equal(typeof bound.picker.resolveLegacyAliases, 'function');
+  assert.deepEqual(
+    bound.picker.resolveLegacyAliases({ legacyModeIntent: 'thinking', model: 'GPT-6.3 Astra', effort: null, surface: null }),
+    { model: 'GPT-6.3 Astra', effort: 'medium' }
+  );
 });

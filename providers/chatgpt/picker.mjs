@@ -1,17 +1,26 @@
-import { CHATGPT_MODEL_INTENTS, normalizeChatGptModeIntent, normalizeChatGptModelIntent } from '../../chatgpt-mode-intent.mjs';
-import { HOST_DOM_COLLECTION_HELPERS_JS, jitter, sleep } from './page.mjs';
+import { pageScript } from '../../page-script.mjs';
 import {
-  CHATGPT_ANY_MODE_PATTERN,
-  CHATGPT_ANY_MODEL_PATTERN,
-  CHATGPT_MODE_INTENT_META,
-  CHATGPT_MODE_PICKER_PRIMITIVES_JS,
-  CHATGPT_MODEL_INTENT_META,
-  CHATGPT_MODEL_PICKER_PRIMITIVES_JS,
-  modeIntentLabelLooksUsable,
-  modelIntentLabelLooksUsable,
-  shouldTrackPendingModeTrigger,
-  shouldTrackPendingModelTrigger
-} from '../../chatgpt-ui-primitives.mjs';
+  isChatGptModeIntentOptOut,
+  normalizeChatGptModeIntent
+} from '../../chatgpt-mode-intent.mjs';
+import {
+  createAxisVerification,
+  createPickerVerification,
+  createProviderOptionsSnapshot,
+  mergeResolvedLegacyAliases,
+  normalizeOptionLabel,
+  pickerError
+} from '../../picker-contract.mjs';
+import { modeIntentForResponseModeEvidence } from './response-metadata.mjs';
+
+export const CHATGPT_POWER_SLIDER_STEPS = Object.freeze([
+  Object.freeze({ sliderIndex: 0, optionId: 'step-0', label: 'Instant', modelLabel: '6.2 Sol', effortToken: 'instant', impliedSurface: 'chat', supportsFast: false }),
+  Object.freeze({ sliderIndex: 1, optionId: 'step-1', label: 'Medium', modelLabel: '6.2 Sol', effortToken: 'medium', impliedSurface: 'work', supportsFast: false }),
+  Object.freeze({ sliderIndex: 2, optionId: 'step-2', label: 'High', modelLabel: '6.2 Sol', effortToken: 'high', impliedSurface: 'work', supportsFast: false }),
+  Object.freeze({ sliderIndex: 3, optionId: 'step-3', label: 'Light', modelLabel: '6.3 Astra', effortToken: 'light', impliedSurface: 'work', supportsFast: true }),
+  Object.freeze({ sliderIndex: 4, optionId: 'step-4', label: 'Medium', modelLabel: '6.3 Astra', effortToken: 'medium', impliedSurface: 'work', supportsFast: true }),
+  Object.freeze({ sliderIndex: 5, optionId: 'step-5', label: 'Pro', modelLabel: '6.3 Astra', effortToken: 'pro', impliedSurface: 'work', supportsFast: true })
+]);
 
 function clipText(value, max = 240) {
   const text = String(value || '').replace(/\s+/g, ' ').trim();
@@ -20,1354 +29,1294 @@ function clipText(value, max = 240) {
   return `${text.slice(0, Math.max(0, max - 3))}...`;
 }
 
-export function modeIntentClickAttempt(snap = {}) {
+function normToken(value) {
+  return normalizeOptionLabel(value).toLowerCase().replace(/[^a-z0-9.]+/g, ' ').trim();
+}
+
+export function isChatGptWorkOnlyModelLabel(label) {
+  const norm = normCompact(label);
+  if (!norm) return false;
+  return norm.includes('63astra') || norm.includes('astra') || norm.endsWith('wm');
+}
+
+function normCompact(value) {
+  return normalizeOptionLabel(value).toLowerCase().replace(/[^a-z0-9]+/g, '');
+}
+
+function modelMatchesQuery(optionLabel, requestedModel) {
+  const opt = normCompact(optionLabel);
+  const req = normCompact(requestedModel);
+  if (!opt || !req) return false;
+  if (opt === req) return true;
+  // Allow matching "6.3 Astra" against "GPT-6.3 Astra" and vice versa.
+  const optNoGpt = opt.replace(/^gpt/, '');
+  const reqNoGpt = req.replace(/^gpt/, '');
+  return optNoGpt === reqNoGpt || opt.includes(req) || (reqNoGpt.length >= 4 && optNoGpt === reqNoGpt);
+}
+
+function effortMatchesStep(step, requestedEffort) {
+  if (typeof requestedEffort === 'number') return step.sliderIndex === requestedEffort;
+  const req = normToken(requestedEffort);
+  if (!req) return false;
+  if (req === 'extended pro' || req === 'extended-pro') return normToken(step.label) === 'pro';
+  if (req === 'reasoning') return normToken(step.label) === 'medium';
+  return normToken(step.label) === req;
+}
+
+function inferImpliedSurface(label, explicit = null) {
+  if (explicit === 'chat' || explicit === 'work') return explicit;
+  const norm = normCompact(label);
+  if (norm === 'default') return 'unknown';
+  if (
+    norm.includes('63astra') ||
+    norm.includes('62astra') ||
+    norm.includes('astra') ||
+    norm.includes('61terra') ||
+    norm.includes('6luna') ||
+    norm.includes('work')
+  ) {
+    return 'work';
+  }
+  return 'unknown';
+}
+
+function inferSupportsFast(label, explicit = null) {
+  if (typeof explicit === 'boolean') return explicit;
+  const norm = normCompact(label);
+  if (norm.includes('63astra') || norm.includes('astra')) return true;
+  if (norm.includes('62sol') || norm.includes('52') || norm.includes('54') || norm.includes('55')) return false;
+  return 'unknown';
+}
+
+// Resolves ChatGPT legacy modeIntent aliases (`extended-pro`, `thinking`,
+// `instant`) into multi-axis picker fields and rejects contradictions with
+// caller-pinned model, effort, or surface axes before browser dispatch.
+export function resolveLegacyAliases(intent) {
+  if (!intent || typeof intent !== 'object') return null;
+  const rawMode = typeof intent.legacyModeIntent === 'string' && intent.legacyModeIntent.trim()
+    ? intent.legacyModeIntent.trim().toLowerCase()
+    : typeof intent.modeIntent === 'string' && intent.modeIntent.trim()
+      ? intent.modeIntent.trim().toLowerCase()
+      : null;
+  if (rawMode === null || isChatGptModeIntentOptOut(rawMode)) return null;
+
+  const canonicalMode = normalizeChatGptModeIntent(rawMode, { fallback: null });
+  if (!canonicalMode) {
+    throw pickerError('mode_intent_unsupported', {
+      vendorId: 'chatgpt',
+      modeIntent: rawMode,
+      supported: ['extended-pro', 'thinking', 'instant', 'none']
+    });
+  }
+
+  const pinnedModel = typeof intent.model === 'string' && intent.model.trim()
+    ? intent.model.trim()
+    : typeof intent.modelIntent === 'string' && intent.modelIntent.trim()
+      ? intent.modelIntent.trim()
+      : null;
+  const pinnedEffort = intent.effort !== undefined ? intent.effort : null;
+  const pinnedSurface = typeof intent.surface === 'string' && intent.surface.trim()
+    ? intent.surface.trim().toLowerCase()
+    : null;
+
+  const effortMatchesToken = (value, ...tokens) => {
+    if (value === null || value === undefined) return false;
+    if (typeof value === 'number') return tokens.includes(value);
+    const norm = normToken(value);
+    return tokens.some((token) => typeof token === 'string' && norm === token);
+  };
+
+  if (canonicalMode === 'extended-pro') {
+    if (pinnedEffort !== null && !effortMatchesToken(pinnedEffort, 5, 'pro', 'extended pro')) {
+      throw pickerError('picker_intent_conflict', {
+        axis: 'effort',
+        reason: 'legacy_mode_conflicts_with_axis',
+        requested: pinnedEffort,
+        legacyModeIntent: rawMode
+      });
+    }
+    if (pinnedSurface !== null && pinnedSurface !== 'work') {
+      throw pickerError('picker_intent_conflict', {
+        axis: 'surface',
+        reason: 'legacy_mode_conflicts_with_axis',
+        requested: pinnedSurface,
+        legacyModeIntent: rawMode
+      });
+    }
+    if (pinnedModel !== null && normCompact(pinnedModel).includes('62sol')) {
+      throw pickerError('picker_intent_conflict', {
+        axis: 'model',
+        reason: 'legacy_mode_conflicts_with_axis',
+        requested: pinnedModel,
+        legacyModeIntent: rawMode
+      });
+    }
+    return {
+      effort: pinnedEffort !== null ? pinnedEffort : 'pro',
+      surface: 'work'
+    };
+  }
+
+  if (canonicalMode === 'instant') {
+    if (pinnedEffort !== null && !effortMatchesToken(pinnedEffort, 0, 'instant')) {
+      throw pickerError('picker_intent_conflict', {
+        axis: 'effort',
+        reason: 'legacy_mode_conflicts_with_axis',
+        requested: pinnedEffort,
+        legacyModeIntent: rawMode
+      });
+    }
+    if (pinnedSurface !== null && pinnedSurface !== 'chat') {
+      throw pickerError('picker_intent_conflict', {
+        axis: 'surface',
+        reason: 'legacy_mode_conflicts_with_axis',
+        requested: pinnedSurface,
+        legacyModeIntent: rawMode
+      });
+    }
+    if (pinnedModel !== null && inferImpliedSurface(pinnedModel) === 'work') {
+      throw pickerError('picker_intent_conflict', {
+        axis: 'model',
+        reason: 'legacy_mode_conflicts_with_axis',
+        requested: pinnedModel,
+        legacyModeIntent: rawMode
+      });
+    }
+    return {
+      effort: pinnedEffort !== null ? pinnedEffort : 0,
+      surface: 'chat'
+    };
+  }
+
+  // canonicalMode === 'thinking'
+  if (
+    pinnedEffort !== null &&
+    (effortMatchesToken(pinnedEffort, 0, 'instant') || effortMatchesToken(pinnedEffort, 5, 'pro', 'extended pro'))
+  ) {
+    throw pickerError('picker_intent_conflict', {
+      axis: 'effort',
+      reason: 'legacy_mode_conflicts_with_axis',
+      requested: pinnedEffort,
+      legacyModeIntent: rawMode
+    });
+  }
+  if (pinnedSurface !== null && pinnedSurface !== 'work') {
+    throw pickerError('picker_intent_conflict', {
+      axis: 'surface',
+      reason: 'legacy_mode_conflicts_with_axis',
+      requested: pinnedSurface,
+      legacyModeIntent: rawMode
+    });
+  }
+  if (pinnedModel !== null && normCompact(pinnedModel) !== 'default') {
+    return {
+      model: pinnedModel,
+      effort: pinnedEffort !== null ? pinnedEffort : 'medium'
+    };
+  }
   return {
-    action: String(snap?.action || 'none'),
-    reason: clipText(snap?.reason || '', 160) || null,
-    label: clipText(snap?.label || '', 160) || null,
-    activeIntent: snap?.activeIntent ? String(snap.activeIntent) : null,
-    menuOpen: typeof snap?.menuOpen === 'boolean' ? snap.menuOpen : null,
-    at: new Date().toISOString()
+    effort: pinnedEffort !== null ? pinnedEffort : 1
   };
 }
 
-// What the picker showed at its last look, kept on a selection that failed:
-// whether a menu was open, its text, and every list of controls it read.
-function intentPickerLastState(activation = {}) {
-  const state = {
-    action: activation?.action ? String(activation.action) : null,
-    menuOpen: typeof activation?.menuOpen === 'boolean' ? activation.menuOpen : null,
-    menuText: clipText(activation?.menuText || '', 240) || null
+// Pure conditionally aware planner for ChatGPT's two-view merged picker.
+// Evaluates legacy mode aliases, model, effort/sliderIndex, workspace surface
+// (chat/work), Deep Research compatibility, and Fast toggle BEFORE touching
+// the composer.
+export function resolveChatGptPickerPlan({
+  pickerIntent,
+  options,
+  research = false,
+  activeMode = 'chatgpt'
+} = {}) {
+  if (activeMode && String(activeMode).toLowerCase() !== 'chatgpt') {
+    throw pickerError('surface_incompatible_with_model', {
+      axis: 'surface',
+      reason: 'codex_mode_refused',
+      activeMode,
+      availableOptions: options
+    });
+  }
+
+  const baseIntent = pickerIntent || { model: null, effort: null, surface: null, fast: null, optOut: false, legacyModeIntent: null };
+  const aliasPatch = resolveLegacyAliases(baseIntent);
+  const intent = aliasPatch ? mergeResolvedLegacyAliases(baseIntent, aliasPatch) : baseIntent;
+  const models = Array.isArray(options?.models) ? options.models : [];
+  const defaultModel = models.find((m) => normCompact(m.label) === 'default' && !m.disabled) || null;
+  const currentModel = options?.current?.model || null;
+  const isCurrentlyDefault = !currentModel || normCompact(currentModel) === 'default';
+
+  // 1. Resolve explicit model if requested.
+  let targetModel = null;
+  let switchingBackToDefault = false;
+  if (intent.model !== null) {
+    targetModel = models.find((m) => modelMatchesQuery(m.label, intent.model) || modelMatchesQuery(m.optionId, intent.model)) || null;
+    if (!targetModel) {
+      throw pickerError('model_intent_unsupported', {
+        axis: 'model',
+        requested: intent.model,
+        availableOptions: options
+      });
+    }
+    if (targetModel.disabled) {
+      throw pickerError('model_intent_unsupported', {
+        axis: 'model',
+        reason: 'option_disabled',
+        requested: intent.model,
+        availableOptions: options
+      });
+    }
+  } else if (
+    !isCurrentlyDefault &&
+    defaultModel &&
+    (intent.surface === 'chat' || intent.effort !== null || intent.legacyModeIntent !== null || intent.fast !== null)
+  ) {
+    // ChatGPT persists a previous View-2 model selection (e.g. GPT-6.1 Terra,
+    // which has only a 3-step Work slider) across tabs. When a caller targets
+    // Chat surface, a 6-level Power slider step, a legacy mode alias, or Fast
+    // without naming a non-Default model, switch View 2 back to `Default` so
+    // the 6-level Power slider is restored before applying effort/surface/fast.
+    targetModel = defaultModel;
+    switchingBackToDefault = true;
+  }
+
+  const useSixStepDefaultCatalog =
+    switchingBackToDefault ||
+    (targetModel && normCompact(targetModel.label) === 'default');
+  const efforts = useSixStepDefaultCatalog
+    ? CHATGPT_POWER_SLIDER_STEPS.map((s) => ({ ...s, selected: false, disabled: false }))
+    : (Array.isArray(options?.efforts) && options.efforts.length > 0
+        ? options.efforts
+        : CHATGPT_POWER_SLIDER_STEPS.map((s) => ({ ...s, selected: false, disabled: false })));
+
+  // 2. Resolve target slider step / effort.
+  let targetStep = null;
+  const canonicalLegacyMode = intent.legacyModeIntent
+    ? normalizeChatGptModeIntent(intent.legacyModeIntent, { fallback: null })
+    : null;
+
+  if (intent.effort !== null) {
+    let candidates = efforts.filter((e) => !e.disabled && effortMatchesStep(e, intent.effort));
+    if (targetModel && normCompact(targetModel.label) !== 'default') {
+      const modelScoped = candidates.filter((e) => e.modelLabel && modelMatchesQuery(e.modelLabel, targetModel.label));
+      if (modelScoped.length > 0) candidates = modelScoped;
+      else if (Array.isArray(targetModel.compatibleEfforts)) {
+        const compatIds = new Set(targetModel.compatibleEfforts.map((c) => c.sliderIndex ?? normToken(c.label)));
+        candidates = candidates.filter((e) => compatIds.has(e.sliderIndex) || compatIds.has(normToken(e.label)));
+      }
+    }
+    if (candidates.length === 0 && canonicalLegacyMode === 'extended-pro' && !targetModel && efforts.length >= 3) {
+      const highest = efforts.at(-1);
+      if (highest && !highest.disabled) candidates = [highest];
+    }
+    if (candidates.length === 0) {
+      throw pickerError('effort_intent_unsupported', {
+        axis: 'effort',
+        requested: intent.effort,
+        model: targetModel?.label || null,
+        availableOptions: options
+      });
+    }
+    if (candidates.length > 1) {
+      // If caller pinned surface: 'chat' or 'work', narrow by surface first.
+      if (intent.surface) {
+        const surfaceFiltered = candidates.filter((e) => e.impliedSurface === intent.surface);
+        if (surfaceFiltered.length === 1) candidates = surfaceFiltered;
+      }
+    }
+    if (candidates.length > 1) {
+      // Bare effort: 'medium' on 6-level Default slider (where both 6.2 Sol Medium step 1
+      // and 6.3 Astra Medium step 4 exist) fails closed with picker_intent_ambiguous.
+      throw pickerError('picker_intent_ambiguous', {
+        axis: 'effort',
+        requested: intent.effort,
+        candidates: candidates.map((c) => ({
+          sliderIndex: c.sliderIndex,
+          label: c.label,
+          modelLabel: c.modelLabel || null
+        })),
+        availableOptions: options
+      });
+    }
+    targetStep = candidates[0];
+  } else if (intent.surface !== null && !targetModel) {
+    // Surface-only request without explicit model or effort:
+    if (intent.surface === 'chat') {
+      targetStep = efforts.find((e) => e.impliedSurface === 'chat' && !e.disabled) || null;
+      if (!targetStep) {
+        throw pickerError('surface_incompatible_with_model', {
+          axis: 'surface',
+          requested: 'chat',
+          availableOptions: options
+        });
+      }
+    } else if (intent.surface === 'work') {
+      const currentStep = efforts.find((e) => e.selected && e.impliedSurface === 'work' && !e.disabled);
+      targetStep = currentStep || efforts.find((e) => e.impliedSurface === 'work' && !e.disabled) || null;
+      if (!targetStep) {
+        throw pickerError('surface_incompatible_with_model', {
+          axis: 'surface',
+          requested: 'work',
+          availableOptions: options
+        });
+      }
+    }
+  }
+
+  // 3. Validate surface compatibility against resolved model and step.
+  const effectiveSurface = targetStep?.impliedSurface && targetStep.impliedSurface !== 'unknown'
+    ? targetStep.impliedSurface
+    : targetModel?.impliedSurface && targetModel.impliedSurface !== 'unknown'
+      ? targetModel.impliedSurface
+      : options?.current?.surface || 'unknown';
+
+  if (intent.surface !== null && effectiveSurface !== 'unknown' && effectiveSurface !== intent.surface) {
+    throw pickerError('surface_incompatible_with_model', {
+      axis: 'surface',
+      requested: intent.surface,
+      impliedSurface: effectiveSurface,
+      model: targetModel?.label || targetStep?.modelLabel || null,
+      availableOptions: options
+    });
+  }
+
+  // 4. Deep Research incompatibility guard evaluated AFTER targetStep and
+  //    targetModel resolve so pinned Work steps (e.g. effort: 5 or
+  //    modeIntent: 'extended-pro') fail closed while unpinned research stays
+  //    free to auto-switch to Chat/Instant.
+  if (research) {
+    const pinnedWorkModel = Boolean(targetModel && targetModel.impliedSurface === 'work');
+    const pinnedWorkStep = Boolean(targetStep && targetStep.impliedSurface === 'work');
+    if (intent.surface === 'work' || pinnedWorkModel || pinnedWorkStep) {
+      throw pickerError('surface_incompatible_with_model', {
+        axis: 'surface',
+        reason: pinnedWorkModel
+          ? 'research_incompatible_with_work_model'
+          : 'research_incompatible_with_work_surface',
+        requested: intent.surface || targetModel?.label || targetStep?.label || intent.effort || intent.legacyModeIntent,
+        availableOptions: options
+      });
+    }
+  }
+
+  // Also check explicit model vs explicit slider step surface/model conflict.
+  if (targetModel && targetStep && normCompact(targetModel.label) !== 'default') {
+    if (targetStep.modelLabel && !modelMatchesQuery(targetStep.modelLabel, targetModel.label)) {
+      throw pickerError('effort_intent_unsupported', {
+        axis: 'effort',
+        reason: 'step_belongs_to_other_model',
+        requested: intent.effort,
+        model: targetModel.label,
+        availableOptions: options
+      });
+    }
+  }
+
+  // 5. Validate Fast toggle compatibility (`fast: true` on non-Astra fails closed; `fast: false` allowed as no-op).
+  const currentStep = efforts.find((e) => e.selected) || null;
+  const effectiveFastSupport = targetStep
+    ? targetStep.supportsFast
+    : targetModel
+      ? targetModel.supportsFast
+      : currentStep
+        ? currentStep.supportsFast
+        : 'unknown';
+
+  if (intent.fast === true && effectiveFastSupport === false) {
+    throw pickerError('fast_toggle_unsupported', {
+      axis: 'fast',
+      requested: true,
+      model: targetModel?.label || targetStep?.modelLabel || options?.current?.model || null,
+      availableOptions: options
+    });
+  }
+
+  return Object.freeze({
+    targetModel,
+    targetStep,
+    targetSurface: intent.surface || (effectiveSurface !== 'unknown' ? effectiveSurface : null),
+    targetFast: intent.fast,
+    requiresView2: Boolean(targetModel && (switchingBackToDefault || !targetModel.selected)),
+    requiresOlderModels: Boolean(targetModel && targetModel.group === 'older')
+  });
+}
+
+// Page-side reader for ChatGPT's two-view merged picker.
+// Enforces occlusion + hit-test filtering (`h.isActionable`) so View 2 items
+// behind an `opacity: 0` ancestor are NEVER treated as clickable while View 1 is active.
+// When called with `{ focusOlderTrigger: true }`, focuses and dispatches hover
+// pointer events on the shared Older-models SubTrigger and returns a boolean.
+export function readChatGptTwoViewPickerDom(a, h) {
+  const olderTriggerNode = Array.from(document.querySelectorAll('[role="menuitem"], [aria-haspopup="menu"]'))
+    .find((node) =>
+      node.getAttribute('aria-haspopup') === 'menu' &&
+      h.isActionable(node) &&
+      /older\s+models|legacy\s+models/i.test(`${h.textOf(node)} ${node.getAttribute('aria-label') || ''}`)
+    ) || null;
+
+  if (a?.focusOlderTrigger) {
+    if (!olderTriggerNode) return false;
+    const r = olderTriggerNode.getBoundingClientRect();
+    const cx = Math.round(r.left + r.width / 2);
+    const cy = Math.round(r.top + r.height / 2);
+    try { olderTriggerNode.focus?.(); } catch {}
+    try {
+      if (typeof PointerEvent === 'function') {
+        olderTriggerNode.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true, pointerType: 'mouse', clientX: cx, clientY: cy }));
+        olderTriggerNode.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerType: 'mouse', clientX: cx, clientY: cy }));
+      }
+    } catch {}
+    return true;
+  }
+
+  const modePrefix = 'Switch mode, current mode:';
+  const modeSwitches = Array.from(document.querySelectorAll(`button[aria-label^="${modePrefix}"]`));
+  const modeSwitch = modeSwitches.find(h.visible) || modeSwitches[0] || null;
+  const activeMode = (modeSwitch?.getAttribute?.('aria-label') || '').slice(modePrefix.length).trim().toLowerCase() || 'chatgpt';
+
+  const trigger = h.firstActionable([
+    'button[data-composer-navigation-target="reasoning"]',
+    'button[aria-label^="Select ChatGPT model"]',
+    '[data-testid="model-switcher-dropdown-button"]'
+  ]);
+  const triggerText = trigger ? h.textOf(trigger).replace(/\s+/g, ' ').trim() : null;
+  const reasoningAttr = trigger?.getAttribute?.('data-selected-reasoning-effort') || null;
+  const menuOpen = trigger?.getAttribute?.('aria-expanded') === 'true' ||
+    Boolean(h.firstActionable(['[data-merged-picker="true"]', '[role="menu"]']));
+
+  // Check ancestor visual hiding (opacity: 0 / display: none / visibility: hidden
+  // / inert). Note that Radix wraps the Power slider thumb `[role="slider"]` inside
+  // an inner `<span aria-hidden="true">` even while the Power row itself is active
+  // in View 1, whereas inactive View 1/2 panels always carry ancestor `opacity: 0`
+  // or `inert`. Check `aria-hidden="true"` on the Power row container, not the thumb.
+  const isViewOccluded = (node, { checkAriaHidden = true } = {}) => {
+    if (!node) return true;
+    for (let cur = node; cur && cur.nodeType === 1; cur = cur.parentElement) {
+      if (cur.hasAttribute?.('inert')) return true;
+      if (checkAriaHidden && cur.getAttribute?.('aria-hidden') === 'true') return true;
+      const style = window.getComputedStyle(cur);
+      if (
+        style.display === 'none' ||
+        style.visibility === 'hidden' ||
+        parseFloat(style.opacity || '1') === 0
+      ) {
+        return true;
+      }
+    }
+    return false;
   };
-  for (const field of ['optionHints', 'composerHints', 'configureHints', 'versionDropdownHints']) {
-    const labels = Array.isArray(activation?.[field]) ? activation[field].map((item) => clipText(item, 160)).filter(Boolean) : [];
-    if (labels.length) state[field] = labels;
+
+  const powerControl = Array.from(document.querySelectorAll('[role="menuitem"][aria-label="Power"]'))
+    .find((node) => h.visible(node) && !isViewOccluded(node, { checkAriaHidden: true })) || null;
+  const sliderCandidates = [
+    ...(powerControl ? Array.from(powerControl.querySelectorAll('[role="slider"]')) : []),
+    ...Array.from(document.querySelectorAll('[role="slider"]'))
+  ];
+  const slider = sliderCandidates.find((node) =>
+    h.visible(node) &&
+    !isViewOccluded(node, { checkAriaHidden: false }) &&
+    Number.isFinite(Number(node.getAttribute('aria-valuenow')))
+  ) || null;
+  let sliderInfo = null;
+  if (slider) {
+    const min = Number(slider.getAttribute('aria-valuemin'));
+    const max = Number(slider.getAttribute('aria-valuemax'));
+    const now = Number(slider.getAttribute('aria-valuenow'));
+    const describedIds = [powerControl, slider]
+      .flatMap((n) => String(n?.getAttribute?.('aria-describedby') || '').split(/\s+/))
+      .filter(Boolean);
+    const statusText = describedIds
+      .map((id) => h.textOf(document.getElementById(id)).replace(/\s+/g, ' ').trim())
+      .find(Boolean) || String(slider.getAttribute('aria-valuetext') || '').trim();
+    const trackNode =
+      powerControl?.querySelector?.('[data-model-reasoning-effort-slider] > [data-orientation="horizontal"]') ||
+      powerControl?.querySelector?.('[data-model-reasoning-effort-slider]') ||
+      powerControl ||
+      slider.parentElement?.closest?.('[data-orientation="horizontal"]') ||
+      slider;
+    const thumbRect = h.rectOf(slider);
+    const trackRect = trackNode && h.visible(trackNode) ? h.rectOf(trackNode) : thumbRect;
+    const effectiveRect = trackRect && trackRect.w >= thumbRect.w ? trackRect : thumbRect;
+    sliderInfo = {
+      min: Number.isFinite(min) ? min : 0,
+      max: Number.isFinite(max) ? max : 5,
+      value: Number.isFinite(now) ? now : null,
+      statusText,
+      rect: effectiveRect,
+      thumbRect
+    };
+  }
+
+  const fastNode = h.firstActionable(['[role="menuitemcheckbox"][aria-label="Fast"]']);
+  const fastToggle = fastNode
+    ? {
+        checked: fastNode.getAttribute('aria-checked') === 'true',
+        disabled: fastNode.getAttribute('aria-disabled') === 'true',
+        rect: h.rectOf(fastNode)
+      }
+    : null;
+
+  const viewToggleNode = h.firstActionable(['[role="menuitem"][data-model-picker-view-toggle="true"]', '[data-model-picker-view-toggle="true"]']);
+  const viewToggle = viewToggleNode
+    ? { label: h.textOf(viewToggleNode).replace(/\s+/g, ' ').trim(), rect: h.rectOf(viewToggleNode) }
+    : null;
+
+  const olderTrigger = olderTriggerNode
+    ? {
+        label: h.textOf(olderTriggerNode).replace(/\s+/g, ' ').trim(),
+        expanded: olderTriggerNode.getAttribute('aria-expanded') === 'true' || olderTriggerNode.getAttribute('data-state') === 'open',
+        rect: h.rectOf(olderTriggerNode)
+      }
+    : null;
+
+  // Read ONLY actionable menu items (skipping opacity: 0 occluded View 2 items).
+  const modelItems = [];
+  const menuItems = Array.from(document.querySelectorAll('button, a, li, label, [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="option"], [role="radio"], [data-radix-collection-item]'))
+    .filter((node) =>
+      (node.getAttribute('role') === 'menuitem' || node.getAttribute('role') === 'menuitemradio') &&
+      h.isActionable(node) &&
+      node.getAttribute('data-model-picker-view-toggle') !== 'true' &&
+      node.getAttribute('aria-label') !== 'Power' &&
+      node !== powerControl &&
+      node !== olderTriggerNode
+    );
+  for (const node of menuItems) {
+    const raw = h.textOf(node).replace(/\s+/g, ' ').trim();
+    if (!raw) continue;
+    const isOlderSubmenu = Boolean(node.closest?.('[data-older-models-menu="true"], [data-submenu="older-models"]'));
+    const impliedAttr = String(node.getAttribute('data-implied-surface') || '').toLowerCase();
+    const fastAttr = node.getAttribute('data-supports-fast');
+    modelItems.push({
+      optionId: node.getAttribute('data-model-id') || node.getAttribute('data-testid') || raw,
+      rawLabel: raw,
+      group: isOlderSubmenu ? 'older' : 'primary',
+      selected: node.getAttribute('aria-checked') === 'true' || node.getAttribute('data-selected') === 'true' || node.getAttribute('data-state') === 'checked',
+      disabled: node.getAttribute('aria-disabled') === 'true' || Boolean(node.disabled),
+      impliedSurface: impliedAttr === 'chat' || impliedAttr === 'work' ? impliedAttr : null,
+      supportsFast: fastAttr === 'true' ? true : fastAttr === 'false' ? false : null,
+      rect: h.rectOf(node)
+    });
+  }
+
+  return {
+    url: String(location.href || ''),
+    activeMode,
+    trigger: trigger ? { text: triggerText, reasoningAttr, rect: h.rectOf(trigger) } : null,
+    menuOpen,
+    slider: sliderInfo,
+    fastToggle,
+    viewToggle,
+    olderTrigger,
+    modelItems
+  };
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForPickerState(read, predicate, { timeoutMs = 1_500, pollMs = 60 } = {}) {
+  let state = await read();
+  if (predicate(state)) return state;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await sleep(Math.min(pollMs, Math.max(10, deadline - Date.now())));
+    state = await read();
+    if (predicate(state)) return state;
   }
   return state;
 }
 
-// The outcome fields of a selection's provenance record: confirmedAt when the
-// selection held, else failedAt and the picker's last state.
-function intentProvenanceOutcome(activation) {
-  const at = new Date().toISOString();
-  return activation?.active ? { confirmedAt: at } : { failedAt: at, lastState: intentPickerLastState(activation) };
+async function clickCenter(page, rect) {
+  const x = Math.round(rect.x + rect.w / 2);
+  const y = Math.round(rect.y + rect.h / 2);
+  await page.moveMouse(x, y);
+  await sleep(10);
+  await page.mouseDown(x, y, { button: 'left', clickCount: 1 });
+  await sleep(30);
+  await page.mouseUp(x, y, { button: 'left', clickCount: 1 });
 }
 
-export function buildModeIntentProvenance({ activation, modeIntent, stage = 'before_send' } = {}) {
-  if (!activation?.targetIntent && !modeIntent) return null;
-  return {
-    requestedIntent: normalizeChatGptModeIntent(modeIntent || activation?.targetIntent, { fallback: null }),
-    targetIntent: activation?.targetIntent ? String(activation.targetIntent) : null,
-    activeIntent: activation?.activeIntent ? String(activation.activeIntent) : null,
-    confirmed: !!activation?.active,
-    reason: clipText(activation?.reason || '', 160) || null,
-    label: clipText(activation?.label || '', 160) || null,
-    clicked: Array.isArray(activation?.attempts) && activation.attempts.length > 0,
-    attempts: Array.isArray(activation?.attempts) ? activation.attempts.map((item) => ({ ...item })) : [],
-    evidenceKind: activation?.evidenceKind ? String(activation.evidenceKind) : null,
-    powerMin: Number.isInteger(activation?.powerMin) ? activation.powerMin : null,
-    powerMax: Number.isInteger(activation?.powerMax) ? activation.powerMax : null,
-    powerIndex: Number.isInteger(activation?.powerIndex) ? activation.powerIndex : null,
-    targetPowerIndex: Number.isInteger(activation?.targetPowerIndex) ? activation.targetPowerIndex : null,
-    stage,
-    ...intentProvenanceOutcome(activation)
+// Opens the composer model picker with one hydration-safe cold-start retry.
+async function openPickerMenuWithRetry(page, read, {
+  waitMs = 1_500,
+  triggerWaitMs = 2_500,
+  retryDelayMs = 250,
+  readyPredicate = (s) => Boolean(s?.menuOpen && (s?.slider || s?.viewToggle || (s?.modelItems?.length > 0)))
+} = {}) {
+  let openedMenu = false;
+  let state = await waitForPickerState(
+    read,
+    (s) => Boolean(s?.menuOpen || s?.trigger?.rect),
+    { timeoutMs: triggerWaitMs, pollMs: 80 }
+  );
+  if (!state?.menuOpen && state?.trigger?.rect) {
+    await clickCenter(page, state.trigger.rect);
+    openedMenu = true;
+    state = await waitForPickerState(read, readyPredicate, { timeoutMs: waitMs });
+    // Right after cold start the composer trigger can finish hydrating mid-click;
+    // retry once if the menu did not open on the first click.
+    if (!state?.menuOpen && state?.trigger?.rect) {
+      await sleep(retryDelayMs);
+      const refreshed = await read();
+      if (!refreshed?.menuOpen && refreshed?.trigger?.rect) {
+        await clickCenter(page, refreshed.trigger.rect);
+        state = await waitForPickerState(read, readyPredicate, { timeoutMs: waitMs });
+      } else {
+        state = refreshed;
+      }
+    }
+  }
+  return { state, openedMenu };
+}
+
+async function openOlderModelsSubmenu(page, read, olderTrigger, beforeCount, { timeoutMs = 1_200 } = {}) {
+  const opened = (s) => (s?.modelItems?.length || 0) > beforeCount;
+  // Wait briefly for View 2 slide-in animation to settle, then re-read the exact post-transition rect.
+  await sleep(180);
+  const settled = await read().catch(() => null);
+  const targetRect = settled?.olderTrigger?.rect || olderTrigger.rect;
+  const cx = Math.round(targetRect.x + targetRect.w / 2);
+  const cy = Math.round(targetRect.y + targetRect.h / 2);
+  await page.moveMouse(Math.max(0, cx - 12), cy);
+  await sleep(30);
+  await page.moveMouse(cx, cy);
+  let state = await waitForPickerState(read, opened, { timeoutMs: Math.min(timeoutMs, 550), pollMs: 50 });
+  if (opened(state)) return state;
+  // Unfocused/hidden Electron windows may not fire Radix hover timers from OS-level mouseMove;
+  // focus the SubTrigger and dispatch pointerenter/pointermove + ArrowRight directly.
+  await page.evaluate(pageScript(readChatGptTwoViewPickerDom, { focusOlderTrigger: true })).catch(() => {});
+  state = await waitForPickerState(read, opened, { timeoutMs: Math.min(timeoutMs, 450), pollMs: 50 });
+  if (opened(state)) return state;
+  await page.sendKey('ArrowRight').catch(() => {});
+  state = await waitForPickerState(read, opened, { timeoutMs: Math.min(timeoutMs, 500), pollMs: 50 });
+  if (opened(state)) return state;
+  await clickCenter(page, targetRect);
+  return await waitForPickerState(read, opened, { timeoutMs: Math.min(timeoutMs, 500), pollMs: 50 });
+}
+
+async function dismissOpenMenus(page, read, { maxEscapes = 3 } = {}) {
+  for (let i = 0; i < maxEscapes; i += 1) {
+    await page.sendKey('Escape').catch(() => {});
+    const afterEsc = await waitForPickerState(read, (s) => !s?.menuOpen, { timeoutMs: 350, pollMs: 50 }).catch(() => null);
+    if (!afterEsc?.menuOpen) break;
+  }
+}
+
+function focusActiveSlider(_a, h) {
+  const isSliderHidden = (node) => {
+    for (let cur = node; cur && cur.nodeType === 1; cur = cur.parentElement) {
+      if (cur.hasAttribute?.('inert')) return true;
+      const style = window.getComputedStyle(cur);
+      if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) return true;
+    }
+    return false;
   };
+  const slider = Array.from(document.querySelectorAll('[role="slider"]'))
+    .find((node) => h.visible(node) && !isSliderHidden(node) && Number.isFinite(Number(node.getAttribute('aria-valuenow')))) || null;
+  if (!slider) return false;
+  try { slider.focus?.(); } catch {}
+  return document.activeElement === slider;
 }
 
-function modelIntentClickAttempt(snap = {}) {
-  return {
-    action: String(snap?.action || 'none'),
-    reason: clipText(snap?.reason || '', 160) || null,
-    label: clipText(snap?.label || '', 160) || null,
-    activeIntent: snap?.activeIntent ? String(snap.activeIntent) : null,
-    menuOpen: typeof snap?.menuOpen === 'boolean' ? snap.menuOpen : null,
-    at: new Date().toISOString()
-  };
-}
+async function moveSliderToStep(page, read, slider, targetIndex) {
+  const min = slider.min ?? 0;
+  const max = slider.max ?? 5;
+  const steps = Math.max(1, max - min);
+  const fraction = (targetIndex - min) / steps;
+  const trackInset = Math.min(14, Math.max(0, slider.rect.w / 4));
+  const usableW = Math.max(0, slider.rect.w - trackInset * 2);
+  const targetX = Math.round(slider.rect.x + trackInset + usableW * fraction);
+  const targetY = Math.round(slider.rect.y + slider.rect.h / 2);
 
-export function buildModelIntentProvenance({ activation, modelIntent, stage = 'before_prompt' } = {}) {
-  if (!activation?.targetIntent && !modelIntent) return null;
-  return {
-    requestedIntent: normalizeChatGptModelIntent(modelIntent || activation?.targetIntent, { fallback: null }),
-    targetIntent: activation?.targetIntent ? String(activation.targetIntent) : null,
-    activeIntent: activation?.activeIntent ? String(activation.activeIntent) : null,
-    confirmed: !!activation?.active,
-    reason: clipText(activation?.reason || '', 160) || null,
-    label: clipText(activation?.label || '', 160) || null,
-    clicked: Array.isArray(activation?.attempts) && activation.attempts.length > 0,
-    attempts: Array.isArray(activation?.attempts) ? activation.attempts.map((item) => ({ ...item })) : [],
-    stage,
-    ...intentProvenanceOutcome(activation)
-  };
-}
+  // Stage 1: Direct track click at target mark.
+  await page.moveMouse(targetX, targetY);
+  await sleep(10);
+  await page.mouseDown(targetX, targetY, { button: 'left', clickCount: 1 });
+  await sleep(30);
+  await page.mouseUp(targetX, targetY, { button: 'left', clickCount: 1 });
+  let state = await waitForPickerState(read, (s) => s?.slider?.value === targetIndex, { timeoutMs: 400, pollMs: 50 });
+  if (state?.slider?.value === targetIndex || !state?.slider) return state;
 
-function modeIntentActivationLooksTrusted(snap = {}) {
-  if (!snap?.active) return true;
-  return modeIntentLabelLooksUsable(snap.label, snap.targetIntent);
-}
-
-function modelIntentActivationLooksTrusted(snap = {}) {
-  if (!snap?.active) return true;
-  return modelIntentLabelLooksUsable(snap.label, snap.targetIntent);
-}
-
-export async function applyModelIntent(page, run, { modelIntent, timeoutMs = 20_000, focusPrompt } = {}) {
-  const supplied = typeof modelIntent === 'string' ? modelIntent.trim() : '';
-  const normalizedIntent = normalizeChatGptModelIntent(modelIntent, { fallback: null });
-  // Nothing was asked for, so nothing had to be activated.
-  if (!normalizedIntent && !supplied) {
-    return { active: true, reason: 'model_intent_not_requested', targetIntent: null };
+  // Stage 2: Drag thumb from its current center to the target mark.
+  if (state.slider.thumbRect && state.slider.thumbRect.w > 0 && state.slider.thumbRect.h > 0) {
+    const thumbX = Math.round(state.slider.thumbRect.x + state.slider.thumbRect.w / 2);
+    const thumbY = Math.round(state.slider.thumbRect.y + state.slider.thumbRect.h / 2);
+    await page.moveMouse(thumbX, thumbY);
+    await sleep(20);
+    await page.mouseDown(thumbX, thumbY, { button: 'left', clickCount: 1 });
+    await sleep(60);
+    await page.moveMouse(targetX, targetY);
+    await sleep(40);
+    await page.mouseUp(targetX, targetY, { button: 'left', clickCount: 1 });
+    state = await waitForPickerState(read, (s) => s?.slider?.value === targetIndex, { timeoutMs: 400, pollMs: 50 });
+    if (state?.slider?.value === targetIndex || !state?.slider) return state;
   }
 
-  // A generation was asked for that this build cannot express -- an unknown
-  // name, or a known one with no picker metadata. The caller reads this result
-  // for provenance only and never gates the send on it, so reporting active
-  // here sent the query on whatever the tab already had selected while
-  // claiming a pin that never happened. Fail before send, as a failed
-  // activation does.
-  const meta = normalizedIntent ? CHATGPT_MODEL_INTENT_META[normalizedIntent] : null;
-  if (!meta) {
-    const err = new Error('model_intent_unsupported');
-    err.data = {
-      reason: normalizedIntent ? 'model_intent_metadata_missing' : 'model_intent_unrecognized',
-      requestedIntent: supplied || null,
-      targetIntent: normalizedIntent,
-      supportedIntents: [...CHATGPT_MODEL_INTENTS]
+  // Stage 3: Focus `[role="slider"]` directly in-page (bypassing pointer-events: none
+  // wrappers) and step with ArrowLeft/ArrowRight one notch at a time.
+  const focused = await page.evaluate(pageScript(focusActiveSlider, {})).catch(() => false);
+  if (!focused) {
+    await clickCenter(page, state.slider.thumbRect || state.slider.rect);
+  }
+  await sleep(80);
+  for (let i = 0; i < 8 && state?.slider && state.slider.value !== targetIndex; i += 1) {
+    const key = state.slider.value < targetIndex ? 'ArrowRight' : 'ArrowLeft';
+    const before = state.slider.value;
+    await page.sendKey(key);
+    state = await waitForPickerState(read, (s) => s?.slider?.value !== before, { timeoutMs: 350, pollMs: 40 });
+    if (state?.slider?.value === before) break;
+  }
+  return state;
+}
+
+// Read-only conditionally aware discovery of ChatGPT's two-view merged picker
+// (View 1 slider + Fast; View 2 models + Older models). Restores ONLY the
+// overlays opened by this discovery call without mutating active selection.
+export async function discoverChatGptProviderOptions(page, { tabId = null, waitMs = 1_500 } = {}) {
+  const read = () => page.evaluate(pageScript(readChatGptTwoViewPickerDom, {}));
+  let openedMenu = false;
+  let switchedToView2 = false;
+  let openedOlderModels = false;
+
+  try {
+    const opened = await openPickerMenuWithRetry(page, read, {
+      waitMs,
+      triggerWaitMs: Math.max(80, Math.min(waitMs, 3_000)),
+      retryDelayMs: Math.min(250, waitMs),
+      readyPredicate: (s) => Boolean(s?.menuOpen && (s?.slider || s?.viewToggle || (s?.modelItems?.length > 0)))
+    });
+    let state = opened.state;
+    openedMenu = opened.openedMenu;
+
+    const view1Slider = state?.slider || null;
+    const view1Fast = state?.fastToggle || null;
+    const activeMode = state?.activeMode || 'chatgpt';
+    const currentIndex = Number.isSafeInteger(view1Slider?.value) ? view1Slider.value : null;
+
+    let rawModels = [...(state?.modelItems || [])];
+
+    // Toggle to View 2 via `data-model-picker-view-toggle` if present and actionable.
+    if (state?.viewToggle?.rect) {
+      await clickCenter(page, state.viewToggle.rect);
+      switchedToView2 = true;
+      state = await waitForPickerState(
+        read,
+        (s) => Boolean((s?.modelItems?.length > 0) && !s?.slider && s?.olderTrigger?.rect),
+        { timeoutMs: Math.min(waitMs, 700) }
+      );
+      if (!state?.modelItems?.length || state?.slider) {
+        state = await waitForPickerState(
+          read,
+          (s) => Boolean((s?.modelItems?.length > 0) && !s?.slider),
+          { timeoutMs: waitMs }
+        );
+      }
+      rawModels = [...(state?.modelItems || [])];
+
+      if (state?.olderTrigger?.rect && !state.olderTrigger.expanded) {
+        const beforeCount = rawModels.length;
+        openedOlderModels = true;
+        const afterOlder = await openOlderModelsSubmenu(page, read, state.olderTrigger, beforeCount, {
+          timeoutMs: Math.min(waitMs, 1_200)
+        });
+        const existingIds = new Set(rawModels.map((m) => normalizeOptionLabel(m.rawLabel)));
+        for (const item of afterOlder?.modelItems || []) {
+          const clean = normalizeOptionLabel(item.rawLabel);
+          if (!existingIds.has(clean)) {
+            existingIds.add(clean);
+            rawModels.push({ ...item, group: 'older' });
+          }
+        }
+      }
+    }
+
+    const preliminarySelected = rawModels.find((m) => m.selected);
+    const preliminarySelectedLabel = preliminarySelected ? normalizeOptionLabel(preliminarySelected.rawLabel) : null;
+    const isDefaultSixLevelSlider = Boolean(
+      view1Slider &&
+      (view1Slider.max ?? 5) === 5 &&
+      (!preliminarySelectedLabel || normCompact(preliminarySelectedLabel) === 'default')
+    );
+    const currentStepMeta = isDefaultSixLevelSlider && currentIndex !== null
+      ? (CHATGPT_POWER_SLIDER_STEPS[currentIndex] || null)
+      : null;
+
+    const statusEffortLabel = !isDefaultSixLevelSlider && view1Slider?.statusText
+      ? String(view1Slider.statusText).split(',')[0].trim() || null
+      : null;
+
+    const efforts = view1Slider
+      ? (isDefaultSixLevelSlider
+          ? CHATGPT_POWER_SLIDER_STEPS.map((step) => ({
+              ...step,
+              selected: step.sliderIndex === currentIndex,
+              disabled: false
+            }))
+          : Array.from({ length: Math.max(1, (view1Slider.max ?? 0) - (view1Slider.min ?? 0) + 1) }, (_, idx) => {
+              const sliderIndex = (view1Slider.min ?? 0) + idx;
+              const stepModel = preliminarySelectedLabel || null;
+              const implied = stepModel ? inferImpliedSurface(stepModel) : 'work';
+              return {
+                sliderIndex,
+                optionId: `step-${sliderIndex}`,
+                label: sliderIndex === currentIndex && statusEffortLabel ? statusEffortLabel : `Level ${sliderIndex + 1}`,
+                modelLabel: stepModel,
+                effortToken: null,
+                impliedSurface: implied === 'unknown' ? 'work' : implied,
+                supportsFast: stepModel ? inferSupportsFast(stepModel) : false,
+                selected: sliderIndex === currentIndex,
+                disabled: false
+              };
+            }))
+      : [];
+
+    const models = rawModels.map((item) => {
+      const label = normalizeOptionLabel(item.rawLabel);
+      const isAstra = normCompact(label).includes('63astra');
+      const isSol = normCompact(label).includes('62sol');
+      return {
+        optionId: item.optionId || label,
+        label,
+        sublabel: null,
+        group: item.group || 'primary',
+        selected: Boolean(item.selected),
+        disabled: Boolean(item.disabled),
+        impliedSurface: inferImpliedSurface(label, item.impliedSurface),
+        supportsFast: inferSupportsFast(label, item.supportsFast),
+        compatibleEfforts: isAstra
+          ? CHATGPT_POWER_SLIDER_STEPS.filter((s) => s.modelLabel === '6.3 Astra')
+          : isSol
+            ? CHATGPT_POWER_SLIDER_STEPS.filter((s) => s.modelLabel === '6.2 Sol')
+            : normCompact(label) === 'default'
+              ? CHATGPT_POWER_SLIDER_STEPS
+              : 'unknown'
+      };
+    });
+
+    const selectedModel = models.find((m) => m.selected)?.label || currentStepMeta?.modelLabel || null;
+    const currentSurface = currentStepMeta?.impliedSurface || (selectedModel ? inferImpliedSurface(selectedModel) : null);
+
+    return {
+      activeMode,
+      snapshot: createProviderOptionsSnapshot({
+        vendorId: 'chatgpt',
+        tabId,
+        url: state?.url || '',
+        current: {
+          model: selectedModel,
+          effort: currentStepMeta?.label || statusEffortLabel || null,
+          sliderIndex: currentIndex,
+          surface: currentSurface === 'chat' || currentSurface === 'work' ? currentSurface : null,
+          fast: view1Fast ? view1Fast.checked : null,
+          rawLabel: state?.trigger?.text || null,
+          slug: null
+        },
+        models,
+        efforts,
+        surfaces: [
+          { id: 'chat', label: 'Chat', active: currentSurface === 'chat', supported: activeMode === 'chatgpt' },
+          { id: 'work', label: 'Work', active: currentSurface === 'work', supported: activeMode === 'chatgpt' }
+        ],
+        tools: [
+          { id: 'research', label: 'Deep research', supported: activeMode === 'chatgpt', active: false }
+        ]
+      })
     };
-    throw err;
-  }
-
-  await focusPrompt({ clickPrompt: false });
-  await run.progress({ phase: 'activating_model_intent', modelIntent: normalizedIntent });
-  // Project option menus can remain open from previous scans; close them so
-  // the composer model/mode picker can receive the next click.
-  await page.trySendKey('Escape');
-  await sleep(100);
-
-  const buttonSel = JSON.stringify(page.selectors.chatModeButton || '');
-  const menuSel = JSON.stringify(page.selectors.chatModeMenu || page.selectors.composerMenu || '');
-  const optionSel = JSON.stringify(page.selectors.chatModeOption || '');
-  const activeSel = JSON.stringify(page.selectors.chatModeActive || '');
-  const promptSel = JSON.stringify(page.selectors.promptTextarea || '');
-  const targetIntentSource = JSON.stringify(normalizedIntent);
-  const targetPatternSource = JSON.stringify(meta.pattern);
-  const anyModelPatternSource = JSON.stringify(CHATGPT_ANY_MODEL_PATTERN);
-  const start = Date.now();
-  let last = null;
-  let lastClickAt = 0;
-  const blockedTriggerSignatures = new Set();
-  let pendingTriggerSignature = null;
-  let configureClickCount = 0;
-  let legacyModelsClickCount = 0;
-  let modelVersionDropdownClickCount = 0;
-  const attempts = [];
-
-  while (Date.now() - start < timeoutMs) {
-    run.throwIfStopRequested();
-    const snap = await page.eval(`(() => {
-        const targetIntent = ${targetIntentSource};
-        const targetRe = new RegExp(${targetPatternSource}, 'i');
-        const anyModelRe = new RegExp(${anyModelPatternSource}, 'i');
-        const clickedRecently = ${Math.max(0, lastClickAt)} > 0 && (Date.now() - ${Math.max(0, lastClickAt)}) < 2_500;
-        const blockedTriggerSignatures = new Set(${JSON.stringify([...blockedTriggerSignatures])});
-        const configureClickCount = ${Math.max(0, configureClickCount)};
-        const legacyModelsClickCount = ${Math.max(0, legacyModelsClickCount)};
-        const modelVersionDropdownClickCount = ${Math.max(0, modelVersionDropdownClickCount)};
-        ${HOST_DOM_COLLECTION_HELPERS_JS}
-        ${CHATGPT_MODEL_PICKER_PRIMITIVES_JS}
-        const labelOf = (n) =>
-          [
-            n?.getAttribute?.('aria-label') || '',
-            n?.getAttribute?.('title') || '',
-            n?.getAttribute?.('data-testid') || '',
-            n?.textContent || ''
-          ].join(' ').replace(/\\s+/g, ' ').trim().toLowerCase();
-        const intentForLabel = (label) => modelPickerPrimitives.modelIntentForLabel(label);
-        const isActive = (n) => {
-          const ariaPressed = String(n?.getAttribute?.('aria-pressed') || '').trim().toLowerCase();
-          const ariaChecked = String(n?.getAttribute?.('aria-checked') || '').trim().toLowerCase();
-          const ariaSelected = String(n?.getAttribute?.('aria-selected') || '').trim().toLowerCase();
-          const ariaCurrent = String(n?.getAttribute?.('aria-current') || '').trim().toLowerCase();
-          const dataState = String(n?.getAttribute?.('data-state') || '').trim().toLowerCase();
-          const classes = String(n?.className || '').trim().toLowerCase();
-          return (
-            ariaPressed === 'true' ||
-            ariaChecked === 'true' ||
-            ariaSelected === 'true' ||
-            (ariaCurrent && ariaCurrent !== 'false') ||
-            dataState === 'active' ||
-            dataState === 'on' ||
-            /\\bactive\\b|\\bselected\\b|\\bcurrent\\b/.test(classes)
-          );
-        };
-        const rectOf = (n) => {
-          const r = n.getBoundingClientRect();
-          return { x: r.x, y: r.y, w: r.width, h: r.height };
-        };
-        const signatureOf = (rect, label) =>
-          [
-            Math.round(rect?.x || 0),
-            Math.round(rect?.y || 0),
-            Math.round(rect?.w || 0),
-            Math.round(rect?.h || 0),
-            String(label || '')
-          ].join(':');
-        const menuRoots = uniq([
-          ...queryAll(${menuSel}),
-          ...Array.from(document.querySelectorAll('[role="menu"], [role="listbox"], [data-radix-menu-content], [data-radix-select-content], [data-radix-popper-content-wrapper], [data-headlessui-state], [data-floating-ui-portal], [data-slot="popover-content"], [data-slot="dropdown-menu-content"], [popover], [role="dialog"], [role="alertdialog"]'))
-        ]).filter(visible);
-        const insideMenu = (node) => menuRoots.some((root) => root === node || root.contains(node));
-        const promptCandidates = uniq([
-          ...queryAll(${promptSel}),
-          ...Array.from(document.querySelectorAll('main textarea, main [role="textbox"], main [contenteditable="true"], textarea, [role="textbox"], [contenteditable="true"]'))
-        ]).filter(visible);
-        const editable = (n) => {
-          if (!n) return false;
-          if (!visible(n)) return false;
-          if (n.matches('textarea')) return !n.disabled && !n.readOnly;
-          if (n.matches('input')) return !n.disabled && !n.readOnly && !/password|search|email|url|number|tel/i.test(String(n.type || 'text'));
-          return !!n.isContentEditable || n.getAttribute('contenteditable') === 'true' || n.getAttribute('role') === 'textbox';
-        };
-        const scorePrompt = (n) => {
-          const r = n.getBoundingClientRect();
-          const label = [
-            n.getAttribute('aria-label') || '',
-            n.getAttribute('placeholder') || '',
-            n.getAttribute('name') || '',
-            n.getAttribute('id') || '',
-            n.getAttribute('data-testid') || ''
-          ].join(' ').toLowerCase();
-          let s = 0;
-          if (/prompt|message|ask|chat|query|input/.test(label)) s += 80;
-          if (n.matches('textarea')) s += 50;
-          if (n.isContentEditable || n.getAttribute('contenteditable') === 'true') s += 35;
-          if (n.getAttribute('role') === 'textbox') s += 25;
-          if (r.width >= 260 && r.height >= 26) s += 20;
-          s += Math.min(180, Math.max(0, (r.width * r.height) / 2500));
-          s += Math.max(0, r.y / 8);
-          return s;
-        };
-        let prompt = null;
-        let bestPromptScore = -Infinity;
-        for (const n of promptCandidates) {
-          if (!editable(n)) continue;
-          const s = scorePrompt(n);
-          if (s > bestPromptScore) {
-            bestPromptScore = s;
-            prompt = n;
-          }
-        }
-        const composerRoot =
-          prompt?.closest('form') ||
-          prompt?.closest('[data-testid*="composer" i], [data-testid*="prompt" i], [data-testid*="chat-input" i], [aria-label*="message" i], [aria-label*="prompt" i]') ||
-          prompt?.closest('main') ||
-          document.body;
-        const promptRect = prompt ? rectOf(prompt) : null;
-        const composerRootIsBroad =
-          !composerRoot ||
-          composerRoot === document.body ||
-          String(composerRoot.tagName || '').toLowerCase() === 'main';
-        const isNearPrompt = (rect) => {
-          if (!promptRect || !rect) return false;
-          const cx = rect.x + rect.w / 2;
-          const cy = rect.y + rect.h / 2;
-          const pcx = promptRect.x + promptRect.w / 2;
-          const pcy = promptRect.y + promptRect.h / 2;
-          return Math.abs(cx - pcx) <= 640 && Math.abs(cy - pcy) <= 280;
-        };
-        const modelControlDescriptor = (node, label) => ({
-          label,
-          dataTestId: String(node?.getAttribute?.('data-testid') || '').toLowerCase(),
-          aria: String(node?.getAttribute?.('aria-label') || '').toLowerCase(),
-          title: String(node?.getAttribute?.('title') || '').toLowerCase(),
-          composerNavigationTarget: String(node?.getAttribute?.('data-composer-navigation-target') || '').toLowerCase(),
-          isButtonLike: !!node?.matches?.('button, [role="button"], [role="tab"], [aria-haspopup], summary')
-        });
-        const isHighConfidenceModelControl = (node, label) =>
-          modelPickerPrimitives.isHighConfidenceModelControlDescriptor(modelControlDescriptor(node, label));
-        const isProjectOptionsControl = (node, label) =>
-          modelPickerPrimitives.isProjectOptionsControlDescriptor(modelControlDescriptor(node, label));
-        const inModelControlRegion = (node, label, rect = null) => {
-          const r = rect || rectOf(node);
-          return (
-            isHighConfidenceModelControl(node, label) ||
-            isProjectOptionsControl(node, label) ||
-            (!composerRootIsBroad && composerRoot.contains(node)) ||
-            isNearPrompt(r)
-          );
-        };
-        const explicitActiveNodes = uniq([
-          ...queryAll(${activeSel}),
-          ...Array.from(document.querySelectorAll('[aria-pressed="true"], [aria-checked="true"], [aria-selected="true"], [aria-current]:not([aria-current="false"]), [data-state="active"], [data-state="on"]'))
-        ]).filter(visible);
-        const isPromptOrWrapper = (node) => !node || editable(node) || (!!prompt && (node === prompt || prompt.contains?.(node) || node.contains?.(prompt)));
-        const triggerPool = uniq([
-          ...queryAll(${buttonSel}),
-          ...Array.from((composerRoot || document).querySelectorAll('button, [role="button"], [role="tab"], [role="switch"], [aria-haspopup], [aria-expanded], [data-testid*="model" i], [data-testid*="mode" i], summary, [tabindex="0"]')),
-          ...Array.from(document.querySelectorAll('button, [role="button"], [role="tab"], [role="switch"], [aria-haspopup], [aria-expanded], [data-testid*="model" i], [data-testid*="mode" i], summary, [tabindex="0"]'))
-        ]).filter((n) => visible(n) && !insideMenu(n) && !isPromptOrWrapper(n));
-        const activeModel = uniq([...explicitActiveNodes, ...triggerPool])
-          .map((n) => ({ node: n, label: labelOf(n), intent: intentForLabel(labelOf(n)), rect: rectOf(n), active: isActive(n) }))
-          .find((item) =>
-            item.intent === targetIntent &&
-            inModelControlRegion(item.node, item.label, item.rect) &&
-            (item.active || isHighConfidenceModelControl(item.node, item.label))
-          ) || null;
-        if (activeModel) {
-          return {
-            active: true,
-            action: 'none',
-            reason: 'model_already_active',
-            targetIntent,
-            activeIntent: activeModel.intent,
-            label: activeModel.label || null
-          };
-        }
-        const optionPool = uniq([
-          ...queryAll(${optionSel}),
-          ...menuRoots.flatMap((root) => Array.from(root.querySelectorAll('*'))),
-          ...Array.from(document.querySelectorAll('button, a, [role="button"], [role="link"], [role="menuitem"], [role="menuitemradio"], [role="option"], [role="tab"], [role="switch"], [role="radio"], [aria-checked], [data-state]'))
-        ]).filter((n) => visible(n) && !menuRoots.includes(n));
-        const menuText = menuRoots
-          .map((root) => String(root?.innerText || '').replace(/\\s+/g, ' ').trim())
-          .filter(Boolean)
-          .join(' | ')
-          .slice(0, 240);
-        const optionHints = optionPool
-          .map((n) => labelOf(n))
-          .filter(Boolean)
-          .filter((label, index, arr) => arr.indexOf(label) === index)
-          .slice(0, 30);
-
-        const triggerCandidates = triggerPool
-          .map((node) => {
-            const label = labelOf(node);
-            const intent = intentForLabel(label);
-            const rect = rectOf(node);
-            const area = Math.max(0, rect.w) * Math.max(0, rect.h);
-            const highConfidence = isHighConfidenceModelControl(node, label);
-            const projectOptions = isProjectOptionsControl(node, label);
-            const modelRegion = inModelControlRegion(node, label, rect);
-            const score = modelPickerPrimitives.scoreModelTriggerCandidate({
-              label,
-              intent,
-              targetIntent,
-              highConfidence,
-              projectOptions,
-              modelRegion,
-              anyModelMatches: anyModelRe.test(label),
-              targetMatches: targetRe.test(label),
-              modelKeyword: /\\bmodel\\b|\\bgpt\\b|\\b5\\.[45]\\b/.test(label),
-              menuOpen: menuRoots.length > 0,
-              hasDataTestId: !!String(node?.getAttribute?.('data-testid') || '').trim(),
-              inComposer: !!(composerRoot && composerRoot.contains(node)),
-              area,
-              width: rect.w,
-              height: rect.h
-            });
-            return { node, label, intent, score, active: isActive(node), rect, signature: signatureOf(rect, label), modelRegion, highConfidence, projectOptions };
-          })
-          .filter((item) => !blockedTriggerSignatures.has(item.signature))
-          .filter((item) => item.score >= 0)
-          .sort((a, b) => b.score - a.score);
-        const activeTrigger = triggerCandidates.find((item) => item.intent === targetIntent && (item.active || item.highConfidence)) || null;
-        if (activeTrigger) {
-          return {
-            active: true,
-            action: 'none',
-            reason: clickedRecently ? 'model_latched_after_click' : 'model_already_active',
-            targetIntent,
-            activeIntent: activeTrigger.intent,
-            label: activeTrigger.label || null
-          };
-        }
-
-        const optionCandidates = optionPool
-          .map((node) => {
-            const label = labelOf(node);
-            const intent = intentForLabel(label);
-            const rect = rectOf(node);
-            const area = Math.max(0, rect.w) * Math.max(0, rect.h);
-            const optionInsideMenu = menuRoots.some((root) => root === node || root.contains(node));
-            const ariaChecked =
-              String(node?.getAttribute?.('aria-checked') || '').trim().toLowerCase() === 'true' ||
-              modelPickerPrimitives.modelOptionLabelLooksSelected(label);
-            const active = isActive(node);
-            const score = modelPickerPrimitives.scoreModelOptionCandidate({
-              label,
-              intent,
-              targetIntent,
-              optionInsideMenu,
-              ariaChecked,
-              active,
-              area,
-              width: rect.w,
-              height: rect.h
-            });
-            return { node, label, intent, score, rect, optionInsideMenu, active, ariaChecked };
-          })
-          .filter((item) => item.score >= 0 && item.optionInsideMenu)
-          .sort((a, b) => b.score - a.score);
-        const targetOption = optionCandidates[0] || null;
-        if (targetOption && (targetOption.active || targetOption.ariaChecked)) {
-          return {
-            active: true,
-            action: 'none',
-            reason: clickedRecently ? 'model_option_latched_after_click' : 'model_option_already_active',
-            targetIntent,
-            activeIntent: targetOption.intent,
-            label: targetOption.label || null
-          };
-        }
-        if (targetOption && menuRoots.length) {
-          return {
-            active: false,
-            action: 'pointer_option',
-            reason: 'clicked_model_option',
-            targetIntent,
-            activeIntent: activeTrigger?.intent || null,
-            label: targetOption.label || null,
-            rect: targetOption.rect,
-            menuOpen: true,
-            menuText,
-            optionHints
-          };
-        }
-
-        const modeOnlyPickerOpen = menuRoots.length && modelPickerPrimitives.isModeOnlyModelPickerState({ menuText, optionHints });
-        if (clickedRecently && (configureClickCount > 0 || legacyModelsClickCount > 0 || modelVersionDropdownClickCount > 0)) {
-          return {
-            active: false,
-            action: 'none',
-            reason: 'waiting_after_model_picker_branch',
-            targetIntent,
-            activeIntent: activeTrigger?.intent || null,
-            menuOpen: menuRoots.length > 0,
-            menuText,
-            optionHints
-          };
-        }
-        const configureItems = optionPool
-          .map((node) => {
-            const label = labelOf(node);
-            const rect = rectOf(node);
-            const area = Math.max(0, rect.w) * Math.max(0, rect.h);
-            const optionInsideMenu = menuRoots.some((root) => root === node || root.contains(node));
-            const isButtonLike = !!node?.matches?.('button, a, [role="button"], [role="link"], [role="menuitem"], [role="menuitemradio"], [role="option"], [role="tab"], [role="switch"], [role="radio"], [aria-haspopup], [aria-expanded], summary, label');
-            const highConfidenceConfigure = /model-configure-modal/.test(label) || /^configure(?:\\.{3}|…)?$/.test(label);
-            const score = modelPickerPrimitives.scoreModelConfigureCandidate({
-              label,
-              optionInsideMenu,
-              isButtonLike,
-              highConfidenceConfigure,
-              area,
-              width: rect.w,
-              height: rect.h
-            });
-            return { node, label, score, rect, optionInsideMenu, highConfidenceConfigure };
-          });
-        const configureCandidates = configureItems
-          .filter((item) => item.score >= 0 && (item.optionInsideMenu || item.highConfidenceConfigure))
-          .sort((a, b) => b.score - a.score);
-        const configureOption = configureCandidates[0] || null;
-        if (modeOnlyPickerOpen && configureClickCount < 3 && configureOption) {
-          return {
-            active: false,
-            action: 'pointer_configure',
-            reason: 'clicked_model_configure',
-            targetIntent,
-            activeIntent: activeTrigger?.intent || null,
-            label: configureOption.label || null,
-            rect: configureOption.rect,
-            menuOpen: true,
-            menuText,
-            optionHints
-          };
-        }
-
-        const legacyCandidates = optionPool
-          .map((node) => {
-            const label = labelOf(node);
-            const rect = rectOf(node);
-            const area = Math.max(0, rect.w) * Math.max(0, rect.h);
-            const optionInsideMenu = menuRoots.some((root) => root === node || root.contains(node));
-            const isButtonLike = !!node?.matches?.('button, a, [role="button"], [role="link"], [role="menuitem"], [role="menuitemradio"], [role="option"], [role="tab"], [role="switch"], [role="radio"], [aria-haspopup], [aria-expanded], summary, label');
-            const ariaExpanded = String(node?.getAttribute?.('aria-expanded') || '').trim().toLowerCase();
-            const score = modelPickerPrimitives.scoreModelLegacyModelsCandidate({
-              label,
-              optionInsideMenu,
-              isButtonLike,
-              ariaExpanded,
-              active: isActive(node),
-              area,
-              width: rect.w,
-              height: rect.h
-            });
-            return { node, label, score, rect, optionInsideMenu };
-          })
-          .filter((item) => item.score >= 0 && item.optionInsideMenu)
-          .sort((a, b) => b.score - a.score);
-        const legacyOption = legacyCandidates[0] || null;
-        if (menuRoots.length && legacyModelsClickCount < 3 && legacyOption) {
-          return {
-            active: false,
-            action: 'pointer_legacy_models',
-            reason: 'clicked_legacy_models',
-            targetIntent,
-            activeIntent: activeTrigger?.intent || null,
-            label: legacyOption.label || null,
-            rect: legacyOption.rect,
-            menuOpen: true,
-            menuText,
-            optionHints
-          };
-        }
-        const modelGenerationPickerOpen = menuRoots.length && modelPickerPrimitives.isModelGenerationPickerState({ menuText, optionHints });
-        const versionDropdownItems = optionPool
-          .map((node) => {
-            const label = labelOf(node);
-            const rect = rectOf(node);
-            const area = Math.max(0, rect.w) * Math.max(0, rect.h);
-            const optionInsideMenu = menuRoots.some((root) => root === node || root.contains(node));
-            const isButtonLike = !!node?.matches?.('button, a, [role="button"], [role="link"], [role="combobox"], [aria-haspopup], [aria-expanded], [tabindex="0"], summary, label');
-            const ariaExpanded = String(node?.getAttribute?.('aria-expanded') || '').trim().toLowerCase();
-            const active = isActive(node);
-            const score = modelPickerPrimitives.scoreModelVersionDropdownCandidate({
-              label,
-              optionInsideMenu,
-              isButtonLike,
-              ariaExpanded,
-              active,
-              area,
-              width: rect.w,
-              height: rect.h
-            });
-            return { node, label, score, rect, optionInsideMenu, isButtonLike, ariaExpanded, active };
-          });
-        const versionDropdownCandidates = versionDropdownItems
-          .filter((item) => item.score >= 0 && item.optionInsideMenu)
-          .sort((a, b) => b.score - a.score);
-        const versionDropdown = versionDropdownCandidates[0] || null;
-        if (modelGenerationPickerOpen && modelVersionDropdownClickCount < 3 && versionDropdown) {
-          return {
-            active: false,
-            action: 'pointer_model_version_dropdown',
-            reason: 'clicked_model_version_dropdown',
-            targetIntent,
-            activeIntent: activeTrigger?.intent || null,
-            label: versionDropdown.label || null,
-            rect: versionDropdown.rect,
-            menuOpen: true,
-            menuText,
-            optionHints
-          };
-        }
-        if ((configureClickCount > 0 || legacyModelsClickCount > 0 || modelVersionDropdownClickCount > 0) && modelGenerationPickerOpen) {
-          const versionDropdownHints = versionDropdownItems
-            .filter((item) => /latest|model|5\.[245]|o3/.test(item.label))
-            .map((item) => [
-              item.score,
-              item.optionInsideMenu ? 'in' : 'out',
-              item.isButtonLike ? 'btn' : 'plain',
-              item.active ? 'active' : 'idle',
-              item.ariaExpanded || 'closed',
-              String(Math.round(item.rect?.w || 0)) + 'x' + String(Math.round(item.rect?.h || 0)),
-              item.label
-            ].join(':'))
-            .slice(0, 8);
-          return {
-            active: false,
-            action: 'unavailable',
-            reason: 'target_model_not_listed',
-            targetIntent,
-            activeIntent: activeTrigger?.intent || null,
-            menuOpen: true,
-            menuText,
-            optionHints,
-            versionDropdownHints
-          };
-        }
-        if (modeOnlyPickerOpen) {
-          const configureHints = configureItems
-            .filter((item) => /configure/.test(item.label))
-            .map((item) => [
-              item.score,
-              item.optionInsideMenu ? 'in' : 'out',
-              item.highConfidenceConfigure ? 'hi' : 'lo',
-              String(Math.round(item.rect?.w || 0)) + 'x' + String(Math.round(item.rect?.h || 0)),
-              item.label
-            ].join(':'))
-            .slice(0, 8);
-          return {
-            active: false,
-            action: 'unavailable',
-            reason: 'model_generation_picker_unavailable',
-            targetIntent,
-            activeIntent: activeTrigger?.intent || null,
-            menuOpen: true,
-            menuText,
-            optionHints,
-            configureHints
-          };
-        }
-
-        const trigger = triggerCandidates[0] || null;
-        if (trigger) {
-          return {
-            active: false,
-            action: 'pointer_trigger',
-            reason: 'clicked_model_trigger',
-            targetIntent,
-            activeIntent: activeTrigger?.intent || null,
-            label: trigger.label || null,
-            rect: trigger.rect,
-            signature: trigger.signature,
-            menuOpen: menuRoots.length > 0,
-            menuText,
-            optionHints
-          };
-        }
-
-        const composerHints = triggerPool
-          .map((n) => labelOf(n))
-          .filter(Boolean)
-          .filter((label, index, arr) => arr.indexOf(label) === index)
-          .slice(0, 12);
-        return {
-          active: false,
-          action: 'none',
-          reason: 'model_controls_not_found',
-          targetIntent,
-          activeIntent: activeTrigger?.intent || null,
-          menuOpen: menuRoots.length > 0,
-          menuText,
-          optionHints,
-          composerHints
-        };
-      })()`);
-    last = snap;
-    if (pendingTriggerSignature && snap?.action === 'pointer_trigger' && !snap?.menuOpen && snap?.signature === pendingTriggerSignature) {
-      blockedTriggerSignatures.add(pendingTriggerSignature);
-      pendingTriggerSignature = null;
-      await sleep(200);
-      continue;
+  } finally {
+    // Restore ONLY overlays opened by discovery without changing active selection.
+    if (openedOlderModels) {
+      await page.sendKey('Escape').catch(() => {});
+      await sleep(60);
     }
-    if (pendingTriggerSignature && (snap?.menuOpen || snap?.signature !== pendingTriggerSignature || snap?.action !== 'pointer_trigger')) {
-      pendingTriggerSignature = null;
-    }
-    if (snap?.active) {
-      const activation = { ...snap, clicked: attempts.length > 0, attempts: attempts.map((item) => ({ ...item })) };
-      if (modelIntentActivationLooksTrusted(activation)) {
-        // The Configure/Intelligence surface can remain open after model selection.
-        // Close any nested picker/modal before prompt staging begins.
-        await page.trySendKey('Escape');
-        await sleep(120);
-        await page.trySendKey('Escape');
-        await sleep(120);
-        return activation;
+    if (switchedToView2) {
+      const current = await read().catch(() => null);
+      if (!current?.slider && current?.viewToggle?.rect) {
+        await clickCenter(page, current.viewToggle.rect).catch(() => {});
+        await waitForPickerState(read, (s) => Boolean(s?.slider || !s?.menuOpen), { timeoutMs: 500, pollMs: 40 }).catch(() => null);
       }
-      last = {
-        ...activation,
-        active: false,
-        reason: 'model_activation_untrusted',
-        untrustedReason: activation.reason || null
-      };
-      await sleep(250);
-      continue;
     }
-    if (snap?.action === 'unavailable') {
-      last = snap;
-      break;
+    if (openedMenu) {
+      await dismissOpenMenus(page, read);
     }
-    if (
-      (
-        snap?.action === 'pointer_trigger' ||
-        snap?.action === 'pointer_option' ||
-        snap?.action === 'pointer_configure' ||
-        snap?.action === 'pointer_legacy_models' ||
-        snap?.action === 'pointer_model_version_dropdown'
-      ) &&
-      snap?.rect?.w > 0 &&
-      snap?.rect?.h > 0
-    ) {
-      attempts.push(modelIntentClickAttempt(snap));
-      const cx = Math.round(snap.rect.x + Math.max(6, Math.min(snap.rect.w - 6, snap.rect.w / 2)));
-      const cy = Math.round(snap.rect.y + Math.max(6, Math.min(snap.rect.h - 6, snap.rect.h / 2)));
-      await page.clickAt(cx, cy, null, { throwIfStopRequested: () => run.throwIfStopRequested() });
-      if (snap.action === 'pointer_configure') configureClickCount += 1;
-      if (snap.action === 'pointer_legacy_models') legacyModelsClickCount += 1;
-      if (snap.action === 'pointer_model_version_dropdown') modelVersionDropdownClickCount += 1;
-      if (shouldTrackPendingModelTrigger(snap)) pendingTriggerSignature = snap.signature;
-      lastClickAt = Date.now();
-      await sleep(450);
-      continue;
-    }
-    await sleep(250);
   }
-
-  const err = new Error('model_intent_activation_failed');
-  const reason = clipText(last?.reason || 'model_activation_timeout', 160) || 'model_activation_timeout';
-  err.data = {
-    reason,
-    targetIntent: normalizedIntent,
-    attempts: attempts.map((item) => ({ ...item })),
-    state: last || null,
-    stage: 'before_send',
-    modelIntentProvenance: buildModelIntentProvenance({
-      activation: { ...(last || {}), active: false, targetIntent: normalizedIntent, reason, attempts },
-      stage: 'before_prompt'
-    })
-  };
-  throw err;
 }
 
-export async function applyModeIntent(page, run, { modeIntent, timeoutMs = 20_000, focusPrompt } = {}) {
-  const normalizedIntent = normalizeChatGptModeIntent(modeIntent, { fallback: null });
-  if (!normalizedIntent) return { active: true, reason: 'mode_intent_not_requested', targetIntent: null };
+// Applies a multi-axis ChatGPT PickerIntent across View 1 (6-level Power slider
+// + Fast) and View 2 (models + Older models), NEVER clicking occluded opacity: 0
+// items, and re-reading ALL requested axes before returning confirmed.
+export async function applyChatGptTwoViewPicker(page, {
+  pickerIntent,
+  research = false,
+  tabId = null,
+  timeoutMs = 15_000
+} = {}) {
+  const menuWaitMs = Math.max(80, Math.min(1_500, Math.floor(timeoutMs / 4)));
+  const triggerWaitMs = Math.max(80, Math.min(2_500, Math.floor(timeoutMs / 3)));
 
-  const meta = CHATGPT_MODE_INTENT_META[normalizedIntent];
-  if (!meta) return { active: true, reason: 'mode_intent_unsupported', targetIntent: normalizedIntent };
+  // Fail closed on legacy alias contradictions before touching the page.
+  resolveLegacyAliases(pickerIntent);
 
-  await focusPrompt({ clickPrompt: false });
-  await run.progress({ phase: 'activating_mode_intent', modeIntent: normalizedIntent });
+  const { activeMode, snapshot: availableOptions } = await discoverChatGptProviderOptions(page, {
+    tabId,
+    waitMs: menuWaitMs
+  });
+  const plan = resolveChatGptPickerPlan({
+    pickerIntent,
+    options: availableOptions,
+    research,
+    activeMode
+  });
 
-  const buttonSel = JSON.stringify(page.selectors.chatModeButton || '');
-  const menuSel = JSON.stringify(page.selectors.chatModeMenu || page.selectors.composerMenu || '');
-  const optionSel = JSON.stringify(page.selectors.chatModeOption || '');
-  const activeSel = JSON.stringify(page.selectors.chatModeActive || '');
-  const promptSel = JSON.stringify(page.selectors.promptTextarea || '');
-  const targetIntentSource = JSON.stringify(normalizedIntent);
-  const targetPatternSource = JSON.stringify(meta.pattern);
-  const anyModePatternSource = JSON.stringify(CHATGPT_ANY_MODE_PATTERN);
-  const start = Date.now();
-  let last = null;
-  let lastClickAt = 0;
-  const blockedTriggerSignatures = new Set();
-  let pendingTriggerSignature = null;
-  let ineffectiveOptionKey = null;
-  let ineffectiveOptionClicks = 0;
-  let dismissedMenuAfterIneffectiveClicks = false;
-  let ineffectivePowerKey = null;
-  let ineffectivePowerClicks = 0;
-  let powerPathDismissed = false;
-  const attempts = [];
+  const read = () => page.evaluate(pageScript(readChatGptTwoViewPickerDom, {}));
+  let openedMenu = false;
 
-  while (Date.now() - start < timeoutMs) {
-    run.throwIfStopRequested();
-    const snap = await page.eval(`(() => {
-        const targetIntent = ${targetIntentSource};
-        const targetRe = new RegExp(${targetPatternSource}, 'i');
-        const anyModeRe = new RegExp(${anyModePatternSource}, 'i');
-        const clickedRecently = ${Math.max(0, lastClickAt)} > 0 && (Date.now() - ${Math.max(0, lastClickAt)}) < 2_500;
-        // Once the slider has proven unmovable, the power branch yields to the
-        // menu-option path instead of monopolizing the activation loop.
-        const powerPathDismissed = ${powerPathDismissed};
-        const blockedTriggerSignatures = new Set(${JSON.stringify([...blockedTriggerSignatures])});
-        ${HOST_DOM_COLLECTION_HELPERS_JS}
-        ${CHATGPT_MODE_PICKER_PRIMITIVES_JS}
-        const labelOf = (n) =>
-          [
-            n?.getAttribute?.('aria-label') || '',
-            n?.getAttribute?.('title') || '',
-            n?.getAttribute?.('data-testid') || '',
-            n?.textContent || ''
-          ].join(' ').replace(/\\s+/g, ' ').trim().toLowerCase();
-        const intentForLabel = (label) => modePickerPrimitives.modeIntentForLabel(label);
-        const isActive = (n) => {
-          const ariaPressed = String(n?.getAttribute?.('aria-pressed') || '').trim().toLowerCase();
-          const ariaChecked = String(n?.getAttribute?.('aria-checked') || '').trim().toLowerCase();
-          const ariaSelected = String(n?.getAttribute?.('aria-selected') || '').trim().toLowerCase();
-          const ariaCurrent = String(n?.getAttribute?.('aria-current') || '').trim().toLowerCase();
-          const dataState = String(n?.getAttribute?.('data-state') || '').trim().toLowerCase();
-          const classes = String(n?.className || '').trim().toLowerCase();
-          return (
-            ariaPressed === 'true' ||
-            ariaChecked === 'true' ||
-            ariaSelected === 'true' ||
-            (ariaCurrent && ariaCurrent !== 'false') ||
-            dataState === 'active' ||
-            dataState === 'on' ||
-            /\\bactive\\b|\\bselected\\b|\\bcurrent\\b/.test(classes)
-          );
-        };
-        const rectOf = (n) => {
-          const r = n.getBoundingClientRect();
-          return { x: r.x, y: r.y, w: r.width, h: r.height };
-        };
-        const signatureOf = (rect, label) =>
-          [
-            Math.round(rect?.x || 0),
-            Math.round(rect?.y || 0),
-            Math.round(rect?.w || 0),
-            Math.round(rect?.h || 0),
-            String(label || '')
-          ].join(':');
-        const menuRoots = uniq([
-          ...queryAll(${menuSel}),
-          ...Array.from(document.querySelectorAll('[role="menu"], [role="listbox"], [data-radix-menu-content], [data-radix-select-content], [data-radix-popper-content-wrapper], [data-headlessui-state], [data-floating-ui-portal], [data-slot="popover-content"], [data-slot="dropdown-menu-content"], [popover], [role="dialog"], [role="alertdialog"]'))
-        ]).filter(visible);
-        const insideMenu = (node) => menuRoots.some((root) => root === node || root.contains(node));
-        const promptCandidates = uniq([
-          ...queryAll(${promptSel}),
-          ...Array.from(document.querySelectorAll('main textarea, main [role="textbox"], main [contenteditable="true"], textarea, [role="textbox"], [contenteditable="true"]'))
-        ]).filter(visible);
-        const editable = (n) => {
-          if (!n) return false;
-          if (!visible(n)) return false;
-          if (n.matches('textarea')) return !n.disabled && !n.readOnly;
-          if (n.matches('input')) return !n.disabled && !n.readOnly && !/password|search|email|url|number|tel/i.test(String(n.type || 'text'));
-          return !!n.isContentEditable || n.getAttribute('contenteditable') === 'true' || n.getAttribute('role') === 'textbox';
-        };
-        const scorePrompt = (n) => {
-          const r = n.getBoundingClientRect();
-          const label = [
-            n.getAttribute('aria-label') || '',
-            n.getAttribute('placeholder') || '',
-            n.getAttribute('name') || '',
-            n.getAttribute('id') || '',
-            n.getAttribute('data-testid') || ''
-          ].join(' ').toLowerCase();
-          let s = 0;
-          if (/prompt|message|ask|chat|query|input/.test(label)) s += 80;
-          if (n.matches('textarea')) s += 50;
-          if (n.isContentEditable || n.getAttribute('contenteditable') === 'true') s += 35;
-          if (n.getAttribute('role') === 'textbox') s += 25;
-          if (r.width >= 260 && r.height >= 26) s += 20;
-          s += Math.min(180, Math.max(0, (r.width * r.height) / 2500));
-          s += Math.max(0, r.y / 8);
-          return s;
-        };
-        let prompt = null;
-        let bestPromptScore = -Infinity;
-        for (const n of promptCandidates) {
-          if (!editable(n)) continue;
-          const s = scorePrompt(n);
-          if (s > bestPromptScore) {
-            bestPromptScore = s;
-            prompt = n;
-          }
-        }
-        const composerRoot =
-          prompt?.closest('form') ||
-          prompt?.closest('[data-testid*="composer" i], [data-testid*="prompt" i], [data-testid*="chat-input" i], [aria-label*="message" i], [aria-label*="prompt" i]') ||
-          prompt?.closest('main') ||
-          document.body;
-        const promptRect = prompt ? rectOf(prompt) : null;
-        const composerRootIsBroad =
-          !composerRoot ||
-          composerRoot === document.body ||
-          String(composerRoot.tagName || '').toLowerCase() === 'main';
-        const isNearPrompt = (rect) => {
-          if (!promptRect || !rect) return false;
-          const cx = rect.x + rect.w / 2;
-          const cy = rect.y + rect.h / 2;
-          const pcx = promptRect.x + promptRect.w / 2;
-          const pcy = promptRect.y + promptRect.h / 2;
-          return Math.abs(cx - pcx) <= 640 && Math.abs(cy - pcy) <= 280;
-        };
-        const modeControlDescriptor = (node, label) => ({
-          label,
-          dataTestId: String(node?.getAttribute?.('data-testid') || '').toLowerCase(),
-          aria: String(node?.getAttribute?.('aria-label') || '').toLowerCase(),
-          title: String(node?.getAttribute?.('title') || '').toLowerCase(),
-          composerNavigationTarget: String(node?.getAttribute?.('data-composer-navigation-target') || '').toLowerCase()
+  try {
+    await sleep(Math.min(120, menuWaitMs));
+    const opened = await openPickerMenuWithRetry(page, read, {
+      waitMs: menuWaitMs,
+      triggerWaitMs,
+      retryDelayMs: Math.min(200, menuWaitMs),
+      readyPredicate: (s) => Boolean(s?.menuOpen && (s?.slider || (s?.modelItems?.length > 0)))
+    });
+    let state = opened.state;
+    openedMenu = opened.openedMenu;
+
+    // 1. Select model in View 2 (or Older models) if required.
+    if (plan.requiresView2 && plan.targetModel) {
+      if (state?.viewToggle?.rect) {
+        await clickCenter(page, state.viewToggle.rect);
+        state = await waitForPickerState(read, (s) => Boolean((s?.modelItems?.length > 0) && !s?.slider), { timeoutMs: menuWaitMs });
+      }
+      if (plan.requiresOlderModels && state?.olderTrigger?.rect && !state.olderTrigger.expanded) {
+        const beforeCount = state?.modelItems?.length || 0;
+        state = await openOlderModelsSubmenu(page, read, state.olderTrigger, beforeCount, { timeoutMs: Math.min(menuWaitMs, 1_200) });
+      }
+      const match = (state?.modelItems || []).find((item) =>
+        modelMatchesQuery(item.rawLabel, plan.targetModel.label)
+      );
+      if (!match || match.disabled) {
+        throw pickerError('model_intent_unsupported', {
+          axis: 'model',
+          requested: plan.targetModel.label,
+          availableOptions
         });
-        const isHighConfidenceModeControl = (node, label) =>
-          modePickerPrimitives.isHighConfidenceModeControlDescriptor(modeControlDescriptor(node, label));
-        const inModeControlRegion = (node, label, rect = null) => {
-          const r = rect || rectOf(node);
-          return (
-            isHighConfidenceModeControl(node, label) ||
-            (!composerRootIsBroad && composerRoot.contains(node)) ||
-            isNearPrompt(r)
-          );
-        };
-        const explicitActiveNodes = uniq(queryAll(${activeSel})).filter(visible);
-        const explicitActive = explicitActiveNodes
-          .map((n) => ({ node: n, label: labelOf(n), intent: intentForLabel(labelOf(n)), rect: rectOf(n) }))
-          .find((item) => item.intent === targetIntent && inModeControlRegion(item.node, item.label, item.rect)) || null;
-        if (explicitActive) {
-          return {
-            active: true,
-            action: 'none',
-            reason: 'mode_already_active',
-            targetIntent,
-            activeIntent: explicitActive.intent,
-            label: explicitActive.label || null
-          };
-        }
-        const isPromptOrWrapper = (node) => !node || editable(node) || (!!prompt && (node === prompt || prompt.contains?.(node) || node.contains?.(prompt)));
-        const insideMenuCheckbox = (node) => {
-          for (let cur = node; cur; cur = cur.parentElement || cur.parent) {
-            if (String(cur.getAttribute?.('role') || '').trim().toLowerCase() === 'menuitemcheckbox') return true;
-          }
-          return false;
-        };
-        const triggerPool = uniq([
-          ...queryAll(${buttonSel}),
-          ...Array.from((composerRoot || document).querySelectorAll('button, [role="button"], [role="tab"], [role="switch"], [aria-haspopup], [aria-expanded], [data-testid*="model" i], [data-testid*="mode" i], summary, [tabindex="0"]')),
-          ...Array.from(document.querySelectorAll('button, [role="button"], [role="tab"], [role="switch"], [aria-haspopup], [aria-expanded], [data-testid*="model" i], [data-testid*="mode" i], summary, [tabindex="0"]'))
-        ]).filter((n) => visible(n) && !insideMenu(n) && !isPromptOrWrapper(n));
-        const optionPool = uniq([
-          ...queryAll(${optionSel}),
-          ...menuRoots.flatMap((root) => Array.from(root.querySelectorAll('button, [role="button"], [role="menuitem"], [role="menuitemradio"], [role="option"], [role="tab"], [role="switch"], [role="radio"], [aria-checked], [data-state], label, li, div, span'))),
-          ...Array.from(document.querySelectorAll('button, [role="button"], [role="menuitem"], [role="menuitemradio"], [role="option"], [role="tab"], [role="switch"], [role="radio"], [aria-checked], [data-state]'))
-        ]).filter((n) => visible(n) && !menuRoots.includes(n) && !insideMenuCheckbox(n));
-        const menuText = menuRoots
-          .map((root) => String(root?.innerText || '').replace(/\\s+/g, ' ').trim())
-          .filter(Boolean)
-          .join(' | ')
-          .slice(0, 240);
-        const optionHints = optionPool
-          .map((n) => labelOf(n))
-          .filter(Boolean)
-          .filter((label, index, arr) => arr.indexOf(label) === index)
-          .slice(0, 12);
-
-        const triggerCandidates = triggerPool
-          .map((node) => {
-            const label = labelOf(node);
-            const intent = intentForLabel(label);
-            const rect = rectOf(node);
-            const area = Math.max(0, rect.w) * Math.max(0, rect.h);
-            const highConfidence = isHighConfidenceModeControl(node, label);
-            const modeRegion = inModeControlRegion(node, label, rect);
-            let promptProximityBoost = 0;
-            if (promptRect) {
-              const cx = rect.x + rect.w / 2;
-              const cy = rect.y + rect.h / 2;
-              const dx = Math.abs(cx - (promptRect.x + promptRect.w / 2));
-              const dy = Math.abs(cy - (promptRect.y + promptRect.h / 2));
-              promptProximityBoost = Math.max(0, 180 - dx / 8 - dy / 5);
-            }
-            const score = modePickerPrimitives.scoreModeTriggerCandidate({
-              label,
-              intent,
-              targetIntent,
-              active: isActive(node),
-              highConfidence,
-              modeRegion,
-              anyModeMatches: anyModeRe.test(label),
-              targetMatches: targetRe.test(label),
-              modeKeyword: /\\bmode\\b|\\bmodel\\b|\\breason\\b|\\bthink\\b/.test(label),
-              hasDataTestId: !!String(node?.getAttribute?.('data-testid') || '').trim(),
-              inComposer: !!(composerRoot && composerRoot.contains(node)),
-              promptProximityBoost,
-              area,
-              width: rect.w,
-              height: rect.h,
-              y: rect.y
-            });
-            return { node, label, intent, score, active: isActive(node), rect, signature: signatureOf(rect, label), modeRegion, highConfidence, promptProximityBoost };
-          })
-          .filter((item) => !blockedTriggerSignatures.has(item.signature))
-          .filter((item) => item.score >= 0)
-          .sort((a, b) => b.score - a.score);
-        const ariaActiveTrigger = triggerCandidates.find((item) => item.active && item.intent) || null;
-        const confirmedTargetTrigger = triggerCandidates.find((item) =>
-          modePickerPrimitives.modeTriggerConfirmsActive({
-            label: item.label,
-            intent: item.intent,
-            targetIntent,
-            active: item.active,
-            highConfidence: item.highConfidence,
-            modeRegion: item.modeRegion,
-            inComposer: !!(composerRoot && composerRoot.contains(item.node)),
-            promptProximityBoost: item.promptProximityBoost,
-            menuOpen: menuRoots.length > 0
-          })
-        ) || null;
-        if (confirmedTargetTrigger) {
-          return {
-            active: true,
-            action: 'none',
-            reason: confirmedTargetTrigger.active ? 'mode_already_active' : 'mode_visible_trigger_active',
-            targetIntent,
-            activeIntent: confirmedTargetTrigger.intent,
-            label: confirmedTargetTrigger.label || null
-          };
-        }
-
-        const powerControl = menuRoots
-          .flatMap((root) => Array.from(root.querySelectorAll('[role="menuitem"][aria-label="Power"]')))
-          .find(visible) || null;
-        const legacyPowerThumb = powerControl?.querySelector('[data-model-reasoning-effort-slider] [role="slider"][aria-valuenow]') || null;
-        // The effort slider has shipped under more than one wrapper; any in-menu
-        // slider carrying the full integer min/max/now triple is located here.
-        const genericPowerThumb = legacyPowerThumb
-          ? null
-          : menuRoots
-              .flatMap((root) => Array.from(root.querySelectorAll('[role="slider"][aria-valuenow]')))
-              .find((n) =>
-                visible(n) &&
-                modePickerPrimitives.parseModePowerInteger(n.getAttribute('aria-valuemin')) !== null &&
-                modePickerPrimitives.parseModePowerInteger(n.getAttribute('aria-valuemax')) !== null &&
-                modePickerPrimitives.parseModePowerInteger(n.getAttribute('aria-valuenow')) !== null
-              ) || null;
-        const powerThumb = legacyPowerThumb || genericPowerThumb;
-        const legacyPowerTrack = powerControl?.querySelector('[data-model-reasoning-effort-slider] > [data-orientation="horizontal"]') || null;
-        const genericPowerTrack = genericPowerThumb
-          ? modePickerPrimitives.modePowerTrack(genericPowerThumb, powerControl)
-          : null;
-        const powerTrack = legacyPowerTrack || (genericPowerTrack && visible(genericPowerTrack) ? genericPowerTrack : null);
-        const powerMin = modePickerPrimitives.parseModePowerInteger(powerThumb?.getAttribute?.('aria-valuemin'));
-        const powerMax = modePickerPrimitives.parseModePowerInteger(powerThumb?.getAttribute?.('aria-valuemax'));
-        const powerIndex = modePickerPrimitives.parseModePowerInteger(powerThumb?.getAttribute?.('aria-valuenow'));
-        const targetPowerIndex = modePickerPrimitives.modePowerTargetIndex({ intent: targetIntent, max: powerMax });
-        // The status line the Power row points to with aria-describedby names
-        // the level ("Pro, 6 of 6. Consumes usage faster", live 2026-12-14).
-        const powerStatus = [powerControl, powerThumb]
-          .flatMap((n) => String(n?.getAttribute?.('aria-describedby') || '').split(/\\s+/))
-          .filter(Boolean)
-          .map((id) => modePickerPrimitives.modePowerLevelFromStatus(document.getElementById(id)?.textContent))
-          .find(Boolean) || null;
-        if (
-          !powerPathDismissed &&
-          (powerControl || genericPowerThumb) &&
-          powerTrack &&
-          visible(powerTrack) &&
-          modePickerPrimitives.modePowerScaleLooksSupported({ min: powerMin, max: powerMax, current: powerIndex }) &&
-          Number.isInteger(targetPowerIndex) &&
-          // A slider is moved only when its status line names its levels.
-          powerStatus &&
-          powerStatus.count === powerMax + 1
-        ) {
-          // The name counts only when its place agrees with the thumb, so a
-          // status that lags a move names no level. The name alone confirms a
-          // level, wherever it sits: the six-level slider has two levels named
-          // Medium, and either is thinking, as the closed model button's label
-          // already reads them.
-          const powerLabel = powerStatus.position === powerIndex + 1 ? powerStatus.label : null;
-          const currentPowerIntent = powerLabel ? modePickerPrimitives.modeIntentForLabel(powerLabel) : null;
-          if (currentPowerIntent === targetIntent) {
-            return {
-              active: true,
-              action: 'none',
-              reason: 'mode_power_active',
-              targetIntent,
-              activeIntent: currentPowerIntent,
-              label: powerLabel,
-              evidenceKind: 'supported_power_slider',
-              menuOpen: true,
-              powerMin,
-              powerMax,
-              powerIndex,
-              targetPowerIndex
-            };
-          }
-          if (powerIndex === targetPowerIndex) {
-            // The aimed level does not carry the target's name: read again
-            // rather than click, and fail with what the status line showed.
-            // Once the name agrees with the thumb and no click is recent, more
-            // reads cannot change it (settled).
-            return {
-              active: false,
-              action: 'none',
-              reason: 'mode_power_level_unconfirmed',
-              targetIntent,
-              activeIntent: currentPowerIntent,
-              label: powerLabel || powerStatus.label + ', ' + powerStatus.position + ' of ' + powerStatus.count,
-              settled: !!powerLabel && !clickedRecently,
-              menuOpen: true,
-              powerMin,
-              powerMax,
-              powerIndex,
-              targetPowerIndex
-            };
-          }
-
-          const trackRect = rectOf(powerTrack);
-          const trackInset = Math.min(14, Math.max(0, trackRect.w / 4));
-          const targetX = trackRect.x + trackInset + (targetPowerIndex / powerMax) * Math.max(0, trackRect.w - 2 * trackInset);
-          const targetY = trackRect.y + trackRect.h / 2;
-          const thumbRect = rectOf(powerThumb);
-          return {
-            active: false,
-            action: 'pointer_power',
-            reason: 'clicked_mode_power',
-            targetIntent,
-            activeIntent: currentPowerIntent,
-            label: powerLabel,
-            rect: { x: targetX - 6, y: targetY - 6, w: 12, h: 12 },
-            thumbRect: { x: thumbRect.x, y: thumbRect.y, w: thumbRect.w, h: thumbRect.h },
-            trackRect: { x: trackRect.x, y: trackRect.y, w: trackRect.w, h: trackRect.h },
-            menuOpen: true,
-            powerIndex,
-            powerMin,
-            powerMax,
-            targetPowerIndex
-          };
-        }
-        if (clickedRecently && !menuRoots.length) {
-          const targetTrigger = triggerCandidates.find((item) => item.intent === targetIntent) || null;
-          if (targetTrigger) {
-            return {
-              active: true,
-              action: 'none',
-              reason: 'mode_latched_after_click',
-              targetIntent,
-              activeIntent: targetTrigger.intent,
-              label: targetTrigger.label || null
-            };
-          }
-        }
-
-        const optionCandidates = optionPool
-          .map((node) => {
-            const label = labelOf(node);
-            const intent = intentForLabel(label);
-            const rect = rectOf(node);
-            const area = Math.max(0, rect.w) * Math.max(0, rect.h);
-            const optionInsideMenu = menuRoots.some((root) => root === node || root.contains(node));
-            const ariaChecked = String(node?.getAttribute?.('aria-checked') || '').trim().toLowerCase() === 'true';
-            const score = modePickerPrimitives.scoreModeOptionCandidate({
-              label,
-              intent,
-              targetIntent,
-              optionInsideMenu,
-              ariaChecked,
-              active: isActive(node),
-              area,
-              width: rect.w,
-              height: rect.h
-            });
-            const selected = modePickerPrimitives.modeOptionLooksSelected({
-              ariaChecked: node?.getAttribute?.('aria-checked'),
-              ariaSelected: node?.getAttribute?.('aria-selected'),
-              ariaPressed: node?.getAttribute?.('aria-pressed'),
-              ariaCurrent: node?.getAttribute?.('aria-current'),
-              dataState: node?.getAttribute?.('data-state')
-            });
-            return { node, label, intent, score, rect, optionInsideMenu, selected };
-          })
-          .filter((item) => item.score >= 0 && item.optionInsideMenu)
-          .sort((a, b) => b.score - a.score);
-        const targetOption = optionCandidates[0] || null;
-        if (targetOption && menuRoots.length) {
-          // Click the interactive row rather than a bare text node scored for
-          // its clean label; the row is what carries the click handler.
-          const clickableOf = (n) =>
-            n?.closest('button, a, li, label, [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="option"], [role="radio"], [data-radix-collection-item]') || n;
-          const clickNode = clickableOf(targetOption.node);
-          const clickNodeInsideMenu =
-            clickNode !== targetOption.node && menuRoots.some((root) => root.contains(clickNode));
-          const clickNodeRect = clickNodeInsideMenu ? rectOf(clickNode) : null;
-          const clickRect =
-            clickNodeRect && clickNodeRect.w > 0 && clickNodeRect.w <= 600 && clickNodeRect.h <= 140
-              ? clickNodeRect
-              : targetOption.rect;
-          // A target-intent option that the menu itself marks selected — on the
-          // scored node or on its clickable row — is the live mode while the
-          // popover stays open: the same bet the power slider path makes with
-          // mode_power_active.
-          const rowLooksSelected =
-            targetOption.selected ||
-            (clickNodeInsideMenu &&
-              modePickerPrimitives.modeOptionLooksSelected({
-                ariaChecked: clickNode?.getAttribute?.('aria-checked'),
-                ariaSelected: clickNode?.getAttribute?.('aria-selected'),
-                ariaPressed: clickNode?.getAttribute?.('aria-pressed'),
-                ariaCurrent: clickNode?.getAttribute?.('aria-current'),
-                dataState: clickNode?.getAttribute?.('data-state')
-              }));
-          if (rowLooksSelected) {
-            return {
-              active: true,
-              action: 'none',
-              reason: 'mode_option_marked_selected',
-              targetIntent,
-              activeIntent: targetOption.intent,
-              label: targetOption.label || null,
-              evidenceKind: 'checked_menu_option',
-              menuOpen: true,
-              menuText,
-              optionHints
-            };
-          }
-          return {
-            active: false,
-            action: 'pointer_option',
-            reason: 'clicked_mode_option',
-            targetIntent,
-            activeIntent: ariaActiveTrigger?.intent || null,
-            label: targetOption.label || null,
-            rect: clickRect,
-            menuOpen: true,
-            menuText,
-            optionHints
-          };
-        }
-
-        const trigger = triggerCandidates[0] || null;
-        if (trigger) {
-          return {
-            active: false,
-            action: 'pointer_trigger',
-            reason: 'clicked_mode_trigger',
-            targetIntent,
-            activeIntent: ariaActiveTrigger?.intent || null,
-            label: trigger.label || null,
-            rect: trigger.rect,
-            signature: trigger.signature,
-            menuOpen: menuRoots.length > 0,
-            menuText,
-            optionHints
-          };
-        }
-
-        const composerHints = triggerPool
-          .map((n) => labelOf(n))
-          .filter(Boolean)
-          .filter((label, index, arr) => arr.indexOf(label) === index)
-          .slice(0, 12);
-        return {
-          active: false,
-          action: 'none',
-          reason: 'mode_controls_not_found',
-          targetIntent,
-          activeIntent: ariaActiveTrigger?.intent || null,
-          menuOpen: menuRoots.length > 0,
-          menuText,
-          optionHints,
-          composerHints
-        };
-      })()`);
-    last = snap;
-    if (pendingTriggerSignature && snap?.action === 'pointer_trigger' && !snap?.menuOpen && snap?.signature === pendingTriggerSignature) {
-      blockedTriggerSignatures.add(pendingTriggerSignature);
-      pendingTriggerSignature = null;
-      await sleep(200);
-      continue;
+      }
+      await clickCenter(page, match.rect);
+      const selectingDefault = normCompact(plan.targetModel.label) === 'default';
+      state = await waitForPickerState(
+        read,
+        (s) => !s?.menuOpen ||
+          (selectingDefault
+            ? Boolean(s?.slider && (s.slider.max ?? 5) === 5)
+            : Boolean(s?.slider || (s?.modelItems || []).find((i) => modelMatchesQuery(i.rawLabel, plan.targetModel.label))?.selected)),
+        { timeoutMs: Math.min(menuWaitMs, 1_200) }
+      );
     }
-    if (pendingTriggerSignature && (snap?.menuOpen || snap?.signature !== pendingTriggerSignature || snap?.action !== 'pointer_trigger')) {
-      pendingTriggerSignature = null;
-    }
-    if (snap?.settled) break;
-    if (snap?.active) {
-      const activation = { ...snap, clicked: attempts.length > 0, attempts: attempts.map((item) => ({ ...item })) };
-      if (modeIntentActivationLooksTrusted(activation)) return activation;
-      last = {
-        ...activation,
-        active: false,
-        reason: 'mode_activation_untrusted',
-        untrustedReason: activation.reason || null
-      };
-      await sleep(250);
-      continue;
-    }
-    if ((snap?.action === 'pointer_trigger' || snap?.action === 'pointer_option' || snap?.action === 'pointer_power') && snap?.rect?.w > 0 && snap?.rect?.h > 0) {
-      if (snap.action === 'pointer_option') {
-        const optionKey = [
-          Math.round(snap.rect.x),
-          Math.round(snap.rect.y),
-          Math.round(snap.rect.w),
-          Math.round(snap.rect.h),
-          String(snap.label || '')
-        ].join(':');
-        if (optionKey === ineffectiveOptionKey) ineffectiveOptionClicks += 1;
-        else {
-          ineffectiveOptionKey = optionKey;
-          ineffectiveOptionClicks = 1;
-        }
-        // Repeated snapshots proposing the same option mean the click is not
-        // taking effect. Dismiss the menu once so the composer trigger can be
-        // re-read (the only confirmations that work while the menu is open are
-        // the slider and selected-option checks above), then stop clicking and
-        // fail with the observed state instead of spinning to the timeout.
-        if (ineffectiveOptionClicks >= 3 && !dismissedMenuAfterIneffectiveClicks) {
-          dismissedMenuAfterIneffectiveClicks = true;
-          await page.sendKey('Escape');
-          await sleep(450);
-          continue;
-        }
-        if (ineffectiveOptionClicks >= 4) {
-          last = { ...snap, reason: 'mode_option_click_ineffective' };
-          break;
+
+    // 2. Select slider step in View 1 if required.
+    if (plan.targetStep) {
+      if (!state?.slider && (state?.modelItems?.length > 0) && state?.viewToggle?.rect) {
+        await clickCenter(page, state.viewToggle.rect);
+        state = await waitForPickerState(read, (s) => Boolean(s?.slider), { timeoutMs: menuWaitMs });
+      }
+      if (!state?.menuOpen && state?.trigger?.rect) {
+        await clickCenter(page, state.trigger.rect);
+        openedMenu = true;
+        state = await waitForPickerState(read, (s) => Boolean(s?.slider || (s?.modelItems?.length > 0)), { timeoutMs: menuWaitMs });
+        if (!state?.slider && (state?.modelItems?.length > 0) && state?.viewToggle?.rect) {
+          await clickCenter(page, state.viewToggle.rect);
+          state = await waitForPickerState(read, (s) => Boolean(s?.slider), { timeoutMs: menuWaitMs });
         }
       }
-      if (snap.action === 'pointer_power') {
-        // A track click does not move every power slider; a fresh tab that
-        // sits on Instant has been observed ignoring it entirely. Escalate
-        // per unchanging powerIndex: click, drag the thumb, set by keyboard,
-        // then dismiss the power path so the menu options take over.
-        const powerKey = `index:${Number(snap.powerIndex)}`;
-        if (powerKey === ineffectivePowerKey) ineffectivePowerClicks += 1;
-        else {
-          ineffectivePowerKey = powerKey;
-          ineffectivePowerClicks = 1;
-        }
-        if (ineffectivePowerClicks >= 4) {
-          powerPathDismissed = true;
-          last = { ...snap, reason: 'mode_power_click_ineffective' };
-          await page.sendKey('Escape');
-          await sleep(450);
-          continue;
-        }
-        attempts.push(modeIntentClickAttempt(snap));
-        const targetCx = Math.round(snap.rect.x + snap.rect.w / 2);
-        const targetCy = Math.round(snap.rect.y + snap.rect.h / 2);
-        if (ineffectivePowerClicks === 1) {
-          await page.clickAt(targetCx, targetCy, null, { throwIfStopRequested: () => run.throwIfStopRequested() });
-        } else if (ineffectivePowerClicks === 2 && Number(snap.thumbRect?.w) > 0 && Number(snap.thumbRect?.h) > 0) {
-          const thumbCx = Math.round(snap.thumbRect.x + snap.thumbRect.w / 2);
-          const thumbCy = Math.round(snap.thumbRect.y + snap.thumbRect.h / 2);
-          await page.moveMouseTo(thumbCx, thumbCy, { throwIfStopRequested: () => run.throwIfStopRequested() });
-          await page.mouseDown(thumbCx, thumbCy, { button: 'left', clickCount: 1 });
-          await sleep(jitter(40, 90));
-          await page.moveMouseTo(targetCx, targetCy, { throwIfStopRequested: () => run.throwIfStopRequested() });
-          await page.mouseUp(targetCx, targetCy, { button: 'left', clickCount: 1 });
-        } else {
-          const thumbCx = Math.round((snap.thumbRect?.x || snap.rect.x) + ((snap.thumbRect?.w || snap.rect.w) / 2));
-          const thumbCy = Math.round((snap.thumbRect?.y || snap.rect.y) + ((snap.thumbRect?.h || snap.rect.h) / 2));
-          await page.clickAt(thumbCx, thumbCy, null, { throwIfStopRequested: () => run.throwIfStopRequested() });
-          await sleep(jitter(120, 220));
-          // One arrow press per level, in either direction (Pro down to
-          // Medium needs ArrowLeft). ChatGPT's current slider (live
-          // 2026-12-13) moves on ArrowLeft and ArrowRight and ignores End.
-          const targetIndex = Number(snap.targetPowerIndex);
-          const delta = Number.isInteger(targetIndex) && Number.isInteger(Number(snap.powerIndex))
-            ? targetIndex - Number(snap.powerIndex)
-            : 0;
-          for (let i = 0; i < Math.abs(delta); i += 1) {
-            await page.sendKey(delta > 0 ? 'ArrowRight' : 'ArrowLeft');
-            await sleep(jitter(40, 90));
-          }
-        }
-        if (shouldTrackPendingModeTrigger(snap)) pendingTriggerSignature = snap.signature;
-        lastClickAt = Date.now();
-        await sleep(450);
-        continue;
+      if (!state?.slider) {
+        throw pickerError('picker_confirmation_failed', {
+          axis: 'effort',
+          reason: `slider_missing:menu=${Boolean(state?.menuOpen)}:trigger=${Boolean(state?.trigger)}:viewToggle=${Boolean(state?.viewToggle)}:models=${state?.modelItems?.length || 0}`,
+          availableOptions
+        });
       }
-      attempts.push(modeIntentClickAttempt(snap));
-      const cx = Math.round(snap.rect.x + Math.max(6, Math.min(snap.rect.w - 6, snap.rect.w / 2)));
-      const cy = Math.round(snap.rect.y + Math.max(6, Math.min(snap.rect.h - 6, snap.rect.h / 2)));
-      await page.clickAt(cx, cy, null, { throwIfStopRequested: () => run.throwIfStopRequested() });
-      if (shouldTrackPendingModeTrigger(snap)) pendingTriggerSignature = snap.signature;
-      lastClickAt = Date.now();
-      await sleep(450);
-      continue;
+      if (state.slider.value !== plan.targetStep.sliderIndex) {
+        state = await moveSliderToStep(page, read, state.slider, plan.targetStep.sliderIndex);
+      }
     }
-    await sleep(250);
+
+    // 3. Apply explicit Fast checkbox (`true` or `false`) if requested.
+    if (plan.targetFast !== null) {
+      if (!state?.slider && (state?.modelItems?.length > 0) && state?.viewToggle?.rect) {
+        await clickCenter(page, state.viewToggle.rect);
+        state = await waitForPickerState(read, (s) => Boolean(s?.slider || s?.fastToggle), { timeoutMs: menuWaitMs });
+      }
+      if (!state?.menuOpen && state?.trigger?.rect) {
+        await clickCenter(page, state.trigger.rect);
+        openedMenu = true;
+        state = await waitForPickerState(read, (s) => Boolean(s?.menuOpen), { timeoutMs: menuWaitMs });
+      }
+      if (!state?.fastToggle) {
+        if (plan.targetFast === true) {
+          throw pickerError('fast_toggle_unsupported', {
+            axis: 'fast',
+            requested: true,
+            availableOptions
+          });
+        }
+      } else if (state.fastToggle.checked !== plan.targetFast) {
+        await clickCenter(page, state.fastToggle.rect);
+        state = await waitForPickerState(read, (s) => s?.fastToggle?.checked === plan.targetFast, { timeoutMs: 600 });
+      }
+    }
+
+    // 4. Re-read ALL requested axes after mutations to confirm before Send.
+    // Clicking a Radix menuitemcheckbox (e.g. Fast) or menuitemradio can close
+    // the popover; reopen once so slider + Fast state are freshly confirmed.
+    let reread = await read();
+    if (!reread?.menuOpen && (plan.targetStep || plan.targetFast !== null) && reread?.trigger?.rect) {
+      await clickCenter(page, reread.trigger.rect);
+      openedMenu = true;
+      reread = await waitForPickerState(
+        read,
+        (s) => Boolean(s?.menuOpen && (s?.slider || s?.fastToggle)),
+        { timeoutMs: menuWaitMs }
+      );
+    }
+    const observedSlider = reread?.slider?.value ?? null;
+    const targetIsDefault = !plan.targetModel || normCompact(plan.targetModel.label) === 'default';
+    const isDefaultSixStepSlider = Boolean(reread?.slider && (reread.slider.max ?? 5) === 5 && targetIsDefault);
+    const observedStep = isDefaultSixStepSlider && Number.isSafeInteger(observedSlider)
+      ? (CHATGPT_POWER_SLIDER_STEPS[observedSlider] || null)
+      : null;
+    const statusEffortLabel = !observedStep && reread?.slider?.statusText
+      ? String(reread.slider.statusText).split(',')[0].trim() || null
+      : null;
+    const hasFastControl = Boolean(reread?.fastToggle);
+    const observedFast = hasFastControl ? reread.fastToggle.checked : false;
+    const observedSurface = observedStep?.impliedSurface || plan.targetSurface || null;
+
+    if (plan.targetStep && observedSlider !== plan.targetStep.sliderIndex) {
+      throw pickerError('picker_confirmation_failed', {
+        axis: 'effort',
+        expected: plan.targetStep.sliderIndex,
+        observed: observedSlider,
+        availableOptions
+      });
+    }
+    if (plan.targetFast !== null && observedFast !== plan.targetFast) {
+      throw pickerError('picker_confirmation_failed', {
+        axis: 'fast',
+        expected: plan.targetFast,
+        observed: observedFast,
+        availableOptions
+      });
+    }
+    if (pickerIntent?.surface && observedSurface && observedSurface !== pickerIntent.surface) {
+      throw pickerError('surface_incompatible_with_model', {
+        axis: 'surface',
+        expected: pickerIntent.surface,
+        observed: observedSurface,
+        availableOptions
+      });
+    }
+
+    return Object.freeze({
+      confirmed: true,
+      model: (plan.targetModel && normCompact(plan.targetModel.label) !== 'default')
+        ? plan.targetModel.label
+        : (observedStep?.modelLabel || plan.targetModel?.label || null),
+      effort: observedStep?.label || statusEffortLabel || (plan.targetStep?.label ?? null),
+      sliderIndex: observedSlider,
+      surface: observedSurface,
+      fast: plan.targetFast !== null ? observedFast : (hasFastControl ? observedFast : null),
+      hasFastControl,
+      availableOptions
+    });
+  } finally {
+    if (openedMenu) {
+      await dismissOpenMenus(page, read);
+    }
+  }
+}
+
+// Builds honest per-axis PickerVerification after an answer completes:
+// - `model`, `effort`, `surface` verify from backend `/backend-api/conversations/<id>`
+//   (`observed`, `source: 'response_metadata'`) for all live-observed `-wm`
+//   `thinking_effort` values (`ultra` -> Pro, `extended` -> High,
+//   `standard`/`medium` -> Medium, `min` -> Light), while unprobed/unknown
+//   effort strings stay explicitly `unverified`.
+// - `fast` reports `composer_confirmed` (`source: 'composer_checkbox'`) ONLY
+//   when a Fast checkbox control was present; on models/steps without a Fast
+//   control, `fast: false` records `{ requested: false, actual: false,
+//   confirmedBeforeSend: false, afterAnswer: false, status: 'unverified',
+//   source: 'no_fast_control' }`.
+export function buildChatGptPickerVerification({
+  requested = {},
+  confirmedBeforeSend = {},
+  responseModeEvidence = null
+} = {}) {
+  const slug = responseModeEvidence?.resolvedModelSlug || responseModeEvidence?.modelSlug || null;
+  const thinkingEffort = responseModeEvidence?.thinkingEffort || null;
+  const normalizedThinkingEffort = typeof thinkingEffort === 'string' ? thinkingEffort.trim().toLowerCase() : null;
+  const mappedMode = modeIntentForResponseModeEvidence(responseModeEvidence);
+  const isWorkSlug = Boolean(slug && /^gpt-\d+(?:[.-]\d+)*(?:-[a-z0-9]+)*-wm$/i.test(slug));
+  const observedSurface = slug ? (slug.endsWith('-wm') ? 'work' : 'chat') : null;
+
+  const modelStatus = slug
+    ? (requested.model && !modelMatchesQuery(slug, requested.model) && normCompact(requested.model) !== 'default'
+        ? (slug.includes('astra') && normCompact(requested.model).includes('astra') ? 'observed'
+          : slug.includes('6-2') && normCompact(requested.model).includes('62sol') ? 'observed'
+          : 'mismatch')
+        : 'observed')
+    : 'unverified';
+
+  const observedEffortLabel =
+    mappedMode === 'extended-pro' ? 'Pro'
+      : mappedMode === 'thinking' ? 'Medium'
+        : mappedMode === 'instant' ? 'Instant'
+          : (isWorkSlug && normalizedThinkingEffort === 'extended') ? 'High'
+            : (isWorkSlug && normalizedThinkingEffort === 'min') ? 'Light'
+              : null;
+
+  let effortStatus = 'unverified';
+  if (observedEffortLabel) {
+    const confirmedEff = confirmedBeforeSend?.effort || null;
+    if (confirmedEff && normToken(confirmedEff) !== normToken(observedEffortLabel)) {
+      effortStatus = 'mismatch';
+    } else {
+      effortStatus = 'observed';
+    }
   }
 
-  // After the power path gave up, the menu fallback can spend the rest of the
-  // window clicking triggers (live 2026-12-13: the current menu has no Pro
-  // option row); a trigger or option click is then not what failed.
-  const finalReason = powerPathDismissed && /^clicked_mode_(trigger|option)$/.test(String(last?.reason || ''))
-    ? 'mode_power_click_ineffective'
-    : last?.reason;
-  const err = new Error('mode_intent_activation_failed');
-  const reason = clipText(finalReason || 'mode_activation_timeout', 160) || 'mode_activation_timeout';
-  err.data = {
-    reason,
-    targetIntent: normalizedIntent,
-    attempts: attempts.map((item) => ({ ...item })),
-    state: last || null,
-    stage: 'before_send',
-    modeIntentProvenance: buildModeIntentProvenance({
-      activation: { ...(last || {}), active: false, targetIntent: normalizedIntent, reason, attempts },
-      stage: 'before_send'
-    })
+  let surfaceStatus = 'unverified';
+  if (observedSurface) {
+    if (requested.surface && requested.surface !== observedSurface) {
+      surfaceStatus = 'mismatch';
+    } else {
+      surfaceStatus = 'observed';
+    }
+  }
+
+  let fastVerification = null;
+  if (requested.fast !== null && requested.fast !== undefined) {
+    const hasFastControl = typeof confirmedBeforeSend?.hasFastControl === 'boolean'
+      ? confirmedBeforeSend.hasFastControl
+      : (confirmedBeforeSend?.fast === true
+          ? true
+          : (confirmedBeforeSend?.model
+              ? inferSupportsFast(confirmedBeforeSend.model) === true
+              : false));
+    if (hasFastControl) {
+      fastVerification = createAxisVerification({
+        requested: requested.fast,
+        confirmedBeforeSend: confirmedBeforeSend?.fast ?? null,
+        afterAnswer: null,
+        status: 'composer_confirmed',
+        source: 'composer_checkbox'
+      });
+    } else if (requested.fast === false) {
+      fastVerification = createAxisVerification({
+        requested: false,
+        actual: false,
+        confirmedBeforeSend: false,
+        afterAnswer: false,
+        status: 'unverified',
+        source: 'no_fast_control'
+      });
+    } else {
+      fastVerification = createAxisVerification({
+        requested: true,
+        actual: false,
+        confirmedBeforeSend: false,
+        afterAnswer: false,
+        status: 'mismatch',
+        source: 'no_fast_control'
+      });
+    }
+  }
+
+  return createPickerVerification({
+    model: createAxisVerification({
+      requested: requested.model ?? null,
+      confirmedBeforeSend: confirmedBeforeSend?.model ?? null,
+      afterAnswer: slug,
+      status: modelStatus,
+      source: slug ? 'response_metadata' : null
+    }),
+    effort: createAxisVerification({
+      requested: requested.effort ?? requested.legacyModeIntent ?? null,
+      confirmedBeforeSend: confirmedBeforeSend?.effort ?? null,
+      afterAnswer: observedEffortLabel || thinkingEffort,
+      status: effortStatus,
+      source: observedEffortLabel ? 'response_metadata' : null
+    }),
+    surface: createAxisVerification({
+      requested: requested.surface ?? null,
+      confirmedBeforeSend: confirmedBeforeSend?.surface ?? null,
+      afterAnswer: observedSurface,
+      status: surfaceStatus,
+      source: observedSurface ? 'response_metadata' : null
+    }),
+    fast: fastVerification
+  });
+}
+
+// Pure provenance builders translating unified picker confirmations into the
+// mode/model provenance records consumed by run progress and HTTP finalization.
+export function buildModeIntentProvenance({ confirmation = null, activation = null, modeIntent = null, stage = 'before_send' } = {}) {
+  const requestedIntent = normalizeChatGptModeIntent(modeIntent || activation?.targetIntent, { fallback: null });
+  if (!requestedIntent && !activation?.targetIntent) return null;
+  const confirmed = Boolean(confirmation ? confirmation.confirmed : activation?.active);
+  const activeIntent = confirmation
+    ? (confirmation.sliderIndex === 0 ? 'instant'
+      : normToken(confirmation.effort) === 'pro' ? 'extended-pro'
+      : normToken(confirmation.effort) === 'medium' || normToken(confirmation.effort) === 'thinking' ? 'thinking'
+      : requestedIntent)
+    : (activation?.activeIntent ? String(activation.activeIntent) : null);
+  const at = new Date().toISOString();
+  return {
+    requestedIntent,
+    targetIntent: requestedIntent || (activation?.targetIntent ? String(activation.targetIntent) : null),
+    activeIntent,
+    confirmed,
+    reason: confirmation
+      ? (confirmed ? 'two_view_picker_confirmed' : 'picker_confirmation_failed')
+      : (clipText(activation?.reason || '', 160) || null),
+    label: confirmation
+      ? clipText([confirmation.model, confirmation.effort].filter(Boolean).join(' '), 160) || null
+      : (clipText(activation?.label || '', 160) || null),
+    clicked: confirmation ? true : (Array.isArray(activation?.attempts) && activation.attempts.length > 0),
+    attempts: Array.isArray(activation?.attempts) ? activation.attempts.map((item) => ({ ...item })) : [],
+    evidenceKind: confirmation ? 'two-view-picker' : (activation?.evidenceKind ? String(activation.evidenceKind) : null),
+    powerMin: Number.isInteger(activation?.powerMin) ? activation.powerMin : (confirmation && Number.isInteger(confirmation.sliderIndex) ? 0 : null),
+    powerMax: Number.isInteger(activation?.powerMax) ? activation.powerMax : (confirmation && Number.isInteger(confirmation.sliderIndex) ? 5 : null),
+    powerIndex: Number.isInteger(confirmation?.sliderIndex) ? confirmation.sliderIndex : (Number.isInteger(activation?.powerIndex) ? activation.powerIndex : null),
+    targetPowerIndex: Number.isInteger(confirmation?.sliderIndex) ? confirmation.sliderIndex : (Number.isInteger(activation?.targetPowerIndex) ? activation.targetPowerIndex : null),
+    stage,
+    ...(confirmed ? { confirmedAt: at } : { failedAt: at })
   };
-  throw err;
+}
+
+export function buildModelIntentProvenance({ confirmation = null, activation = null, modelIntent = null, stage = 'before_prompt' } = {}) {
+  const raw = modelIntent || activation?.targetIntent;
+  const requestedIntent = typeof raw === 'string' && raw.trim() ? raw.trim() : null;
+  if (!requestedIntent) return null;
+  const confirmed = Boolean(confirmation ? confirmation.confirmed : activation?.active);
+  const activeIntent = confirmation
+    ? (confirmation.model || requestedIntent)
+    : (activation?.activeIntent ? String(activation.activeIntent) : null);
+  const at = new Date().toISOString();
+  return {
+    requestedIntent,
+    targetIntent: requestedIntent,
+    activeIntent,
+    confirmed,
+    reason: confirmation
+      ? (confirmed ? 'two_view_picker_confirmed' : 'picker_confirmation_failed')
+      : (clipText(activation?.reason || '', 160) || null),
+    label: confirmation
+      ? clipText(confirmation.model || requestedIntent, 160) || null
+      : (clipText(activation?.label || '', 160) || null),
+    clicked: confirmation ? true : (Array.isArray(activation?.attempts) && activation.attempts.length > 0),
+    attempts: Array.isArray(activation?.attempts) ? activation.attempts.map((item) => ({ ...item })) : [],
+    stage,
+    ...(confirmed ? { confirmedAt: at } : { failedAt: at })
+  };
 }

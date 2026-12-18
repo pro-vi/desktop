@@ -1,9 +1,10 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { normalizeChatGptModeIntent, normalizeChatGptModelIntent } from './chatgpt-mode-intent.mjs';
+import { normalizeChatGptModeIntent } from './chatgpt-mode-intent.mjs';
 import { locationFromConversationUrl, parseChatGptEntryTarget } from './providers/chatgpt/location.mjs';
 import { parseChatGptRecipient, parseDotBinding, assertSameDotBinding, parseDotCursor, encodeDotCursor, parseDotMessageBatch } from './chatgpt-recipient.mjs';
 import { dotPageScript, parseDotPageObservation } from './chatgpt-dot-ui.mjs';
@@ -12,18 +13,21 @@ import {
   providerConversationIdFromOwnedLocation
 } from './conversation-identity.mjs';
 import {
-  downloadChatGptFileViaPage,
-  revalidateChatGptFileDescriptor
+  downloadChatGptConversationFiles,
+  downloadChatGptFileViaPage
 } from './providers/chatgpt/artifacts.mjs';
 import { modeIntentForResponseModeEvidence } from './providers/chatgpt/response-metadata.mjs';
 import { ProviderCore } from './provider-core.mjs';
-import { parsePickerRequest, pickerError } from './picker-contract.mjs';
+import { hasExplicitPickerRequest, parsePickerRequest, pickerError } from './picker-contract.mjs';
 import { createChatGptAdapter } from './providers/chatgpt/adapter.mjs';
 import {
   applyChatGptTwoViewPicker,
   buildChatGptPickerVerification,
-  isChatGptWorkOnlyModelLabel
-} from './providers/chatgpt/picker-v2.mjs';
+  buildModeIntentProvenance,
+  buildModelIntentProvenance,
+  isChatGptWorkOnlyModelLabel,
+  resolveLegacyAliases
+} from './providers/chatgpt/picker.mjs';
 import {
   ChatGPTPage,
   HOST_DOM_COLLECTION_HELPERS_JS,
@@ -43,12 +47,6 @@ import {
   prepareChatEntry,
   waitForPromptVisible
 } from './providers/chatgpt/entry.mjs';
-import {
-  applyModeIntent,
-  applyModelIntent,
-  buildModeIntentProvenance,
-  buildModelIntentProvenance
-} from './providers/chatgpt/picker.mjs';
 import {
   DEEP_RESEARCH_INLINE_SELECTION_SELECTOR,
   attachFiles,
@@ -324,6 +322,8 @@ export class ChatGPTController {
     this.onUnblocked = onUnblocked;
     this.stateDir = stateDir;
     this.mutex = new Mutex();
+    this.exclusiveStorage = new AsyncLocalStorage();
+    this.exclusiveToken = Symbol('ChatGPTController.exclusive');
     this.exclusiveQuarantine = null;
     this.blocked = false;
     this.blockedKind = null;
@@ -350,7 +350,7 @@ export class ChatGPTController {
   }
 
   async listProviderOptions(options = {}) {
-    return await this.core.listProviderOptions(options);
+    return await this.runExclusive(async () => await this.core.listProviderOptions(options));
   }
 
   async recordCompatibilityObservation(observation) {
@@ -366,13 +366,21 @@ export class ChatGPTController {
   }
 
   async runExclusive(fn) {
-    return await this.mutex.run(async () => {
+    if (this.exclusiveStorage.getStore() === this.exclusiveToken) {
       if (this.exclusiveQuarantine !== null) {
         const error = new Error('tab_busy');
         error.code = 'tab_busy';
         throw error;
       }
       return await fn();
+    }
+    return await this.mutex.run(async () => {
+      if (this.exclusiveQuarantine !== null) {
+        const error = new Error('tab_busy');
+        error.code = 'tab_busy';
+        throw error;
+      }
+      return await this.exclusiveStorage.run(this.exclusiveToken, fn);
     });
   }
 
@@ -817,6 +825,7 @@ export class ChatGPTController {
     maxBytesPerFile = 100 * 1024 * 1024,
     timeoutMs = 20_000,
     profileScopeId = null,
+    localArtifactIndex = null,
     outDir = path.join(this.stateDir, 'downloads')
   } = {}) {
     const keys = Array.from(artifactKeys, String).slice(0, Math.max(0, Number(maxFiles) || 0));
@@ -840,100 +849,81 @@ export class ChatGPTController {
         ? profileScopeId.trim()
         : this.profileNamespace || 'profile-main';
       const identity = identityFromOwnedLocation(effectiveProfileScopeId, ownedLocation);
-      const liveCapture = await captureChatGptConversationV2(this.#chatPage, {
-        mode: 'full',
+      const v2Outcome = await downloadChatGptConversationFiles({
         identity,
-        preferBackend: true,
-        maxCaptureBytes: 16 * 1024 * 1024,
-        timeoutMs
-      }).catch(() => null);
-      const liveTurns = Array.isArray(liveCapture?.turns) ? liveCapture.turns : [];
-      for (const artifactKey of v2Keys) {
-        if (liveTurns.length === 0) {
-          outcomeByKey.set(artifactKey, { status: 'download_failed', artifactKey, reason: 'capture_unavailable' });
-          continue;
-        }
-        let matched;
-        try {
-          matched = revalidateChatGptFileDescriptor({
-            requestedKey: artifactKey,
-            expectedIdentity: identity,
-            liveIdentity: identity,
-            liveTurns
+        conversationUrl: target.chatUrl,
+        providerConversationId,
+        artifactKeys: v2Keys,
+        localArtifactIndex,
+        outDir,
+        captureLiveState: async () => {
+          const liveCapture = await captureChatGptConversationV2(this.#chatPage, {
+            mode: 'full',
+            identity,
+            preferBackend: true,
+            maxCaptureBytes: 16 * 1024 * 1024,
+            timeoutMs
+          }).catch(() => null);
+          const liveTurns = Array.isArray(liveCapture?.turns) ? liveCapture.turns : [];
+          return liveTurns.length > 0
+            ? { identity, turns: liveTurns }
+            : { identity, turns: [], captureUnavailable: true };
+        },
+        triggerBrowserDownload: async ({ descriptor, outDir: dir }) => {
+          const saved = await downloadChatGptFileViaPage(this.page, {
+            assetId: descriptor.providerAssetId,
+            conversationId: providerConversationId,
+            fileName: descriptor.name,
+            mime: descriptor.mime,
+            outDir: dir,
+            maxBytesPerFile,
+            timeoutMs
           });
-        } catch (err) {
-          const code = err?.code || err?.message;
-          outcomeByKey.set(
-            artifactKey,
-            code === 'conversation_changed' || code === 'conversation_scope_mismatch'
-              ? { status: 'conversation_changed', artifactKey }
-              : { status: 'not_found', artifactKey }
-          );
-          continue;
-        }
-        const desc = matched.descriptor;
-        if (desc.downloadStatus === 'unavailable_on_provider') {
-          outcomeByKey.set(artifactKey, { status: 'download_failed', artifactKey, reason: 'download_unavailable' });
-          continue;
-        }
-        const saved = await downloadChatGptFileViaPage(this.page, {
-          assetId: desc.providerAssetId,
-          conversationId: providerConversationId,
-          fileName: desc.name,
-          mime: desc.mime,
-          outDir,
-          maxBytesPerFile,
-          timeoutMs
-        });
-        let postConvId = null;
-        try {
-          const postTarget = parseChatGptEntryTarget(await this.getUrl());
-          if (postTarget?.kind === 'canonical-conversation') {
-            postConvId = providerConversationIdFromOwnedLocation(locationFromConversationUrl(postTarget.chatUrl));
+          return saved?.ok
+            ? { path: saved.path, mime: saved.mime }
+            : {
+                reason: saved?.reason || 'download_unavailable',
+                ...(saved?.maxBytes ? { maxBytes: saved.maxBytes } : {})
+              };
+        },
+        verifyAfterDownload: async () => {
+          try {
+            const postTarget = parseChatGptEntryTarget(await this.getUrl());
+            if (postTarget?.kind !== 'canonical-conversation') return false;
+            return providerConversationIdFromOwnedLocation(locationFromConversationUrl(postTarget.chatUrl)) === providerConversationId;
+          } catch {
+            return false;
           }
-        } catch {}
-        if (postConvId !== providerConversationId) {
-          if (saved?.path) await removeOwnedDownloadFile(outDir, saved.path).catch(() => {});
-          outcomeByKey.set(artifactKey, { status: 'conversation_changed', artifactKey });
-          continue;
         }
-        if (!saved?.ok) {
-          if (saved?.reason === 'size_limit_exceeded') {
-            outcomeByKey.set(artifactKey, { status: 'size_limit_exceeded', artifactKey, maxBytes: saved.maxBytes || maxBytesPerFile });
-          } else {
-            outcomeByKey.set(artifactKey, { status: 'download_failed', artifactKey, reason: saved?.reason || 'download_unavailable' });
-          }
-          continue;
+      });
+      for (const item of v2Outcome.results) {
+        if (item.status === 'saved') {
+          outcomeByKey.set(item.fileKey, {
+            status: 'downloaded',
+            artifactKey: item.fileKey,
+            filePath: item.path,
+            originalName: item.name,
+            mime: item.mime || null,
+            bytes: item.bytes,
+            sha256: item.sha256,
+            provenance: item.provenance
+          });
+        } else if (item.reason === 'conversation_changed' || item.reason === 'conversation_scope_mismatch') {
+          outcomeByKey.set(item.fileKey, { status: 'conversation_changed', artifactKey: item.fileKey });
+        } else if (item.reason === 'not_found') {
+          outcomeByKey.set(item.fileKey, { status: 'not_found', artifactKey: item.fileKey });
+        } else if (item.reason === 'size_limit_exceeded') {
+          outcomeByKey.set(item.fileKey, {
+            status: 'size_limit_exceeded',
+            artifactKey: item.fileKey,
+            maxBytes: item.maxBytes || maxBytesPerFile
+          });
+        } else {
+          const reason = item.reason === 'unavailable_on_provider'
+            ? 'download_unavailable'
+            : (item.reason || 'download_unavailable');
+          outcomeByKey.set(item.fileKey, { status: 'download_failed', artifactKey: item.fileKey, reason });
         }
-        const providerMessageId = matched.turnId.startsWith('provider:')
-          ? matched.turnId.slice('provider:'.length)
-          : null;
-        outcomeByKey.set(artifactKey, {
-          status: 'downloaded',
-          artifactKey,
-          filePath: saved.path,
-          originalName: desc.name,
-          mime: saved.mime || desc.mime || null,
-          bytes: saved.bytes,
-          sha256: saved.sha256,
-          provenance: {
-            schemaVersion: 2,
-            artifactKey,
-            conversationUrl: target.chatUrl,
-            provider: identity.provider,
-            profileScopeId: identity.profileScopeId,
-            providerConversationId,
-            turnId: matched.turnId,
-            providerMessageId,
-            providerTurnIndex: matched.turnIndex,
-            ...(matched.exchangeId ? { exchangeId: matched.exchangeId } : {}),
-            ownership: desc.ownership,
-            occurrenceWithinMessage: desc.occurrenceWithinMessage,
-            assetFingerprint: desc.assetFingerprint,
-            name: desc.name,
-            kind: desc.kind
-          }
-        });
       }
       if (v1Keys.length === 0) {
         return keys.map((k) => outcomeByKey.get(k) || { status: 'not_found', artifactKey: k });
@@ -1082,43 +1072,23 @@ export class ChatGPTController {
     return await openComposerAction(this.#chatPage, this.#stepRun(), options);
   }
 
-  async #applyModelIntent(options = {}) {
-    const requested = normalizeChatGptModelIntent(options?.modelIntent, { fallback: null });
-    const runImpl = async () => await applyModelIntent(this.#chatPage, this.#stepRun(), {
-      ...options,
-      focusPrompt: (focusOptions) => this.#focusPrompt(focusOptions)
-    });
-    if (!requested) return await runImpl();
+  async #applyPickerIntent({ pickerIntent, research = false, timeoutMs = 20_000 } = {}) {
+    const intent = pickerIntent || parsePickerRequest({});
+    if (intent.optOut || !hasExplicitPickerRequest(intent)) return null;
     return await this.runCompatibilityCapability(
       'mode-model',
-      runImpl,
+      async () => await applyChatGptTwoViewPicker(this.page, {
+        pickerIntent: intent,
+        research,
+        tabId: this.tabId,
+        timeoutMs
+      }),
       // A tab that just opened can still be assembling its composer when the
-      // mode is requested; the control this operation used exists afterwards.
+      // picker is requested; the control this operation used exists afterwards.
       {
         anchorId: 'chat-mode-button',
         resolveAnchorAfterOperation: true,
-        postcondition: (result) => result?.active === true,
-        authoritativeTerminal: true
-      }
-    );
-  }
-
-  async #applyModeIntent(options = {}) {
-    const requested = normalizeChatGptModeIntent(options?.modeIntent, { fallback: null });
-    const runImpl = async () => await applyModeIntent(this.#chatPage, this.#stepRun(), {
-      ...options,
-      focusPrompt: (focusOptions) => this.#focusPrompt(focusOptions)
-    });
-    if (!requested) return await runImpl();
-    return await this.runCompatibilityCapability(
-      'mode-model',
-      runImpl,
-      // A tab that just opened can still be assembling its composer when the
-      // mode is requested; the control this operation used exists afterwards.
-      {
-        anchorId: 'chat-mode-button',
-        resolveAnchorAfterOperation: true,
-        postcondition: (result) => result?.active === true,
+        postcondition: (r) => r?.confirmed === true,
         authoritativeTerminal: true
       }
     );
@@ -1248,6 +1218,7 @@ export class ChatGPTController {
     effort = null,
     surface = null,
     fast = null,
+    pickerIntent = null,
     durableObservation = false,
     reconcileGraceMs = null,
     recoveryTimeoutMs = null,
@@ -1258,42 +1229,35 @@ export class ChatGPTController {
     if (requestedRecipient.kind === 'dot') throw new Error('dot_binding_unconfirmed');
     if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('missing_prompt');
     if (prompt.length > 200_000) throw new Error('prompt_too_large');
+    const parsedPickerIntent = parsePickerRequest({
+      modelIntent,
+      effort,
+      surface,
+      fast,
+      modeIntent,
+      ...(pickerIntent ? { pickerIntent } : {})
+    });
+    resolveLegacyAliases(parsedPickerIntent);
     const run = createControllerRun({ kind: 'query', step: 'navigate', onProgress, recordSubmission });
     this.currentRun = run;
     try {
       await this.#ensureChat({ timeoutMs });
       run.step = 'mode';
-      const useTwoViewPicker = Boolean(
-        effort !== null ||
-        surface !== null ||
-        fast !== null ||
-        (modelIntent && !normalizeChatGptModelIntent(modelIntent, { fallback: null }))
-      );
-      let parsedPickerIntent = null;
-      let confirmedTwoViewPicker = null;
-      if (useTwoViewPicker) {
-        parsedPickerIntent = parsePickerRequest({ modelIntent, effort, surface, fast, modeIntent });
-        confirmedTwoViewPicker = await this.runCompatibilityCapability(
-          'mode-model',
-          async () => await applyChatGptTwoViewPicker(this.page, {
-            pickerIntent: parsedPickerIntent,
-            research: false,
-            tabId: this.tabId
-          }),
-          {
-            anchorId: 'chat-mode-button',
-            resolveAnchorAfterOperation: true,
-            postcondition: (r) => r?.confirmed === true,
-            authoritativeTerminal: true
-          }
-        );
+      const confirmedPicker = await this.#applyPickerIntent({
+        pickerIntent: parsedPickerIntent,
+        research: false,
+        timeoutMs: Math.min(timeoutMs, 20_000)
+      });
+      if (confirmedPicker) {
         await this.#emitProgress({
           phase: 'picker_confirmed',
-          pickerConfirmation: confirmedTwoViewPicker
+          pickerConfirmation: confirmedPicker
         });
-      } else {
-        const modeIntentActivation = await this.#applyModeIntent({ modeIntent, timeoutMs: Math.min(timeoutMs, 20_000) });
-        const modeIntentProvenance = buildModeIntentProvenance({ activation: modeIntentActivation, modeIntent, stage: 'before_send' });
+        const modeIntentProvenance = buildModeIntentProvenance({
+          confirmation: confirmedPicker,
+          modeIntent: parsedPickerIntent.legacyModeIntent,
+          stage: 'before_send'
+        });
         if (modeIntentProvenance) {
           await this.#emitProgress({
             phase: 'mode_intent_confirmed',
@@ -1301,8 +1265,11 @@ export class ChatGPTController {
             modeIntentProvenance
           });
         }
-        const modelIntentActivation = await this.#applyModelIntent({ modelIntent, timeoutMs: Math.min(timeoutMs, 20_000) });
-        const modelIntentProvenance = buildModelIntentProvenance({ activation: modelIntentActivation, modelIntent, stage: 'before_prompt' });
+        const modelIntentProvenance = buildModelIntentProvenance({
+          confirmation: confirmedPicker,
+          modelIntent: parsedPickerIntent.model,
+          stage: 'before_prompt'
+        });
         if (modelIntentProvenance) {
           await this.#emitProgress({
             phase: 'model_intent_confirmed',
@@ -1342,7 +1309,7 @@ export class ChatGPTController {
           ...(sendDebug?.proUsageWarning ? { sendDebug: { proUsageWarning: sendDebug.proUsageWarning } } : {})
         };
       }
-      const requestedModeIntent = normalizeChatGptModeIntent(modeIntent, { fallback: null });
+      const requestedModeIntent = normalizeChatGptModeIntent(parsedPickerIntent.legacyModeIntent, { fallback: null });
       let responseModeEvidence = null;
       let unverifiedReason = 'answer_message_id_missing';
       let modeReadFailures = null;
@@ -1358,10 +1325,10 @@ export class ChatGPTController {
       const modeUsed = modeIntentForResponseModeEvidence(responseModeEvidence);
       const degradedFrom = requestedModeIntent && modeUsed && modeUsed !== requestedModeIntent ? { modeIntent: requestedModeIntent } : null;
       const modeVerification = this.vendorId === 'chatgpt' && !imageGeneration ? modeUsed ? 'observed' : 'unverified' : null;
-      const pickerVerification = (confirmedTwoViewPicker || responseModeEvidence)
+      const pickerVerification = (confirmedPicker || responseModeEvidence)
         ? buildChatGptPickerVerification({
-            requested: parsedPickerIntent || { model: modelIntent, effort: null, surface: null, fast: null, legacyModeIntent: requestedModeIntent },
-            confirmedBeforeSend: confirmedTwoViewPicker || {},
+            requested: parsedPickerIntent,
+            confirmedBeforeSend: confirmedPicker || {},
             responseModeEvidence
           })
         : null;
@@ -1375,6 +1342,7 @@ export class ChatGPTController {
         modeVerificationReason: modeVerification === 'unverified' ? unverifiedReason : null,
         responseModeEvidence,
         degradedFrom,
+        ...(confirmedPicker ? { confirmedPicker } : {}),
         ...(pickerVerification ? { pickerVerification } : {}),
         ...(modeReadFailures?.length ? { modeReadFailures } : {})
       };
@@ -1420,12 +1388,12 @@ export class ChatGPTController {
       await this.#chatPage.sendKey('Escape').catch(() => {});
       await sleep(300);
       const remainingForMode = Math.max(2_000, Math.min(timeoutMs - (Date.now() - start), 12_000));
-      const switched = await this.#applyModeIntent({ modeIntent: 'instant', timeoutMs: remainingForMode }).catch(() => null);
-      if (switched?.active) {
-        if (switched.menuOpen) {
-          await this.#chatPage.sendKey('Escape').catch(() => {});
-          await sleep(300);
-        }
+      const switched = await this.#applyPickerIntent({
+        pickerIntent: parsePickerRequest({ modeIntent: 'instant' }),
+        research: true,
+        timeoutMs: remainingForMode
+      }).catch(() => null);
+      if (switched?.confirmed) {
         const remainingForMenu = Math.max(1_000, Math.min(timeoutMs - (Date.now() - start), 10_000));
         trigger = await this.#openComposerAction({ intent: 'deep_research', timeoutMs: remainingForMenu });
       }

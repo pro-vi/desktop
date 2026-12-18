@@ -60,6 +60,15 @@ function artifactError(code, data = {}) {
   return err;
 }
 
+async function removeOwnedDownloadFile(outDir, filePath) {
+  const root = path.resolve(String(outDir || ''));
+  const candidate = path.resolve(String(filePath || ''));
+  const relative = path.relative(root, candidate);
+  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return false;
+  await fs.rm(candidate, { force: true }).catch(() => {});
+  return true;
+}
+
 function collectTurnDescriptors(turns = []) {
   const byFileKey = new Map();
   const byTurnSlot = new Map();
@@ -141,10 +150,13 @@ export function revalidateChatGptFileDescriptor({
 // `contentHash` or `snapshotHash`).
 export async function downloadChatGptConversationFiles({
   identity,
+  conversationUrl = null,
+  providerConversationId = null,
   artifactKeys = [],
   expectedDescriptorsByKey = {},
   captureLiveState,
   triggerBrowserDownload,
+  verifyAfterDownload = null,
   localArtifactIndex = null,
   outDir
 } = {}) {
@@ -154,6 +166,7 @@ export async function downloadChatGptConversationFiles({
   if (typeof outDir !== 'string' || !path.isAbsolute(outDir)) throw artifactError('invalid_out_dir');
 
   const live = await captureLiveState();
+  const captureUnavailable = !live || live.captureUnavailable === true;
   const liveTurns = Array.isArray(live?.turns) ? live.turns : [];
   const liveIdentity = live?.identity || parsedIdentity;
   const results = [];
@@ -161,6 +174,14 @@ export async function downloadChatGptConversationFiles({
 
   for (const rawKey of artifactKeys) {
     const key = parseArtifactKey(rawKey, 'artifactKey', { allowV1: false, allowV2: true });
+    if (captureUnavailable) {
+      results.push({
+        fileKey: key,
+        status: 'failed',
+        reason: 'capture_unavailable'
+      });
+      continue;
+    }
     const expectedDesc = expectedDescriptorsByKey?.[key] || null;
     try {
       const matched = revalidateChatGptFileDescriptor({
@@ -184,17 +205,55 @@ export async function downloadChatGptConversationFiles({
         descriptor: matched.descriptor,
         outDir
       });
+      if (typeof verifyAfterDownload === 'function') {
+        const stillSameConversation = await verifyAfterDownload({
+          fileKey: key,
+          turnId: matched.turnId,
+          descriptor: matched.descriptor
+        }).catch(() => false);
+        if (!stillSameConversation) {
+          if (downloaded?.path) await removeOwnedDownloadFile(outDir, downloaded.path);
+          results.push({
+            fileKey: key,
+            status: 'failed',
+            reason: 'conversation_changed'
+          });
+          continue;
+        }
+      }
       if (!downloaded?.path) {
         results.push({
           fileKey: key,
           status: 'failed',
-          reason: downloaded?.reason || 'download_failed'
+          reason: downloaded?.reason || 'download_failed',
+          ...(downloaded?.maxBytes ? { maxBytes: downloaded.maxBytes } : {})
         });
         continue;
       }
       const bytesBuf = await fs.readFile(downloaded.path);
       const sha256 = crypto.createHash('sha256').update(bytesBuf).digest('hex');
       const localArtifactId = downloaded.localArtifactId || `art_${crypto.randomBytes(8).toString('hex')}`;
+      const resolvedMime = downloaded.mime || matched.descriptor.mime || null;
+      const providerMessageId = matched.turnId.startsWith('provider:')
+        ? matched.turnId.slice('provider:'.length)
+        : null;
+      const provenance = {
+        schemaVersion: 2,
+        artifactKey: key,
+        ...(conversationUrl ? { conversationUrl } : {}),
+        provider: parsedIdentity.provider,
+        profileScopeId: parsedIdentity.profileScopeId,
+        providerConversationId: providerConversationId || parsedIdentity.providerConversationId,
+        turnId: matched.turnId,
+        providerMessageId,
+        providerTurnIndex: matched.turnIndex,
+        ...(matched.exchangeId ? { exchangeId: matched.exchangeId } : {}),
+        ownership: matched.descriptor.ownership,
+        occurrenceWithinMessage: matched.descriptor.occurrenceWithinMessage,
+        assetFingerprint: matched.descriptor.assetFingerprint,
+        name: matched.descriptor.name,
+        kind: matched.descriptor.kind
+      };
       pendingIndexRecords.push({
         fileKey: key,
         identity: parsedIdentity,
@@ -202,7 +261,7 @@ export async function downloadChatGptConversationFiles({
         path: downloaded.path,
         name: matched.descriptor.name,
         kind: matched.descriptor.kind,
-        mime: matched.descriptor.mime,
+        mime: resolvedMime,
         bytes: bytesBuf.length,
         sha256
       });
@@ -212,11 +271,13 @@ export async function downloadChatGptConversationFiles({
         ownership: matched.descriptor.ownership,
         kind: matched.descriptor.kind,
         name: matched.descriptor.name,
+        mime: resolvedMime,
         status: 'saved',
         localArtifactId,
         path: downloaded.path,
         bytes: bytesBuf.length,
-        sha256
+        sha256,
+        provenance
       });
     } catch (error) {
       results.push({

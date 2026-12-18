@@ -56,6 +56,26 @@ test('parsePickerRequest rejects conflicting top-level, nested, and opt-out comb
     /picker_intent_conflict/
   );
   assert.throws(
+    () => parsePickerRequest({ modeIntent: 'none', effort: 0 }),
+    /picker_intent_conflict/
+  );
+  assert.throws(
+    () => parsePickerRequest({ modeIntent: 'off', effort: 0 }),
+    /picker_intent_conflict/
+  );
+  assert.throws(
+    () => parsePickerRequest({ modeIntent: 'skip', fast: false }),
+    /picker_intent_conflict/
+  );
+  assert.throws(
+    () => parsePickerRequest({ pickerIntent: { modeIntent: 'off', effort: 0 } }),
+    /picker_intent_conflict/
+  );
+  assert.equal(parsePickerRequest({ modeIntent: 'off' }).optOut, true);
+  assert.equal(parsePickerRequest({ modeIntent: 'off' }).legacyModeIntent, null);
+  assert.equal(parsePickerRequest({ modeIntent: 'skip' }).optOut, true);
+  assert.equal(parsePickerRequest({ modeIntent: 'skip' }).legacyModeIntent, null);
+  assert.throws(
     () => parsePickerRequest({ surface: 'research' }),
     /surface_incompatible_with_model/
   );

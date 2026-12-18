@@ -1,5 +1,3 @@
-import { normalizeChatGptModelIntent } from './chatgpt-mode-intent.mjs';
-
 export const CHATGPT_MODE_INTENT_META = Object.freeze({
   'extended-pro': Object.freeze({
     label: 'Pro',
@@ -189,8 +187,15 @@ export function modelIntentForLabel(label, modelEntries = CHATGPT_MODEL_INTENT_E
   return null;
 }
 
+function normalizeLegacyModelIntentToken(value) {
+  const normalized = String(value || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '');
+  if (['gpt55pro', 'gpt55', '55pro', '55', 'gpt5dot5pro', 'gpt5dot5'].includes(normalized)) return 'gpt-5.5-pro';
+  if (['gpt54pro', 'gpt54', '54pro', '54', 'gpt5dot4pro', 'gpt5dot4', 'legacypro', 'legacy'].includes(normalized)) return 'gpt-5.4-pro';
+  return null;
+}
+
 export function modelIntentLabelLooksUsable(label, targetIntent) {
-  const target = normalizeChatGptModelIntent(targetIntent, { fallback: null });
+  const target = normalizeLegacyModelIntentToken(targetIntent);
   return modelIntentPatternMatchesLabel(label, target);
 }
 

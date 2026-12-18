@@ -1,17 +1,16 @@
 import crypto from 'node:crypto';
 import { parseChatGptRecipient } from '../../chatgpt-recipient.mjs';
 import {
-  normalizeChatGptModelIntent,
   resolveChatGptChatProfile,
   resolveChatGptQueryProfile
 } from '../../chatgpt-mode-intent.mjs';
+import { parsePickerRequest } from '../../picker-contract.mjs';
 import { ensureRunArtifactsDir } from '../../artifact-store.mjs';
 import { detectProviderFromUrl } from '../../providers/descriptors.mjs';
 import {
   hasScopedTabSelector,
   normalizeQueryModelIntent,
   normalizeVendorToken,
-  parseQueryPickerFields,
   parseRequestedRunId,
   positiveIntOr,
   requestSourceForBody,
@@ -90,7 +89,7 @@ export function createQueryRoutes({
           err.data = { tabId, vendorId: tabMeta?.vendorId || null };
           throw err;
         }
-        const options = await controller.listProviderOptions({ timeoutMs });
+        const options = await runExclusive(controller, async () => await controller.listProviderOptions({ timeoutMs }));
         const response = {
           ok: true,
           tabId,
@@ -386,15 +385,18 @@ export function createQueryRoutes({
           throw error;
         }
       }
-      const requestedModelIntent = normalizeQueryModelIntent({ ...body, imageGeneration }, { isChatGpt });
-      const pickerFields = parseQueryPickerFields(body);
-      const hasExplicitPickerAxis = Boolean(
-        pickerFields.effort != null ||
-        pickerFields.surface != null ||
-        pickerFields.fast != null ||
-        (requestedModelIntent && !normalizeChatGptModelIntent(requestedModelIntent, { fallback: null }))
+      const parsedPickerIntent = parsePickerRequest(body);
+      const requestedModelIntent = normalizeQueryModelIntent(
+        { ...body, modelIntent: parsedPickerIntent.model, imageGeneration },
+        { isChatGpt }
       );
-      const effectiveModeIntentInput = trimOrNull(body.modeIntent) || (hasExplicitPickerAxis ? 'none' : null);
+      const hasExplicitNonModePickerAxis = Boolean(
+        parsedPickerIntent.model !== null ||
+        parsedPickerIntent.effort !== null ||
+        parsedPickerIntent.surface !== null ||
+        parsedPickerIntent.fast !== null
+      );
+      const skipDefaultModeIntent = parsedPickerIntent.optOut || hasExplicitNonModePickerAxis;
       const initialSavedMeta = getPersistedKeyMeta(tabKey);
       if (tabKey && hasPersistedKeyMeta(tabKey) && (initialSavedMeta?.recipient?.kind || 'chat') !== recipient.kind) {
         throw new Error('recipient_conflict');
@@ -406,8 +408,9 @@ export function createQueryRoutes({
           tabId: body?.tabId ? String(body.tabId).trim() : null,
           chatUrl: suppliedChatUrl,
           projectUrl: suppliedProjectUrl,
-          modeIntent: effectiveModeIntentInput,
+          modeIntent: parsedPickerIntent.legacyModeIntent,
           modelIntent: requestedModelIntent,
+          skipDefaultModeIntent,
           settings,
           savedMeta: initialSavedMeta
         })
@@ -422,8 +425,18 @@ export function createQueryRoutes({
       const savedConversationUrl = chatProfile
         ? chatProfile.conversationUrl
         : (imageGeneration || suppliedChatUrl ? null : savedMeta?.conversationUrl || null);
-      const modeIntent = chatProfile?.modeIntent || (!isChatGpt ? trimOrNull(body.modeIntent)?.toLowerCase() || null : null);
+      const modeIntent = chatProfile
+        ? chatProfile.modeIntent
+        : (!isChatGpt ? parsedPickerIntent.legacyModeIntent : null);
       const modelIntent = chatProfile?.modelIntent || requestedModelIntent || null;
+      const effectivePickerIntent = Object.freeze({
+        model: modelIntent,
+        effort: parsedPickerIntent.effort,
+        surface: parsedPickerIntent.surface,
+        fast: parsedPickerIntent.fast,
+        optOut: parsedPickerIntent.optOut,
+        legacyModeIntent: modeIntent
+      });
       const persistKeyLocationForRun = chatProfile ? chatProfile.persistKeyLocation : !imageGeneration;
       const entryTarget = chatProfile?.entryTarget || nonChatGptEntryTarget || null;
       const requestedRunId = parseRequestedRunId(body.runId);
@@ -519,6 +532,7 @@ export function createQueryRoutes({
             imageGeneration,
             modeIntent,
             modelIntent,
+            pickerIntent: effectivePickerIntent,
             oneShot: !isChatGpt,
             isChatGpt
           })
@@ -556,7 +570,7 @@ export function createQueryRoutes({
             maxImages: body.maxImages,
             modeIntent,
             modelIntent,
-            pickerFields,
+            pickerIntent: effectivePickerIntent,
             entryTarget,
             savedConversationUrl,
             effectiveProjectUrl,

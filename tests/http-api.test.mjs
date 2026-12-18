@@ -5738,7 +5738,7 @@ test('http-api: tabs/create rejects sticky model intent defaults', async (t) => 
 
   assert.equal(r.res.status, 400);
   assert.equal(r.data.error, 'model_intent_unsupported');
-  assert.equal(r.data.data?.normalizedModelIntent, 'gpt-5.5-pro');
+  assert.equal(r.data.data?.modelIntent, 'gpt 5.5 pro');
 });
 
 test('http-api: show creates missing key tab (and hide does not)', async (t) => {

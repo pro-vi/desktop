@@ -452,7 +452,6 @@ test('the Work surface, a Fast setting, research and images are rejected before 
   const cases = [
     [{ surface: 'work' }, {}, 'surface_incompatible_with_model'],
     [{ fast: true }, {}, 'fast_toggle_unsupported'],
-    [{ fast: false }, {}, 'fast_toggle_unsupported'],
     [{ modelIntent: 'K3' }, { research: true }, 'research_requires_chatgpt'],
     [{ modelIntent: 'K3' }, { imageGeneration: true }, 'image_generation_unsupported']
   ];
@@ -472,6 +471,19 @@ test('the Work surface, a Fast setting, research and images are rejected before 
   await assert.rejects(draft.ask({ imageGeneration: true, imageOutDir: '/unused' }), { code: 'image_generation_unsupported' });
   await assert.rejects(draft.ask({ research: true }), { code: 'research_requires_chatgpt' });
   nothingSent(draft.state);
+
+  // Kimi has no Fast toggle, so fast: false succeeds as a no-op with honest no_fast_control provenance.
+  const fastFalse = makeKimi();
+  const fastFalseResult = await fastFalse.ask({ surface: 'chat', fast: false });
+  assert.equal(fastFalseResult.meta.pickerVerification.surface.status, 'composer_confirmed');
+  assert.deepEqual(fastFalseResult.meta.pickerVerification.fast, {
+    requested: false,
+    actual: false,
+    confirmedBeforeSend: false,
+    afterAnswer: false,
+    status: 'unverified',
+    source: 'no_fast_control'
+  });
 });
 
 test('a kimi.com conversation continues on kimi.com under the kimi-com scope', async () => {

@@ -1,4 +1,4 @@
-import { normalizeChatGptModeIntent, normalizeChatGptModelIntent } from '../chatgpt-mode-intent.mjs';
+import { normalizeChatGptModeIntent } from '../chatgpt-mode-intent.mjs';
 import { parseResponseDebug, parseResponseRecovery } from '../run-store.mjs';
 import {
   runFailureFor,
@@ -10,7 +10,7 @@ import {
 } from '../run-failure.mjs';
 import { PROVIDER_ERRORS } from '../provider-errors.mjs';
 import { redactForbiddenSecrets } from '../privacy-projection.mjs';
-import { trimPreview } from './request-fields.mjs';
+import { trimOrNull, trimPreview } from './request-fields.mjs';
 
 // Turns a run's result or error into the outcome its record and tab show.
 
@@ -436,7 +436,7 @@ export const successOutcomeForResult = ({ result, op, conversationUrl, outputMan
     finishedAt: now,
     durationMs: Math.max(0, now - Number(op?.startedAt || now)),
     modeUsed: normalizeChatGptModeIntent(modeUsage.modeUsed || modeUsage.actualModeIntent, { fallback: null }),
-    modelUsed: outputManifest?.modelUsed || normalizeChatGptModelIntent(meta.modelUsed || meta.actualModelIntent, { fallback: null }),
+    modelUsed: outputManifest?.modelUsed || trimOrNull(meta.modelUsed || meta.actualModelIntent || meta.confirmedPicker?.model),
     degradedFrom: modeUsage.degradedFrom && typeof modeUsage.degradedFrom === 'object' ? modeUsage.degradedFrom : null,
     recovery: parseResponseRecovery(result?.recovery),
     outputManifest: outputManifest || null,

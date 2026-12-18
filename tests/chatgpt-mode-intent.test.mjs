@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  normalizeChatGptModelIntent,
   normalizeChatGptModeIntent,
   normalizePersistedChatGptKeyMeta,
   resolveChatGptChatProfile,
@@ -25,13 +24,21 @@ test('chatgpt-mode-intent: none is an explicit opt-out that skips fallback', () 
   assert.equal(resolveChatGptImageProfile({ modeIntent: 'none', settings: { defaultImageModeIntent: 'thinking' } }).modeIntent, null);
 });
 
-test('chatgpt-mode-intent: normalizes supported model aliases', () => {
-  assert.equal(normalizeChatGptModelIntent('gpt 5.5 pro'), 'gpt-5.5-pro');
-  assert.equal(normalizeChatGptModelIntent('5.5'), 'gpt-5.5-pro');
-  assert.equal(normalizeChatGptModelIntent('gpt_5_4_pro'), 'gpt-5.4-pro');
-  assert.equal(normalizeChatGptModelIntent('legacy pro'), 'gpt-5.4-pro');
-  assert.equal(normalizeChatGptModelIntent('unknown', { fallback: 'gpt-5.5-pro' }), 'gpt-5.5-pro');
-  assert.equal(normalizeChatGptModelIntent('unknown', { fallback: null }), null);
+test('chatgpt-mode-intent: passes live modelIntent strings through without a static allowlist and supports skipping default modeIntent', () => {
+  const astra = resolveChatGptChatProfile({
+    key: 'main',
+    modelIntent: ' GPT-6.3 Astra ',
+    skipDefaultModeIntent: true
+  });
+  assert.equal(astra.modelIntent, 'GPT-6.3 Astra');
+  assert.equal(astra.modeIntent, null);
+
+  const image = resolveChatGptImageProfile({
+    modelIntent: '  GPT-6.2 Sol  ',
+    skipDefaultModeIntent: true
+  });
+  assert.equal(image.modelIntent, 'GPT-6.2 Sol');
+  assert.equal(image.modeIntent, null);
 });
 
 test('chatgpt-mode-intent: normalizes persisted key metadata', () => {

@@ -181,6 +181,65 @@ export const HOST_DOM_COLLECTION_HELPERS_JS = String.raw`
   };
 `;
 
+// Shared page-script snippet defining `findChatGptPrompt()` across entry and
+// send evaluations so prompt candidate discovery, editability filtering, and
+// composer scoring stay in one place. Expects `visible` to be in scope unless
+// `defineVisible: true` is passed.
+export function buildFindChatGptPromptScript(promptSelector, { defineVisible = false } = {}) {
+  const promptSel = JSON.stringify(promptSelector || '');
+  return `${defineVisible ? `
+  const visible = (n) => {
+    if (!n) return false;
+    const r = n.getBoundingClientRect();
+    const style = window.getComputedStyle(n);
+    return r.width > 0 && r.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+  };` : ''}
+  const findChatGptPrompt = () => {
+    const editable = (n) => {
+      if (!n) return false;
+      if (!visible(n)) return false;
+      if (n.matches('textarea')) return !n.disabled && !n.readOnly;
+      if (n.matches('input')) return !n.disabled && !n.readOnly && !/password|search|email|url|number|tel/i.test(String(n.type || 'text'));
+      return !!n.isContentEditable || n.getAttribute('contenteditable') === 'true' || n.getAttribute('role') === 'textbox';
+    };
+    const score = (n) => {
+      const r = n.getBoundingClientRect();
+      const label = [
+        n.getAttribute('aria-label') || '',
+        n.getAttribute('placeholder') || '',
+        n.getAttribute('name') || '',
+        n.getAttribute('id') || '',
+        n.getAttribute('data-testid') || ''
+      ].join(' ').toLowerCase();
+      let s = 0;
+      if (/prompt|message|ask|chat|query|input/.test(label)) s += 80;
+      if (n.matches('textarea')) s += 50;
+      if (n.isContentEditable || n.getAttribute('contenteditable') === 'true') s += 35;
+      if (n.getAttribute('role') === 'textbox') s += 25;
+      if (r.width >= 260 && r.height >= 26) s += 20;
+      s += Math.min(180, Math.max(0, (r.width * r.height) / 2500));
+      s += Math.max(0, r.y / 8);
+      return s;
+    };
+    const base = ${promptSel} ? Array.from(document.querySelectorAll(${promptSel})) : [];
+    const fallback = Array.from(document.querySelectorAll('main textarea, main [role="textbox"], main [contenteditable="true"], textarea, [role="textbox"], [contenteditable="true"]'));
+    const seen = new Set();
+    let best = null;
+    let bestScore = -Infinity;
+    for (const n of [...base, ...fallback]) {
+      if (!n || seen.has(n)) continue;
+      seen.add(n);
+      if (!editable(n)) continue;
+      const s = score(n);
+      if (s > bestScore) {
+        bestScore = s;
+        best = n;
+      }
+    }
+    return best;
+  };`;
+}
+
 // Builds one controller run attempt with progress emission, stop checks, and
 // submission evidence tracking from run-failure.mjs.
 export function createControllerRun({ kind, step = 'navigate', onProgress = null, recordSubmission = null } = {}) {

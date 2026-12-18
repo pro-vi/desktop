@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { parseDotOperationRequest, parseDotRunFields } from '../chatgpt-recipient.mjs';
-import { normalizeChatGptModeIntent, normalizeChatGptModelIntent } from '../chatgpt-mode-intent.mjs';
+import { normalizeChatGptModeIntent } from '../chatgpt-mode-intent.mjs';
+import { hasExplicitPickerRequest, parsePickerRequest } from '../picker-contract.mjs';
 import { ensureRunArtifactsDir } from '../artifact-store.mjs';
 import { getBundle } from '../bundle-store.mjs';
 import { CONTEXT_LIMIT_CAPS, prepareQueryContext } from '../context-packer.mjs';
@@ -14,7 +15,6 @@ import {
 import {
   normalizeAbsolutePathList,
   normalizeVendorToken,
-  parseQueryPickerFields,
   positiveIntOr,
   retryModeIntentOverride,
   trimOrNull,
@@ -161,36 +161,61 @@ export const logicalQueryRequest = ({
   imageGeneration,
   modeIntent,
   modelIntent,
+  pickerIntent = null,
   oneShot = false,
   isChatGpt = !oneShot
-}) => ({
-  prompt: String(prompt || ''),
-  promptPrefix: String(promptPrefix || ''),
-  attachments: Array.isArray(attachments) ? attachments.map(String) : [],
-  contextPaths: Array.isArray(contextPaths) ? contextPaths.map(String) : [],
-  bundleName: String(bundleName || '').trim() || null,
-  timeoutMs: Number(timeoutMs) || null,
-  source: String(source || 'http'),
-  fireAndForget: !!fireAndForget,
-  ...(Object.prototype.hasOwnProperty.call(body || {}, 'liveSourceId')
-    ? { liveSourceId: String(body.liveSourceId || '').trim() }
-    : {}),
-  key: body?.key ? String(body.key).trim() : null,
-  tabId: body?.tabId ? String(body.tabId).trim() : null,
-  vendorId: body?.vendorId ? String(body.vendorId).trim() : (body?.model ? String(body.model).trim() : null),
-  model: body?.model ? String(body.model).trim() : null,
-  chatUrl: String(chatUrl || '').trim() || null,
-  projectUrl: String(projectUrl || '').trim() || null,
-  imageGeneration: !!imageGeneration,
-  ...(!isChatGpt && imageGeneration && body?.maxImages !== undefined ? { maxImages: positiveIntOr(body.maxImages, 6, 50) } : {}),
-  ...(Object.hasOwn(body || {}, 'effort') && body.effort !== undefined ? { effort: body.effort } : {}),
-  ...(Object.hasOwn(body || {}, 'surface') && body.surface !== undefined ? { surface: body.surface } : {}),
-  ...(Object.hasOwn(body || {}, 'fast') && body.fast !== undefined ? { fast: body.fast } : {}),
-  ...(trimOrNull(body?.profileScopeId) ? { profileScopeId: trimOrNull(body.profileScopeId) } : {}),
-  // Non-ChatGPT providers use their own picker vocabulary; ChatGPT normalization would drop it.
-  modeIntent: !isChatGpt ? trimOrNull(modeIntent) : normalizeChatGptModeIntent(modeIntent, { fallback: null }),
-  modelIntent: !isChatGpt ? trimOrNull(modelIntent) : (normalizeChatGptModelIntent(modelIntent, { fallback: null }) || trimOrNull(modelIntent))
-});
+}) => {
+  const normalizedMode = !isChatGpt ? trimOrNull(modeIntent) : normalizeChatGptModeIntent(modeIntent, { fallback: null });
+  const normalizedModel = trimOrNull(modelIntent ?? pickerIntent?.model);
+  const normalizedPicker = pickerIntent
+    ? {
+        model: normalizedModel,
+        effort: pickerIntent.effort ?? null,
+        surface: pickerIntent.surface ?? null,
+        fast: pickerIntent.fast ?? null,
+        optOut: pickerIntent.optOut === true,
+        legacyModeIntent: normalizedMode
+      }
+    : parsePickerRequest({
+        ...(body && typeof body === 'object' ? {
+          effort: body.effort,
+          surface: body.surface,
+          fast: body.fast,
+          pickerIntent: body.pickerIntent
+        } : {}),
+        modelIntent: normalizedModel,
+        modeIntent: normalizedMode
+      });
+  return {
+    prompt: String(prompt || ''),
+    promptPrefix: String(promptPrefix || ''),
+    attachments: Array.isArray(attachments) ? attachments.map(String) : [],
+    contextPaths: Array.isArray(contextPaths) ? contextPaths.map(String) : [],
+    bundleName: String(bundleName || '').trim() || null,
+    timeoutMs: Number(timeoutMs) || null,
+    source: String(source || 'http'),
+    fireAndForget: !!fireAndForget,
+    ...(Object.prototype.hasOwnProperty.call(body || {}, 'liveSourceId')
+      ? { liveSourceId: String(body.liveSourceId || '').trim() }
+      : {}),
+    key: body?.key ? String(body.key).trim() : null,
+    tabId: body?.tabId ? String(body.tabId).trim() : null,
+    vendorId: body?.vendorId ? String(body.vendorId).trim() : (body?.model ? String(body.model).trim() : null),
+    model: body?.model ? String(body.model).trim() : null,
+    chatUrl: String(chatUrl || '').trim() || null,
+    projectUrl: String(projectUrl || '').trim() || null,
+    imageGeneration: !!imageGeneration,
+    ...(!isChatGpt && imageGeneration && body?.maxImages !== undefined ? { maxImages: positiveIntOr(body.maxImages, 6, 50) } : {}),
+    ...(normalizedPicker.effort !== null ? { effort: normalizedPicker.effort } : {}),
+    ...(normalizedPicker.surface !== null ? { surface: normalizedPicker.surface } : {}),
+    ...(normalizedPicker.fast !== null ? { fast: normalizedPicker.fast } : {}),
+    pickerIntent: normalizedPicker,
+    ...(trimOrNull(body?.profileScopeId) ? { profileScopeId: trimOrNull(body.profileScopeId) } : {}),
+    // Non-ChatGPT providers use their own picker vocabulary; ChatGPT normalization would drop it.
+    modeIntent: normalizedMode,
+    modelIntent: normalizedModel
+  };
+};
 
 export const logicalResearchRequest = ({
   body,
@@ -216,7 +241,7 @@ export const logicalResearchRequest = ({
   vendorId: 'chatgpt',
   projectUrl: String(projectUrl || '').trim() || null,
   modeIntent: normalizeChatGptModeIntent(modeIntent, { fallback: null }),
-  modelIntent: normalizeChatGptModelIntent(modelIntent, { fallback: null })
+  modelIntent: trimOrNull(modelIntent)
 });
 
 export const materializedReplay = ({ packed, timeoutMs, kind = 'query' }) => ({
@@ -405,7 +430,7 @@ export function createQueryRun({
     maxImages = undefined,
     modeIntent = null,
     modelIntent = null,
-    pickerFields = {},
+    pickerIntent = null,
     entryTarget = null,
     savedConversationUrl = null,
     effectiveProjectUrl = null,
@@ -500,7 +525,12 @@ export function createQueryRun({
         ...(effectiveScopeId ? { expectedProfileScopeId: effectiveScopeId } : {}),
         modeIntent,
         modelIntent,
-        ...pickerFields,
+        ...(pickerIntent ? {
+          pickerIntent,
+          ...(pickerIntent.effort !== null ? { effort: pickerIntent.effort } : {}),
+          ...(pickerIntent.surface !== null ? { surface: pickerIntent.surface } : {}),
+          ...(pickerIntent.fast !== null ? { fast: pickerIntent.fast } : {})
+        } : {}),
         durableObservation: true
       }));
       noteProviderReturned(op);
@@ -726,10 +756,36 @@ export function createQueryRun({
     const originalConversationUrl = hasLiveContinuation
       ? liveContinuationUrl
       : original.conversationUrl || (imageGeneration ? null : savedMeta?.conversationUrl || null);
+    const storedPickerIntent = original.logicalRequest?.pickerIntent
+      ? parsePickerRequest({ pickerIntent: original.logicalRequest.pickerIntent })
+      : parsePickerRequest({
+          modelIntent: original.modelIntent || original.logicalRequest?.modelIntent || null,
+          effort: original.logicalRequest?.effort,
+          surface: original.logicalRequest?.surface,
+          fast: original.logicalRequest?.fast,
+          modeIntent: original.modeIntent || original.logicalRequest?.modeIntent || null
+        });
+    const hasStoredExplicitPicker = storedPickerIntent.optOut || hasExplicitPickerRequest(storedPickerIntent);
     const retryModeIntent = modeIntentOverride !== undefined
       ? modeIntentOverride
-      : original.modeIntent || original.logicalRequest?.modeIntent || savedMeta?.modeIntent || null;
-    const originalModelIntent = original.modelIntent || original.logicalRequest?.modelIntent || null;
+      : hasStoredExplicitPicker
+        ? (original.modeIntent || original.logicalRequest?.modeIntent || storedPickerIntent.legacyModeIntent || null)
+        : (original.modeIntent || original.logicalRequest?.modeIntent || savedMeta?.modeIntent || null);
+    const retryOptedOut = modeIntentOverride === null;
+    const originalModelIntent = retryOptedOut
+      ? null
+      : (original.modelIntent || original.logicalRequest?.modelIntent || storedPickerIntent.model || null);
+    const retryPickerIntent = retryOptedOut
+      ? parsePickerRequest({ modeIntent: 'none' })
+      : parsePickerRequest({
+          modelIntent: originalModelIntent,
+          effort: storedPickerIntent.effort,
+          surface: storedPickerIntent.surface,
+          fast: storedPickerIntent.fast,
+          modeIntent: modeIntentOverride !== undefined
+            ? retryModeIntent
+            : (storedPickerIntent.optOut ? 'none' : retryModeIntent)
+        });
     const replay = original.materializedReplay || null;
     if (!replay?.prompt) throw new Error('run_not_retryable');
     const nextKind = String(original.kind || replay.kind || 'query').trim() || 'query';
@@ -788,7 +844,11 @@ export function createQueryRun({
           projectUrl: originalProjectUrl,
           conversationUrl: originalConversationUrl,
           modeIntent: retryModeIntent,
-          modelIntent: originalModelIntent
+          modelIntent: originalModelIntent,
+          pickerIntent: retryPickerIntent,
+          ...(retryPickerIntent.effort !== null ? { effort: retryPickerIntent.effort } : (retryOptedOut ? { effort: null } : {})),
+          ...(retryPickerIntent.surface !== null ? { surface: retryPickerIntent.surface } : (retryOptedOut ? { surface: null } : {})),
+          ...(retryPickerIntent.fast !== null ? { fast: retryPickerIntent.fast } : (retryOptedOut ? { fast: null } : {}))
         },
         show
       });
@@ -837,7 +897,11 @@ export function createQueryRun({
           vendorId: tabMeta?.vendorId || original.vendorId || null,
           projectUrl: originalProjectUrl,
           modeIntent: retryModeIntent,
-          modelIntent: originalModelIntent
+          modelIntent: originalModelIntent,
+          pickerIntent: retryPickerIntent,
+          ...(retryPickerIntent.effort !== null ? { effort: retryPickerIntent.effort } : (retryOptedOut ? { effort: null } : {})),
+          ...(retryPickerIntent.surface !== null ? { surface: retryPickerIntent.surface } : (retryOptedOut ? { surface: null } : {})),
+          ...(retryPickerIntent.fast !== null ? { fast: retryPickerIntent.fast } : (retryOptedOut ? { fast: null } : {}))
         },
         materializedReplay: {
           kind: nextKind,
@@ -869,7 +933,6 @@ export function createQueryRun({
       const controller = tabs.getControllerById(tabId);
       const effectiveVendorId = normalizeVendorToken(tabMeta?.vendorId || original.vendorId || 'chatgpt');
       const isChatGpt = effectiveVendorId === 'chatgpt';
-      const retryPickerFields = parseQueryPickerFields(original.logicalRequest);
       const retryProfileScopeId = resolveOptionalProfileScope(original.logicalRequest?.profileScopeId);
       const retryTargetConversationUrl =
         originalConversationUrl ||
@@ -906,7 +969,7 @@ export function createQueryRun({
           maxImages: original.logicalRequest?.maxImages,
           modeIntent: retryModeIntent,
           modelIntent: originalModelIntent,
-          pickerFields: retryPickerFields,
+          pickerIntent: retryPickerIntent,
           savedConversationUrl: retryTargetConversationUrl,
           effectiveProjectUrl: isChatGpt ? originalProjectUrl : null,
           effectiveKey,

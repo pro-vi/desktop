@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
   HOST_DOM_COLLECTION_HELPERS_JS,
+  buildFindChatGptPromptScript,
   chatSurfaceActivationError,
   chatgptComposerSurface,
   clipText,
@@ -13,6 +14,7 @@ import {
   sleep
 } from './page.mjs';
 import { CHATGPT_MODE_PICKER_PRIMITIVES_JS } from '../../chatgpt-ui-primitives.mjs';
+import { promptDeliveryFor } from '../../provider-core.mjs';
 import { recordSendAcknowledged, recordSendGesture } from '../../run-failure.mjs';
 
 const PROMPT_DELIVERY_READ_TIMEOUT_MS = 2_000;
@@ -27,12 +29,6 @@ export const DEEP_RESEARCH_INLINE_SELECTION_SELECTOR = [
   '[data-prompt-link-href="app://connector_openai_deep_research"]'
 ].join(', ');
 
-// Letters and digits only, so markdown rendering, list bullets and line
-// breaks in the recorded user turn do not count as differences.
-function letterCore(text) {
-  return String(text || '').replace(/[^\p{L}\p{N}]+/gu, '');
-}
-
 export async function openComposerAction(
   page,
   run,
@@ -44,7 +40,6 @@ export async function openComposerAction(
   const buttonSel = JSON.stringify(page.selectors.composerMenuButton || '');
   const menuSel = JSON.stringify(page.selectors.composerMenu || page.selectors.researchModeMenu || '');
   const itemSel = JSON.stringify(page.selectors.composerMenuItem || '');
-  const promptSel = JSON.stringify(page.selectors.promptTextarea || '');
   const legacyResearchButtonSel = JSON.stringify(page.selectors.researchModeButton || '');
   const legacyResearchOptionSel = JSON.stringify(page.selectors.researchModeOption || '');
   const start = Date.now();
@@ -59,32 +54,6 @@ export async function openComposerAction(
         const allowClick = ${allowClick ? 'true' : 'false'};
         const hasClickedMenuButton = ${lastClickAt > 0 ? 'true' : 'false'};
         ${HOST_DOM_COLLECTION_HELPERS_JS}
-        const editable = (n) => {
-          if (!n) return false;
-          if (!visible(n)) return false;
-          if (n.matches('textarea')) return !n.disabled && !n.readOnly;
-          if (n.matches('input')) return !n.disabled && !n.readOnly && !/password|search|email|url|number|tel/i.test(String(n.type || 'text'));
-          return !!n.isContentEditable || n.getAttribute('contenteditable') === 'true' || n.getAttribute('role') === 'textbox';
-        };
-        const scorePrompt = (n) => {
-          const r = n.getBoundingClientRect();
-          const label = [
-            n.getAttribute('aria-label') || '',
-            n.getAttribute('placeholder') || '',
-            n.getAttribute('name') || '',
-            n.getAttribute('id') || '',
-            n.getAttribute('data-testid') || ''
-          ].join(' ').toLowerCase();
-          let s = 0;
-          if (/prompt|message|ask|chat|query|input/.test(label)) s += 80;
-          if (n.matches('textarea')) s += 50;
-          if (n.isContentEditable || n.getAttribute('contenteditable') === 'true') s += 35;
-          if (n.getAttribute('role') === 'textbox') s += 25;
-          if (r.width >= 260 && r.height >= 26) s += 20;
-          s += Math.min(180, Math.max(0, (r.width * r.height) / 2500));
-          s += Math.max(0, r.y / 8);
-          return s;
-        };
         const labelOf = (n) =>
           [
             n?.getAttribute?.('aria-label') || '',
@@ -93,25 +62,8 @@ export async function openComposerAction(
             n?.id || '',
             n?.textContent || ''
           ].join(' ').replace(/\\s+/g, ' ').trim().toLowerCase();
-        const promptCandidates = Array.from(document.querySelectorAll(${promptSel}));
-        const promptFallback = Array.from(document.querySelectorAll('main textarea, main [role="textbox"], main [contenteditable="true"], textarea, [role="textbox"], [contenteditable="true"]'));
-        const promptPool = [];
-        const seenPrompt = new Set();
-        for (const n of [...promptCandidates, ...promptFallback]) {
-          if (!n || seenPrompt.has(n)) continue;
-          seenPrompt.add(n);
-          promptPool.push(n);
-        }
-        let prompt = null;
-        let bestPrompt = -Infinity;
-        for (const n of promptPool) {
-          if (!editable(n)) continue;
-          const s = scorePrompt(n);
-          if (s > bestPrompt) {
-            bestPrompt = s;
-            prompt = n;
-          }
-        }
+        ${buildFindChatGptPromptScript(page.selectors.promptTextarea)}
+        const prompt = findChatGptPrompt();
         const composerRoot =
           prompt?.closest('form') ||
           prompt?.closest('[data-testid*="composer" i], [data-testid*="prompt" i], [data-testid*="chat-input" i], [aria-label*="message" i], [aria-label*="prompt" i]') ||
@@ -347,58 +299,9 @@ async function focusPromptImpl(
   { phase = null, clickPrompt = true, expectedPrompt = null, replacePrompt = null } = {}
 ) {
   if (phase) await run.progress({ phase });
-  const sel = JSON.stringify(page.selectors.promptTextarea);
   const focusScript = `(() => {
-      const visible = (n) => {
-        const r = n.getBoundingClientRect();
-        const style = window.getComputedStyle(n);
-        return r.width > 0 && r.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
-      };
-      const editable = (n) => {
-        if (!n) return false;
-        if (!visible(n)) return false;
-        if (n.matches('textarea')) return !n.disabled && !n.readOnly;
-        if (n.matches('input')) return !n.disabled && !n.readOnly && !/password|search|email|url|number|tel/i.test(String(n.type || 'text'));
-        return !!n.isContentEditable || n.getAttribute('contenteditable') === 'true' || n.getAttribute('role') === 'textbox';
-      };
-      const score = (n) => {
-        const r = n.getBoundingClientRect();
-        const label = [
-          n.getAttribute('aria-label') || '',
-          n.getAttribute('placeholder') || '',
-          n.getAttribute('name') || '',
-          n.getAttribute('id') || '',
-          n.getAttribute('data-testid') || ''
-        ].join(' ').toLowerCase();
-        let s = 0;
-        if (/prompt|message|ask|chat|query|input/.test(label)) s += 80;
-        if (n.matches('textarea')) s += 50;
-        if (n.isContentEditable || n.getAttribute('contenteditable') === 'true') s += 35;
-        if (n.getAttribute('role') === 'textbox') s += 25;
-        if (r.width >= 260 && r.height >= 26) s += 20;
-        s += Math.min(180, Math.max(0, (r.width * r.height) / 2500));
-        s += Math.max(0, r.y / 8); // lower on page is more likely the composer
-        return s;
-      };
-      const base = Array.from(document.querySelectorAll(${sel}));
-      const fallback = Array.from(document.querySelectorAll('main textarea, main [role=\"textbox\"], main [contenteditable=\"true\"], textarea, [role=\"textbox\"], [contenteditable=\"true\"]'));
-      const candidates = [];
-      const seen = new Set();
-      for (const n of [...base, ...fallback]) {
-        if (!n || seen.has(n)) continue;
-        seen.add(n);
-        candidates.push(n);
-      }
-      let el = null;
-      let best = -Infinity;
-      for (const n of candidates) {
-        if (!editable(n)) continue;
-        const s = score(n);
-        if (s > best) {
-          best = s;
-          el = n;
-        }
-      }
+      ${buildFindChatGptPromptScript(page.selectors.promptTextarea, { defineVisible: true })}
+      const el = findChatGptPrompt();
       if (!el) return { ok:false, error:'missing_prompt_textarea' };
       el.focus();
       if (document.activeElement !== el && !el.contains(document.activeElement)) {
@@ -520,9 +423,9 @@ export async function typePrompt(page, run, prompt, { clickPrompt = true } = {})
 // showed the line (probe 2026-09-23), so delivery is judged from the user
 // turn ChatGPT recorded. Each prompt line is checked on its own, so text the
 // page adds inside the turn, such as a code block's copy label, is ignored.
-export async function readPromptDelivery(page, prompt) {
+export async function readLastUserMessageText(page) {
   let timeoutId = null;
-  const recorded = await Promise.race([
+  return await Promise.race([
     page.eval(`(async () => {
         const expandUserMessages = ${expandChatGptUserMessages.toString()};
         const turns = document.querySelectorAll('[data-message-author-role="user"], [data-chatgpt-search-unit-key$=":user"]');
@@ -534,23 +437,11 @@ export async function readPromptDelivery(page, prompt) {
       timeoutId = setTimeout(() => resolve(null), PROMPT_DELIVERY_READ_TIMEOUT_MS);
     })
   ]).finally(() => clearTimeout(timeoutId));
-  if (typeof recorded !== 'string') return { checked: false };
-  const core = letterCore(recorded);
-  const missing = String(prompt || '')
-    .split('\n')
-    .map((text, index) => ({ text, lineNumber: index + 1 }))
-    .filter(({ text }) => letterCore(text) && !core.includes(letterCore(text)));
-  return {
-    checked: true,
-    complete: missing.length === 0,
-    missingLineCount: missing.length,
-    firstMissingLine: missing.length ? clipText(missing[0].text, 160) : null,
-    firstMissingLineNumber: missing[0]?.lineNumber ?? null,
-    lastMissingLineNumber: missing.at(-1)?.lineNumber ?? null,
-    // The full bounded list, so a lost-line pattern is answerable from the
-    // run record alone instead of only the page that was live at the time.
-    missingLines: missing.slice(0, 10).map(({ text }) => clipText(text, 160))
-  };
+}
+
+export async function readPromptDelivery(page, prompt) {
+  const recorded = await readLastUserMessageText(page);
+  return promptDeliveryFor(prompt, recorded);
 }
 
 export async function typePromptAfterInlineResearchSelection(page, run, prompt) {
@@ -615,7 +506,6 @@ async function waitForSendSignal(
 ) {
   const stopSel = JSON.stringify(page.selectors.stopButton);
   const sendSel = JSON.stringify(page.selectors.sendButton);
-  const promptSel = JSON.stringify(page.selectors.promptTextarea);
   const freshStopCountExpr = freshStopCountScript(preSendStopToken);
   let deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -633,51 +523,8 @@ async function waitForSendSignal(
         const send = Array.from(document.querySelectorAll(${sendSel})).find(visible);
         const sendDisabled = !!send && !!send.disabled;
 
-        const editable = (n) => {
-          if (!n) return false;
-          if (!visible(n)) return false;
-          if (n.matches('textarea')) return !n.disabled && !n.readOnly;
-          if (n.matches('input')) return !n.disabled && !n.readOnly && !/password|search|email|url|number|tel/i.test(String(n.type || 'text'));
-          return !!n.isContentEditable || n.getAttribute('contenteditable') === 'true' || n.getAttribute('role') === 'textbox';
-        };
-        const score = (n) => {
-          const r = n.getBoundingClientRect();
-          const label = [
-            n.getAttribute('aria-label') || '',
-            n.getAttribute('placeholder') || '',
-            n.getAttribute('name') || '',
-            n.getAttribute('id') || '',
-            n.getAttribute('data-testid') || ''
-          ].join(' ').toLowerCase();
-          let s = 0;
-          if (/prompt|message|ask|chat|query|input/.test(label)) s += 80;
-          if (n.matches('textarea')) s += 50;
-          if (n.isContentEditable || n.getAttribute('contenteditable') === 'true') s += 35;
-          if (n.getAttribute('role') === 'textbox') s += 25;
-          if (r.width >= 260 && r.height >= 26) s += 20;
-          s += Math.min(180, Math.max(0, (r.width * r.height) / 2500));
-          s += Math.max(0, r.y / 8);
-          return s;
-        };
-        const promptCandidates = Array.from(document.querySelectorAll(${promptSel}));
-        const fallback = Array.from(document.querySelectorAll('main textarea, main [role=\"textbox\"], main [contenteditable=\"true\"], textarea, [role=\"textbox\"], [contenteditable=\"true\"]'));
-        const uniq = [];
-        const seen = new Set();
-        for (const n of [...promptCandidates, ...fallback]) {
-          if (!n || seen.has(n)) continue;
-          seen.add(n);
-          uniq.push(n);
-        }
-        let prompt = null;
-        let best = -Infinity;
-        for (const n of uniq) {
-          if (!editable(n)) continue;
-          const s = score(n);
-          if (s > best) {
-            best = s;
-            prompt = n;
-          }
-        }
+        ${buildFindChatGptPromptScript(page.selectors.promptTextarea)}
+        const prompt = findChatGptPrompt();
         let promptLen = -1;
         if (prompt?.matches('textarea, input')) {
           promptLen = String(prompt.value || '').trim().length;
@@ -762,13 +609,6 @@ async function clickSendImpl(page, run, { submitReadyTimeoutMs = 180_000, assert
         return r.width > 0 && r.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
       };
       const disabled = (n) => !!n.disabled || String(n.getAttribute('aria-disabled') || '').toLowerCase() === 'true';
-      const editable = (n) => {
-        if (!n) return false;
-        if (!visible(n)) return false;
-        if (n.matches('textarea')) return !n.disabled && !n.readOnly;
-        if (n.matches('input')) return !n.disabled && !n.readOnly && !/password|search|email|url|number|tel/i.test(String(n.type || 'text'));
-        return !!n.isContentEditable || n.getAttribute('contenteditable') === 'true' || n.getAttribute('role') === 'textbox';
-      };
       const labelOf = (n) =>
         [
           n.getAttribute('aria-label') || '',
@@ -800,51 +640,11 @@ async function clickSendImpl(page, run, { submitReadyTimeoutMs = 180_000, assert
         const label = labelOf(n);
         return n.matches(${sendSel}) || /send|submit|run|go|ask|reply/.test(label);
       };
-      const promptScore = (n) => {
-        const r = n.getBoundingClientRect();
-        const label = [
-          n.getAttribute('aria-label') || '',
-          n.getAttribute('placeholder') || '',
-          n.getAttribute('name') || '',
-          n.getAttribute('id') || '',
-          n.getAttribute('data-testid') || ''
-        ].join(' ').toLowerCase();
-        let s = 0;
-        if (/prompt|message|ask|chat|query|input/.test(label)) s += 80;
-        if (n.matches('textarea')) s += 50;
-        if (n.isContentEditable || n.getAttribute('contenteditable') === 'true') s += 35;
-        if (n.getAttribute('role') === 'textbox') s += 25;
-        if (r.width >= 260 && r.height >= 26) s += 20;
-        s += Math.min(180, Math.max(0, (r.width * r.height) / 2500));
-        s += Math.max(0, r.y / 8);
-        return s;
-      };
-      const pickPrompt = () => {
-        const base = Array.from(document.querySelectorAll(${JSON.stringify(page.selectors.promptTextarea)}));
-        const fallback = Array.from(document.querySelectorAll('main textarea, main [role=\"textbox\"], main [contenteditable=\"true\"], textarea, [role=\"textbox\"], [contenteditable=\"true\"]'));
-        const candidates = [];
-        const seen = new Set();
-        for (const n of [...base, ...fallback]) {
-          if (!n || seen.has(n)) continue;
-          seen.add(n);
-          candidates.push(n);
-        }
-        let best = null;
-        let bestScore = -Infinity;
-        for (const n of candidates) {
-          if (!editable(n)) continue;
-          const s = promptScore(n);
-          if (s > bestScore) {
-            bestScore = s;
-            best = n;
-          }
-        }
-        return best;
-      };
+      ${buildFindChatGptPromptScript(page.selectors.promptTextarea)}
       const stopNodes = Array.from(document.querySelectorAll(${stopSel})).filter(visible);
       const stopCount = stopNodes.length;
       ${recordPreSendStopControlsScript(preSendStopToken)}
-      const prompt = pickPrompt();
+      const prompt = findChatGptPrompt();
       ${CHATGPT_MODE_PICKER_PRIMITIVES_JS}
       ${chatgptComposerSurface.toString()}
       if (host === 'chatgpt.com') {
@@ -982,58 +782,9 @@ async function clickSendImpl(page, run, { submitReadyTimeoutMs = 180_000, assert
     await recordSendGesture(run);
     run.throwIfStopRequested();
     const submitted = await page.eval(`(() => {
-        const visible = (n) => {
-          if (!n) return false;
-          const r = n.getBoundingClientRect();
-          const style = window.getComputedStyle(n);
-          return r.width > 0 && r.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
-        };
+        ${buildFindChatGptPromptScript(page.selectors.promptTextarea, { defineVisible: true })}
         const disabled = (n) => !!n.disabled || String(n.getAttribute('aria-disabled') || '').toLowerCase() === 'true';
-        const editable = (n) => {
-          if (!n) return false;
-          if (!visible(n)) return false;
-          if (n.matches('textarea')) return !n.disabled && !n.readOnly;
-          if (n.matches('input')) return !n.disabled && !n.readOnly && !/password|search|email|url|number|tel/i.test(String(n.type || 'text'));
-          return !!n.isContentEditable || n.getAttribute('contenteditable') === 'true' || n.getAttribute('role') === 'textbox';
-        };
-        const score = (n) => {
-          const r = n.getBoundingClientRect();
-          const label = [
-            n.getAttribute('aria-label') || '',
-            n.getAttribute('placeholder') || '',
-            n.getAttribute('name') || '',
-            n.getAttribute('id') || '',
-            n.getAttribute('data-testid') || ''
-          ].join(' ').toLowerCase();
-          let s = 0;
-          if (/prompt|message|ask|chat|query|input/.test(label)) s += 80;
-          if (n.matches('textarea')) s += 50;
-          if (n.isContentEditable || n.getAttribute('contenteditable') === 'true') s += 35;
-          if (n.getAttribute('role') === 'textbox') s += 25;
-          if (r.width >= 260 && r.height >= 26) s += 20;
-          s += Math.min(180, Math.max(0, (r.width * r.height) / 2500));
-          s += Math.max(0, r.y / 8);
-          return s;
-        };
-        const promptCandidates = Array.from(document.querySelectorAll(${JSON.stringify(page.selectors.promptTextarea)}));
-        const fallback = Array.from(document.querySelectorAll('main textarea, main [role=\"textbox\"], main [contenteditable=\"true\"], textarea, [role=\"textbox\"], [contenteditable=\"true\"]'));
-        const uniq = [];
-        const seen = new Set();
-        for (const n of [...promptCandidates, ...fallback]) {
-          if (!n || seen.has(n)) continue;
-          seen.add(n);
-          uniq.push(n);
-        }
-        let prompt = null;
-        let best = -Infinity;
-        for (const n of uniq) {
-          if (!editable(n)) continue;
-          const s = score(n);
-          if (s > best) {
-            best = s;
-            prompt = n;
-          }
-        }
+        const prompt = findChatGptPrompt();
         ${CHATGPT_MODE_PICKER_PRIMITIVES_JS}
         ${chatgptComposerSurface.toString()}
         if (${page.vendorId === 'chatgpt'} || location.hostname === 'chatgpt.com') {
@@ -1115,59 +866,9 @@ async function clickSendImpl(page, run, { submitReadyTimeoutMs = 180_000, assert
     await recordSendGesture(run);
     run.throwIfStopRequested();
     const submitAttempt = await page.eval(`(() => {
-        const visible = (n) => {
-          if (!n) return false;
-          const r = n.getBoundingClientRect();
-          const style = window.getComputedStyle(n);
-          return r.width > 0 && r.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
-        };
+        ${buildFindChatGptPromptScript(page.selectors.promptTextarea, { defineVisible: true })}
         const disabled = (n) => !!n.disabled || String(n.getAttribute('aria-disabled') || '').toLowerCase() === 'true';
-        const editable = (n) => {
-          if (!n) return false;
-          if (!visible(n)) return false;
-          if (n.matches('textarea')) return !n.disabled && !n.readOnly;
-          if (n.matches('input')) return !n.disabled && !n.readOnly && !/password|search|email|url|number|tel/i.test(String(n.type || 'text'));
-          return !!n.isContentEditable || n.getAttribute('contenteditable') === 'true' || n.getAttribute('role') === 'textbox';
-        };
-        const score = (n) => {
-          const r = n.getBoundingClientRect();
-          const label = [
-            n.getAttribute('aria-label') || '',
-            n.getAttribute('placeholder') || '',
-            n.getAttribute('name') || '',
-            n.getAttribute('id') || '',
-            n.getAttribute('data-testid') || ''
-          ].join(' ').toLowerCase();
-          let s = 0;
-          if (/prompt|message|ask|chat|query|input/.test(label)) s += 80;
-          if (n.matches('textarea')) s += 50;
-          if (n.isContentEditable || n.getAttribute('contenteditable') === 'true') s += 35;
-          if (n.getAttribute('role') === 'textbox') s += 25;
-          if (r.width >= 260 && r.height >= 26) s += 20;
-          s += Math.min(180, Math.max(0, (r.width * r.height) / 2500));
-          s += Math.max(0, r.y / 8);
-          return s;
-        };
-        const promptCandidates = Array.from(document.querySelectorAll(${JSON.stringify(page.selectors.promptTextarea)}));
-        const fallback = Array.from(document.querySelectorAll('main textarea, main [role=\"textbox\"], main [contenteditable=\"true\"], textarea, [role=\"textbox\"], [contenteditable=\"true\"]'));
-        const uniq = [];
-        const seen = new Set();
-        for (const n of [...promptCandidates, ...fallback]) {
-          if (!n || seen.has(n)) continue;
-          seen.add(n);
-          uniq.push(n);
-        }
-        let prompt = null;
-        let best = -Infinity;
-        for (const n of uniq) {
-          if (!editable(n)) continue;
-          const s = score(n);
-          if (s > best) {
-            best = s;
-            prompt = n;
-          }
-        }
-        prompt = prompt || document.activeElement;
+        const prompt = findChatGptPrompt() || document.activeElement;
         ${CHATGPT_MODE_PICKER_PRIMITIVES_JS}
         ${chatgptComposerSurface.toString()}
         if (${page.vendorId === 'chatgpt'} || location.hostname === 'chatgpt.com') {
@@ -1228,57 +929,8 @@ async function clickSendImpl(page, run, { submitReadyTimeoutMs = 180_000, assert
     }
 
     await page.eval(`(() => {
-        const visible = (n) => {
-          if (!n) return false;
-          const r = n.getBoundingClientRect();
-          const style = window.getComputedStyle(n);
-          return r.width > 0 && r.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
-        };
-        const editable = (n) => {
-          if (!n) return false;
-          if (!visible(n)) return false;
-          if (n.matches('textarea')) return !n.disabled && !n.readOnly;
-          if (n.matches('input')) return !n.disabled && !n.readOnly && !/password|search|email|url|number|tel/i.test(String(n.type || 'text'));
-          return !!n.isContentEditable || n.getAttribute('contenteditable') === 'true' || n.getAttribute('role') === 'textbox';
-        };
-        const score = (n) => {
-          const r = n.getBoundingClientRect();
-          const label = [
-            n.getAttribute('aria-label') || '',
-            n.getAttribute('placeholder') || '',
-            n.getAttribute('name') || '',
-            n.getAttribute('id') || '',
-            n.getAttribute('data-testid') || ''
-          ].join(' ').toLowerCase();
-          let s = 0;
-          if (/prompt|message|ask|chat|query|input/.test(label)) s += 80;
-          if (n.matches('textarea')) s += 50;
-          if (n.isContentEditable || n.getAttribute('contenteditable') === 'true') s += 35;
-          if (n.getAttribute('role') === 'textbox') s += 25;
-          if (r.width >= 260 && r.height >= 26) s += 20;
-          s += Math.min(180, Math.max(0, (r.width * r.height) / 2500));
-          s += Math.max(0, r.y / 8);
-          return s;
-        };
-        const promptCandidates = Array.from(document.querySelectorAll(${JSON.stringify(page.selectors.promptTextarea)}));
-        const fallback = Array.from(document.querySelectorAll('main textarea, main [role=\"textbox\"], main [contenteditable=\"true\"], textarea, [role=\"textbox\"], [contenteditable=\"true\"]'));
-        const uniq = [];
-        const seen = new Set();
-        for (const n of [...promptCandidates, ...fallback]) {
-          if (!n || seen.has(n)) continue;
-          seen.add(n);
-          uniq.push(n);
-        }
-        let prompt = null;
-        let best = -Infinity;
-        for (const n of uniq) {
-          if (!editable(n)) continue;
-          const s = score(n);
-          if (s > best) {
-            best = s;
-            prompt = n;
-          }
-        }
+        ${buildFindChatGptPromptScript(page.selectors.promptTextarea, { defineVisible: true })}
+        const prompt = findChatGptPrompt();
         prompt?.focus?.();
         return !!prompt;
       })()`);
@@ -1388,57 +1040,8 @@ async function attachFilesImpl(page, run, files, diagnostics) {
         const bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0));
         dt.items.add(new File([bytes], name, { type: mime, lastModified: Date.now() }));
       }
-      const visible = (n) => {
-        if (!n) return false;
-        const r = n.getBoundingClientRect();
-        const style = window.getComputedStyle(n);
-        return r.width > 0 && r.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
-      };
-      const editable = (n) => {
-        if (!n) return false;
-        if (!visible(n)) return false;
-        if (n.matches('textarea')) return !n.disabled && !n.readOnly;
-        if (n.matches('input')) return !n.disabled && !n.readOnly && !/password|search|email|url|number|tel/i.test(String(n.type || 'text'));
-        return !!n.isContentEditable || n.getAttribute('contenteditable') === 'true' || n.getAttribute('role') === 'textbox';
-      };
-      const scorePrompt = (n) => {
-        const r = n.getBoundingClientRect();
-        const label = [
-          n.getAttribute('aria-label') || '',
-          n.getAttribute('placeholder') || '',
-          n.getAttribute('name') || '',
-          n.getAttribute('id') || '',
-          n.getAttribute('data-testid') || ''
-        ].join(' ').toLowerCase();
-        let s = 0;
-        if (/prompt|message|ask|chat|query|input/.test(label)) s += 80;
-        if (n.matches('textarea')) s += 50;
-        if (n.isContentEditable || n.getAttribute('contenteditable') === 'true') s += 35;
-        if (n.getAttribute('role') === 'textbox') s += 25;
-        if (r.width >= 260 && r.height >= 26) s += 20;
-        s += Math.min(180, Math.max(0, (r.width * r.height) / 2500));
-        s += Math.max(0, r.y / 8);
-        return s;
-      };
-      const promptCandidates = Array.from(document.querySelectorAll(${JSON.stringify(page.selectors.promptTextarea)}));
-      const promptFallback = Array.from(document.querySelectorAll('main textarea, main [role=\"textbox\"], main [contenteditable=\"true\"], textarea, [role=\"textbox\"], [contenteditable=\"true\"]'));
-      const promptPool = [];
-      const seenPrompt = new Set();
-      for (const n of [...promptCandidates, ...promptFallback]) {
-        if (!n || seenPrompt.has(n)) continue;
-        seenPrompt.add(n);
-        promptPool.push(n);
-      }
-      let prompt = null;
-      let bestPrompt = -Infinity;
-      for (const n of promptPool) {
-        if (!editable(n)) continue;
-        const s = scorePrompt(n);
-        if (s > bestPrompt) {
-          bestPrompt = s;
-          prompt = n;
-        }
-      }
+      ${buildFindChatGptPromptScript(page.selectors.promptTextarea, { defineVisible: true })}
+      const prompt = findChatGptPrompt();
       const composerRoot =
         prompt?.closest('form') ||
         prompt?.closest('[data-testid*=\"composer\" i], [data-testid*=\"prompt\" i], [data-testid*=\"chat-input\" i], [aria-label*=\"message\" i], [aria-label*=\"prompt\" i]') ||
@@ -1522,57 +1125,8 @@ async function attachFilesImpl(page, run, files, diagnostics) {
     run.throwIfStopRequested();
     await sleep(500);
     const status = await page.eval(`(() => {
-        const visible = (n) => {
-          if (!n) return false;
-          const r = n.getBoundingClientRect();
-          const style = window.getComputedStyle(n);
-          return r.width > 0 && r.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
-        };
-        const editable = (n) => {
-          if (!n) return false;
-          if (!visible(n)) return false;
-          if (n.matches('textarea')) return !n.disabled && !n.readOnly;
-          if (n.matches('input')) return !n.disabled && !n.readOnly && !/password|search|email|url|number|tel/i.test(String(n.type || 'text'));
-          return !!n.isContentEditable || n.getAttribute('contenteditable') === 'true' || n.getAttribute('role') === 'textbox';
-        };
-        const scorePrompt = (n) => {
-          const r = n.getBoundingClientRect();
-          const label = [
-            n.getAttribute('aria-label') || '',
-            n.getAttribute('placeholder') || '',
-            n.getAttribute('name') || '',
-            n.getAttribute('id') || '',
-            n.getAttribute('data-testid') || ''
-          ].join(' ').toLowerCase();
-          let s = 0;
-          if (/prompt|message|ask|chat|query|input/.test(label)) s += 80;
-          if (n.matches('textarea')) s += 50;
-          if (n.isContentEditable || n.getAttribute('contenteditable') === 'true') s += 35;
-          if (n.getAttribute('role') === 'textbox') s += 25;
-          if (r.width >= 260 && r.height >= 26) s += 20;
-          s += Math.min(180, Math.max(0, (r.width * r.height) / 2500));
-          s += Math.max(0, r.y / 8);
-          return s;
-        };
-        const promptCandidates = Array.from(document.querySelectorAll(${JSON.stringify(page.selectors.promptTextarea)}));
-        const promptFallback = Array.from(document.querySelectorAll('main textarea, main [role=\"textbox\"], main [contenteditable=\"true\"], textarea, [role=\"textbox\"], [contenteditable=\"true\"]'));
-        const promptPool = [];
-        const seenPrompt = new Set();
-        for (const n of [...promptCandidates, ...promptFallback]) {
-          if (!n || seenPrompt.has(n)) continue;
-          seenPrompt.add(n);
-          promptPool.push(n);
-        }
-        let prompt = null;
-        let bestPrompt = -Infinity;
-        for (const n of promptPool) {
-          if (!editable(n)) continue;
-          const s = scorePrompt(n);
-          if (s > bestPrompt) {
-            bestPrompt = s;
-            prompt = n;
-          }
-        }
+        ${buildFindChatGptPromptScript(page.selectors.promptTextarea, { defineVisible: true })}
+        const prompt = findChatGptPrompt();
         const composerRoot =
           prompt?.closest('form') ||
           prompt?.closest('[data-testid*=\"composer\" i], [data-testid*=\"prompt\" i], [data-testid*=\"chat-input\" i], [aria-label*=\"message\" i], [aria-label*=\"prompt\" i]') ||

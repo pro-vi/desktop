@@ -2,8 +2,7 @@ import path from 'node:path';
 import {
   CHATGPT_MODE_INTENTS,
   isChatGptModeIntentOptOut,
-  normalizeChatGptModeIntent,
-  normalizeChatGptModelIntent
+  normalizeChatGptModeIntent
 } from '../chatgpt-mode-intent.mjs';
 
 export function getTabIdFromUrl(url) {
@@ -95,12 +94,11 @@ export function parseRequestedRunId(value) {
 }
 
 export function assertNoModelIntent(body) {
-  const raw = trimOrNull(body?.modelIntent);
+  const raw = trimOrNull(body?.modelIntent) || trimOrNull(body?.pickerIntent?.model ?? body?.pickerIntent?.modelIntent);
   if (!raw) return;
   const err = new Error('model_intent_unsupported');
   err.data = {
     modelIntent: raw,
-    normalizedModelIntent: normalizeChatGptModelIntent(raw, { fallback: null }),
     reason: 'modelIntent is per-query only; tab/project defaults must use modeIntent.'
   };
   throw err;
@@ -113,29 +111,11 @@ export function normalizeQueryModelIntent(body, { isChatGpt = true } = {}) {
     const err = new Error('model_intent_unsupported');
     err.data = {
       modelIntent: raw,
-      normalizedModelIntent: normalizeChatGptModelIntent(raw, { fallback: null }),
       reason: 'Image-generation requests use modeIntent only; modelIntent is text-query only.'
     };
     throw err;
   }
-  if (!isChatGpt) return raw;
-  return normalizeChatGptModelIntent(raw, { fallback: null }) || raw;
-}
-
-export function parseQueryPickerFields(body) {
-  const out = {};
-  if (body && typeof body === 'object') {
-    if (Object.hasOwn(body, 'effort') && body.effort !== undefined) {
-      out.effort = body.effort;
-    }
-    if (Object.hasOwn(body, 'surface') && body.surface !== undefined) {
-      out.surface = body.surface;
-    }
-    if (Object.hasOwn(body, 'fast') && body.fast !== undefined) {
-      out.fast = body.fast;
-    }
-  }
-  return out;
+  return raw;
 }
 
 export const trimPreview = (value, max = 140) => {

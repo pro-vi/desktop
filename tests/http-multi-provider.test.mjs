@@ -923,3 +923,135 @@ test('http-multi-provider: POST /query/stop cancels queued runs with runId and a
   }
   assert.equal(firstDone?.status, 200, JSON.stringify(firstDone?.data));
 });
+
+test('http-multi-provider: single picker ingress handles nested pickerIntent, rejects opt-out conflicts, replays on retry, and serializes /provider-options', async (t) => {
+  const events = [];
+  let releaseHold;
+  let holdEntered;
+  const holdReady = new Promise((resolve) => { holdEntered = resolve; });
+  const holdGate = new Promise((resolve) => { releaseHold = resolve; });
+  t.after(() => releaseHold?.());
+
+  let tail = Promise.resolve();
+  const chatgpt = stubController('chatgpt', {
+    url: 'https://chatgpt.com/c/12345678-1234-4321-8123-1234567890ab',
+    query: async (opts) => {
+      events.push(`query:${opts.pickerIntent?.model || opts.modelIntent || ''}:${opts.pickerIntent?.effort ?? opts.effort ?? ''}:${opts.pickerIntent?.fast ?? opts.fast ?? ''}`);
+      await opts.onProgress?.({
+        phase: 'picker_confirmed',
+        pickerConfirmation: {
+          confirmed: true,
+          model: opts.modelIntent || 'GPT-6.3 Astra',
+          effort: 'Medium',
+          sliderIndex: 4,
+          surface: 'work',
+          fast: false
+        }
+      });
+      return {
+        text: 'nested picker answer',
+        meta: {
+          vendorId: 'chatgpt',
+          conversationUrl: 'https://chatgpt.com/c/12345678-1234-4321-8123-1234567890ab',
+          completionEvidence: { source: 'assistant-node', observedAt: Date.now() },
+          plainText: 'nested picker answer',
+          sources: []
+        }
+      };
+    }
+  });
+  chatgpt.runExclusive = async (fn) => {
+    const next = tail.then(fn, fn);
+    tail = next.catch(() => {});
+    return await next;
+  };
+  const origListOptions = chatgpt.listProviderOptions;
+  chatgpt.listProviderOptions = async (opts) => {
+    events.push('options:start');
+    const out = await origListOptions(opts);
+    events.push('options:end');
+    return out;
+  };
+
+  const { stateDir, port } = await startMultiProviderServer(t, {
+    controllersByVendor: {
+      chatgpt,
+      gemini: stubController('gemini'),
+      kimi: stubController('kimi')
+    }
+  });
+
+  // 1. Contradictory opt-out aliases (`none`, `off`, `skip`) with explicit axes fail closed at HTTP ingress.
+  for (const modeIntent of ['none', 'off', 'skip']) {
+    const conflict = await httpJson({
+      port,
+      pth: '/query',
+      body: { prompt: 'conflict check', modeIntent, effort: 0 }
+    });
+    assert.equal(conflict.status, 400, JSON.stringify(conflict.data));
+    assert.equal(conflict.data.error, 'picker_intent_conflict');
+  }
+  assert.equal(chatgpt.calls.query.length, 0);
+
+  // 2. Nested `pickerIntent` is parsed once, forwarded, persisted in logicalRequest, and replayed on retry.
+  const nestedRes = await httpJson({
+    port,
+    pth: '/query',
+    body: {
+      prompt: 'nested picker prompt',
+      chatUrl: 'https://chatgpt.com/c/12345678-1234-4321-8123-1234567890ab',
+      pickerIntent: { model: 'GPT-6.3 Astra', effort: 4, fast: false }
+    }
+  });
+  assert.equal(nestedRes.status, 200, JSON.stringify(nestedRes.data));
+  const persisted = JSON.parse(await fs.readFile(path.join(stateDir, 'runs', `${nestedRes.data.runId}.json`), 'utf8'));
+  assert.deepEqual(persisted.logicalRequest.pickerIntent, {
+    model: 'GPT-6.3 Astra',
+    effort: 4,
+    surface: null,
+    fast: false,
+    optOut: false,
+    legacyModeIntent: null
+  });
+  assert.equal(persisted.modeIntent, null);
+  assert.equal(persisted.modelIntent, 'GPT-6.3 Astra');
+
+  const retried = await httpJson({
+    port,
+    pth: '/runs/retry',
+    body: { runId: nestedRes.data.runId }
+  });
+  assert.equal(retried.status, 200, JSON.stringify(retried.data));
+  assert.equal(chatgpt.calls.query.length, 2);
+  assert.deepEqual(chatgpt.calls.query[1].pickerIntent, {
+    model: 'GPT-6.3 Astra',
+    effort: 4,
+    surface: null,
+    fast: false,
+    optOut: false,
+    legacyModeIntent: null
+  });
+  assert.equal(chatgpt.calls.query[1].modeIntent, null);
+
+  // 3. POST /provider-options serializes behind an active runExclusive lock on the controller.
+  const exclusiveHold = chatgpt.runExclusive(async () => {
+    events.push('hold:start');
+    holdEntered();
+    await holdGate;
+    events.push('hold:end');
+  });
+  await holdReady;
+
+  const optionsPromise = httpJson({
+    port,
+    pth: '/provider-options',
+    body: { vendorId: 'chatgpt', key: 'default' }
+  });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(events.includes('options:start'), false, '/provider-options must wait for active runExclusive lock');
+  releaseHold();
+  await exclusiveHold;
+  const optionsRes = await optionsPromise;
+  assert.equal(optionsRes.status, 200, JSON.stringify(optionsRes.data));
+  assert.ok(events.indexOf('hold:end') < events.indexOf('options:start'));
+});

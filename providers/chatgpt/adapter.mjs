@@ -5,19 +5,15 @@ import {
   prepareChatEntry
 } from './entry.mjs';
 import {
-  applyModeIntent,
-  applyModelIntent
-} from './picker.mjs';
-import {
   applyChatGptTwoViewPicker,
   buildChatGptPickerVerification,
-  discoverChatGptProviderOptions
-} from './picker-v2.mjs';
-import { normalizeChatGptModelIntent } from '../../chatgpt-mode-intent.mjs';
+  discoverChatGptProviderOptions,
+  resolveLegacyAliases
+} from './picker.mjs';
 import {
   attachFiles,
   clickSend,
-  readPromptDelivery,
+  readLastUserMessageText,
   typePrompt
 } from './send.mjs';
 import {
@@ -47,16 +43,26 @@ export function createChatGptAdapter({
   controller = null
 } = {}) {
   const getPage = (ctx) => chatPage || ctx?.chatPage || null;
+  const requireChatPage = (ctx, method) => {
+    const cp = getPage(ctx);
+    if (!cp) {
+      const err = new Error('provider_adapter_invalid');
+      err.code = 'provider_adapter_invalid';
+      err.data = { vendorId: 'chatgpt', reason: 'chatgpt_page_required', method };
+      throw err;
+    }
+    return cp;
+  };
   const getRun = (ctx) => ctx?.stepRun || {
     requested: false,
     throwIfStopRequested: () => ctx?.throwIfStopRequested?.(),
-    emitProgress: (patch) => ctx?.emitProgress?.(patch)
+    progress: async (patch) => await ctx?.emitProgress?.(patch)
   };
   const getBlocked = (ctx) => ctx?.blockedState || {
     blocked: false,
     kind: null,
-    onBlocked: null,
-    onUnblocked: null
+    onBlocked: ctx?.core?.onBlocked || null,
+    onUnblocked: ctx?.core?.onUnblocked || null
   };
 
   return Object.freeze({
@@ -66,35 +72,24 @@ export function createChatGptAdapter({
     location: chatgptLocation,
     entry: {
       detectPageState: async (ctx) => {
-        const cp = getPage(ctx);
-        if (cp) {
-          const st = await detectChallenge(cp);
-          return { ...st, composerVisible: Boolean(st?.composerVisible ?? st?.promptVisible) };
-        }
-        return {
-          url: await ctx.page.getUrl(),
-          readyState: 'complete',
-          visibility: 'visible',
-          composerVisible: true,
-          userTurns: 0,
-          assistantTurns: 0
-        };
+        const cp = requireChatPage(ctx, 'entry.detectPageState');
+        const st = await detectChallenge(cp);
+        return { ...st, composerVisible: Boolean(st?.composerVisible ?? st?.promptVisible) };
       },
       blockedUrls: Object.freeze([]),
       prepareEntry: async (ctx, { chatUrl, projectUrl, timeoutMs } = {}) => {
-        const cp = getPage(ctx);
-        if (cp && chatUrl) {
+        const cp = requireChatPage(ctx, 'entry.prepareEntry');
+        if (chatUrl) {
           return await prepareChatEntry(cp, getRun(ctx), getBlocked(ctx), { chatUrl, timeoutMs });
         }
-        const target = chatUrl || projectUrl || chatgptLocation.freshChatUrl();
+        const target = projectUrl || chatgptLocation.freshChatUrl();
         const current = await ctx.page.getUrl().catch(() => '');
         if (current !== target) await ctx.core.navigate(target);
         return { chatUrl: target };
       },
       ensureSurface: async (ctx, { timeoutMs = 20_000 } = {}) => {
-        const cp = getPage(ctx);
-        if (cp) return await ensureChat(cp, getRun(ctx), { timeoutMs });
-        return { active: true, surface: 'chat' };
+        const cp = requireChatPage(ctx, 'entry.ensureSurface');
+        return await ensureChat(cp, getRun(ctx), getBlocked(ctx), { timeoutMs });
       }
     },
     picker: {
@@ -102,42 +97,19 @@ export function createChatGptAdapter({
         const discovered = await discoverChatGptProviderOptions(ctx.page, { tabId: ctx.tabId || null });
         return discovered.snapshot;
       },
-      applySelection: async (ctx, pickerIntent, { research = false } = {}) => {
-        const cp = getPage(ctx);
-        const hasTwoViewAxis = Boolean(
-          pickerIntent &&
-          (
-            pickerIntent.effort !== null ||
-            pickerIntent.surface !== null ||
-            pickerIntent.fast !== null ||
-            (pickerIntent.model && !normalizeChatGptModelIntent(pickerIntent.model, { fallback: null }))
-          )
-        );
-        if (!cp || hasTwoViewAxis || research) {
-          return await applyChatGptTwoViewPicker(ctx.page, {
-            pickerIntent,
-            research,
-            tabId: ctx.tabId || null
-          });
-        }
-        const run = getRun(ctx);
-        const modeActivation = pickerIntent?.legacyModeIntent
-          ? await applyModeIntent(cp, run, { modeIntent: pickerIntent.legacyModeIntent })
-          : null;
-        const modelActivation = pickerIntent?.model
-          ? await applyModelIntent(cp, run, { modelIntent: pickerIntent.model })
-          : null;
-        return {
-          confirmed: Boolean((!modeActivation || modeActivation.active) && (!modelActivation || modelActivation.active)),
-          modeActivation,
-          modelActivation,
-          applied: pickerIntent
-        };
+      resolveLegacyAliases,
+      applySelection: async (ctx, pickerIntent, { research = false, timeoutMs = 15_000 } = {}) => {
+        return await applyChatGptTwoViewPicker(ctx.page, {
+          pickerIntent,
+          research,
+          tabId: ctx.tabId || null,
+          timeoutMs
+        });
       },
       readAfterAnswer: async (ctx, { requested, confirmedBeforeSend, answerProof, conversationUrl }) => {
-        const cp = getPage(ctx);
+        const cp = requireChatPage(ctx, 'picker.readAfterAnswer');
         const providerMessageId = answerProof?.providerMessageId || null;
-        if (!cp || !providerMessageId) return null;
+        if (!providerMessageId) return null;
         const { responseModeEvidence } = await readAnswerMode(cp, getRun(ctx), {
           conversationUrl,
           providerMessageId
@@ -151,57 +123,44 @@ export function createChatGptAdapter({
     },
     composer: {
       attachFiles: async (ctx, files) => {
-        const cp = getPage(ctx);
-        if (cp) return await attachFiles(cp, getRun(ctx), files);
-        return [];
+        const cp = requireChatPage(ctx, 'composer.attachFiles');
+        return await attachFiles(cp, getRun(ctx), files);
       },
       stagePrompt: async (ctx, { prompt }) => {
-        const cp = getPage(ctx);
-        if (cp) {
-          await typePrompt(cp, getRun(ctx), prompt);
-          return { attempts: 1 };
-        }
+        const cp = requireChatPage(ctx, 'composer.stagePrompt');
+        await typePrompt(cp, getRun(ctx), prompt);
         return { attempts: 1 };
       },
       clickSend: async (ctx) => {
-        const cp = getPage(ctx);
-        if (cp) {
-          const { sendDebug, sendReceipt } = await clickSend(cp, getRun(ctx));
-          return { acknowledged: Boolean(sendReceipt), sendDebug, sendReceipt };
-        }
-        return { acknowledged: true };
+        const cp = requireChatPage(ctx, 'composer.clickSend');
+        const { sendDebug, sendReceipt } = await clickSend(cp, getRun(ctx));
+        return { acknowledged: Boolean(sendReceipt), sendDebug, sendReceipt };
       },
       readLastUserText: async (ctx) => {
-        const cp = getPage(ctx);
-        if (!cp) return null;
-        const delivery = await readPromptDelivery(cp, '');
-        return delivery?.recordedText ?? null;
+        const cp = requireChatPage(ctx, 'composer.readLastUserText');
+        return await readLastUserMessageText(cp);
       }
     },
     wait: {
       readBaseline: async (ctx) => {
-        const cp = getPage(ctx);
-        if (cp) return await readLastAssistantState(cp);
-        return { snapshot: { count: 0, lastText: '', providerMessageId: null } };
+        const cp = requireChatPage(ctx, 'wait.readBaseline');
+        return await readLastAssistantState(cp);
       },
       pollTurnState: async (ctx, baseline, { timeoutMs = 60_000, imageGeneration = false } = {}) => {
-        const cp = getPage(ctx);
-        if (cp) {
-          const waited = await waitForAssistantStable(cp, getRun(ctx), {
-            timeoutMs,
-            preSendCount: baseline?.snapshot?.count || 0,
-            preSendText: baseline?.snapshot?.lastText || '',
-            preSendProviderMessageId: baseline?.snapshot?.providerMessageId || null,
-            imageGeneration
-          });
-          return {
-            generating: false,
-            stopVisible: false,
-            waited,
-            assistantTurnId: waited?.meta?.providerMessageId || 'assistant-turn'
-          };
-        }
-        return { generating: false, stopVisible: false, assistantTurnId: 'assistant-turn' };
+        const cp = requireChatPage(ctx, 'wait.pollTurnState');
+        const waited = await waitForAssistantStable(cp, getRun(ctx), {
+          timeoutMs,
+          preSendCount: baseline?.snapshot?.count || 0,
+          preSendText: baseline?.snapshot?.lastText || '',
+          preSendProviderMessageId: baseline?.snapshot?.providerMessageId || null,
+          imageGeneration
+        });
+        return {
+          generating: false,
+          stopVisible: false,
+          waited,
+          assistantTurnId: waited?.meta?.providerMessageId || 'assistant-turn'
+        };
       },
       isNewAssistantTurn: (state, baseline) => ({
         isNew: Boolean(state?.waited || (state?.assistantTurnId && state.assistantTurnId !== baseline?.snapshot?.providerMessageId)),
@@ -215,12 +174,11 @@ export function createChatGptAdapter({
     },
     capture: {
       captureConversation: async (ctx, options = {}) => {
-        const cp = getPage(ctx);
         if (options?.v2 || options?.preferBackend) {
-          return await captureChatGptConversationV2(cp || ctx.page, options);
+          return await captureChatGptConversationV2(getPage(ctx) || ctx.page, options);
         }
-        if (cp) return await captureConversation(cp, options);
-        return { complete: true, turns: [] };
+        const cp = requireChatPage(ctx, 'capture.captureConversation');
+        return await captureConversation(cp, options);
       },
       captureAnswer: async (_ctx, { waited } = {}) => ({
         markdown: waited?.state?.waited?.text || '',
@@ -228,9 +186,8 @@ export function createChatGptAdapter({
         meta: waited?.state?.waited?.meta || {}
       }),
       readPageText: async (ctx, options = {}) => {
-        const cp = getPage(ctx);
-        if (cp) return await readPageText(cp, options);
-        return { text: '', truncated: false, totalChars: 0 };
+        const cp = requireChatPage(ctx, 'capture.readPageText');
+        return await readPageText(cp, options);
       }
     },
     capabilities: {
@@ -239,7 +196,7 @@ export function createChatGptAdapter({
       },
       responseMetadata: {
         readFromPage: readChatGptResponseMetadataFromPage,
-        readAnswerMode: (ctx, opts) => readAnswerMode(getPage(ctx), getRun(ctx), opts)
+        readAnswerMode: (ctx, opts) => readAnswerMode(requireChatPage(ctx, 'capabilities.responseMetadata.readAnswerMode'), getRun(ctx), opts)
       },
       research: {
         enableMode: async (_ctx, opts) => controller?.research?.(opts)

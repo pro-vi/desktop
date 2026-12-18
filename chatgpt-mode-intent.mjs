@@ -7,7 +7,6 @@ import {
 import { parseChatGptRecipient, parseDotKeyMeta } from './chatgpt-recipient.mjs';
 
 export const CHATGPT_MODE_INTENTS = ['extended-pro', 'thinking', 'instant'];
-export const CHATGPT_MODEL_INTENTS = ['gpt-5.5-pro', 'gpt-5.4-pro'];
 export const DEFAULT_CHAT_MODE_INTENT = 'extended-pro';
 export const DEFAULT_IMAGE_MODE_INTENT = 'thinking';
 export const DEFAULT_IMAGE_KEY = 'image-default';
@@ -31,14 +30,6 @@ export function normalizeChatGptModeIntent(value, { fallback = DEFAULT_CHAT_MODE
   if (normalized === 'thinking' || normalized === 'reasoning') return 'thinking';
   if (normalized === 'instant' || normalized === 'fast') return 'instant';
   return fallback == null ? null : normalizeChatGptModeIntent(fallback, { fallback: null });
-}
-
-export function normalizeChatGptModelIntent(value, { fallback = null } = {}) {
-  const raw = String(value || '').trim().toLowerCase();
-  const normalized = raw.replace(/[^a-z0-9]+/g, '');
-  if (['gpt55pro', 'gpt55', '55pro', '55', 'gpt5dot5pro', 'gpt5dot5'].includes(normalized)) return 'gpt-5.5-pro';
-  if (['gpt54pro', 'gpt54', '54pro', '54', 'gpt5dot4pro', 'gpt5dot4', 'legacypro', 'legacy'].includes(normalized)) return 'gpt-5.4-pro';
-  return fallback == null ? null : normalizeChatGptModelIntent(fallback, { fallback: null });
 }
 
 export function normalizePersistedChatGptKeyMeta(input) {
@@ -66,18 +57,22 @@ export function resolveChatGptChatProfile({
   projectUrl = null,
   modeIntent = null,
   modelIntent = null,
+  skipDefaultModeIntent = false,
   settings = {},
   savedMeta = null
 } = {}) {
   const normalizedSavedMeta = normalizePersistedChatGptKeyMeta(savedMeta);
   if (normalizedSavedMeta.recipient?.kind === 'dot') throw new Error('recipient_conflict');
-  const normalizedModelIntent = normalizeChatGptModelIntent(modelIntent, { fallback: null });
+  const normalizedModelIntent = trimOrNull(modelIntent);
   const resolved = resolveChatGptLocation({
     chatUrl: trimOrNull(chatUrl),
     projectUrl: trimOrNull(projectUrl),
     savedMeta: normalizedSavedMeta,
     defaultProjectUrl: trimOrNull(settings.defaultProjectUrl)
   });
+  const modeFallback = skipDefaultModeIntent
+    ? null
+    : (normalizedSavedMeta.modeIntent || settings.defaultChatModeIntent || DEFAULT_CHAT_MODE_INTENT);
   return {
     profile: 'chat',
     imageGeneration: false,
@@ -88,9 +83,7 @@ export function resolveChatGptChatProfile({
     locationSource: resolved.source,
     projectUrl: projectUrlForLocation(resolved.location),
     conversationUrl: conversationUrlForLocation(resolved.location),
-    modeIntent: normalizeChatGptModeIntent(modeIntent, {
-      fallback: normalizedSavedMeta.modeIntent || settings.defaultChatModeIntent || DEFAULT_CHAT_MODE_INTENT
-    }),
+    modeIntent: normalizeChatGptModeIntent(modeIntent, { fallback: modeFallback }),
     modelIntent: normalizedModelIntent,
     modelIntentConfirmation: 'ui',
     persistKeyLocation: true
@@ -103,10 +96,14 @@ export function resolveChatGptImageProfile({
   projectUrl = null,
   modeIntent = null,
   modelIntent = null,
+  skipDefaultModeIntent = false,
   settings = {}
 } = {}) {
   const requestedTabId = trimOrNull(tabId);
   const requestedKey = trimOrNull(key) || (!requestedTabId ? trimOrNull(settings.defaultImageKey) || DEFAULT_IMAGE_KEY : null);
+  const modeFallback = skipDefaultModeIntent
+    ? null
+    : (settings.defaultImageModeIntent || DEFAULT_IMAGE_MODE_INTENT);
   return {
     profile: 'image',
     imageGeneration: true,
@@ -114,10 +111,8 @@ export function resolveChatGptImageProfile({
     requestedTabId,
     projectUrl: trimOrNull(projectUrl) || trimOrNull(settings.defaultImageProjectUrl),
     conversationUrl: null,
-    modeIntent: normalizeChatGptModeIntent(modeIntent, {
-      fallback: settings.defaultImageModeIntent || DEFAULT_IMAGE_MODE_INTENT
-    }),
-    modelIntent: normalizeChatGptModelIntent(modelIntent, { fallback: null }),
+    modeIntent: normalizeChatGptModeIntent(modeIntent, { fallback: modeFallback }),
+    modelIntent: trimOrNull(modelIntent),
     modelIntentConfirmation: 'ui',
     persistKeyLocation: false
   };
@@ -131,10 +126,11 @@ export function resolveChatGptQueryProfile({
   projectUrl = null,
   modeIntent = null,
   modelIntent = null,
+  skipDefaultModeIntent = false,
   settings = {},
   savedMeta = null
 } = {}) {
   return imageGeneration
-    ? resolveChatGptImageProfile({ key, tabId, projectUrl, modeIntent, modelIntent, settings })
-    : resolveChatGptChatProfile({ key, tabId, chatUrl, projectUrl, modeIntent, modelIntent, settings, savedMeta });
+    ? resolveChatGptImageProfile({ key, tabId, projectUrl, modeIntent, modelIntent, skipDefaultModeIntent, settings })
+    : resolveChatGptChatProfile({ key, tabId, chatUrl, projectUrl, modeIntent, modelIntent, skipDefaultModeIntent, settings, savedMeta });
 }

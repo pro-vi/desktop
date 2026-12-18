@@ -216,9 +216,9 @@ export function createKimiPicker({ profile, selectors = kimiPickerSelectors(prof
     if (intent?.surface === 'work') {
       await reject(ctx, 'surface_incompatible_with_model', { axis: 'surface', requested: 'work', reason: 'chat_is_the_only_surface' });
     }
-    // Kimi has no Fast control, so neither true nor false can be confirmed.
-    if (typeof intent?.fast === 'boolean') {
-      await reject(ctx, 'fast_toggle_unsupported', { axis: 'fast', requested: intent.fast, reason: 'no_fast_control' });
+    // Kimi has no Fast control: fast: true fails closed, while fast: false is allowed as a no-op.
+    if (intent?.fast === true) {
+      await reject(ctx, 'fast_toggle_unsupported', { axis: 'fast', requested: true, reason: 'no_fast_control' });
     }
     if (research) await reject(ctx, 'research_requires_chatgpt', { reason: 'final_report_has_no_completion_check' });
     if (imageGeneration) await reject(ctx, 'image_generation_unsupported', { reason: 'no_image_tool' });
@@ -337,7 +337,16 @@ export function createKimiPicker({ profile, selectors = kimiPickerSelectors(prof
           source: 'only_surface'
         })
         : null,
-      fast: null
+      fast: requested?.fast === false
+        ? createAxisVerification({
+            requested: false,
+            actual: false,
+            confirmedBeforeSend: false,
+            afterAnswer: false,
+            status: 'unverified',
+            source: 'no_fast_control'
+          })
+        : null
     };
   }
 

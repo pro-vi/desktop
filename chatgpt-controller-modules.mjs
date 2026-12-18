@@ -8,7 +8,6 @@ export const CHATGPT_CONTROLLER_MODULES = Object.freeze([
   'providers/chatgpt/page.mjs',
   'providers/chatgpt/entry.mjs',
   'providers/chatgpt/picker.mjs',
-  'providers/chatgpt/picker-v2.mjs',
   'providers/chatgpt/send.mjs',
   'providers/chatgpt/message-identity.mjs',
   'providers/chatgpt/capture.mjs',
