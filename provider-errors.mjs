@@ -1,9 +1,8 @@
 // Shared provider error codes with their HTTP statuses and human-readable
 // run outcome detail formatters. Each code's label lives in `run-failure.mjs`.
 
-// A menu that never opens on a hidden tab is the window, not the site.
-const hiddenWindowNote = (d) => (d?.pageVisibility === 'hidden'
-  ? ' The tab\'s window was hidden, and a minimized Chrome window takes no clicks: show the tab.'
+export const hiddenWindowNote = (d) => (d?.pageVisibility === 'hidden'
+  ? ' The provider tab was hidden. Show the tab and retry.'
   : '');
 
 export const PROVIDER_ERRORS = Object.freeze({
@@ -42,7 +41,7 @@ export const PROVIDER_ERRORS = Object.freeze({
     detail: (d) => {
       const seconds = Math.round((d?.limitMs || 0) / 1000);
       const cause = d?.reason === 'timeout'
-        ? `The full-size image did not arrive within ${seconds} s of clicking its download control.`
+        ? `The ${seconds}-second wait for the full-size image expired.`
         : d?.reason === 'capture_busy'
           ? `Another tab's download held the browser's download folder for ${seconds} s, so the full-size image was not requested.`
           : `The full-size image could not be saved (${d?.reason || 'unknown'}).`;

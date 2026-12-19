@@ -97,6 +97,30 @@ async function connectMcp(t, { stateDir, profile, clients = null }) {
   return client;
 }
 
+test('provider options explain a hidden menu without echoing provider data or opening a tab', async (t) => {
+  const stub = await startStubDesktop(t, {
+    'POST /provider-options': async ({ body }) => ({
+      status: 409,
+      body: {
+        error: 'picker_confirmation_failed',
+        data: { pageVisibility: body.tabId === 'background' ? 'hidden' : 'visible', reason: 'mode_menu_not_opened', text: 'unrelated page detail' }
+      }
+    })
+  });
+  const client = await connectMcp(t, { stateDir: stub.stateDir, profile: 'core', clients: stub.clients });
+  const inspect = (tabId) => client.callTool({ name: 'agentify_provider_options', arguments: { model: 'gemini', tabId } });
+  const hidden = await inspect('background');
+  assert.equal(hidden.isError, true);
+  assert.deepEqual(hidden.structuredContent, { error: 'picker_confirmation_failed', pageVisibility: 'hidden' });
+  assert.match(hidden.content[0].text, /show the tab/i);
+  assert.equal(JSON.stringify(hidden).includes('unrelated page detail'), false);
+  const visible = await inspect('foreground');
+  assert.equal(visible.isError, true);
+  assert.match(visible.content[0].text, /picker_confirmation_failed/);
+  assert.doesNotMatch(visible.content[0].text, /hidden|show the tab/i);
+  assert.deepEqual(stub.received.map((call) => call.path), ['/provider-options', '/provider-options']);
+});
+
 test('mcp stdio core (16 tools) and library (12 tools) expose multi-provider query, options, and transcript tools with privacy protection', async (t) => {
   const stub = await startStubDesktop(t, {
     'POST /provider-options': async ({ body }) => ({

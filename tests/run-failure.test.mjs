@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { CHATGPT_CONTROLLER_MODULES } from '../chatgpt-controller-modules.mjs';
 import { DOT_HTTP_ERROR_STATUS } from '../chatgpt-recipient.mjs';
 import { PROVIDER_ERRORS } from '../provider-errors.mjs';
+import { createRunOutcomes } from '../http/run-outcomes.mjs';
 import {
   RUN_FAILURE_CODES,
   RUN_STEPS,
@@ -454,4 +455,19 @@ test('source-hygiene: production module comments contain no internal plan or req
   }
   assert.ok(commentLineCount >= 200, `expected comment scan to read production comments, read ${commentLineCount}`);
   assert.deepEqual(hits, []);
+});
+
+test('picker errors advise showing the tab only when it was hidden', () => {
+  const { outcomeFromError } = createRunOutcomes({ runRecordForId: () => null });
+  const detail = (pageVisibility) => outcomeFromError(Object.assign(new Error('picker_confirmation_failed'), {
+    data: { vendorId: 'gemini', pageVisibility, reason: 'mode_menu_not_opened' }
+  }), { kind: 'query', failureSubmission: 'not-submitted' }).detail;
+  assert.match(detail('hidden'), /show the tab/i);
+  assert.doesNotMatch(detail('visible'), /hidden|show the tab/i);
+});
+
+test('a download timeout does not claim a click when capture expired before input', () => {
+  const explanation = PROVIDER_ERRORS.image_download_failed.detail({ reason: 'timeout', limitMs: 20_000 });
+  assert.doesNotMatch(explanation, /click/i);
+  assert.match(explanation, /20/);
 });

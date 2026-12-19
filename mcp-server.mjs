@@ -48,6 +48,7 @@ import { EXPORT_GRANT_ID_PATTERN, parseExportGrantId } from './export-import-gra
 import { defaultStateDir } from './state.mjs';
 import { ensureDesktopRunning, normalizeDesktopStatus, requestJson } from './mcp-lib.mjs';
 import { waitForRun } from './run-waiter.mjs';
+import { hiddenWindowNote } from './provider-errors.mjs';
 import { isFailedRunStatus, transcriptAnswerId } from './run-lifecycle.mjs';
 import { runFailureLine } from './run-failure.mjs';
 import { resolveMcpToolProfile } from './mcp-tool-profile.mjs';
@@ -1280,20 +1281,32 @@ registerTool(
   },
   async ({ model, tabId, key, chatUrl, createIfMissing, timeoutMs }) => {
     const conn = await getConn();
-    const data = await requestJson({
-      ...conn,
-      method: 'POST',
-      path: '/provider-options',
-      body: {
-        source: 'mcp',
-        ...(model !== undefined ? { model } : {}),
-        ...(tabId !== undefined ? { tabId } : {}),
-        ...(key !== undefined ? { key } : {}),
-        ...(chatUrl !== undefined ? { chatUrl } : {}),
-        ...(createIfMissing !== undefined ? { createIfMissing } : {}),
-        ...(timeoutMs !== undefined ? { timeoutMs } : {})
-      }
-    });
+    let data;
+    try {
+      data = await requestJson({
+        ...conn,
+        method: 'POST',
+        path: '/provider-options',
+        body: {
+          source: 'mcp',
+          ...(model !== undefined ? { model } : {}),
+          ...(tabId !== undefined ? { tabId } : {}),
+          ...(key !== undefined ? { key } : {}),
+          ...(chatUrl !== undefined ? { chatUrl } : {}),
+          ...(createIfMissing !== undefined ? { createIfMissing } : {}),
+          ...(timeoutMs !== undefined ? { timeoutMs } : {})
+        }
+      });
+    } catch (error) {
+      const body = error?.data?.body;
+      const hint = hiddenWindowNote(body?.data);
+      if (body?.error !== 'picker_confirmation_failed' || !hint) throw error;
+      return {
+        isError: true,
+        content: [{ type: 'text', text: body.error + '.' + hint }],
+        structuredContent: { error: body.error, pageVisibility: 'hidden' }
+      };
+    }
     assertNoForbiddenSecrets(data, { field: 'mcp.providerOptions' });
     const modelLabels = Array.isArray(data?.models) ? data.models.map((m) => m.label).filter(Boolean).join(', ') : '';
     const effortLabels = Array.isArray(data?.efforts) ? data.efforts.map((e) => e.label).filter(Boolean).join(', ') : '';

@@ -8,7 +8,7 @@ import {
   stampRunFailure,
   strongerSubmission
 } from '../run-failure.mjs';
-import { PROVIDER_ERRORS } from '../provider-errors.mjs';
+import { hiddenWindowNote, PROVIDER_ERRORS } from '../provider-errors.mjs';
 import { redactForbiddenSecrets, sanitizeErrorPayload } from '../privacy-projection.mjs';
 import { trimOrNull, trimPreview } from './request-fields.mjs';
 
@@ -399,10 +399,12 @@ const errorOutcome = (error, op, failure) => {
       detail?.observed !== undefined && detail?.observed !== null ? `observed=${detail.observed}` : null,
       detail?.model ? `model=${detail.model}` : null
     ].filter(Boolean);
+    const summary = parts.length ? `${message} (${parts.join(', ')})` : message;
+    const hint = hiddenWindowNote(detail);
     return {
       ...base,
       status: 'error',
-      detail: parts.length ? `${message} (${parts.join(', ')})` : message
+      detail: hint ? summary + '.' + hint : summary
     };
   }
   return {
