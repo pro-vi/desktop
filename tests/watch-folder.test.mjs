@@ -169,3 +169,63 @@ test('watch-folder: ignores persisted file paths when reading state', async () =
   assert.equal(folders.some((f) => f.name === 'absolute'), true);
   await manager.stop();
 });
+
+test('watch-folder: an overlapping scan and folder edits see each other in call order', async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-watch-overlap-'));
+  const manager = createWatchFolderManager({ stateDir, pollMs: 60_000 });
+  t.after(async () => {
+    await manager.stop();
+    await fs.rm(stateDir, { recursive: true });
+  });
+  await manager.start();
+  const alpha = path.join(stateDir, 'alpha');
+  const beta = path.join(stateDir, 'beta');
+  await fs.mkdir(alpha);
+  await fs.writeFile(path.join(alpha, 'one.txt'), 'one');
+  await fs.mkdir(beta);
+  await fs.writeFile(path.join(beta, 'two.txt'), 'two');
+
+  const [first, scanned, second, listed] = await Promise.all([
+    manager.addFolder({ name: 'alpha', folderPath: alpha }),
+    manager.scan(),
+    manager.addFolder({ name: 'beta', folderPath: beta }),
+    manager.listFolders()
+  ]);
+  assert.deepEqual([first?.name, second?.name], ['alpha', 'beta']);
+  assert.deepEqual(scanned.ingested.map((item) => item.name), ['alpha/one.txt']);
+  assert.deepEqual(listed.map((folder) => folder.name), ['inbox', 'alpha', 'beta']);
+
+  const [removed, updated, repeated] = await Promise.all([
+    manager.removeFolder({ name: 'alpha' }),
+    manager.scan(),
+    manager.scan()
+  ]);
+  assert.equal(removed, true);
+  assert.deepEqual(updated.ingested.map((item) => item.name), ['beta/two.txt']);
+  assert.equal(repeated.ingested.length, 0);
+  await manager.stop();
+  const reopened = createWatchFolderManager({ stateDir });
+  assert.deepEqual((await reopened.listFolders()).map((item) => item.name), ['inbox', 'beta']);
+  assert.equal((await reopened.scan()).ingested.length, 0);
+  assert.equal((await listArtifacts({ stateDir })).length, 2);
+});
+
+test('watch-folder: a failed edit releases the queue and a notification can read the committed state', async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-watch-notify-'));
+  const seen = [];
+  const manager = createWatchFolderManager({
+    stateDir,
+    async onIngested() {
+      seen.push((await manager.getFolderByName('inbox')).name);
+    }
+  });
+  t.after(() => fs.rm(stateDir, { recursive: true }));
+  const inbox = defaultWatchFolder(stateDir);
+  await fs.mkdir(inbox, { recursive: true });
+  await fs.writeFile(path.join(inbox, 'one.txt'), 'one');
+  const failed = assert.rejects(manager.addFolder({ folderPath: '' }), /missing_watch_folder_path/);
+  const scanned = await manager.scan();
+  await failed;
+  assert.equal(scanned.ingested.length, 1);
+  assert.deepEqual(seen, ['inbox']);
+});

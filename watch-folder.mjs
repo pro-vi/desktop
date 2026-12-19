@@ -173,32 +173,35 @@ function isSkippableArtifactError(error) {
 
 export function createWatchFolderManager({ stateDir, pollMs = 1500, onIngested = null } = {}) {
   let timer = null;
-  let scanning = false;
-  let currentState = { folders: [], files: {} };
+  let queue = Promise.resolve();
 
-  async function ensureReady() {
-    await fs.mkdir(watchRoot(stateDir), { recursive: true });
-    currentState = await readState(stateDir);
-    if (!currentState || typeof currentState !== 'object') currentState = { folders: [], files: {} };
-    currentState.files = currentState.files && typeof currentState.files === 'object' ? currentState.files : {};
-    currentState.folders = await canonicalizeFolders(stateDir, currentState.folders);
-    await writeState(stateDir, currentState);
+  // Even listing folders can normalize and rewrite the file. Keep that read
+  // and its write together so a poll cannot undo a concurrent edit.
+  function withState(operation) {
+    const result = queue.then(async () => {
+      const state = await readState(stateDir);
+      state.files = state.files && typeof state.files === 'object' ? state.files : {};
+      state.folders = await canonicalizeFolders(stateDir, state.folders);
+      const value = await operation(state);
+      await writeState(stateDir, state);
+      return value;
+    });
+    queue = result.then(() => undefined, () => undefined);
+    return result;
   }
 
-  async function listFolders() {
-    await ensureReady();
-    return currentState.folders.map((item) => ({ ...item }));
+  function listFolders() {
+    return withState((state) => state.folders);
   }
 
   async function getFolderByName(name) {
-    await ensureReady();
+    const folders = await listFolders();
     const target = cleanFolderName(name);
-    if (!target) return currentState.folders[0] || null;
-    return currentState.folders.find((item) => item.name === target) || null;
+    if (!target) return folders[0] || null;
+    return folders.find((item) => item.name === target) || null;
   }
 
-  async function addFolder({ name, folderPath } = {}) {
-    await ensureReady();
+  async function addFolder(state, { name, folderPath } = {}) {
     const absPath = normalizeAbsoluteFolderPath(folderPath);
     if (!absPath) throw new Error('missing_watch_folder_path');
     if (absPath === path.parse(absPath).root) throw new Error('watch_folder_cannot_be_filesystem_root');
@@ -214,58 +217,52 @@ export function createWatchFolderManager({ stateDir, pollMs = 1500, onIngested =
       }
     }
     const realAbsPath = await fs.realpath(absPath);
-    for (const folder of currentState.folders) {
+    for (const folder of state.folders) {
       if (folder.path === realAbsPath) return folder;
       if (realAbsPath.startsWith(`${folder.path}${path.sep}`) || folder.path.startsWith(`${realAbsPath}${path.sep}`)) {
         throw new Error('watch_folder_overlaps_existing');
       }
     }
-    const rawFolders = [...currentState.folders, { name, path: realAbsPath, isDefault: false }];
-    currentState.folders = await canonicalizeFolders(stateDir, rawFolders);
-    await writeState(stateDir, currentState);
-    return currentState.folders.find((item) => item.path === realAbsPath) || null;
+    const rawFolders = [...state.folders, { name, path: realAbsPath, isDefault: false }];
+    state.folders = await canonicalizeFolders(stateDir, rawFolders);
+    return state.folders.find((item) => item.path === realAbsPath) || null;
   }
 
-  async function removeFolder({ name } = {}) {
-    await ensureReady();
+  function removeFolder(state, { name } = {}) {
     const target = cleanFolderName(name);
     if (!target) throw new Error('missing_watch_folder_name');
-    const before = currentState.folders.length;
-    currentState.folders = currentState.folders.filter((item) => !(item.name === target && !item.isDefault));
-    const deleted = currentState.folders.length !== before;
+    const before = state.folders.length;
+    state.folders = state.folders.filter((item) => !(item.name === target && !item.isDefault));
+    const deleted = state.folders.length !== before;
     if (deleted) {
-      const allowedRoots = new Set(currentState.folders.map((item) => item.path));
-      currentState.files = Object.fromEntries(
-        Object.entries(currentState.files).filter(([absPath]) => {
+      const allowedRoots = new Set(state.folders.map((item) => item.path));
+      state.files = Object.fromEntries(
+        Object.entries(state.files).filter(([absPath]) => {
           for (const root of allowedRoots) {
             if (absPath === root || absPath.startsWith(`${root}${path.sep}`)) return true;
           }
           return false;
         })
       );
-      await writeState(stateDir, currentState);
     }
     return deleted;
   }
 
   async function scan() {
-    if (scanning) return { ingested: [], folders: await listFolders() };
-    scanning = true;
-    try {
-      await ensureReady();
+    const { ingested, folders } = await withState(async (state) => {
       const discovered = [];
-      for (const folder of currentState.folders) {
+      for (const folder of state.folders) {
         await walkFiles(folder.path, folder.path, discovered);
       }
 
       const nextFiles = {};
       const ingested = [];
-      for (const folder of currentState.folders) {
+      for (const folder of state.folders) {
         const rootPrefix = `${folder.path}${path.sep}`;
         for (const item of discovered.filter((entry) => entry.absPath === folder.path || entry.absPath.startsWith(rootPrefix))) {
           const fingerprint = fileFingerprint(item);
           nextFiles[item.absPath] = fingerprint;
-          if (currentState.files[item.absPath] === fingerprint) continue;
+          if (state.files[item.absPath] === fingerprint) continue;
           try {
             const artifact = await registerArtifact({
               stateDir,
@@ -286,34 +283,35 @@ export function createWatchFolderManager({ stateDir, pollMs = 1500, onIngested =
         }
       }
 
-      currentState.files = nextFiles;
-      await writeState(stateDir, currentState);
+      state.files = nextFiles;
+      return { ingested, folders: state.folders };
+    });
 
-      if (ingested.length && typeof onIngested === 'function') {
-        await onIngested({ folders: currentState.folders.map((item) => ({ ...item })), artifacts: ingested });
-      }
-
-      return { ingested, folders: currentState.folders.map((item) => ({ ...item })) };
-    } finally {
-      scanning = false;
+    // A notification may call back into the manager.
+    if (ingested.length && typeof onIngested === 'function') {
+      await onIngested({ folders: folders.map((item) => ({ ...item })), artifacts: ingested });
     }
+    return { ingested, folders };
   }
 
   async function start() {
-    await ensureReady();
-    await scan();
+    const { folders } = await scan();
     if (!timer) {
+      let polling = false;
       timer = setInterval(() => {
-        scan().catch(() => {});
+        if (polling) return;
+        polling = true;
+        scan().catch(() => {}).finally(() => { polling = false; });
       }, Math.max(500, Number(pollMs) || 1500));
       timer.unref?.();
     }
-    return { ok: true, folders: await listFolders() };
+    return { ok: true, folders };
   }
 
   async function stop() {
     if (timer) clearInterval(timer);
     timer = null;
+    await queue;
   }
 
   return {
@@ -322,8 +320,8 @@ export function createWatchFolderManager({ stateDir, pollMs = 1500, onIngested =
     scan,
     listFolders,
     getFolderByName,
-    addFolder,
-    removeFolder,
+    addFolder: (args) => withState((state) => addFolder(state, args)),
+    removeFolder: (args) => withState((state) => removeFolder(state, args)),
     getInboxPath: () => defaultWatchFolder(stateDir)
   };
 }
