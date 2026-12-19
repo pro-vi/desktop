@@ -351,6 +351,24 @@ test('gemini capture: time spent requesting the first scroll is not evidence tha
   assert.equal(state.scrollTop, 2_200);
 });
 
+test('gemini capture: history arriving on the next frame invalidates the apparent top', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000 });
+  const { core, page, state } = makeConversation({ scrolls: true, scrollTop: 200, loadedFrom: 2, neverLoads: true });
+  const evaluate = page.evaluate;
+  page.evaluate = async (script) => {
+    t.mock.timers.tick(FAST.pollMs);
+    if (script.includes('requestAnimationFrame') && state.loadedFrom > 0) {
+      state.loadedFrom -= 1;
+      state.scrollTop = 1_000;
+    }
+    return await evaluate(script);
+  };
+  const captured = await core.captureConversation({ mode: 'full' });
+  assert.equal(captured.turns.length, 6);
+  assert.equal(captured.complete, true);
+  assert.equal(state.scrollTop, 2_200);
+});
+
 test('gemini capture: a prompt keeps its lines as typed', async () => {
   const { core } = makeConversation({ exchanges: [{ id: id(1), prompt: 'Compare these:\nsoap\nwater', answer: 'Both.' }] });
   assert.equal((await core.captureConversation({ mode: 'full' })).turns[0].text, 'Compare these:\nsoap\nwater');

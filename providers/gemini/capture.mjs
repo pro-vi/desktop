@@ -388,16 +388,23 @@ export function createGeminiCapture({ profile, selectors, images }) {
     let most = before.keys.length;
     let outline = before;
     let heldSince = null;
+    let afterFrame = false;
     let settled = !before.scrollable;
     while (!settled && Date.now() - start < timeoutMs) {
       ctx.throwIfStopRequested();
       const requestedAt = Date.now();
-      const next = await readOutline(ctx, 'top');
-      // The scroll itself can start a load. Only time between two reads
-      // of the same top counts, never time spent waiting for a read.
-      if (!next.atTop) heldSince = null;
-      else if (heldSince === null || next.keys.join() !== outline.keys.join()) heldSince = Date.now();
-      else settled = requestedAt - heldSince >= ctx.timings.stableMs;
+      // A busy renderer can still be loading older turns when the timer
+      // expires. Read again after it draws, without resetting scrollTop.
+      const next = await readOutline(ctx, afterFrame ? null : 'top');
+      if (!next.atTop || heldSince === null || next.keys.join() !== outline.keys.join()) {
+        heldSince = next.atTop ? Date.now() : null;
+        afterFrame = false;
+      } else if (afterFrame) {
+        settled = true;
+      } else if (requestedAt - heldSince >= ctx.timings.stableMs) {
+        afterFrame = await ctx.evalScript(drawsFrame, { waitMs: Math.min(1_000, ctx.timings.controlMs) });
+        if (!afterFrame) break;
+      }
       outline = next;
       for (const key of next.keys) seen.add(key);
       most = Math.max(most, next.keys.length);
@@ -405,8 +412,7 @@ export function createGeminiCapture({ profile, selectors, images }) {
     }
     const now = new Set(outline.keys);
     return {
-      // Nothing more loading proves nothing on a page that never heard the scroll.
-      reachedTop: settled && (!before.scrollable || await ctx.evalScript(drawsFrame, { waitMs: Math.min(1_000, ctx.timings.controlMs) })),
+      reachedTop: settled,
       continuous: outline.keys.length === most && [...seen].every((key) => now.has(key)),
       restore: before.scrollable ? () => readOutline(ctx, before.fromBottom) : async () => {}
     };
