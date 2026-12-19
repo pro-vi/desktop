@@ -180,7 +180,18 @@ export function createChatGptAdapter({ chatPage = null } = {}) {
           ? await readDeepResearchText(cp).catch(() => '')
           : '';
         const baseline = await readLastAssistantState(cp, { durableObservation: ctx.options.durableObservation });
-        return { ...baseline, preSendDeepResearchText };
+        // The wait needs the text to reject a stale reply. Only identity and
+        // count belong on the attempt retained after this run.
+        return {
+          ...baseline,
+          preSendDeepResearchText,
+          submissionEvidence: {
+            snapshot: {
+              count: baseline.snapshot?.count || 0,
+              providerMessageId: baseline.snapshot?.providerMessageId || null
+            }
+          }
+        };
       },
       pollTurnState: async (ctx, baseline, { timeoutMs, imageGeneration } = {}) => {
         const cp = requireChatPage(ctx, 'wait.pollTurnState');
@@ -307,7 +318,7 @@ async function readResponseMetadata(ctx, { pickerIntent, captured, conversationU
     modeVerification,
     modeVerificationReason: modeVerification === 'unverified' ? unverifiedReason : null,
     responseModeEvidence,
-    degradedFrom,
+    ...(requestedMode ? { degradedFrom } : {}),
     ...(modeReadFailures?.length ? { modeReadFailures } : {})
   };
 }

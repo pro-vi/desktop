@@ -133,10 +133,10 @@ export class ChatGPTController extends ProviderCore {
   }
 
   async prepareChatEntry(options = {}) {
-    return await prepareChatEntry(this.chatPage, this.#stepRun(), this, {
+    return await this.runExclusive(() => prepareChatEntry(this.chatPage, this.#stepRun(), this, {
       ...options,
       ensureReady: (readyOptions) => this.ensureReady(readyOptions)
-    });
+    }));
   }
 
   async readAnswerMode(options = {}) {

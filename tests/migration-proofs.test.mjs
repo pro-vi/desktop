@@ -607,6 +607,51 @@ test('migration proof: passive compatibility resolver detects legacy fallback an
   assert.equal(failed.postcondition.reasonCode, 'anchor-absent');
 });
 
+for (const url of ['https://chatgpt.com/', 'https://chatgpt.com/c/existing']) {
+  test('ChatGPT rejects a foreign provider scope before editing the composer at ' + url, async () => {
+    const state = { messages: [], promptText: '', sent: 0 };
+    state.onSend = () => { state.sent++; state.promptText = ''; };
+    const page = createChatGptVmPage({ url, state, render: renderStandardChatPage });
+    const controller = await createProviderControllerFactory({ selectors: SELECTORS })({ vendorId: 'chatgpt', page });
+    const records = [];
+    await assert.rejects(controller.send({
+      text: 'Do not send', expectedProfileScopeId: 'profile-work:acct-1',
+      recordSubmission: async (value) => { records.push(value); }
+    }), (error) => error.code === 'conversation_scope_mismatch' && error.failureSubmission === 'not-submitted');
+    assert.equal(state.sent, 0);
+    assert.equal(state.promptText, '');
+    assert.deepEqual(records, []);
+  });
+}
+
+test('Stop at the first owned URL settles the new conversation as uncertain', async () => {
+  const assigned = 'https://chatgpt.com/c/assigned';
+  const events = [];
+  const state = { promptText: '', generating: false, messages: [], onSend() {
+    state.messages.push({ role: 'user', id: 'sent', text: state.promptText });
+    state.promptText = '';
+    state.generating = true;
+    void page.navigate(assigned);
+  } };
+  const page = createChatGptVmPage({ url: 'https://chatgpt.com/', state, render: renderStandardChatPage });
+  const create = createProviderControllerFactory({
+    selectors: SELECTORS,
+    onMutationStart: ({ identity, documentUrl }) => events.push([identity.profileScopeId, documentUrl]),
+    onMutationResolved: ({ state }) => events.push(state)
+  });
+  const controller = await create({ page, vendorId: 'chatgpt' });
+  await assert.rejects(controller.query({
+    prompt: 'First turn', timeoutMs: 5_000, modeIntent: 'none', expectedProfileScopeId: 'profile-work',
+    onProgress: async ({ conversationUrl }) => {
+      if (conversationUrl === assigned) {
+        events.push('stop');
+        await controller.requestStop();
+      }
+    }
+  }), (err) => err.message === 'query_aborted' && err.failureSubmission === 'submitted');
+  assert.deepEqual(events, [['profile-work', assigned], 'stop', 'submission_uncertain']);
+});
+
 test('the production ChatGPT controller binds dispatch, mutation and qualified reply to one attempt', async () => {
   const events = [];
   const url = 'https://chatgpt.com/c/scoped-thread';
@@ -659,6 +704,10 @@ test('the production ChatGPT controller binds dispatch, mutation and qualified r
     assert.equal(attempt.documentUrl, url);
     assert.equal(attempt.scopedIdentity.profileScopeId, 'profile-work');
     assert.equal(attempt.preSendBaseline.snapshot.providerMessageId, 'prior-message');
+    assert.equal(attempt.preSendBaseline.snapshot.count, 1);
+    assert.equal(Object.hasOwn(attempt.preSendBaseline.snapshot, 'pageText'), false);
+    assert.equal(Object.hasOwn(attempt.preSendBaseline.snapshot, 'lastText'), false);
+    assert.equal(JSON.stringify(attempt).includes('Prior answer'), false);
     assert.equal(attempt.answerProof.providerMessageId, 'new-message');
     assert.equal(attempt.completionEvidence.source, 'assistant-node');
     assert.ok(attempt.preSendStopToken);

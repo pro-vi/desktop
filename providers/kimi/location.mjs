@@ -150,17 +150,27 @@ export function canonicalProfileScopeId(location, { profileNamespace = 'profile-
 
 export function assertLocationMatchesScope(location, profileScopeId) {
   const canonical = locationFromConversationUrl(conversationUrlForLocation(location));
-  const expectedSuffix = ORIGIN_TO_SCOPE_SUFFIX[canonical.origin];
+  assertOriginScope(canonical.origin, profileScopeId);
+}
+
+function assertPageScope(url, profileScopeId) {
+  const page = parseUrl(url, { field: 'currentUrl' });
+  if (!page) throw scopeError('conversation_not_served');
+  assertOriginScope(page.origin, profileScopeId);
+}
+
+function assertOriginScope(origin, profileScopeId) {
+  const expectedSuffix = ORIGIN_TO_SCOPE_SUFFIX[origin];
   const matched = KIMI_SCOPE_PATTERN.exec(String(profileScopeId || ''));
   if (!matched) {
-    throw scopeError('missing_origin_scope', { profileScopeId, expectedSuffix, origin: canonical.origin });
+    throw scopeError('missing_origin_scope', { profileScopeId, expectedSuffix, origin });
   }
   if (matched[2] !== expectedSuffix) {
     throw scopeError('origin_scope_mismatch', {
       profileScopeId,
       expectedSuffix,
       actualSuffix: matched[2],
-      origin: canonical.origin
+      origin
     });
   }
 }
@@ -212,6 +222,7 @@ export const kimiLocation = Object.freeze({
   providerConversationIdFromLocation,
   canonicalProfileScopeId,
   assertLocationMatchesScope,
+  assertPageScope,
   resolveLocation: resolveKimiLocation,
   derivedChatKey,
   isValidProfileScopeId: isValidKimiProfileScopeId

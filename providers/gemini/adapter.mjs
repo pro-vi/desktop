@@ -240,6 +240,8 @@ export function createGeminiAdapter({ profile: givenProfile } = {}) {
     attemptOf(ctx).beforeSend = beforeSend;
     const send = await ctx.evalScript(readSendButton, selectors);
     requireSendReady(send);
+    ctx.throwIfStopRequested();
+    ctx.assertAttemptActive();
     await ctx.clickRect(send.rect);
     // Only a new user turn or a stop control proves the send; a composer can
     // empty for a moment and refill when a provider refuses.

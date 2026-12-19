@@ -138,12 +138,7 @@ export function providerConversationIdFromLocation(location) {
 
 export function canonicalProfileScopeId(location, { profileNamespace = 'profile-main' } = {}) {
   const scope = String(profileNamespace || '').trim();
-  if (FOREIGN_SCOPE_SUFFIX.test(scope)) {
-    const error = new Error('conversation_scope_mismatch');
-    error.code = 'conversation_scope_mismatch';
-    error.data = { provider: 'chatgpt', profileScopeId: scope, reason: 'foreign_provider_scope' };
-    throw error;
-  }
+  assertLocationMatchesScope(location, scope);
   return scope;
 }
 
@@ -229,6 +224,8 @@ export const chatgptLocation = Object.freeze({
   providerConversationIdFromLocation,
   canonicalProfileScopeId,
   assertLocationMatchesScope,
+  // ChatGPT uses the same browser profile at home, in projects and in chats.
+  assertPageScope: assertLocationMatchesScope,
   resolveLocation: resolveChatGptLocation,
   derivedChatKey,
   isValidProfileScopeId

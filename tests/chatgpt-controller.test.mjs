@@ -92,6 +92,29 @@ test('chatgpt-controller: timed-out exclusive work quarantines already queued op
   assert.equal(await controller.runExclusive(async () => 'released'), 'released');
 });
 
+test('chatgpt-controller: direct entry waits for the current tab owner', async () => {
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const events = [];
+  const page = {
+    getUrl: async () => 'https://chatgpt.com/',
+    navigate: async () => { events.push('navigate'); },
+    evaluate: async () => readyState()
+  };
+  const controller = new ChatGPTController({ page, selectors: {} });
+  const owner = controller.runExclusive(async () => {
+    started.resolve();
+    await release.promise;
+    events.push('release');
+  });
+  await started.promise;
+  const entry = controller.prepareChatEntry({ chatUrl: 'https://chatgpt.com/c/follow-up' });
+  await new Promise((resolve) => setImmediate(resolve));
+  release.resolve();
+  await Promise.all([owner, entry]);
+  assert.deepEqual(events, ['release', 'navigate']);
+});
+
 test('chatgpt-controller: timed-out navigation quarantines its tab until navigation settles', async () => {
   let settleNavigation;
   const navigation = new Promise((resolve) => { settleNavigation = resolve; });
@@ -2670,13 +2693,7 @@ test('chatgpt-controller: recovery timeout preserves the inner terminal diagnost
   );
 });
 
-test('chatgpt-controller: final structured reconciliation recovers a selector-missed assistant turn', async () => {
-  const realNow = Date.now;
-  let fakeNow = 3_000_000;
-  Date.now = () => {
-    fakeNow += 250;
-    return fakeNow;
-  };
+function recoveryController(blocked = null) {
   const recoveredText = 'Recovered exact assistant response';
   const rawTurns = [
     { ordinal: 0, providerMessageId: 'old-prompt', role: 'user', text: 'old question' },
@@ -2707,7 +2724,14 @@ test('chatgpt-controller: final structured reconciliation recovers a selector-mi
       };
     },
     async navigate() {},
+    async terminateEvaluation() {
+      if (blocked) blocked.reject(new Error('observation terminated'));
+    },
     async evaluate(js) {
+      if (blocked && js.includes('fallbackMainText')) {
+        blocked.started = true;
+        return await blocked.promise;
+      }
       if (js.includes('const hasTurnstile')) return readyState();
       if (js.includes('function readChatGptTwoViewPickerDom(')) {
         return twoViewPickerSnapshot({ step: 5 });
@@ -2776,6 +2800,32 @@ test('chatgpt-controller: final structured reconciliation recovers a selector-mi
     }
   });
 
+  return { controller, recoveredText, captures: () => captureCalls };
+}
+
+test('chatgpt-controller: a terminated response poll can be followed by a new structured capture', async () => {
+  const blocked = Promise.withResolvers();
+  const { controller, recoveredText, captures } = recoveryController(blocked);
+  const result = await controller.query({
+    prompt: 'agentify', modeIntent: 'none', durableObservation: true,
+    timeoutMs: 100, reconcileGraceMs: 100
+  });
+  assert.equal(blocked.started, true);
+  assert.equal(captures(), 1);
+  assert.equal(result.text, recoveredText);
+  assert.equal(result.meta.completionEvidence.source, 'structured-recovery');
+  assert.equal(result.meta.submissionStage, 'answer_qualified');
+  assert.equal(controller.isQuarantined(), false);
+});
+
+test('chatgpt-controller: final structured reconciliation recovers a selector-missed assistant turn', async () => {
+  const realNow = Date.now;
+  let fakeNow = 3_000_000;
+  Date.now = () => {
+    fakeNow += 250;
+    return fakeNow;
+  };
+  const { controller, recoveredText, captures } = recoveryController();
   try {
     const result = await controller.query({
       prompt: 'agentify',
@@ -2797,7 +2847,7 @@ test('chatgpt-controller: final structured reconciliation recovers a selector-mi
       assistantCount: 2,
       advanced: true
     });
-    assert.equal(captureCalls, 1);
+    assert.equal(captures(), 1);
   } finally {
     Date.now = realNow;
   }
@@ -7167,10 +7217,20 @@ test('chatgpt-controller: query proceeds when uploaded chip is present without v
       }
     });
 
+    const progress = [];
     await assert.rejects(
-      controller.query({ prompt: 'agentify', attachments: [attachment], timeoutMs: 3_000 }),
+      controller.query({
+        prompt: 'agentify',
+        attachments: [attachment],
+        timeoutMs: 3_000,
+        onProgress: (patch) => progress.push(patch)
+      }),
       /timeout_waiting_for_response/
     );
+    assert.deepEqual(progress.filter(({ phase }) => ['uploading_files', 'waiting_for_response'].includes(phase)), [
+      { phase: 'uploading_files' },
+      { phase: 'waiting_for_response', blocked: false, blockedKind: null, blockedTitle: null }
+    ]);
     assert.equal(events.filter((event) => event.startsWith('text:')).map((event) => event.slice(5)).join(''), 'agentify');
   } finally {
     Date.now = realNow;
@@ -12749,6 +12809,11 @@ test('chatgpt-controller: query merges legacy modeIntent aliases so non-work Cha
     assert.equal(result.meta.pickerVerification?.surface?.requested, 'work');
     assert.equal(result.meta.pickerVerification?.surface?.afterAnswer, 'chat');
     assert.equal(result.meta.pickerVerification?.surface?.status, 'mismatch');
+
+    const explicit = await controller.query({ prompt: 'probe', surface: 'work', timeoutMs: 20_000 });
+    assert.equal(explicit.meta.pickerVerification.surface.status, 'mismatch');
+    assert.equal(explicit.meta.degradedFrom.surface.requested, 'work');
+    assert.equal(explicit.meta.degradedFrom.surface.afterAnswer, 'chat');
   } finally {
     Date.now = realNow;
   }

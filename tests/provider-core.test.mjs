@@ -1,5 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { createPrivateLibraryBlobStore } from '../library-blob-store.mjs';
+import { createPrivateFileSystem } from '../private-filesystem.mjs';
+import { createTranscriptStore } from '../transcript-store.mjs';
 
 import {
   ProviderCore,
@@ -286,6 +292,51 @@ test('late completion from a quarantined or timed-out attempt cannot advance a s
   assert.equal(second.meta.submissionStage, 'answer_qualified');
   assert.equal(second.meta.answerProof.providerMessageId, 'a-2');
 });
+
+for (const kind of ['query', 'send']) {
+  test('a failed ' + kind + ' resolution records uncertainty without sending again', async (t) => {
+    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mutation-write-'));
+    t.after(() => fs.rm(stateDir, { recursive: true, force: true }));
+    const disk = createPrivateFileSystem();
+    let failNextWrite = false;
+    const store = createTranscriptStore({
+      stateDir,
+      blobs: createPrivateLibraryBlobStore({ stateDir }),
+      fileSystem: {
+        ...disk,
+        async replaceFile(target, bytes, options) {
+          if (failNextWrite && target === store.generationsPath) {
+            failNextWrite = false;
+            throw Object.assign(new Error('failed before replacement'), { code: 'private_replace_not_applied' });
+          }
+          return await disk.replaceFile(target, bytes, options);
+        }
+      }
+    });
+    await store.load();
+    let sends = 0;
+    const adapter = makeStubAdapter({
+      state: { clickSendHook: async () => {
+        sends++;
+        failNextWrite = true;
+        return { acknowledged: true };
+      } }
+    });
+    const core = new ProviderCore({
+      adapter, page: makeFakePage(),
+      onMutationStart: ({ identity }) => store.recordMutationStart(identity),
+      onMutationResolved: ({ identity, state }) => store.resolveMutationState(identity, state)
+    });
+    await assert.rejects(core[kind]({ prompt: 'One send' }), (error) =>
+      error.code === 'transcript_store_io' && error.failureSubmission === 'submitted'
+    );
+    assert.equal(failNextWrite, false);
+    assert.equal(sends, 1);
+    const state = await store.getGenerationState(core.lastSubmissionAttempt.scopedIdentity);
+    assert.equal(state.mutationState, 'submission_uncertain');
+    assert.equal(state.mutationGeneration, 1);
+  });
+}
 
 test('the last unsettled tab operation keeps the tab unavailable, regardless of settlement order', async () => {
   const core = new ProviderCore({ page: makeFakePage(), adapter: makeStubAdapter() });

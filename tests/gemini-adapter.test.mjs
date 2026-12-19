@@ -598,6 +598,24 @@ test('gemini adapter: which answer is new', () => {
   assert.equal(isNewAssistantTurn({ lastRole: null, lastAssistant: null }, baseline).isNew, false);
 });
 
+test('gemini adapter: Stop at the sending notification prevents the click', async () => {
+  const { state, page } = makeGemini();
+  const core = coreFor(page);
+  await assert.rejects(core.query({
+    prompt: 'Stop before input',
+    onProgress: async ({ phase }) => {
+      if (phase === 'sending') await core.requestStop();
+    }
+  }), { message: 'query_aborted' });
+  assert.equal(state.sent, 0);
+});
+
+test('gemini adapter: a fresh chat checks the served account slot before typing', async () => {
+  const { state, page } = makeGemini({ url: 'https://gemini.google.com/u/1/app' });
+  await assert.rejects(ask(page, { expectedProfileScopeId: 'profile-work:acct-0' }), { code: 'conversation_scope_mismatch' });
+  assertUntouched(state);
+});
+
 test('gemini adapter: a page without exchange ids completes a fresh chat by its turn counts', async () => {
   const { page } = makeGemini({ ui: 'angular', plan: 'free', exchangeId: null });
   const result = await ask(page);

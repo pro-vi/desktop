@@ -1005,7 +1005,6 @@ export async function clickSend(page, run, options = {}) {
 
 async function attachFilesImpl(page, run, files, diagnostics) {
   if (!files?.length) return;
-  await run.progress({ phase: 'uploading_files' });
   const absFiles = files.map((p) => path.resolve(p));
   const expectedNames = absFiles.map((file) => path.basename(file));
   for (const f of absFiles) await fs.access(f);

@@ -75,12 +75,16 @@ export function locationFromConversationUrl(value) {
   };
 }
 
+function accountSlot(pathname) {
+  return pathname.match(/^\/u\/(\d+)(?:\/|$)/)?.[1] ?? null;
+}
+
 export function freshChatUrl(currentUrl = null) {
   if (currentUrl) {
     try {
       const parsed = parseUrl(currentUrl, { field: 'currentUrl' });
-      const slot = parsed?.pathname.match(/^\/u\/(\d+)(?:\/|$)/);
-      if (slot) return `https://${GEMINI_HOST}/u/${slot[1]}/app`;
+      const slot = accountSlot(parsed.pathname);
+      if (slot) return `https://${GEMINI_HOST}/u/${slot}/app`;
     } catch {}
   }
   return `https://${GEMINI_HOST}/app`;
@@ -151,15 +155,25 @@ export function canonicalProfileScopeId(location, { profileNamespace = 'profile-
 
 export function assertLocationMatchesScope(location, profileScopeId) {
   const canonical = locationFromConversationUrl(conversationUrlForLocation(location));
+  assertAccountScope(canonical.accountIndex, profileScopeId);
+}
+
+function assertPageScope(url, profileScopeId) {
+  const page = parseUrl(url, { field: 'currentUrl' });
+  if (!page) throw scopeError('conversation_not_served');
+  assertAccountScope(Number(accountSlot(page.pathname) ?? 0), profileScopeId);
+}
+
+function assertAccountScope(accountIndex, profileScopeId) {
   const matched = ACCT_SCOPE_PATTERN.exec(String(profileScopeId || ''));
   if (!matched) {
-    throw scopeError('missing_account_scope', { profileScopeId, expectedAccountIndex: canonical.accountIndex });
+    throw scopeError('missing_account_scope', { profileScopeId, expectedAccountIndex: accountIndex });
   }
   const slot = Number(matched[2]);
-  if (slot !== canonical.accountIndex) {
+  if (slot !== accountIndex) {
     throw scopeError('account_slot_mismatch', {
       profileScopeId,
-      expectedAccountIndex: canonical.accountIndex,
+      expectedAccountIndex: accountIndex,
       actualAccountIndex: slot
     });
   }
@@ -212,6 +226,7 @@ export const geminiLocation = Object.freeze({
   providerConversationIdFromLocation,
   canonicalProfileScopeId,
   assertLocationMatchesScope,
+  assertPageScope,
   resolveLocation: resolveGeminiLocation,
   derivedChatKey,
   isValidProfileScopeId: isValidGeminiProfileScopeId

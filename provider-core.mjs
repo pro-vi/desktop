@@ -34,7 +34,7 @@ import {
   locationFromConversationUrl
 } from './provider-location.mjs';
 import { TabMutex } from './provider-tab-operation-leases.mjs';
-import { isSupportedProviderId } from './providers/descriptors.mjs';
+import { getProviderDescriptor, isSupportedProviderId } from './providers/descriptors.mjs';
 import {
   SUBMISSION_STAGES,
   createSubmissionAttempt,
@@ -378,11 +378,9 @@ export class ProviderCore {
     this.mutex = new TabMutex();
     this.exclusiveStorage = new AsyncLocalStorage();
     this.exclusiveToken = null;
-    this.pendingSettlements = new Set();
+    this.pendingSettlements = new Map();
     this.blocked = false;
-    this.quarantined = false;
-    this.quarantineReason = null;
-    this.quarantineToken = null;
+    this.manualQuarantine = null;
     this.currentRun = null;
     this.activeAttemptId = null;
     this.lastSubmissionAttempt = null;
@@ -408,35 +406,30 @@ export class ProviderCore {
   }
 
   quarantine(reason = 'operation_quarantined') {
-    const token = Symbol('ProviderCore.quarantine');
-    this.quarantined = true;
-    this.quarantineReason = String(reason || 'operation_quarantined');
-    this.quarantineToken = token;
-    // Revoke active attempt token so late callbacks from a timed-out or failed
-    // operation can never advance or qualify a subsequent run.
+    const token = Symbol();
+    this.manualQuarantine = { token, reason: String(reason || 'operation_quarantined') };
     this.activeAttemptId = null;
     return token;
   }
 
   clearQuarantine(token = null) {
-    if (token !== null && this.quarantineToken !== token) return;
-    this.quarantined = false;
-    this.quarantineReason = null;
-    this.quarantineToken = null;
+    if (token === null || this.manualQuarantine?.token === token) this.manualQuarantine = null;
+  }
+
+  get quarantineReason() {
+    return this.manualQuarantine?.reason ?? this.pendingSettlements.values().next().value ?? null;
   }
 
   isQuarantined() {
-    return this.quarantined || this.pendingSettlements.size > 0;
+    return this.manualQuarantine !== null || this.pendingSettlements.size > 0;
   }
 
+  // A timed-out page read holds the tab until the browser settles it.
+  // Once settled, the same attempt may still recover via a fresh capture.
   quarantineExclusiveUntil(operation, reason = 'operation_quarantined') {
-    const token = this.quarantine(reason);
     const pending = Promise.resolve(operation);
-    this.pendingSettlements.add(pending);
-    const settle = () => {
-      this.pendingSettlements.delete(pending);
-      this.clearQuarantine(token);
-    };
+    this.pendingSettlements.set(pending, reason);
+    const settle = () => this.pendingSettlements.delete(pending);
     void pending.then(settle, settle);
   }
 
@@ -594,7 +587,6 @@ export class ProviderCore {
   // runExclusive. Never sends a prompt and restores only overlays it opened.
   async listProviderOptions({ timeoutMs = 30_000 } = {}) {
     return await this.runExclusive(async () => {
-      this.#assertNotQuarantined();
       const ctx = this.adapterContext();
       const ready = await this.ensureReady({ timeoutMs });
       const raw = await this.adapter.picker.listOptions(ctx, { ready });
@@ -613,8 +605,7 @@ export class ProviderCore {
   }
 
   async captureConversation(options = {}) {
-    const execute = async () => {
-      this.#assertNotQuarantined();
+    return await this.runExclusive(async () => {
       const mode = options.mode === 'tail' ? 'tail' : 'full';
       const expandHistoricalInteractive = options.expandHistoricalInteractive === true;
       const ctx = this.adapterContext();
@@ -632,13 +623,11 @@ export class ProviderCore {
         mode,
         complete: derivedComplete
       };
-    };
-    return await this.runExclusive(execute);
+    });
   }
 
   async prepareChatEntry({ chatUrl = null, projectUrl = null, timeoutMs = 30_000 } = {}) {
     return await this.runExclusive(async () => {
-      this.#assertNotQuarantined();
       const ctx = this.adapterContext();
       if (typeof this.adapter.entry.prepareEntry === 'function') {
         await this.adapter.entry.prepareEntry(ctx, { chatUrl, projectUrl, timeoutMs });
@@ -733,9 +722,9 @@ export class ProviderCore {
     };
     const resolveMutation = async (state) => {
       if (!mutationStarted) return;
-      mutationStarted = false;
       const identity = submission.scopedIdentity;
       await this.onMutationResolved?.({ identity, identityKey: formatConversationIdentity(identity), state, attemptId });
+      mutationStarted = false;
     };
     const recordDispatch = submission.recordDispatchPossible;
     submission.recordDispatchPossible = async (details = null) => {
@@ -756,6 +745,13 @@ export class ProviderCore {
 
     try {
       const ctx = this.adapterContext({ attemptId, submission, assertAttemptActive, kind, options });
+      ctx.emitProgress = async (patch) => {
+        if (patch?.conversationUrl && submission.stage !== 'not_submitted' && !mutationStarted) {
+          assertAttemptActive();
+          await startMutation(patch.conversationUrl);
+        }
+        await this.emitProgress(patch);
+      };
       const result = await execute(ctx);
       if (!mutationStarted && submission.stage !== 'not_submitted') {
         const url = result.meta?.conversationUrl || result.conversationUrl ||
@@ -836,6 +832,9 @@ export class ProviderCore {
 
     const ready = await this.ensureReady({ timeoutMs });
     submission.documentUrl = ready.url || (await this.getUrl().catch(() => null));
+    if (expectedProfileScopeId) {
+      getProviderDescriptor(this.adapter.id).location.assertPageScope(submission.documentUrl, expectedProfileScopeId);
+    }
     const location = this.#ownedLocation(submission.documentUrl);
     if (location && !submission.scopedIdentity) {
       submission.scopedIdentity = identityFromOwnedLocation(profileScope, location);
@@ -885,7 +884,7 @@ export class ProviderCore {
     submission.step = 'send';
     const attachmentReport = attachments.length ? await this.#attachFiles(ctx, attachments) : [];
     const baseline = await this.adapter.wait.readBaseline(ctx);
-    submission.preSendBaseline = baseline;
+    submission.preSendBaseline = baseline?.submissionEvidence ?? baseline;
 
     const typing = typeof this.adapter.composer.stagePrompt === 'function'
       ? await this.adapter.composer.stagePrompt(ctx, { prompt, baseline })
@@ -917,9 +916,8 @@ export class ProviderCore {
     this.throwIfStopRequested();
     assertAttemptActive();
 
-    // A single click can be recorded here. A composer that tries multiple
-    // gestures records dispatch immediately before each potential submission,
-    // after the final readiness and surface checks for that gesture.
+    // Multi-gesture composers checkpoint each possible submission, including
+    // scripts that check the surface and submit in one browser evaluation.
     if (!this.adapter.composer.recordsDispatchPerGesture) {
       await submission.recordDispatchPossible({ documentUrl: submission.documentUrl });
     }
@@ -1010,7 +1008,6 @@ export class ProviderCore {
   async downloadConversationArtifacts(options = {}) {
     const cap = this.requireCapability('conversationArtifacts');
     return await this.runExclusive(async () => {
-      this.#assertNotQuarantined();
       const ctx = this.adapterContext();
       const result = await cap.download(ctx, options);
       assertNoForbiddenSecrets(result, { field: 'downloadConversationArtifacts' });
@@ -1083,7 +1080,7 @@ export class ProviderCore {
 
         // 6. Wait for provider-specific new assistant turn + qualification evidence
         submission.step = 'wait';
-        await this.emitProgress({ phase: 'waiting_for_response' });
+        await this.emitProgress({ phase: 'waiting_for_response', blocked: false, blockedKind: null, blockedTitle: null });
         const waited = await this.#waitForQualification(ctx, {
           baseline,
           timeoutMs,

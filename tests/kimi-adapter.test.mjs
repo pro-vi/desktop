@@ -522,6 +522,12 @@ test('a page that leaves the conversation while the prompt is typed is not sent 
   assert.equal(state.sent, 0);
 });
 
+test('a fresh Kimi chat rejects the other origin before typing', async () => {
+  const { ask, state } = makeKimi({ url: 'https://www.kimi.com/' });
+  await assert.rejects(ask({ expectedProfileScopeId: 'profile-work:kimi-ai' }), { code: 'conversation_scope_mismatch' });
+  nothingSent(state);
+});
+
 test('a fresh chat stays on the Kimi site the tab is on and must show no earlier turns', async () => {
   const com = makeKimi({ url: CHAT_COM });
   await com.ask();

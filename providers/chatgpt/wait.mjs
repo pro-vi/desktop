@@ -319,7 +319,6 @@ async function waitForAssistantStableImpl(page, run, {
     readDeepResearchText = async () => '',
     navigateToNewDocument
 } = {}) {
-    await run.progress({ phase: 'waiting_for_response', blocked: false, blockedKind: null, blockedTitle: null });
     const assistantSel = JSON.stringify(page.selectors.assistantMessage);
     const assistantOwnerSel = JSON.stringify(page.transcriptDependencySelector(
       'transcript-message-id',
