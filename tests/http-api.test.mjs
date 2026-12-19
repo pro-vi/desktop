@@ -10584,7 +10584,7 @@ test('http-api: a run without a provider answer ID can sync its chat but cannot 
   assert.equal(query.data.transcript.snapshotPath, undefined);
 });
 
-test('http-api: transcript publication is answer-anchored and explicit about every state', async (t) => {
+test('http-api: transcript publication is answer-anchored and explicit about every state', { timeout: 20_000 }, async (t) => {
   // The committed snapshot lacks the run's answer turn: `ready` is withheld
   // with a named reason, and the run's success is untouched.
   const anchored = await startContinuationHttp(t, { inspectTurnIds: ['message-other'] });
@@ -10596,22 +10596,20 @@ test('http-api: transcript publication is answer-anchored and explicit about eve
     body: { liveSourceId: 'source-1', key: 'thread-key', chatUrl: 'https://chatgpt.com/c/thread-123', prompt: 'anchor check' }
   });
   assert.equal(query.res.status, 200);
-  const absent = await waitFor(async () => {
-    const run = await req({ port: anchored.port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId: query.data.runId } });
-    const transcript = run.data.run?.outputManifest?.transcript;
-    return transcript?.state === 'failed' ? transcript : null;
-  });
+  const absent = (await readFinishedRun(t, anchored.port, query.data.runId)).outputManifest.transcript;
+  assert.equal(absent.state, 'failed');
   assert.equal(absent.reason, 'answer_turn_absent');
   assert.equal(absent.providerMessageId, 'message-2');
   assert.equal(absent.snapshotPath, undefined);
 
   // Publication still in flight: the record shows its durable `pending`
   // state, and lands a terminal state once the sync settles.
-  let releaseSlow;
-  const slowGate = new Promise((resolve) => { releaseSlow = resolve; });
+  const entered = Promise.withResolvers();
+  const gate = Promise.withResolvers();
   const slow = await startContinuationHttp(t, {
     syncImpl: async () => {
-      await slowGate;
+      entered.resolve();
+      await gate.promise;
       return { outcome: { kind: 'complete', snapshot: { hash: 'f'.repeat(64), contentHash: 'e'.repeat(64) } }, source: { key: 'thread-key' } };
     }
   });
@@ -10623,20 +10621,17 @@ test('http-api: transcript publication is answer-anchored and explicit about eve
     body: { liveSourceId: 'source-1', key: 'thread-key', chatUrl: 'https://chatgpt.com/c/thread-123', prompt: 'slow publication', fireAndForget: true }
   });
   assert.equal(slowQuery.res.status, 202);
-  await waitFor(async () => {
+  try {
+    await entered.promise;
     const run = await req({ port: slow.port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId: slowQuery.data.runId } });
-    return run.data.run?.status === 'success' ? run.data.run : null;
-  });
-  {
-    const run = await req({ port: slow.port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId: slowQuery.data.runId } });
+    assert.equal(run.data.run.status, 'success');
     assert.equal(run.data.run.outputManifest.transcript.state, 'pending');
     assert.equal(run.data.run.outputManifest.transcript.providerMessageId, 'message-2');
+  } finally {
+    gate.resolve();
   }
-  releaseSlow();
-  await waitFor(async () => {
-    const run = await req({ port: slow.port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId: slowQuery.data.runId } });
-    return run.data.run?.outputManifest?.transcript?.state === 'ready' ? run.data.run : null;
-  });
+  const published = await readFinishedRun(t, slow.port, slowQuery.data.runId);
+  assert.equal(published.outputManifest.transcript.state, 'ready');
 
   // A canonical conversation with the answer turn present: pending at
   // finalize, ready with the local path after publication.
@@ -10652,11 +10647,8 @@ test('http-api: transcript publication is answer-anchored and explicit about eve
   assert.equal(tracked.data.providerMessageId, 'message-2');
   assert.equal(tracked.data.transcript?.state, 'ready');
   assert.equal(typeof tracked.data.transcript.snapshotPath, 'string');
-  const block = await waitFor(async () => {
-    const current = await req({ port: ready.port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId: tracked.data.runId } });
-    const transcript = current.data.run?.outputManifest?.transcript;
-    return transcript?.state === 'ready' ? transcript : null;
-  });
+  const block = (await readFinishedRun(t, ready.port, tracked.data.runId)).outputManifest.transcript;
+  assert.equal(block.state, 'ready');
   assert.equal(typeof block.snapshotPath, 'string');
   assert.equal(block.providerMessageId, 'message-2');
   assert.equal(block.turnCount, 1);
