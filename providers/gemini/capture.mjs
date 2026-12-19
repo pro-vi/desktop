@@ -387,14 +387,17 @@ export function createGeminiCapture({ profile, selectors, images }) {
     const seen = new Set(before.keys);
     let most = before.keys.length;
     let outline = before;
-    let heldSince = Date.now();
+    let heldSince = null;
     let settled = !before.scrollable;
     while (!settled && Date.now() - start < timeoutMs) {
       ctx.throwIfStopRequested();
+      const requestedAt = Date.now();
       const next = await readOutline(ctx, 'top');
-      const same = next.atTop && next.keys.join() === outline.keys.join();
-      if (!same) heldSince = Date.now();
-      settled = same && Date.now() - heldSince >= ctx.timings.stableMs;
+      // The scroll itself can start a load. Only time between two reads
+      // of the same top counts, never time spent waiting for a read.
+      if (!next.atTop) heldSince = null;
+      else if (heldSince === null || next.keys.join() !== outline.keys.join()) heldSince = Date.now();
+      else settled = requestedAt - heldSince >= ctx.timings.stableMs;
       outline = next;
       for (const key of next.keys) seen.add(key);
       most = Math.max(most, next.keys.length);

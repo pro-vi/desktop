@@ -328,6 +328,29 @@ test('gemini capture: older turns that take a moment to load are waited for', as
   assert.equal(captured.complete, true);
 });
 
+test('gemini capture: time spent requesting the first scroll is not evidence that history settled', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000 });
+  const { core, page, state } = makeConversation({ scrolls: true, scrollTop: 200, loadedFrom: 2, loadMs: 6 });
+  const evaluate = page.evaluate;
+  let delayed = false;
+  page.evaluate = async (script) => {
+    const view = await evaluate(script);
+    if (view?.atTop && state.loading && !delayed) {
+      // The browser's first view predates the pending history response.
+      t.mock.timers.tick(FAST.stableMs + 1);
+      delayed = true;
+    } else {
+      t.mock.timers.tick(FAST.pollMs);
+    }
+    return view;
+  };
+  const captured = await core.captureConversation({ mode: 'full' });
+  assert.equal(delayed, true);
+  assert.equal(captured.turns.length, 6);
+  assert.equal(captured.complete, true);
+  assert.equal(state.scrollTop, 2_200);
+});
+
 test('gemini capture: a prompt keeps its lines as typed', async () => {
   const { core } = makeConversation({ exchanges: [{ id: id(1), prompt: 'Compare these:\nsoap\nwater', answer: 'Both.' }] });
   assert.equal((await core.captureConversation({ mode: 'full' })).turns[0].text, 'Compare these:\nsoap\nwater');
