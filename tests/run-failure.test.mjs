@@ -48,6 +48,7 @@ async function listModulesIn(relDir, initial = []) {
 
 const listHttpModules = () => listModulesIn('http', ['http-api.mjs']);
 const listProviderModules = () => listModulesIn('providers', ['provider-core.mjs']);
+const PROVIDER_ERROR_BUILDERS = ['new Error', 'namedError', 'geminiError', 'kimiError', 'pickerError'];
 
 // The codes a file can throw as an error's message: every quoted literal in
 // the first argument of a call that builds the error (`new Error(...)`, and
@@ -90,16 +91,18 @@ test('run-failure: every code that can end a created run is registered', async (
   const counts = {};
   const controllerCodes = new Set();
   for (const file of CHATGPT_CONTROLLER_MODULES) {
-    const codes = literalThrownCodes(await read(file), ['new Error']);
+    const codes = literalThrownCodes(await read(file), PROVIDER_ERROR_BUILDERS);
     for (const code of codes) {
       controllerCodes.add(code);
       if (!Object.hasOwn(RUN_FAILURE_CODES, code) && !Object.hasOwn(NOT_RUN_FAILURES, code)) missing.push(`${file}: ${code}`);
     }
   }
   counts['chatgpt-controller.mjs'] = controllerCodes.size;
+  assert.ok(controllerCodes.has('query_aborted'), 'the controller scan must include cancellation');
+  assert.ok(controllerCodes.has('picker_confirmation_failed'), 'the controller scan must include picker refusals');
   const providerCodes = new Set();
   for (const file of await listProviderModules()) {
-    const codes = literalThrownCodes(await read(file), ['new Error', 'namedError', 'geminiError', 'kimiError', 'pickerError']);
+    const codes = literalThrownCodes(await read(file), PROVIDER_ERROR_BUILDERS);
     for (const code of codes) {
       providerCodes.add(code);
       if (!Object.hasOwn(RUN_FAILURE_CODES, code) && !Object.hasOwn(NOT_RUN_FAILURES, code)) missing.push(`${file}: ${code}`);
