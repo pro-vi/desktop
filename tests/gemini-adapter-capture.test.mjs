@@ -581,10 +581,18 @@ test('gemini capture: a page that is not a saved conversation, or that moves to 
 
 // --- the running query's answer ---
 
-test('gemini capture: the running answer\'s citations become numbered sources, one card at a time', async () => {
+test('gemini capture: the running answer\'s citations become numbered sources, one card at a time', async (t) => {
+  // A stale card changes on the next simulated read. Let those reads
+  // advance the clock even when the host pauses between them.
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000 });
   for (const ui of ['react', 'angular']) {
     for (const staleCard of [false, true]) {
       const chat = makeConversation({ ui, staleCard });
+      const evaluate = chat.page.evaluate;
+      chat.page.evaluate = (script) => {
+        t.mock.timers.tick(FAST.pollMs);
+        return evaluate(script);
+      };
       const answer = await answerOf(chat, id(1));
       assert.equal(answer.markdown, 'Control blood sugar. [1](https://www.nih.gov/a) [2](https://pmc.ncbi.nlm.nih.gov/b)');
       assert.deepEqual(answer.sources.map((source) => [source.index, source.url, source.title]), [
@@ -596,6 +604,21 @@ test('gemini capture: the running answer\'s citations become numbered sources, o
       assert.deepEqual(chat.page.keys, ['Escape', 'Escape']);
     }
   }
+});
+
+test('gemini capture: one citation reading before the deadline is insufficient to credit a source', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000 });
+  const chat = makeConversation();
+  const evaluate = chat.page.evaluate;
+  chat.page.evaluate = async (script) => {
+    const value = await evaluate(script);
+    t.mock.timers.tick(value?.signature ? FAST.menuMs + 1 : FAST.pollMs);
+    return value;
+  };
+  const answer = await answerOf(chat, id(1));
+  assert.equal(chat.state.chipClicks.length, 2);
+  assert.deepEqual(answer.sources, []);
+  assert.equal(answer.meta.captureNotes.sourcesComplete, false);
 });
 
 test('gemini capture: citations stay closed unless they are asked for', async () => {
