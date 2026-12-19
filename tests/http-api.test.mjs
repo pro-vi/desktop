@@ -1765,7 +1765,7 @@ test('http-api: generic queries preserve non-library behavior and provider failu
   assert.equal(failed.events.some(([kind]) => kind === 'list' || kind === 'sync'), false);
 });
 
-test('http-api: post-query sync keeps its key reserved after releasing the provider slot', async (t) => {
+test('http-api: post-query sync keeps its key reserved after releasing the provider slot', { timeout: 10_000 }, async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-key-reserved-'));
   const conversationUrl = 'https://chatgpt.com/c/44444444-4444-8444-8444-444444444444';
   const location = locationFromConversationUrl(conversationUrl);
@@ -1792,14 +1792,14 @@ test('http-api: post-query sync keeps its key reserved after releasing the provi
       byteCount: 42
     }
   };
-  let captureEntered = false;
+  const captureEntered = Promise.withResolvers();
   const controller = {
     runExclusive: async (operation) => await operation(),
     prepareChatEntry: async () => {},
     query: async () => ({ text: 'receipt-backed continuation', codeBlocks: [], meta: { completionEvidence: { source: 'assistant-node', observedAt: 1 } } }),
     getUrl: async () => conversationUrl,
     captureConversation: async () => {
-      captureEntered = true;
+      captureEntered.resolve();
       await captureGate;
       return capture;
     }
@@ -1859,7 +1859,9 @@ test('http-api: post-query sync keeps its key reserved after releasing the provi
     body: { key: 'gated-key', chatUrl: conversationUrl, prompt: 'gated continuation', fireAndForget: true }
   });
   assert.equal(submitted.res.status, 202);
-  await waitFor(() => captureEntered);
+  await captureEntered.promise;
+  assert.equal(server.getRuntimeState().providerSlots.activeLeases.length, 0);
+  assert.ok(providerTabOperations.current('key:gated-key'));
 
   const conflicting = await req({
     port: server.address().port,
