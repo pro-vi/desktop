@@ -944,8 +944,21 @@ export async function applyChatGptTwoViewPicker(page, {
   const menuWaitMs = Math.max(80, Math.min(1_500, Math.floor(timeoutMs / 4)));
   const triggerWaitMs = Math.max(80, Math.min(2_500, Math.floor(timeoutMs / 3)));
 
-  // Fail closed on legacy alias contradictions before touching the page.
+  // Reject incompatible requests before opening the picker. The live plan
+  // also checks the surface implied by a discovered slider step.
   resolveLegacyAliases(pickerIntent);
+  if (research) {
+    const { surface, model: modelIntent } = pickerIntent;
+    if (surface === 'work' || (modelIntent && isChatGptWorkOnlyModelLabel(modelIntent))) {
+      throw pickerError('surface_incompatible_with_model', {
+        axis: 'surface',
+        reason: surface === 'work'
+          ? 'research_incompatible_with_work_surface'
+          : 'research_incompatible_with_work_model',
+        requested: surface || modelIntent
+      });
+    }
+  }
 
   const { activeMode, snapshot: availableOptions } = await discoverChatGptProviderOptions(page, {
     tabId,

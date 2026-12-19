@@ -14,8 +14,6 @@ import {
   recordPreSendStopControlsScript,
   sleep
 } from './page.mjs';
-import { promptDeliveryFor } from '../../provider-core.mjs';
-import { recordSendAcknowledged, recordSendGesture } from '../../run-failure.mjs';
 
 const PROMPT_DELIVERY_READ_TIMEOUT_MS = 2_000;
 
@@ -271,7 +269,7 @@ async function typeHuman(page, run, text) {
       }
       if (i < lines.length - 1) {
         // Shift+Return is meant to add a line, but a page can send on it.
-        await recordSendGesture(run);
+        await run.recordDispatchPossible();
         run.throwIfStopRequested();
         await page.sendKey('Return', { modifiers: ['shift'] });
       }
@@ -283,7 +281,7 @@ async function typeHuman(page, run, text) {
   for (const ch of str) {
     run.throwIfStopRequested();
     if (ch === '\n') {
-      await recordSendGesture(run);
+      await run.recordDispatchPossible();
       run.throwIfStopRequested();
       await page.sendKey('Return', { modifiers: ['shift'] });
     } else {
@@ -439,11 +437,6 @@ export async function readLastUserMessageText(page) {
   ]).finally(() => clearTimeout(timeoutId));
 }
 
-export async function readPromptDelivery(page, prompt) {
-  const recorded = await readLastUserMessageText(page);
-  return promptDeliveryFor(prompt, recorded);
-}
-
 export async function typePromptAfterInlineResearchSelection(page, run, prompt) {
   await run.progress({ phase: 'typing_prompt' });
   const promptSel = JSON.stringify(page.selectors.promptTextarea || '');
@@ -586,7 +579,7 @@ async function waitForSendSignal(
     const stopAppeared = Number(snap?.freshStopCount) > 0;
     const disabledWithoutPromptRead = !!snap?.sendDisabled && !(snap?.promptLen >= 0);
     if (stopAppeared || promptChanged || disabledWithoutPromptRead) {
-      recordSendAcknowledged(run);
+      run.recordSubmissionObserved();
       return true;
     }
     await sleep(pollMs);
@@ -601,6 +594,7 @@ async function clickSendImpl(page, run, { submitReadyTimeoutMs = 180_000, assert
   let lastSendDebug = null;
   const observed = { page: null, notices: [], proUsageWarning: null };
   const preSendStopToken = crypto.randomUUID();
+  run.preSendStopToken = preSendStopToken;
   const chooseActionJs = `(() => {
       const host = location.hostname || '';
       const visible = (n) => {
@@ -779,7 +773,7 @@ async function clickSendImpl(page, run, { submitReadyTimeoutMs = 180_000, assert
     // The script below may submit the form, so from here the prompt may
     // have reached ChatGPT. A stop that came during the write is honored
     // before it.
-    await recordSendGesture(run);
+    await run.recordDispatchPossible();
     run.throwIfStopRequested();
     const submitted = await page.eval(`(() => {
         ${buildFindChatGptPromptScript(page.selectors.promptTextarea, { defineVisible: true })}
@@ -841,7 +835,7 @@ async function clickSendImpl(page, run, { submitReadyTimeoutMs = 180_000, assert
         cy,
         async () => {
           await assertChatBeforeSend();
-          await recordSendGesture(run);
+          await run.recordDispatchPossible();
         },
         { throwIfStopRequested: () => run.throwIfStopRequested() }
       );
@@ -863,7 +857,7 @@ async function clickSendImpl(page, run, { submitReadyTimeoutMs = 180_000, assert
 
   if (!sent && !res?.fallbackEnter) {
     run.throwIfStopRequested();
-    await recordSendGesture(run);
+    await run.recordDispatchPossible();
     run.throwIfStopRequested();
     const submitAttempt = await page.eval(`(() => {
         ${buildFindChatGptPromptScript(page.selectors.promptTextarea, { defineVisible: true })}
@@ -945,7 +939,7 @@ async function clickSendImpl(page, run, { submitReadyTimeoutMs = 180_000, assert
       await run.progress({ sendDebug: lastSendDebug });
       await sleep(jitter(25, 90));
       await assertChatBeforeSend();
-      await recordSendGesture(run);
+      await run.recordDispatchPossible();
       run.throwIfStopRequested();
       await page.sendKey(key, { modifiers });
       sent = await waitForSendSignal(page, run, {

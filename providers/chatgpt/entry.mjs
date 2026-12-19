@@ -252,10 +252,10 @@ export async function ensureChat(
   page,
   run,
   blockedState,
-  { timeoutMs = 20_000, ensureReady: ensureReadyFn = null } = {}
+  { timeoutMs = 20_000, ensureReady: ensureReadyFn = null, ready: initialReady = null } = {}
 ) {
   const runEnsureReady = ensureReadyFn || ((opts) => ensureReady(page, run, blockedState, opts));
-  let ready = await runEnsureReady({ timeoutMs });
+  let ready = initialReady || await runEnsureReady({ timeoutMs });
   let chatGptHost = false;
   try { chatGptHost = new URL(ready?.url || '').hostname === 'chatgpt.com'; } catch {}
   if (page.vendorId !== 'chatgpt' && !chatGptHost) return ready;

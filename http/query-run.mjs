@@ -645,6 +645,7 @@ export function createQueryRun({
         extractResultConversationUrl: (res) =>
           extractConversationUrl(res?.researchMeta?.activation?.conversationUrl) || liveResearchUrl
       }, async (recordSubmission) => await controller.research({
+        ...(profileScopeId ? { expectedProfileScopeId: profileScopeId } : {}),
         prompt,
         attachments,
         timeoutMs,

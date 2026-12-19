@@ -1,12 +1,18 @@
+import { normalizeChatGptModeIntent } from '../../chatgpt-mode-intent.mjs';
+import { isQualifiedCompletionEvidence } from '../../chatgpt-completion-evidence.mjs';
+import { sleep } from './page.mjs';
 import * as chatgptLocation from './location.mjs';
 import {
+  assertChatBeforeSend,
   detectChallenge,
   ensureChat,
-  prepareChatEntry
+  navigateToNewDocument
 } from './entry.mjs';
 import {
   applyChatGptTwoViewPicker,
   buildChatGptPickerVerification,
+  buildModeIntentProvenance,
+  buildModelIntentProvenance,
   discoverChatGptProviderOptions,
   resolveLegacyAliases
 } from './picker.mjs';
@@ -14,10 +20,11 @@ import {
   attachFiles,
   clickSend,
   readLastUserMessageText,
-  typePrompt
+  typePrompt,
+  typePromptAfterInlineResearchSelection
 } from './send.mjs';
 import {
-  readAnswerMode,
+  extractConversationUrl,
   readLastAssistantState,
   waitForAssistantStable
 } from './wait.mjs';
@@ -35,13 +42,29 @@ import {
   revalidateChatGptFileDescriptor
 } from './artifacts.mjs';
 import {
-  readChatGptResponseMetadataFromPage
+  modeIntentForResponseModeEvidence
 } from './response-metadata.mjs';
 
-export function createChatGptAdapter({
-  chatPage = null,
-  controller = null
-} = {}) {
+function buildResearchMeta({ activated = false, error = null, tabId = null, conversationUrl = null, debug = null } = {}) {
+  return {
+    activation: {
+      requested: true,
+      activated: !!activated,
+      error: error ? String(error) : null,
+      tabId: tabId || null,
+      conversationUrl: conversationUrl || null,
+      debug: debug && typeof debug === 'object' ? safeClone(debug) : null
+    }
+  };
+}
+
+function safeClone(value) {
+  return globalThis.structuredClone
+    ? globalThis.structuredClone(value)
+    : JSON.parse(JSON.stringify(value));
+}
+
+export function createChatGptAdapter({ chatPage = null } = {}) {
   const getPage = (ctx) => chatPage || ctx?.core?.chatPage || null;
   const requireChatPage = (ctx, method) => {
     const cp = getPage(ctx);
@@ -53,17 +76,14 @@ export function createChatGptAdapter({
     }
     return cp;
   };
-  const getRun = (ctx) => ctx?.stepRun || {
-    requested: false,
-    throwIfStopRequested: () => ctx?.throwIfStopRequested?.(),
-    progress: async (patch) => await ctx?.emitProgress?.(patch)
-  };
-  const getBlocked = (ctx) => ctx?.blockedState || {
-    blocked: false,
-    kind: null,
-    onBlocked: ctx?.core?.onBlocked || null,
-    onUnblocked: ctx?.core?.onUnblocked || null
-  };
+  const getRun = (ctx) => ({
+    get requested() { return ctx.core?.currentRun?.requested === true; },
+    set preSendStopToken(value) { ctx.submission.preSendStopToken = value; },
+    throwIfStopRequested: ctx.throwIfStopRequested,
+    progress: ctx.emitProgress,
+    recordDispatchPossible: ctx.submission?.recordDispatchPossible,
+    recordSubmissionObserved: ctx.submission?.recordSubmissionObserved
+  });
 
   return Object.freeze({
     id: 'chatgpt',
@@ -78,19 +98,16 @@ export function createChatGptAdapter({
         return { ...st, composerVisible: Boolean(st?.composerVisible ?? st?.promptVisible) };
       },
       blockedUrls: Object.freeze([]),
-      prepareEntry: async (ctx, { chatUrl, projectUrl, timeoutMs } = {}) => {
+      prepareEntry: async (ctx, { chatUrl, projectUrl } = {}) => {
         const cp = requireChatPage(ctx, 'entry.prepareEntry');
-        if (chatUrl) {
-          return await prepareChatEntry(cp, getRun(ctx), getBlocked(ctx), { chatUrl, timeoutMs });
-        }
-        const target = projectUrl || chatgptLocation.freshChatUrl();
-        const current = await ctx.page.getUrl().catch(() => '');
-        if (current !== target) await ctx.core.navigate(target);
-        return { chatUrl: target };
+        // HTTP may have entered a shared chat or project before taking the
+        // baseline. Do not navigate away when no new target was supplied.
+        const target = chatUrl || projectUrl;
+        if (target && target !== ctx.entryUrl) await cp.navigate(target);
       },
-      ensureSurface: async (ctx, { timeoutMs = 20_000 } = {}) => {
+      ensureSurface: async (ctx, { timeoutMs, ready } = {}) => {
         const cp = requireChatPage(ctx, 'entry.ensureSurface');
-        return await ensureChat(cp, getRun(ctx), getBlocked(ctx), { timeoutMs });
+        return await ensureChat(cp, getRun(ctx), ctx.core, { timeoutMs, ready });
       }
     },
     picker: {
@@ -100,42 +117,71 @@ export function createChatGptAdapter({
       },
       resolveLegacyAliases,
       applySelection: async (ctx, pickerIntent, { research = false, timeoutMs = 15_000 } = {}) => {
-        return await applyChatGptTwoViewPicker(ctx.page, {
-          pickerIntent,
-          research,
-          tabId: ctx.tabId || null,
-          timeoutMs
-        });
+        const cp = requireChatPage(ctx, 'picker.applySelection');
+        return await cp.runCompatibilityCapability(
+          'mode-model',
+          () => applyChatGptTwoViewPicker(ctx.page, { pickerIntent, research, tabId: ctx.tabId, timeoutMs }),
+          {
+            anchorId: 'chat-mode-button',
+            resolveAnchorAfterOperation: true,
+            postcondition: (result) => result?.confirmed === true,
+            authoritativeTerminal: true
+          }
+        );
       },
-      readAfterAnswer: async (ctx, { requested, confirmedBeforeSend, answerProof, conversationUrl }) => {
-        const cp = requireChatPage(ctx, 'picker.readAfterAnswer');
-        const providerMessageId = answerProof?.providerMessageId || null;
-        if (!providerMessageId) return null;
-        const { responseModeEvidence } = await readAnswerMode(cp, getRun(ctx), {
-          conversationUrl,
-          providerMessageId
+      reportSelection: async (ctx, intent, confirmation) => {
+        const modeIntentProvenance = buildModeIntentProvenance({
+          confirmation, modeIntent: intent.legacyModeIntent
         });
-        return buildChatGptPickerVerification({
-          requested,
-          confirmedBeforeSend,
-          responseModeEvidence
+        if (modeIntentProvenance) {
+          await ctx.emitProgress({
+            phase: 'mode_intent_confirmed',
+            modeIntent: modeIntentProvenance.requestedIntent,
+            modeIntentProvenance
+          });
+        }
+        const modelIntentProvenance = buildModelIntentProvenance({
+          confirmation, modelIntent: intent.model
         });
+        if (modelIntentProvenance) {
+          await ctx.emitProgress({
+            phase: 'model_intent_confirmed',
+            modelIntent: modelIntentProvenance.requestedIntent,
+            modelIntentProvenance
+          });
+        }
+      },
+      readAfterAnswer: async (_ctx, { requested, confirmedBeforeSend, responseMeta }) => {
+        const responseModeEvidence = responseMeta?.responseModeEvidence;
+        if (!confirmedBeforeSend && !responseModeEvidence) return null;
+        return buildChatGptPickerVerification({ requested, confirmedBeforeSend, responseModeEvidence });
       }
     },
     composer: {
+      recordsDispatchPerGesture: true,
+      finishSend,
       attachFiles: async (ctx, files) => {
         const cp = requireChatPage(ctx, 'composer.attachFiles');
         return await attachFiles(cp, getRun(ctx), files);
       },
       stagePrompt: async (ctx, { prompt }) => {
         const cp = requireChatPage(ctx, 'composer.stagePrompt');
-        await typePrompt(cp, getRun(ctx), prompt);
+        const type = ctx.research?.inlinePromptSelection ? typePromptAfterInlineResearchSelection : typePrompt;
+        await type(cp, getRun(ctx), prompt);
         return { attempts: 1 };
       },
       clickSend: async (ctx) => {
         const cp = requireChatPage(ctx, 'composer.clickSend');
-        const { sendDebug, sendReceipt } = await clickSend(cp, getRun(ctx));
-        return { acknowledged: Boolean(sendReceipt), sendDebug, sendReceipt };
+        const run = getRun(ctx);
+        const { sendDebug, sendReceipt } = await clickSend(cp, run, {
+          submitReadyTimeoutMs: ctx.core.submitReadyTimeoutMs,
+          assertChatBeforeSend: () => assertChatBeforeSend(cp, run)
+        });
+        return {
+          ...sendReceipt,
+          acknowledged: true,
+          ...(sendDebug.proUsageWarning ? { proUsageWarning: sendDebug.proUsageWarning } : {})
+        };
       },
       readLastUserText: async (ctx) => {
         const cp = requireChatPage(ctx, 'composer.readLastUserText');
@@ -145,32 +191,52 @@ export function createChatGptAdapter({
     wait: {
       readBaseline: async (ctx) => {
         const cp = requireChatPage(ctx, 'wait.readBaseline');
-        return await readLastAssistantState(cp);
+        if (ctx.kind === 'send') return null;
+        const preSendDeepResearchText = ctx.research
+          ? await ctx.core.readDeepResearchText().catch(() => '')
+          : '';
+        const baseline = await readLastAssistantState(cp, { durableObservation: ctx.options.durableObservation });
+        return { ...baseline, preSendDeepResearchText };
       },
-      pollTurnState: async (ctx, baseline, { timeoutMs = 60_000, imageGeneration = false } = {}) => {
+      pollTurnState: async (ctx, baseline, { timeoutMs, imageGeneration } = {}) => {
         const cp = requireChatPage(ctx, 'wait.pollTurnState');
-        const waited = await waitForAssistantStable(cp, getRun(ctx), {
+        const { durableObservation, reconcileGraceMs, recoveryTimeoutMs, backstopSlackMs } = ctx.options;
+        const sendReceipt = ctx.submission.sendReceipt;
+        const result = await waitForAssistantStable(cp, getRun(ctx), {
           timeoutMs,
-          preSendCount: baseline?.snapshot?.count || 0,
-          preSendText: baseline?.snapshot?.lastText || '',
-          preSendProviderMessageId: baseline?.snapshot?.providerMessageId || null,
-          imageGeneration
+          imageGeneration,
+          durableObservation,
+          reconcileGraceMs,
+          recoveryTimeoutMs,
+          backstopSlackMs,
+          preSendCount: baseline.snapshot?.count || 0,
+          preSendText: baseline.snapshot?.lastText || '',
+          preSendPageText: baseline.snapshot?.pageText || '',
+          preSendProviderMessageId: baseline.snapshot?.providerMessageId || null,
+          preSendStopCount: sendReceipt?.initialStopCount || 0,
+          sendReceipt,
+          structuredAssistantBaseline: baseline.structuredAssistantBaseline,
+          navigateToNewDocument: (url, deadline) => navigateToNewDocument(cp, url, deadline),
+          ...(ctx.research ? {
+            deepResearchObservation: true,
+            preSendDeepResearchText: baseline.preSendDeepResearchText,
+            readDeepResearchText: (options) => ctx.core.readDeepResearchText(options),
+            minimumTimeoutMs: 60 * 60_000,
+            minimumStableMs: 60_000,
+            extraThinkingPattern: '\\bresearching\\b|\\bsearching(?: the web)?\\b|\\breading sources?\\b|\\bclarifying\\b|\\bgathering\\b'
+          } : {})
         });
-        return {
-          generating: false,
-          stopVisible: false,
-          waited,
-          assistantTurnId: waited?.meta?.providerMessageId || 'assistant-turn'
-        };
+        return { result, terminalError: !isQualifiedCompletionEvidence(result.meta.completionEvidence) };
       },
-      isNewAssistantTurn: (state, baseline) => ({
-        isNew: Boolean(state?.waited || (state?.assistantTurnId && state.assistantTurnId !== baseline?.snapshot?.providerMessageId)),
-        turnId: state?.assistantTurnId || null,
-        proof: { providerMessageId: state?.waited?.meta?.providerMessageId || state?.assistantTurnId || null }
+      isNewAssistantTurn: ({ result }) => ({
+        // The ChatGPT wait checks the prior message, replacements and recovery
+        // before returning. Image and report evidence need no message id.
+        isNew: isQualifiedCompletionEvidence(result.meta.completionEvidence),
+        proof: { providerMessageId: result.meta.providerMessageId || null }
       }),
-      qualifyCompletion: async (state) => ({
-        qualified: Boolean(state?.waited || state?.assistantTurnId),
-        evidence: state?.waited?.meta?.completionEvidence || { kind: 'assistant-node' }
+      qualifyCompletion: async ({ result }) => ({
+        qualified: isQualifiedCompletionEvidence(result.meta.completionEvidence),
+        evidence: result.meta.completionEvidence
       })
     },
     capture: {
@@ -181,11 +247,22 @@ export function createChatGptAdapter({
         const cp = requireChatPage(ctx, 'capture.captureConversation');
         return await captureConversation(cp, options);
       },
-      captureAnswer: async (_ctx, { waited } = {}) => ({
-        markdown: waited?.state?.waited?.text || '',
-        text: waited?.state?.waited?.text || '',
-        meta: waited?.state?.waited?.meta || {}
-      }),
+      captureAnswer: async (ctx, { waited }) => {
+        const { text, meta, ...output } = waited.state.result;
+        const warning = ctx.submission.sendReceipt?.proUsageWarning;
+        if (ctx.research) {
+          const exported = await ctx.core.exportResearchReport({
+            outDir: ctx.options.outDir, timeoutMs: 30_000, maxFiles: 8
+          }).catch((error) => ({ state: { reason: String(error?.message || 'export_failed') } }));
+          output.research = {
+            files: exported?.files || [],
+            exportedMarkdownPath: exported?.exportedMarkdownPath || null,
+            exportState: exported?.state || null
+          };
+          output.researchMeta = ctx.research.meta;
+        }
+        return { text, output, meta: { ...meta, ...(warning ? { sendDebug: { proUsageWarning: warning } } : {}) } };
+      },
       readPageText: async (ctx, options = {}) => {
         const cp = requireChatPage(ctx, 'capture.readPageText');
         return await readPageText(cp, options);
@@ -193,19 +270,17 @@ export function createChatGptAdapter({
     },
     capabilities: {
       compatibility: {
-        recordObservation: (obs) => controller?.recordCompatibilityObservation?.(obs)
+        recordObservation: (ctx, obs) => ctx.core.recordCompatibilityObservation(obs)
       },
-      responseMetadata: {
-        readFromPage: readChatGptResponseMetadataFromPage,
-        readAnswerMode: (ctx, opts) => readAnswerMode(requireChatPage(ctx, 'capabilities.responseMetadata.readAnswerMode'), getRun(ctx), opts)
+      responseMetadata: { read: readResponseMetadata },
+      imageGen: {
+        download: (ctx, opts) => ctx.core.downloadLastAssistantImages(opts)
       },
-      research: {
-        enableMode: async (_ctx, opts) => controller?.research?.(opts)
-      },
+      research: { enableMode: enableResearch },
       dot: {
-        prepareEntry: (opts) => controller?.prepareDotEntry?.(opts),
-        readMessages: (opts) => controller?.readDotMessages?.(opts),
-        talk: (opts) => controller?.talkDot?.(opts)
+        prepareEntry: (ctx, opts) => ctx.core.prepareDotEntry(opts),
+        readMessages: (ctx, opts) => ctx.core.readDotMessages(opts),
+        talk: (ctx, opts) => ctx.core.talkDot(opts)
       },
       backendTranscript: {
         capture: async (ctx, opts = {}) => await captureChatGptBackendConversation({
@@ -216,7 +291,7 @@ export function createChatGptAdapter({
         projectPages: projectChatGptBackendPages
       },
       conversationArtifacts: {
-        download: async (_ctx, opts = {}) => {
+        download: async (ctx, opts = {}) => {
           if (
             opts?.v2 ||
             (Array.isArray(opts?.artifactKeys) &&
@@ -226,13 +301,104 @@ export function createChatGptAdapter({
           ) {
             return await downloadChatGptConversationFiles(opts);
           }
-          return await controller?.downloadConversationArtifacts?.(opts);
+          return await ctx.core.downloadConversationArtifacts(opts);
         },
         downloadV2: downloadChatGptConversationFiles,
         revalidateDescriptor: revalidateChatGptFileDescriptor
       }
     }
   });
+}
+
+async function readResponseMetadata(ctx, { pickerIntent, captured, conversationUrl }) {
+  const { providerMessageId } = captured.meta;
+  const { imageGeneration } = ctx.options;
+  const requestedMode = normalizeChatGptModeIntent(pickerIntent.legacyModeIntent, { fallback: null });
+  let responseModeEvidence = null;
+  let unverifiedReason = 'answer_message_id_missing';
+  let modeReadFailures;
+  if (ctx.vendorId === 'chatgpt' && !imageGeneration && providerMessageId) {
+    const announce = () => ctx.emitProgress({ phase: 'verifying_response_mode' });
+    await announce();
+    ({ responseModeEvidence, unverifiedReason, modeReadFailures } = await ctx.core.readAnswerMode({
+      conversationUrl, providerMessageId, onRepeat: announce
+    }));
+  }
+  const modeUsed = modeIntentForResponseModeEvidence(responseModeEvidence);
+  const degradedFrom = requestedMode && modeUsed && modeUsed !== requestedMode ? { modeIntent: requestedMode } : null;
+  const modeVerification = ctx.vendorId === 'chatgpt' && !imageGeneration ? modeUsed ? 'observed' : 'unverified' : null;
+  await ctx.emitProgress({
+    phase: degradedFrom ? 'mode_intent_mismatch' : modeUsed ? 'response_mode_verified' : 'response_mode_unverified',
+    modeUsed,
+    degradedFrom
+  });
+  return {
+    modeUsed,
+    actualModeIntent: modeUsed,
+    actualModeLabel: modeUsed === 'extended-pro' ? 'Pro' : modeUsed === 'thinking' ? 'Thinking' : modeUsed === 'instant' ? 'Instant' : null,
+    actualModeSource: responseModeEvidence ? 'response_metadata' : null,
+    modeVerification,
+    modeVerificationReason: modeVerification === 'unverified' ? unverifiedReason : null,
+    responseModeEvidence,
+    degradedFrom,
+    ...(modeReadFailures?.length ? { modeReadFailures } : {})
+  };
+}
+
+async function enableResearch(ctx, { confirmedPicker }) {
+  try {
+    const activation = await ctx.core.activateResearchMode({ timeoutMs: 30_000, confirmedPicker });
+    const meta = buildResearchMeta({ activated: true, conversationUrl: await ctx.core.getUrl().catch(() => null) });
+    await ctx.emitProgress({ phase: 'activating_research_mode', researchMeta: meta });
+    return { ...activation, meta };
+  } catch (error) {
+    if (error?.message === 'research_mode_activation_failed') {
+      const meta = buildResearchMeta({
+        error: error.data?.reason || 'research_mode_activation_failed',
+        conversationUrl: await ctx.core.getUrl().catch(() => null),
+        debug: {
+          trigger: error.data?.trigger || null,
+          state: error.data?.state || null,
+          lastAction: error.data?.lastAction || null
+        }
+      });
+      await ctx.emitProgress({ phase: 'activating_research_mode', researchMeta: meta });
+    }
+    throw error;
+  }
+}
+
+async function finishSend(ctx, { stopAfterSend, timeoutMs }) {
+  let initialTarget;
+  try { initialTarget = chatgptLocation.parseChatGptEntryTarget(ctx.entryUrl); } catch {}
+  let conversationUrl = null;
+  if (initialTarget?.kind === 'shared-snapshot') {
+    const start = Date.now();
+    const limit = Math.min(Math.max(1_000, timeoutMs), 15_000);
+    while (Date.now() - start < limit) {
+      ctx.throwIfStopRequested();
+      conversationUrl = extractConversationUrl(await ctx.core.getUrl().catch(() => ''));
+      if (conversationUrl) {
+        await ctx.emitProgress({ phase: 'conversation_materialized', conversationUrl });
+        break;
+      }
+      await sleep(120);
+    }
+    if (!conversationUrl) {
+      const error = new Error('shared_chat_materialization_failed');
+      error.data = { sourceUrl: initialTarget.chatUrl };
+      throw error;
+    }
+  }
+  if (stopAfterSend) {
+    const start = Date.now();
+    while (Date.now() - start < 2500) {
+      ctx.throwIfStopRequested();
+      if (await ctx.core.clickVisibleStop()) break;
+      await sleep(120);
+    }
+  }
+  return conversationUrl ? { ok: true, conversationUrl } : { ok: true };
 }
 
 export const chatgptAdapter = createChatGptAdapter();

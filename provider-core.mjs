@@ -692,6 +692,7 @@ export class ProviderCore {
     recordSubmission = null,
     onStageChange = null,
     expectedProfileScopeId = null,
+    options,
     execute
   }) {
     if (this.currentRun) throw namedError('tab_busy');
@@ -710,54 +711,42 @@ export class ProviderCore {
       requestedAt: null,
       reason: null,
       onProgress,
-      sendClicked: false,
-      pageNotices: [],
       submission
     };
     this.currentRun = run;
     this.lastSubmissionAttempt = submission;
 
-    const state = {
-      scopedIdentity: null,
-      mutationStarted: false,
-      activeProfileScope: expectedProfileScopeId || this.profileNamespace
-    };
-    const resolveMutation = async (nextState) => {
-      if (state.scopedIdentity && state.mutationStarted) {
-        await this.onMutationResolved?.({
-          identity: state.scopedIdentity,
-          identityKey: formatConversationIdentity(state.scopedIdentity),
-          state: nextState,
-          attemptId
-        });
+    const profileScope = expectedProfileScopeId || this.profileNamespace;
+    let mutationStarted = false;
+    const startMutation = async (documentUrl) => {
+      if (mutationStarted) return;
+      if (!submission.scopedIdentity) {
+        // New chats and shared snapshots only acquire an owned identity
+        // when the provider materializes the first sent turn.
+        const location = this.#ownedLocation(documentUrl);
+        if (!location) return;
+        submission.scopedIdentity = identityFromOwnedLocation(profileScope, location);
       }
+      const identity = submission.scopedIdentity;
+      mutationStarted = true;
+      await this.onMutationStart?.({ identity, identityKey: formatConversationIdentity(identity), documentUrl, attemptId });
     };
-    const baseRecordDispatchPossible = submission.recordDispatchPossible;
+    const resolveMutation = async (state) => {
+      if (!mutationStarted) return;
+      mutationStarted = false;
+      const identity = submission.scopedIdentity;
+      await this.onMutationResolved?.({ identity, identityKey: formatConversationIdentity(identity), state, attemptId });
+    };
+    const recordDispatch = submission.recordDispatchPossible;
     submission.recordDispatchPossible = async (details = null) => {
-      const prevStage = submission.stage;
-      const nextStage = await baseRecordDispatchPossible(details);
-      if (prevStage === 'not_submitted' && nextStage !== 'not_submitted' && !state.mutationStarted) {
-        if (!state.scopedIdentity) {
-          const candidateUrl = details?.documentUrl || submission.documentUrl || (await this.getUrl().catch(() => null));
-          if (candidateUrl) {
-            try {
-              const liveLoc = locationFromConversationUrl(candidateUrl, { provider: this.vendorId });
-              state.scopedIdentity = identityFromOwnedLocation(state.activeProfileScope, liveLoc);
-              submission.scopedIdentity = state.scopedIdentity;
-            } catch {}
-          }
-        }
-        if (state.scopedIdentity) {
-          state.mutationStarted = true;
-          await this.onMutationStart?.({
-            identity: state.scopedIdentity,
-            identityKey: formatConversationIdentity(state.scopedIdentity),
-            documentUrl: details?.documentUrl || submission.documentUrl || null,
-            attemptId
-          });
-        }
-      }
-      return nextStage;
+      this.#throwIfStopRequested();
+      assertAttemptActive();
+      const first = submission.stage === 'not_submitted';
+      const stage = await recordDispatch(details);
+      if (first) await startMutation(details?.documentUrl || submission.documentUrl);
+      this.#throwIfStopRequested();
+      assertAttemptActive();
+      return stage;
     };
     const assertAttemptActive = () => {
       if (this.activeAttemptId !== attemptId || this.isQuarantined()) {
@@ -766,8 +755,16 @@ export class ProviderCore {
     };
 
     try {
-      const ctx = this.#adapterContext({ attemptId, submission, assertAttemptActive });
-      return await execute({ attemptId, submission, run, ctx, state, assertAttemptActive, resolveMutation });
+      const ctx = this.#adapterContext({ attemptId, submission, assertAttemptActive, kind, options });
+      const result = await execute(ctx);
+      if (!mutationStarted && submission.stage !== 'not_submitted') {
+        const url = result.meta?.conversationUrl || result.conversationUrl ||
+          (kind === 'send' && !this.isQuarantined() && await this.getUrl().catch(() => null));
+        if (url) await startMutation(url);
+        if (result.meta) result.meta.scopedIdentity = submission.scopedIdentity;
+      }
+      await resolveMutation(submission.submission === 'submitted' ? 'idle' : 'submission_uncertain');
+      return result;
     } catch (error) {
       if (error && typeof error === 'object') {
         error.attemptId = attemptId;
@@ -785,12 +782,16 @@ export class ProviderCore {
     }
   }
 
-  async #prepareAndDispatch({
-    ctx,
-    submission,
-    run,
-    state,
-    assertAttemptActive,
+  #ownedLocation(url) {
+    if (!url) return null;
+    try {
+      return locationFromConversationUrl(url, { provider: this.vendorId });
+    } catch {
+      return null;
+    }
+  }
+
+  async #prepareAndDispatch(ctx, {
     prompt,
     timeoutMs,
     chatUrl = null,
@@ -803,21 +804,22 @@ export class ProviderCore {
     imageGeneration = false,
     attachments = []
   }) {
-    // 1. Entry & scope verification
-    const currentUrlBefore = await this.getUrl().catch(() => '');
+    const { submission, assertAttemptActive } = ctx;
+    const profileScope = expectedProfileScopeId || this.profileNamespace;
+    // Only resuming the current chat or choosing a fallback navigation
+    // target needs a separate URL read. An adapter can prepare its own entry.
+    const currentUrlBefore = reuseOwnedCurrentUrl || !this.adapter.entry.prepareEntry
+      ? await this.getUrl().catch(() => '')
+      : null;
+    ctx.entryUrl = currentUrlBefore;
     let targetUrl = chatUrl || null;
-    if (reuseOwnedCurrentUrl && !targetUrl && !projectUrl && currentUrlBefore) {
-      try {
-        const liveLoc = locationFromConversationUrl(currentUrlBefore, { provider: this.vendorId });
-        if (liveLoc) targetUrl = currentUrlBefore;
-      } catch {}
-    }
+    if (reuseOwnedCurrentUrl && !targetUrl && !projectUrl && this.#ownedLocation(currentUrlBefore)) targetUrl = currentUrlBefore;
     if (targetUrl) {
       const loc = locationFromConversationUrl(targetUrl, { provider: this.vendorId });
       if (expectedProfileScopeId) {
         assertLocationMatchesScope(loc, expectedProfileScopeId, { expectedProvider: this.vendorId });
       }
-      state.scopedIdentity = identityFromOwnedLocation(state.activeProfileScope, loc);
+      submission.scopedIdentity = identityFromOwnedLocation(profileScope, loc);
     } else if (!reuseOwnedCurrentUrl && projectUrl) {
       targetUrl = projectUrl;
     }
@@ -833,20 +835,18 @@ export class ProviderCore {
     }
 
     const ready = await this.ensureReady({ timeoutMs });
-    run.pageVisibility = ready.visibility;
     submission.documentUrl = ready.url || (await this.getUrl().catch(() => null));
-    if (!state.scopedIdentity && submission.documentUrl) {
-      try {
-        const liveLoc = locationFromConversationUrl(submission.documentUrl, { provider: this.vendorId });
-        state.scopedIdentity = identityFromOwnedLocation(state.activeProfileScope, liveLoc);
-      } catch {}
+    const location = this.#ownedLocation(submission.documentUrl);
+    if (location && !submission.scopedIdentity) {
+      submission.scopedIdentity = identityFromOwnedLocation(profileScope, location);
     }
-    submission.scopedIdentity = state.scopedIdentity;
 
     // 2. Surface, picker confirmation, and mode capabilities (fail-closed before composer work)
     submission.step = 'mode';
     if (typeof this.adapter.entry.ensureSurface === 'function') {
       await this.adapter.entry.ensureSurface(ctx, {
+        ready,
+        timeoutMs,
         surface: pickerIntent.surface,
         pickerIntent,
         research,
@@ -857,6 +857,7 @@ export class ProviderCore {
     if (applyPicker && hasExplicitPickerRequest(pickerIntent) && !pickerIntent.optOut) {
       await this.#emitProgress({ phase: 'applying_picker' });
       confirmedPicker = await this.adapter.picker.applySelection(ctx, pickerIntent, {
+        timeoutMs: Math.min(timeoutMs, 20_000),
         research,
         imageGeneration
       });
@@ -867,16 +868,17 @@ export class ProviderCore {
           availableOptions: confirmedPicker?.availableOptions || null
         });
       }
-      await this.#emitProgress({ phase: 'picker_confirmed' });
+      await this.#emitProgress({ phase: 'picker_confirmed', pickerConfirmation: confirmedPicker });
+      await this.adapter.picker.reportSelection?.(ctx, pickerIntent, confirmedPicker);
     }
     submission.confirmedPicker = confirmedPicker;
 
     let imageTool = null;
-    if (imageGeneration) {
+    if (imageGeneration && this.adapter.capabilities.imageGen.enableTool) {
       imageTool = await this.adapter.capabilities.imageGen.enableTool(ctx, { pickerIntent, confirmedPicker });
     }
     if (research) {
-      await this.adapter.capabilities.research.enableMode(ctx, { pickerIntent, confirmedPicker });
+      ctx.research = await this.adapter.capabilities.research.enableMode(ctx, { pickerIntent, confirmedPicker });
     }
 
     // 3. Attachments + pre-send baseline + prompt staging
@@ -915,10 +917,12 @@ export class ProviderCore {
     this.#throwIfStopRequested();
     assertAttemptActive();
 
-    // 5. Monotonic dispatch gate: record dispatch_possible & mutation start BEFORE clickSend.
-    await submission.recordDispatchPossible({ documentUrl: submission.documentUrl });
-    this.#throwIfStopRequested();
-    assertAttemptActive();
+    // A single click can be recorded here. A composer that tries multiple
+    // gestures records dispatch immediately before each potential submission,
+    // after the final readiness and surface checks for that gesture.
+    if (!this.adapter.composer.recordsDispatchPerGesture) {
+      await submission.recordDispatchPossible({ documentUrl: submission.documentUrl });
+    }
 
     const sendReceipt = await this.adapter.composer.clickSend(ctx, {
       prompt,
@@ -927,7 +931,9 @@ export class ProviderCore {
       attachmentReport,
       imageTool
     });
-    run.sendClicked = true;
+    if (submission.stage === 'not_submitted') {
+      throw namedError('submission_not_recorded', { reason: 'missing_dispatch_evidence' });
+    }
     assertAttemptActive();
     if (sendReceipt?.acknowledged) {
       submission.recordSubmissionObserved(sendReceipt);
@@ -960,13 +966,10 @@ export class ProviderCore {
       recordSubmission,
       onStageChange,
       expectedProfileScopeId,
-      execute: async ({ attemptId, submission, run, ctx, state, assertAttemptActive, resolveMutation }) => {
-        const { typing, sendReceipt } = await this.#prepareAndDispatch({
-          ctx,
-          submission,
-          run,
-          state,
-          assertAttemptActive,
+      options,
+      execute: async (ctx) => {
+        const { attemptId, submission } = ctx;
+        const { typing, sendReceipt } = await this.#prepareAndDispatch(ctx, {
           prompt: body,
           timeoutMs,
           chatUrl,
@@ -978,11 +981,15 @@ export class ProviderCore {
         });
 
         let stopped = null;
+        if (this.adapter.composer.finishSend) {
+          const result = await this.adapter.composer.finishSend(ctx, { stopAfterSend, timeoutMs });
+          assertNoForbiddenSecrets(result, { field: 'sendResult' });
+          return result;
+        }
         if (stopAfterSend) {
           stopped = await this.requestStop({ reason: 'stop_after_send' });
         }
         const conversationUrl = await this.getUrl().catch(() => submission.documentUrl);
-        await resolveMutation(sendReceipt?.acknowledged ? 'idle' : 'submission_uncertain');
         const sendResult = {
           ok: true,
           sent: true,
@@ -1037,8 +1044,8 @@ export class ProviderCore {
     if (prompt.length > 200_000) throw namedError('prompt_too_large');
     if (research) this.requireCapability('research');
     if (imageGeneration) {
-      this.requireCapability('imageGen');
-      if (!String(imageOutDir || '').trim()) throw namedError('image_output_dir_missing');
+      const imageGen = this.requireCapability('imageGen');
+      if (imageGen.enableTool && !String(imageOutDir || '').trim()) throw namedError('image_output_dir_missing');
     }
     if (previousAttempt) verifyRetryAllowed(previousAttempt);
 
@@ -1052,18 +1059,15 @@ export class ProviderCore {
     this.#assertNotQuarantined();
 
     return await this.#runAttempt({
-      kind: 'query',
+      kind: research ? 'research' : 'query',
       onProgress,
       recordSubmission,
       onStageChange,
       expectedProfileScopeId,
-      execute: async ({ attemptId, submission, run, ctx, state, assertAttemptActive, resolveMutation }) => {
-        const { baseline, typing, confirmedPicker, attachmentReport, sendReceipt } = await this.#prepareAndDispatch({
-          ctx,
-          submission,
-          run,
-          state,
-          assertAttemptActive,
+      options,
+      execute: async (ctx) => {
+        const { attemptId, submission } = ctx;
+        const { baseline, typing, confirmedPicker, attachmentReport, sendReceipt } = await this.#prepareAndDispatch(ctx, {
           prompt,
           timeoutMs,
           chatUrl,
@@ -1102,36 +1106,40 @@ export class ProviderCore {
         } else {
           captured = await this.evalScript(captureAnswer, this.adapter.selectors || {});
         }
-        const conversationUrl = await this.getUrl().catch(() => submission.documentUrl);
-        const lastUserText = typeof this.adapter.composer.readLastUserText === 'function'
+        const conversationUrl = Object.hasOwn(captured?.meta || {}, 'conversationUrl')
+          ? captured.meta.conversationUrl
+          : await this.getUrl().catch(() => submission.documentUrl);
+        const lastUserText = !research && typeof this.adapter.composer.readLastUserText === 'function'
           ? await this.adapter.composer.readLastUserText(ctx).catch(() => null)
           : null;
         const promptDelivery = promptDeliveryFor(prompt, lastUserText);
 
+        const responseMeta = !research && this.adapter.capabilities?.responseMetadata?.read
+          ? await this.adapter.capabilities.responseMetadata.read(ctx, { pickerIntent, captured, conversationUrl })
+          : null;
         let pickerVerification = null;
-        if (typeof this.adapter.picker.readAfterAnswer === 'function') {
+        if (!research && typeof this.adapter.picker.readAfterAnswer === 'function') {
           const rawVerif = await this.adapter.picker.readAfterAnswer(ctx, {
             requested: pickerIntent,
             confirmedBeforeSend: confirmedPicker,
             answerProof: submission.answerProof,
+            responseMeta,
             conversationUrl
           });
           pickerVerification = rawVerif ? createPickerVerification(rawVerif) : null;
         }
         const degradedFrom = degradedFromPickerVerification(pickerVerification);
 
-        await resolveMutation('idle');
-
-        await this.#emitProgress({ phase: 'answer_captured' });
         const text = captured?.markdown ?? captured?.text ?? '';
         const result = {
+          ...captured?.output,
           text: captured?.sources ? appendSourcesSection(text, captured.sources) : text,
           meta: {
             vendorId: this.vendorId,
             attemptId,
             submissionStage: submission.stage,
             conversationUrl,
-            scopedIdentity: state.scopedIdentity,
+            scopedIdentity: submission.scopedIdentity,
             completionEvidence: submission.completionEvidence,
             answerProof: submission.answerProof,
             pickerIntent,
@@ -1142,11 +1150,12 @@ export class ProviderCore {
             promptDelivery,
             typing,
             sendReceipt,
-            ...(run.pageNotices?.length && !captured?.meta?.pageNotices ? { pageNotices: [...run.pageNotices] } : {}),
-            ...(captured?.meta || {})
+            ...(captured?.meta || {}),
+            ...responseMeta
           }
         };
         assertNoForbiddenSecrets(result, { field: 'queryResult' });
+        await this.#emitProgress({ phase: 'answer_captured' });
         return result;
       }
     });
@@ -1159,7 +1168,7 @@ export class ProviderCore {
     while (Date.now() - start < hardMs) {
       this.#throwIfStopRequested();
       ctx.assertAttemptActive();
-      const state = await this.adapter.wait.pollTurnState(ctx, baseline, { imageGeneration });
+      const state = await this.adapter.wait.pollTurnState(ctx, baseline, { imageGeneration, timeoutMs });
       ctx.assertAttemptActive();
       lastState = state;
 
@@ -1167,6 +1176,7 @@ export class ProviderCore {
         submission.recordSubmissionObserved(state.submissionReceipt || { observedBy: 'poll' });
       }
 
+      if (state?.terminalError) return { state, turnProof: null, evidence: null };
       if (state?.refusalNotice) {
         throw namedError('send_refused', { notice: state.refusalNotice, stage: 'after_send', attemptId });
       }
@@ -1332,9 +1342,12 @@ export class ProviderCore {
     throw namedError('prompt_staging_failed', mismatch);
   }
 
-  #adapterContext({ attemptId = null, submission = null, assertAttemptActive = null } = {}) {
+  #adapterContext({ attemptId = null, submission = null, assertAttemptActive = null, kind = null, options = {} } = {}) {
     const ctx = {
       core: this,
+      kind,
+      options,
+      tabId: this.tabId,
       page: this.page,
       vendorId: this.vendorId,
       vendorName: this.vendorName,

@@ -3,7 +3,6 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { normalizeChatGptModeIntent } from './chatgpt-mode-intent.mjs';
 import { locationFromConversationUrl, parseChatGptEntryTarget } from './providers/chatgpt/location.mjs';
 import { parseChatGptRecipient, parseDotBinding, assertSameDotBinding, parseDotCursor, encodeDotCursor, parseDotMessageBatch } from './chatgpt-recipient.mjs';
 import { dotPageScript, parseDotPageObservation } from './chatgpt-dot-ui.mjs';
@@ -16,18 +15,9 @@ import {
   downloadChatGptFileViaPage,
   removeOwnedDownloadFile
 } from './providers/chatgpt/artifacts.mjs';
-import { modeIntentForResponseModeEvidence } from './providers/chatgpt/response-metadata.mjs';
 import { ProviderCore } from './provider-core.mjs';
-import { hasExplicitPickerRequest, mergeResolvedLegacyAliases, parsePickerRequest, pickerError } from './picker-contract.mjs';
+import { parsePickerRequest } from './picker-contract.mjs';
 import { chatgptAdapter } from './providers/chatgpt/adapter.mjs';
-import {
-  applyChatGptTwoViewPicker,
-  buildChatGptPickerVerification,
-  buildModeIntentProvenance,
-  buildModelIntentProvenance,
-  isChatGptWorkOnlyModelLabel,
-  resolveLegacyAliases
-} from './providers/chatgpt/picker.mjs';
 import {
   ChatGPTPage,
   HOST_DOM_COLLECTION_HELPERS_JS,
@@ -39,23 +29,14 @@ import {
   sleep
 } from './providers/chatgpt/page.mjs';
 import {
-  assertChatBeforeSend,
   detectChallenge,
-  ensureChat,
   ensureReady,
-  navigateToNewDocument,
   prepareChatEntry,
   waitForPromptVisible
 } from './providers/chatgpt/entry.mjs';
 import {
   DEEP_RESEARCH_INLINE_SELECTION_SELECTOR,
-  attachFiles,
-  clickSend,
-  focusPrompt,
-  openComposerAction,
-  readPromptDelivery,
-  typePrompt,
-  typePromptAfterInlineResearchSelection
+  openComposerAction
 } from './providers/chatgpt/send.mjs';
 import {
   chatgptMessageId,
@@ -75,10 +56,7 @@ import {
 } from './providers/chatgpt/capture.mjs';
 import {
   defaultReconcileGraceMs,
-  extractConversationUrl,
-  readAnswerMode,
-  readLastAssistantState,
-  waitForAssistantStable
+  readAnswerMode
 } from './providers/chatgpt/wait.mjs';
 import { stampRunFailure } from './run-failure.mjs';
 
@@ -93,25 +71,6 @@ export {
   freshStopCountScript,
   recordPreSendStopControlsScript
 };
-
-function buildResearchMeta({ activated = false, error = null, tabId = null, conversationUrl = null, debug = null } = {}) {
-  return {
-    activation: {
-      requested: true,
-      activated: !!activated,
-      error: error ? String(error) : null,
-      tabId: tabId || null,
-      conversationUrl: conversationUrl || null,
-      debug: debug && typeof debug === 'object' ? safeClone(debug) : null
-    }
-  };
-}
-
-function safeClone(value) {
-  return globalThis.structuredClone
-    ? globalThis.structuredClone(value)
-    : JSON.parse(JSON.stringify(value));
-}
 
 const NESTED_DOM_COLLECTION_HELPERS_JS = String.raw`
   const visible = (n) => {
@@ -241,6 +200,8 @@ export class ChatGPTController extends ProviderCore {
     page,
     selectors,
     tabId = null,
+    onMutationStart = null,
+    onMutationResolved = null,
     onBlocked,
     onUnblocked,
     stateDir,
@@ -268,6 +229,8 @@ export class ChatGPTController extends ProviderCore {
       profileNamespace: typeof profileNamespace === 'string' && profileNamespace.trim() || 'profile-main',
       onBlocked,
       onUnblocked,
+      onMutationStart,
+      onMutationResolved,
       timings: { navigationMs: Number.isSafeInteger(navigationMs) && navigationMs >= 1 && navigationMs <= 5 * 60_000 ? navigationMs : 30_000 }
     });
     this.selectors = selectors;
@@ -334,10 +297,6 @@ export class ChatGPTController extends ProviderCore {
     });
   }
 
-  async #navigateToNewDocument(url, deadline) {
-    return await navigateToNewDocument(this.chatPage, url, deadline);
-  }
-
   async #eval(js, options) {
     return await this.chatPage.eval(js, options);
   }
@@ -353,7 +312,7 @@ export class ChatGPTController extends ProviderCore {
     return await this.chatPage.evalDeepResearch(js);
   }
 
-  async #readDeepResearchText({ maxChars = 200_000 } = {}) {
+  async readDeepResearchText({ maxChars = 200_000 } = {}) {
     const text = await this.#evalDeepResearch(`(() => {
       const cap = ${maxChars};
       const clean = (s) => String(s || '').replace(/\\u0000/g, '').replace(/\\s+\\n/g, '\\n').trim();
@@ -531,7 +490,7 @@ export class ChatGPTController extends ProviderCore {
   async readPageText(options = {}) {
     return await readPageText(this.chatPage, {
       ...options,
-      readDeepResearchText: (readOptions) => this.#readDeepResearchText(readOptions)
+      readDeepResearchText: (readOptions) => this.readDeepResearchText(readOptions)
     });
   }
 
@@ -984,28 +943,6 @@ export class ChatGPTController extends ProviderCore {
     return await openComposerAction(this.chatPage, this.#stepRun(), options);
   }
 
-  async #applyPickerIntent({ pickerIntent, research = false, timeoutMs = 20_000 } = {}) {
-    const intent = pickerIntent || parsePickerRequest({});
-    if (intent.optOut || !hasExplicitPickerRequest(intent)) return null;
-    return await this.runCompatibilityCapability(
-      'mode-model',
-      async () => await applyChatGptTwoViewPicker(this.page, {
-        pickerIntent: intent,
-        research,
-        tabId: this.tabId,
-        timeoutMs
-      }),
-      // A tab that just opened can still be assembling its composer when the
-      // picker is requested; the control this operation used exists afterwards.
-      {
-        anchorId: 'chat-mode-button',
-        resolveAnchorAfterOperation: true,
-        postcondition: (r) => r?.confirmed === true,
-        authoritativeTerminal: true
-      }
-    );
-  }
-
   async detectChallenge() {
     return await detectChallenge(this.chatPage);
   }
@@ -1016,17 +953,6 @@ export class ChatGPTController extends ProviderCore {
 
   async ensureReady(options = {}) {
     return await ensureReady(this.chatPage, this.#stepRun(), this.#blockedState(), options);
-  }
-
-  async #ensureChat(options = {}) {
-    return await ensureChat(this.chatPage, this.#stepRun(), this.#blockedState(), {
-      ...options,
-      ensureReady: (readyOptions) => this.ensureReady(readyOptions)
-    });
-  }
-
-  async #assertChatBeforeSend() {
-    return await assertChatBeforeSend(this.chatPage, this.#stepRun());
   }
 
   #throwIfStopRequested() {
@@ -1043,7 +969,7 @@ export class ChatGPTController extends ProviderCore {
     throw err;
   }
 
-  async #clickVisibleStop() {
+  async clickVisibleStop() {
     const stopSel = JSON.stringify(this.selectors.stopButton);
     return await this.#eval(`(() => {
       const visible = (n) => {
@@ -1070,7 +996,7 @@ export class ChatGPTController extends ProviderCore {
       this.currentRun.reason = reason || 'user_stop';
     }
     if (this.recipient.kind === 'dot') return { ok: true, requested: !!this.currentRun, clicked: false };
-    const clicked = await this.#clickVisibleStop().catch(() => false);
+    const clicked = await this.clickVisibleStop().catch(() => false);
     return { ok: true, requested: !!this.currentRun || !!clicked, clicked };
   }
 
@@ -1078,197 +1004,14 @@ export class ChatGPTController extends ProviderCore {
     await this.chatPage.clickAt(x, y, beforeInput);
   }
 
-  async #focusPrompt(options = {}) {
-    return await focusPrompt(this.chatPage, this.#stepRun(), options);
+  async query(options = {}) {
+    const recipient = parseChatGptRecipient(options.recipient);
+    if (recipient.kind !== this.recipient.kind) throw new Error('recipient_conflict');
+    if (recipient.kind === 'dot') throw new Error('dot_binding_unconfirmed');
+    return await super.query(options);
   }
 
-  async #typePrompt(prompt, options = {}) {
-    return await typePrompt(this.chatPage, this.#stepRun(), prompt, options);
-  }
-
-  async #readPromptDelivery(prompt) {
-    return await readPromptDelivery(this.chatPage, prompt);
-  }
-
-  async #typePromptAfterInlineResearchSelection(prompt) {
-    return await typePromptAfterInlineResearchSelection(this.chatPage, this.#stepRun(), prompt);
-  }
-
-  async #clickSend() {
-    return await clickSend(this.chatPage, this.#stepRun(), {
-      submitReadyTimeoutMs: this.submitReadyTimeoutMs,
-      assertChatBeforeSend: () => this.#assertChatBeforeSend()
-    });
-  }
-
-  async #attachFiles(files) {
-    return await attachFiles(this.chatPage, this.#stepRun(), files);
-  }
-
-  async #waitForAssistantStable(options = {}) {
-    return await waitForAssistantStable(this.chatPage, this.#stepRun(), {
-      ...options,
-      readDeepResearchText: (readOptions) => this.#readDeepResearchText(readOptions),
-      navigateToNewDocument: (url, deadline) => this.#navigateToNewDocument(url, deadline)
-    });
-  }
-
-  async #readLastAssistantState(options = {}) {
-    return await readLastAssistantState(this.chatPage, options);
-  }
-
-  async query({
-    prompt,
-    attachments = [],
-    timeoutMs = 10 * 60_000,
-    onProgress = null,
-    recordSubmission = null,
-    recipient = undefined,
-    imageGeneration = false,
-    modeIntent = null,
-    modelIntent = null,
-    effort = null,
-    surface = null,
-    fast = null,
-    pickerIntent = null,
-    durableObservation = false,
-    reconcileGraceMs = null,
-    recoveryTimeoutMs = null,
-    backstopSlackMs = null
-  } = {}) {
-    const requestedRecipient = parseChatGptRecipient(recipient);
-    if (requestedRecipient.kind !== this.recipient.kind) throw new Error('recipient_conflict');
-    if (requestedRecipient.kind === 'dot') throw new Error('dot_binding_unconfirmed');
-    if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('missing_prompt');
-    if (prompt.length > 200_000) throw new Error('prompt_too_large');
-    const rawPickerIntent = parsePickerRequest({
-      modelIntent,
-      effort,
-      surface,
-      fast,
-      modeIntent,
-      ...(pickerIntent ? { pickerIntent } : {})
-    });
-    const aliasPatch = resolveLegacyAliases(rawPickerIntent);
-    const parsedPickerIntent = mergeResolvedLegacyAliases(rawPickerIntent, aliasPatch);
-    const run = createControllerRun({ kind: 'query', step: 'navigate', onProgress, recordSubmission });
-    this.currentRun = run;
-    try {
-      await this.#ensureChat({ timeoutMs });
-      run.step = 'mode';
-      const confirmedPicker = await this.#applyPickerIntent({
-        pickerIntent: parsedPickerIntent,
-        research: false,
-        timeoutMs: Math.min(timeoutMs, 20_000)
-      });
-      if (confirmedPicker) {
-        await this.#emitProgress({
-          phase: 'picker_confirmed',
-          pickerConfirmation: confirmedPicker
-        });
-        const modeIntentProvenance = buildModeIntentProvenance({
-          confirmation: confirmedPicker,
-          modeIntent: parsedPickerIntent.legacyModeIntent,
-          stage: 'before_send'
-        });
-        if (modeIntentProvenance) {
-          await this.#emitProgress({
-            phase: 'mode_intent_confirmed',
-            modeIntent: modeIntentProvenance.requestedIntent,
-            modeIntentProvenance
-          });
-        }
-        const modelIntentProvenance = buildModelIntentProvenance({
-          confirmation: confirmedPicker,
-          modelIntent: parsedPickerIntent.model,
-          stage: 'before_prompt'
-        });
-        if (modelIntentProvenance) {
-          await this.#emitProgress({
-            phase: 'model_intent_confirmed',
-            modelIntent: modelIntentProvenance.requestedIntent,
-            modelIntentProvenance
-          });
-        }
-      }
-      run.step = 'send';
-      await this.#attachFiles(attachments);
-      // Read before typing because fallback page text can include staged composer text.
-      const { snapshot: prePrompt, structuredAssistantBaseline } =
-        await this.#readLastAssistantState({ durableObservation });
-      await this.#typePrompt(prompt);
-      const { sendDebug, sendReceipt } = await this.#clickSend();
-      run.step = 'wait';
-      const result = await this.#waitForAssistantStable({
-        timeoutMs,
-        preSendCount: prePrompt?.count || 0,
-        preSendText: prePrompt?.lastText || '',
-        preSendPageText: prePrompt?.pageText || '',
-        preSendStopCount: sendReceipt?.initialStopCount || 0,
-        sendReceipt,
-        preSendProviderMessageId: prePrompt?.providerMessageId || null,
-        imageGeneration,
-        durableObservation,
-        reconcileGraceMs,
-        recoveryTimeoutMs,
-        backstopSlackMs,
-        structuredAssistantBaseline
-      });
-      run.step = 'capture';
-      if (result && typeof result === 'object') {
-        result.meta = {
-          ...(result.meta || {}),
-          promptDelivery: await this.#readPromptDelivery(prompt),
-          ...(sendDebug?.proUsageWarning ? { sendDebug: { proUsageWarning: sendDebug.proUsageWarning } } : {})
-        };
-      }
-      const requestedModeIntent = normalizeChatGptModeIntent(parsedPickerIntent.legacyModeIntent, { fallback: null });
-      let responseModeEvidence = null;
-      let unverifiedReason = 'answer_message_id_missing';
-      let modeReadFailures = null;
-      if (this.vendorId === 'chatgpt' && !imageGeneration && result?.meta?.providerMessageId) {
-        const announceRead = async () => await this.#emitProgress({ phase: 'verifying_response_mode' });
-        await announceRead();
-        ({ responseModeEvidence, unverifiedReason, modeReadFailures = null } = await this.readAnswerMode({
-          conversationUrl: result.meta.conversationUrl,
-          providerMessageId: result.meta.providerMessageId,
-          onRepeat: announceRead
-        }));
-      }
-      const modeUsed = modeIntentForResponseModeEvidence(responseModeEvidence);
-      const degradedFrom = requestedModeIntent && modeUsed && modeUsed !== requestedModeIntent ? { modeIntent: requestedModeIntent } : null;
-      const modeVerification = this.vendorId === 'chatgpt' && !imageGeneration ? modeUsed ? 'observed' : 'unverified' : null;
-      const pickerVerification = (confirmedPicker || responseModeEvidence)
-        ? buildChatGptPickerVerification({
-            requested: parsedPickerIntent,
-            confirmedBeforeSend: confirmedPicker || {},
-            responseModeEvidence
-          })
-        : null;
-      result.meta = {
-        ...result.meta,
-        modeUsed,
-        actualModeIntent: modeUsed,
-        actualModeLabel: modeUsed === 'extended-pro' ? 'Pro' : modeUsed === 'thinking' ? 'Thinking' : modeUsed === 'instant' ? 'Instant' : null,
-        actualModeSource: responseModeEvidence ? 'response_metadata' : null,
-        modeVerification,
-        modeVerificationReason: modeVerification === 'unverified' ? unverifiedReason : null,
-        responseModeEvidence,
-        degradedFrom,
-        ...(confirmedPicker ? { confirmedPicker } : {}),
-        ...(pickerVerification ? { pickerVerification } : {}),
-        ...(modeReadFailures?.length ? { modeReadFailures } : {})
-      };
-      await this.#emitProgress({ phase: degradedFrom ? 'mode_intent_mismatch' : modeUsed ? 'response_mode_verified' : 'response_mode_unverified', modeUsed, degradedFrom });
-      return result;
-    } catch (error) {
-      throw stampRunFailure(error, run);
-    } finally {
-      if (this.currentRun === run) this.currentRun = null;
-    }
-  }
-
-  async #activateResearchMode(options = {}) {
+  async activateResearchMode(options = {}) {
     return await this.runCompatibilityCapability(
       'research',
       async () => await this.#activateResearchModeImpl(options),
@@ -1277,23 +1020,14 @@ export class ChatGPTController extends ProviderCore {
     );
   }
 
-  async #activateResearchModeImpl({ timeoutMs = 20_000, surface = null, modelIntent = null } = {}) {
-    if (surface === 'work' || (modelIntent && isChatGptWorkOnlyModelLabel(modelIntent))) {
-      throw pickerError('surface_incompatible_with_model', {
-        axis: 'surface',
-        reason: surface === 'work'
-          ? 'research_incompatible_with_work_surface'
-          : 'research_incompatible_with_work_model',
-        requested: surface || modelIntent
-      });
-    }
+  async #activateResearchModeImpl({ timeoutMs = 20_000, confirmedPicker = null } = {}) {
     await this.#emitProgress({ phase: 'activating_research_mode' });
     const menuSel = JSON.stringify(this.selectors.researchModeMenu || '');
     const activeSel = JSON.stringify(this.selectors.researchModeActive || '');
     const promptSel = JSON.stringify(this.selectors.promptTextarea || '');
     const start = Date.now();
     let trigger = await this.#openComposerAction({ intent: 'deep_research', timeoutMs: Math.min(timeoutMs, 10_000) });
-    if (trigger?.reason === 'research_option_absent_in_menu') {
+    if (!confirmedPicker && trigger?.reason === 'research_option_absent_in_menu') {
       // As of ChatGPT web 2026-12-16, Deep Research is offered in the "+" menu
       // on the Chat model (Instant / gpt-6-2) and hidden on Work models
       // (6.2 Sol Medium/High, 6.3 Astra Light/Medium/Pro). Close the menu,
@@ -1301,11 +1035,11 @@ export class ChatGPTController extends ProviderCore {
       await this.chatPage.sendKey('Escape').catch(() => {});
       await sleep(300);
       const remainingForMode = Math.max(2_000, Math.min(timeoutMs - (Date.now() - start), 12_000));
-      const switched = await this.#applyPickerIntent({
-        pickerIntent: parsePickerRequest({ modeIntent: 'instant' }),
-        research: true,
-        timeoutMs: remainingForMode
-      }).catch(() => null);
+      const switched = await this.adapter.picker.applySelection(
+        { core: this, page: this.page, tabId: this.tabId },
+        parsePickerRequest({ modeIntent: 'instant' }),
+        { research: true, timeoutMs: remainingForMode }
+      ).catch(() => null);
       if (switched?.confirmed) {
         const remainingForMenu = Math.max(1_000, Math.min(timeoutMs - (Date.now() - start), 10_000));
         trigger = await this.#openComposerAction({ intent: 'deep_research', timeoutMs: remainingForMenu });
@@ -1809,154 +1543,23 @@ export class ChatGPTController extends ProviderCore {
     };
   }
 
-  async research({ prompt, attachments = [], timeoutMs = 45 * 60_000, outDir = path.join(this.stateDir, 'downloads'), onProgress = null, recordSubmission = null, surface = null, modelIntent = null } = {}) {
+  async research({ prompt, attachments = [], timeoutMs, outDir = path.join(this.stateDir, 'downloads'), ...options } = {}) {
     if (this.recipient.kind === 'dot') throw new Error('recipient_conflict');
-    if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('missing_prompt');
-    if (prompt.length > 200_000) throw new Error('prompt_too_large');
-    const requestedTimeoutMs = Number(timeoutMs);
-    const effectiveTimeoutMs = Number.isFinite(requestedTimeoutMs) && requestedTimeoutMs > 0
-      ? Math.max(Math.floor(requestedTimeoutMs), 60 * 60_000)
-      : 60 * 60_000;
-    return await this.runExclusive(async () => {
-      const run = createControllerRun({ kind: 'research', step: 'navigate', onProgress, recordSubmission });
-      this.currentRun = run;
-      let researchMeta = buildResearchMeta();
-      try {
-        await this.#ensureChat({ timeoutMs: effectiveTimeoutMs });
-        run.step = 'mode';
-        const researchActivation = await this.#activateResearchMode({ timeoutMs: 30_000, surface, modelIntent });
-        researchMeta = buildResearchMeta({
-          activated: true,
-          conversationUrl: await this.getUrl().catch(() => null)
-        });
-        await this.#emitProgress({ phase: 'activating_research_mode', researchMeta });
-        run.step = 'send';
-        await this.#attachFiles(attachments);
-        const preSendDeepResearchText = await this.#readDeepResearchText({ maxChars: 200_000 }).catch(() => '');
-        const { snapshot: preSend, structuredAssistantBaseline } =
-          await this.#readLastAssistantState({ durableObservation: true });
-        if (researchActivation?.inlinePromptSelection === true) {
-          await this.#typePromptAfterInlineResearchSelection(prompt);
-        } else {
-          await this.#typePrompt(prompt);
-        }
-        const { sendReceipt } = await this.#clickSend();
-        run.step = 'wait';
-        const result = await this.#waitForAssistantStable({
-          timeoutMs: effectiveTimeoutMs,
-          preSendCount: preSend?.count || 0,
-          preSendText: preSend?.lastText || '',
-          preSendPageText: preSend?.pageText || '',
-          preSendStopCount: sendReceipt?.initialStopCount || 0,
-          sendReceipt,
-          preSendProviderMessageId: preSend?.providerMessageId || null,
-          minimumTimeoutMs: 60 * 60_000,
-          minimumStableMs: 60_000,
-          durableObservation: true,
-          structuredAssistantBaseline,
-          deepResearchObservation: true,
-          preSendDeepResearchText,
-          extraThinkingPattern: '\\bresearching\\b|\\bsearching(?: the web)?\\b|\\breading sources?\\b|\\bclarifying\\b|\\bgathering\\b'
-        });
-        run.step = 'capture';
-        const exported = await this.#exportResearchMarkdown({
-          outDir,
-          timeoutMs: 30_000,
-          maxFiles: 8
-        }).catch((error) => ({
-          state: { reason: String(error?.message || 'export_failed') },
-          files: [],
-          exportedMarkdownPath: null
-        }));
-        return {
-          ...result,
-          research: {
-            files: exported?.files || [],
-            exportedMarkdownPath: exported?.exportedMarkdownPath || null,
-            exportState: exported?.state || null
-          },
-          researchMeta
-        };
-      } catch (error) {
-        if (String(error?.message || '') === 'research_mode_activation_failed') {
-          researchMeta = buildResearchMeta({
-            activated: false,
-            error: error?.data?.reason ? String(error.data.reason) : 'research_mode_activation_failed',
-            conversationUrl: await this.getUrl().catch(() => null),
-            debug: {
-              trigger: error?.data?.trigger || null,
-              state: error?.data?.state || null,
-              lastAction: error?.data?.lastAction || null
-            }
-          });
-          await this.#emitProgress({ phase: 'activating_research_mode', researchMeta });
-        }
-        throw stampRunFailure(error, run);
-      } finally {
-        if (this.currentRun === run) this.currentRun = null;
-      }
+    const requestedMs = Math.floor(Number(timeoutMs));
+    return await super.query({
+      ...options,
+      prompt,
+      attachments,
+      timeoutMs: Math.max(Number.isFinite(requestedMs) ? requestedMs : 0, 60 * 60_000),
+      outDir,
+      research: true,
+      durableObservation: true
     });
   }
 
-  async send({ text, timeoutMs = 3 * 60_000, stopAfterSend = false, onProgress = null, recordSubmission = null } = {}) {
+  async send({ text, timeoutMs = 3 * 60_000, ...options } = {}) {
     if (this.recipient.kind === 'dot') throw new Error('recipient_conflict');
-    const prompt = String(text || '');
-    if (!prompt.trim()) throw new Error('missing_prompt');
-    if (prompt.length > 200_000) throw new Error('prompt_too_large');
-
-    // Like query, send runs inside its caller's runExclusive section; taking the
-    // mutex here as well would wait on that section forever.
-    const run = createControllerRun({ kind: 'send', step: 'navigate', onProgress, recordSubmission });
-    this.currentRun = run;
-    try {
-      const initialUrl = await this.getUrl().catch(() => '');
-      const initialTarget = (() => {
-        try { return parseChatGptEntryTarget(initialUrl); } catch { return null; }
-      })();
-      await this.#ensureChat({ timeoutMs });
-      run.step = 'send';
-      await this.#typePrompt(prompt);
-      await this.#clickSend();
-
-      let materializedConversationUrl = null;
-      if (initialTarget?.kind === 'shared-snapshot') {
-        const startedAt = Date.now();
-        const materializationTimeoutMs = Math.min(Math.max(1_000, timeoutMs), 15_000);
-        while (Date.now() - startedAt < materializationTimeoutMs) {
-          this.#throwIfStopRequested();
-          const candidate = extractConversationUrl(await this.getUrl().catch(() => ''));
-          if (candidate) {
-            materializedConversationUrl = candidate;
-            await this.#emitProgress({ phase: 'conversation_materialized', conversationUrl: candidate });
-            break;
-          }
-          await sleep(120);
-        }
-        if (!materializedConversationUrl) {
-          const error = new Error('shared_chat_materialization_failed');
-          error.data = { sourceUrl: initialTarget.chatUrl };
-          throw error;
-        }
-      }
-
-      if (stopAfterSend) {
-        const start = Date.now();
-        while (Date.now() - start < 2500) {
-          this.#throwIfStopRequested();
-          const clicked = await this.#clickVisibleStop();
-          if (clicked) break;
-          await sleep(120);
-        }
-      }
-
-      return materializedConversationUrl
-        ? { ok: true, conversationUrl: materializedConversationUrl }
-        : { ok: true };
-    } catch (error) {
-      throw stampRunFailure(error, run);
-    } finally {
-      if (this.currentRun === run) this.currentRun = null;
-    }
+    return await super.send({ ...options, text: String(text || ''), timeoutMs });
   }
 
   async getLastAssistantImages(options = {}) {

@@ -170,6 +170,32 @@ test('monotonic 5-stage submission lifecycle progresses in order and records dis
   assert.equal(events.at(-1), 'mutationResolved:idle');
 });
 
+for (const kind of ['query', 'send']) {
+  test(`a fresh ${kind} binds the transcript when the provider assigns the conversation URL`, async () => {
+    const assigned = 'https://chatgpt.com/c/new-conversation';
+    const page = makeFakePage('https://chatgpt.com/');
+    const events = [];
+    const adapter = makeStubAdapter({
+      entry: { detectPageState: async () => ({ url: await page.getUrl(), composerVisible: true }) },
+      state: { clickSendHook: async () => {
+        events.push('input');
+        await page.navigate(assigned);
+        return { acknowledged: true };
+      } }
+    });
+    const core = new ProviderCore({
+      page, adapter,
+      onMutationStart: ({ documentUrl }) => events.push(documentUrl),
+      onMutationResolved: ({ state }) => events.push(state)
+    });
+    const result = await core[kind]({ prompt: 'First turn', expectedProfileScopeId: 'profile-work' });
+    assert.deepEqual(events, ['input', assigned, 'idle']);
+    const identity = { provider: 'chatgpt', profileScopeId: 'profile-work', providerConversationId: 'new-conversation' };
+    assert.deepEqual(core.lastSubmissionAttempt.scopedIdentity, identity);
+    if (kind === 'query') assert.deepEqual(result.meta.scopedIdentity, identity);
+  });
+}
+
 test('failure, stop, and timeout preserve monotonic submission stage and block blind retry after dispatch_possible', async () => {
   // 1. Failure persisting dispatch_possible aborts BEFORE clickSend (stays not_submitted).
   const adapterNoSend = makeStubAdapter();

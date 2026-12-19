@@ -6,6 +6,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 
 import { ChatGPTController } from '../chatgpt-controller.mjs';
+import { createProviderControllerFactory } from '../provider-controller-factory.mjs';
 import {
   completionEvidenceFor,
   isQualifiedCompletionEvidence,
@@ -604,6 +605,75 @@ test('migration proof: passive compatibility resolver detects legacy fallback an
   assert.equal(failed.status, 'absent');
   assert.equal(failed.healthStatus, 'fail');
   assert.equal(failed.postcondition.reasonCode, 'anchor-absent');
+});
+
+test('the production ChatGPT controller binds dispatch, mutation and qualified reply to one attempt', async () => {
+  const events = [];
+  const url = 'https://chatgpt.com/c/scoped-thread';
+  const state = {
+    promptText: '',
+    messages: [{ role: 'assistant', id: 'prior-message', text: 'Prior answer' }],
+    onSend() {
+      events.push('input');
+      state.messages.push({ role: 'user', id: 'next-user', text: state.promptText });
+      state.promptText = '';
+      state.generating = true;
+    }
+  };
+  let polls = 0;
+  const page = createChatGptVmPage({
+    url, state,
+    render(s) {
+      if (s.generating && ++polls === 2) {
+        s.messages.push({ role: 'assistant', id: 'new-message', text: 'New answer' });
+        s.generating = false;
+      }
+      return renderStandardChatPage(s);
+    }
+  });
+  const mutations = [];
+  const createController = createProviderControllerFactory({
+    selectors: SELECTORS,
+    onMutationStart: (change) => { events.push('mutation'); mutations.push(change); },
+    onMutationResolved: (change) => { events.push(change.state); mutations.push(change); }
+  });
+  const controller = await createController({ tabId: 'scoped-tab', vendorId: 'chatgpt', page });
+  const realNow = Date.now;
+  let now = 3_000_000;
+  Date.now = () => { now += 500; return now; };
+  try {
+    const result = await controller.runExclusive(() => controller.query({
+      prompt: 'Hello',
+      modeIntent: 'none',
+      timeoutMs: 60_000,
+      expectedProfileScopeId: 'profile-work',
+      onStageChange: (stage) => events.push(stage),
+      recordSubmission: async (value) => { events.push(value); }
+    }));
+    assert.equal(result.text, 'New answer');
+    assert.deepEqual(events, [
+      'unknown', 'dispatch_possible', 'mutation', 'input', 'submitted',
+      'submission_observed', 'answer_identified', 'answer_qualified', 'idle'
+    ]);
+    const attempt = controller.lastSubmissionAttempt;
+    assert.equal(attempt.documentUrl, url);
+    assert.equal(attempt.scopedIdentity.profileScopeId, 'profile-work');
+    assert.equal(attempt.preSendBaseline.snapshot.providerMessageId, 'prior-message');
+    assert.equal(attempt.answerProof.providerMessageId, 'new-message');
+    assert.equal(attempt.completionEvidence.source, 'assistant-node');
+    assert.ok(attempt.preSendStopToken);
+    assert.equal(attempt.preSendStopToken, attempt.sendReceipt.preSendStopToken);
+    assert.equal(result.meta.attemptId, attempt.attemptId);
+    assert.equal(result.meta.submissionStage, 'answer_qualified');
+    assert.equal(mutations.length, 2);
+    for (const mutation of mutations) {
+      assert.equal(mutation.attemptId, attempt.attemptId);
+      assert.deepEqual(mutation.identity, attempt.scopedIdentity);
+    }
+    assert.deepEqual(page.navigations, []);
+  } finally {
+    Date.now = realNow;
+  }
 });
 
 // 3. Turn-identity gate refuses reusing a prior assistant message after send.

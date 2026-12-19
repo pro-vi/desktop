@@ -70,6 +70,8 @@ export function createProviderControllerFactory({
       ...compatibilityBridge,
       compatibilityBackend: browserBackendKind === 'chrome-cdp' ? 'chrome-cdp' : 'electron',
       stateDir,
+      onMutationStart,
+      onMutationResolved,
       onBlocked,
       onUnblocked
     });
