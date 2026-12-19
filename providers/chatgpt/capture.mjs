@@ -52,11 +52,12 @@ function chatgptOlderHistoryLoading(area, first) {
     .some((status) => (status.compareDocumentPosition(first) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0);
 }
 
-// A file card's name. The earlier card labelled its named button with the
-// bare file name; the current card labels it "Open preview of <file>" and
-// carries the bare name as a title attribute inside the same card.
+// The preview label contains the entire name. A nested title can be
+// absent, repeated, or just a suffix of the name.
 function chatgptFileCardName(label, card) {
   const text = String(label || '').trim();
+  const prefix = 'Open preview of ';
+  if (text.startsWith(prefix)) return text.slice(prefix.length).trim();
   const titles = Array.from(card?.querySelectorAll?.('[title]') || [])
     .map((element) => String(element.getAttribute?.('title') || '').trim())
     .filter((title) => title && title !== text && text.endsWith(title));

@@ -8,6 +8,7 @@ import crypto from 'node:crypto';
 
 import {
   ChatGPTController,
+  chatgptFileCardName,
   chatgptMessageId,
   chatgptMessageRole,
   defaultReconcileGraceMs,
@@ -8573,6 +8574,32 @@ test('chatgpt-controller: conversation inventory collects files from earlier vir
     ]
   );
   assert.equal(new Set(result.artifactInventory.items.map((item) => item.artifactKey)).size, 3);
+});
+
+test('chatgpt-controller: preview labels without titles yield the same inventory as bare filenames', async () => {
+  const names = ['first report.html', 'notes-3D.pdf', 'sample.md'];
+  const inventory = async (artifacts) => {
+    const page = virtualizedConversationPage([
+      { role: 'user', text: 'Prepare files' },
+      { role: 'assistant', text: 'Files ready', artifacts }
+    ]);
+    const result = await new ChatGPTController({ page, selectors: {} }).readConversationText();
+    assert.equal(result.artifactInventory.status, 'complete');
+    return result.artifactInventory.items;
+  };
+  const bare = await inventory(names);
+  const preview = await inventory(names.map((name) => 'Open preview of ' + name));
+  assert.deepEqual(preview.map((item) => item.name), names);
+  assert.deepEqual(preview, bare);
+});
+
+test('chatgpt-controller: a preview names the whole file even with duplicate or shorter titles', () => {
+  const card = (...titles) => ({ querySelectorAll: () => titles.map((title) => ({ getAttribute: () => title })) });
+  assert.equal(chatgptFileCardName('Open preview of final report.md', card('report.md')), 'final report.md');
+  assert.equal(chatgptFileCardName('Open preview of notes.md', card('notes.md', 'notes.md')), 'notes.md');
+  assert.equal(chatgptFileCardName('Open preview of notes.md', card('notes.md')), 'notes.md');
+  assert.equal(chatgptFileCardName('Open preview of Open preview of sample.md', card()), 'Open preview of sample.md');
+  assert.equal(chatgptFileCardName('My Open preview of notes.md', card()), 'My Open preview of notes.md');
 });
 
 test('chatgpt-controller: inventory completeness remains independent from transcript completeness', async () => {
