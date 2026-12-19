@@ -1103,6 +1103,7 @@ async function startContinuationHttp(t, {
   observedUrl = 'https://chatgpt.com/c/thread-123',
   queryError = null,
   queryResultUrl = null,
+  answerId = 'message-2',
   inspectTurnIds = ['message-2'],
   syncImpl = async () => ({ outcome: { kind: 'complete', snapshot: { hash: 'f'.repeat(64), contentHash: 'e'.repeat(64) } }, source: { key: 'thread-key' } }),
   maxInflightQueries = 2,
@@ -1145,7 +1146,7 @@ async function startContinuationHttp(t, {
           currentObservedUrl = queuedNavigationUrl;
         }).catch(() => {});
       }
-      return { text: 'receipt-backed continuation', codeBlocks: [], meta: { completionEvidence: { source: 'assistant-node', observedAt: 1 }, providerMessageId: 'message-2' } };
+      return { text: 'receipt-backed continuation', codeBlocks: [], meta: { completionEvidence: { source: 'assistant-node', observedAt: 1 }, providerMessageId: answerId } };
     },
     navigate: async (targetUrl) => {
       events.push(['navigate', targetUrl]);
@@ -10560,6 +10561,23 @@ test('http-api: send runs the real controller inside the route lock instead of w
   assert.ok(pageReads > 0, 'send never reached the page');
 });
 
+test('http-api: a run without a provider answer ID can sync its chat but cannot claim a verified transcript', async (t) => {
+  const { port, events } = await startContinuationHttp(t, { answerId: null });
+  const query = await req({
+    port, token: 'secret', method: 'POST', pth: '/query',
+    body: { liveSourceId: 'source-1', key: 'thread-key', chatUrl: 'https://chatgpt.com/c/thread-123', prompt: 'No id' }
+  });
+  assert.equal(query.res.status, 200);
+  assert.equal(query.data.result.text, 'receipt-backed continuation');
+  assert.ok(events.some(([kind]) => kind === 'sync'));
+  const saved = await req({
+    port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId: query.data.runId }
+  });
+  assert.equal(saved.data.run.status, 'success');
+  assert.deepEqual(saved.data.run.outputManifest.transcript, { state: 'failed', reason: 'answer_turn_unverified' });
+  assert.equal(query.data.transcript.snapshotPath, undefined);
+});
+
 test('http-api: transcript publication is answer-anchored and explicit about every state', async (t) => {
   // The committed snapshot lacks the run's answer turn: `ready` is withheld
   // with a named reason, and the run's success is untouched.
@@ -10605,6 +10623,7 @@ test('http-api: transcript publication is answer-anchored and explicit about eve
   {
     const run = await req({ port: slow.port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId: slowQuery.data.runId } });
     assert.equal(run.data.run.outputManifest.transcript.state, 'pending');
+    assert.equal(run.data.run.outputManifest.transcript.providerMessageId, 'message-2');
   }
   releaseSlow();
   await waitFor(async () => {
@@ -10632,6 +10651,7 @@ test('http-api: transcript publication is answer-anchored and explicit about eve
     return transcript?.state === 'ready' ? transcript : null;
   });
   assert.equal(typeof block.snapshotPath, 'string');
+  assert.equal(block.providerMessageId, 'message-2');
   assert.equal(block.turnCount, 1);
 });
 

@@ -405,7 +405,11 @@ export function createRunOutputs({ stateDir }) {
       // Transcript publication state persisted with the manifest: `pending`
       // means the detached post-query publication owes this run a terminal
       // state; `not_applicable` means no publication will run.
-      ...(transcriptState ? { transcript: { state: usage.degradedFrom ? 'not_applicable' : transcriptState } } : {}),
+      ...(transcriptState ? {
+        transcript: transcriptState === 'pending' && !usage.degradedFrom
+          ? { state: 'pending', providerMessageId: result.meta?.providerMessageId || null }
+          : { state: 'not_applicable' }
+      } : {}),
       files: artifacts.map((item) => ({
         id: item.id,
         path: item.path,

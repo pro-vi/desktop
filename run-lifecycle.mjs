@@ -18,6 +18,17 @@ const COMPLETION_VERIFICATION_REASONS = Object.freeze([
   'completion_receipt_kind_mismatch'
 ]);
 
+// Older saved runs kept their only answer identifier in responseDebug.
+// An explicit null means the final capture could not identify the answer.
+export function transcriptAnswerId(run) {
+  const transcript = run?.outputManifest?.transcript;
+  if (transcript && Object.hasOwn(transcript, 'providerMessageId')) return transcript.providerMessageId;
+  const debug = run?.responseDebug;
+  return debug?.providerMessageId && debug.providerMessageId !== debug.preSendProviderMessageId
+    ? debug.providerMessageId
+    : null;
+}
+
 export function isTerminalRunStatus(status) {
   return TERMINAL_RUN_STATUSES.includes(String(status || '').trim().toLowerCase());
 }

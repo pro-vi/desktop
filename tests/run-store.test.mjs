@@ -5,6 +5,7 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 
 import { createRunStore, parseModeReadFailures, parseResponseDebug, parseResponseRecovery } from '../run-store.mjs';
+import { createRunTranscripts } from '../http/run-transcripts.mjs';
 import { initialDotSubmission, encodeDotCursor } from '../chatgpt-recipient.mjs';
 
 function completionReceipt(kind = 'assistant-response') {
@@ -93,6 +94,51 @@ test('run-store: create, patch, finalize, and archive lifecycle', async () => {
   assert.equal(listed[0].id, 'run-1');
   assert.equal('logicalRequest' in listed[0], false);
   assert.equal('materializedReplay' in listed[0], false);
+});
+
+test('transcript recovery checks the saved answer even beyond the recent-run list', async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-pending-answers-'));
+  t.after(() => fs.rm(stateDir, { recursive: true, force: true }));
+  const store = createRunStore(stateDir);
+  const url = 'https://chatgpt.com/c/recover-answer';
+  const pending = { state: 'pending' };
+  for (const [id, transcript] of [
+    ['older', { ...pending, providerMessageId: 'reply' }],
+    ['missing', { ...pending, providerMessageId: null }],
+    ['legacy', pending]
+  ]) {
+    await store.create({ id, kind: 'query', key: 'thread', status: 'running' });
+    await store.finalize(id, {
+      status: 'success', conversationUrl: url, completionReceipt: completionReceipt(),
+      outputManifest: { transcript },
+      responseDebug: { version: 1, providerMessageId: id === 'older' ? 'stale' : 'reply' }
+    });
+  }
+  const recent = { ...store.get('older'), updatedAt: Date.now() + 1_000, outputManifest: {} };
+  for (let i = 0; i < 200; ++i) {
+    const id = `recent-${i}`;
+    await fs.writeFile(path.join(stateDir, 'runs', id + '.json'), JSON.stringify({ ...recent, id }));
+  }
+  const restarted = createRunStore(stateDir);
+  await restarted.load();
+  assert.equal(restarted.list({ limit: 200 }).length, 200);
+  assert.ok(restarted.list({ limit: 200 }).every(({ id }) => id.startsWith('recent-')));
+  const service = createRunTranscripts({
+    runStore: restarted,
+    transcriptSync: {
+      resolveSource: async () => ({ status: 'resolved', source: { id: 'source' } }),
+      sync: async () => ({ outcome: { kind: 'complete', snapshot: {} } }),
+      inspectSnapshot: async () => ({ turnIds: ['reply'], snapshotPath: '/fixture/snapshot.json' })
+    }
+  });
+  await service.reconcilePendingTranscripts();
+  for (const id of ['older', 'legacy']) {
+    const run = await service.awaitRunTranscriptTerminal(id);
+    assert.equal(run.outputManifest.transcript.state, 'ready', id);
+    assert.equal(run.outputManifest.transcript.providerMessageId, 'reply');
+  }
+  const missing = await service.awaitRunTranscriptTerminal('missing');
+  assert.equal(missing.outputManifest.transcript.reason, 'answer_turn_unverified');
 });
 
 test('run-store: load hydrates index from per-run files', async () => {

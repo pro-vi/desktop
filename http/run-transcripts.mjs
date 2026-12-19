@@ -1,3 +1,4 @@
+import { transcriptAnswerId } from '../run-lifecycle.mjs';
 import { locationFromConversationUrl } from '../provider-location.mjs';
 
 // Publishes a finished run's conversation transcript and tracks its state on
@@ -18,7 +19,7 @@ export function createRunTranscripts({ transcriptSync, transcriptQuery = null, o
   // answer turn. The run's finalize already wrote a `pending` transcript
   // state; every terminal state below is explicit, and publication failure
   // never touches run success.
-  function publishRunTranscript({
+  async function publishRunTranscript({
     runId,
     liveSourceId = null,
     key,
@@ -62,73 +63,67 @@ export function createRunTranscripts({ transcriptSync, transcriptQuery = null, o
         }
         sourceId = resolved.source.id;
       }
-      try {
-        // Yield tab exclusivity priority when an interactive query or tail read is running.
-        if (typeof transcriptQuery?.waitForInteractiveYield === 'function') {
-          await transcriptQuery.waitForInteractiveYield({ maxWaitMs: 2_000 }).catch(() => {});
-        }
-        const result = await transcriptSync.sync(sourceId, 'post-query');
-        const outcome = result?.outcome;
-        if (outcome?.kind !== 'complete' || !outcome.snapshot) {
-          await attachTranscriptState(runId, {
-            state: 'failed',
-            reason: outcome?.kind === 'partial'
-              ? `partial_${outcome.reason || 'incomplete'}`
-              : (outcome?.reason || 'incomplete')
-          });
-          return;
-        }
-        const snapshot = await transcriptSync.inspectSnapshot(outcome.snapshot);
-        if (providerMessageId && !snapshot.turnIds.includes(providerMessageId)) {
-          await attachTranscriptState(runId, { state: 'failed', reason: 'answer_turn_absent' });
-          return;
-        }
-        await attachTranscriptState(runId, {
-          state: 'ready',
-          snapshotPath: snapshot.snapshotPath,
-          snapshotHash: snapshot.snapshotHash,
-          contentHash: snapshot.contentHash,
-          turnCount: snapshot.turnCount,
-          characterCount: snapshot.characterCount,
-          liveSourceId: sourceId,
-          sourceKey: result?.source?.key || null
-        });
-      } catch {
-        await attachTranscriptState(runId, { state: 'failed', reason: 'transcript_sync_error' });
+      // Yield tab exclusivity priority when an interactive query or tail read is running.
+      if (typeof transcriptQuery?.waitForInteractiveYield === 'function') {
+        await transcriptQuery.waitForInteractiveYield({ maxWaitMs: 2_000 }).catch(() => {});
       }
+      const result = await transcriptSync.sync(sourceId, 'post-query');
+      const outcome = result?.outcome;
+      if (outcome?.kind !== 'complete' || !outcome.snapshot) {
+        await attachTranscriptState(runId, {
+          state: 'failed',
+          reason: outcome?.kind === 'partial'
+            ? `partial_${outcome.reason || 'incomplete'}`
+            : (outcome?.reason || 'incomplete')
+        });
+        return;
+      }
+      if (!providerMessageId) {
+        await attachTranscriptState(runId, { state: 'failed', reason: 'answer_turn_unverified' });
+        return;
+      }
+      const snapshot = await transcriptSync.inspectSnapshot(outcome.snapshot);
+      if (!snapshot.turnIds.includes(providerMessageId)) {
+        await attachTranscriptState(runId, { state: 'failed', reason: 'answer_turn_absent' });
+        return;
+      }
+      await attachTranscriptState(runId, {
+        state: 'ready',
+        providerMessageId,
+        snapshotPath: snapshot.snapshotPath,
+        snapshotHash: snapshot.snapshotHash,
+        contentHash: snapshot.contentHash,
+        turnCount: snapshot.turnCount,
+        characterCount: snapshot.characterCount,
+        liveSourceId: sourceId,
+        sourceKey: result?.source?.key || null
+      });
     };
-    const guarded = async () => { try { await work(); } catch {} };
-    if (operationId && typeof operationScopes.runWithOwner === 'function') {
-      Promise.resolve(operationScopes.runWithOwner(operationId, guarded)).catch(() => {});
-    } else {
-      guarded().catch(() => {});
+    try {
+      if (operationId && typeof operationScopes?.runWithOwner === 'function') {
+        await operationScopes.runWithOwner(operationId, work);
+      } else {
+        await work();
+      }
+    } catch {
+      await attachTranscriptState(runId, { state: 'failed', reason: 'transcript_sync_error' });
     }
   }
 
-  // Startup reconciliation: runs whose finalize wrote `pending` but whose
-  // publication never landed (crash between finalize and the detached sync)
-  // get one bounded re-publication pass.
+  // This pass runs in the background at startup. Reuse the original answer
+  // and scope, one publication at a time, without competing for the same tab.
   async function reconcilePendingTranscripts() {
-    if (!transcriptSync || typeof transcriptSync.sync !== 'function') return;
-    try {
-      const listed = await runStore.list({ limit: 200 });
-      const summaries = Array.isArray(listed) ? listed : (Array.isArray(listed?.runs) ? listed.runs : []);
-      for (const summary of summaries) {
-        const transcript = summary?.outputManifest?.transcript;
-        if (transcript?.state !== 'pending') continue;
-        const fullRun = (typeof runStore.get === 'function' && summary?.id)
-          ? (await Promise.resolve(runStore.get(summary.id)).catch(() => null)) || summary
-          : summary;
-        publishRunTranscript({
-          runId: fullRun.id,
-          liveSourceId: fullRun.logicalRequest?.liveSourceId || null,
-          key: fullRun.key,
-          conversationUrl: fullRun.conversationUrl,
-          profileScopeId: fullRun.logicalRequest?.profileScopeId || null,
-          providerMessageId: fullRun.responseDebug?.providerMessageId || null
-        });
-      }
-    } catch {}
+    if (typeof transcriptSync?.sync !== 'function') return;
+    for (const run of runStore.pendingTranscriptRuns()) {
+      await publishRunTranscript({
+        runId: run.id,
+        liveSourceId: run.logicalRequest?.liveSourceId || null,
+        key: run.key,
+        conversationUrl: run.conversationUrl,
+        profileScopeId: run.logicalRequest?.profileScopeId || null,
+        providerMessageId: transcriptAnswerId(run)
+      });
+    }
   }
 
   // Bounded transcript-readiness grace for blocking result paths: waits (on

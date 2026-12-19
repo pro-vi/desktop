@@ -431,6 +431,15 @@ test('transcript sync: complete flow is begin then capture then blob then one at
   assert.equal((await realBlobs.getSnapshot(result.outcome.snapshot)).identity.providerConversationId, 'sync-thread');
 });
 
+test('transcript sync: only an assistant turn can verify the answer attached to a run', async (t) => {
+  const { service } = await realParts(t, 'answer-ids', async () => completeCapture());
+  const source = await service.track(trackInput());
+  const result = await service.sync(source.id);
+  const inspected = await service.inspectSnapshot(result.outcome.snapshot);
+  assert.equal(inspected.turnCount, 2);
+  assert.deepEqual(inspected.turnIds, ['sync-thread-message-2']);
+});
+
 test('transcript sync: partial capture is durable and never publishes a snapshot', async (t) => {
   const stateDir = await tempState(t, 'partial');
   const realBlobs = createPrivateLibraryBlobStore({ stateDir });

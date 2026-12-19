@@ -48,7 +48,7 @@ import { EXPORT_GRANT_ID_PATTERN, parseExportGrantId } from './export-import-gra
 import { defaultStateDir } from './state.mjs';
 import { ensureDesktopRunning, normalizeDesktopStatus, requestJson } from './mcp-lib.mjs';
 import { waitForRun } from './run-waiter.mjs';
-import { isFailedRunStatus } from './run-lifecycle.mjs';
+import { isFailedRunStatus, transcriptAnswerId } from './run-lifecycle.mjs';
 import { runFailureLine } from './run-failure.mjs';
 import { resolveMcpToolProfile } from './mcp-tool-profile.mjs';
 import { isSafeLibraryHttpErrorCode } from './library-http-errors.mjs';
@@ -168,7 +168,8 @@ function runStatusText(run = {}, data = {}) {
   const transcriptBlock = run?.outputManifest?.transcript;
   if (transcriptBlock?.state === 'ready' && transcriptBlock.snapshotPath) {
     lines.push(`transcript=${transcriptBlock.snapshotPath}`);
-    if (run.responseDebug?.providerMessageId) lines.push(`turn=${run.responseDebug.providerMessageId}`);
+    const answerId = transcriptAnswerId(run);
+    if (answerId && TRANSCRIPT_PROVIDER_MESSAGE_ID_PATTERN.test(answerId)) lines.push('turn=' + answerId);
   }
   const outputPath = runOutputPath(run, data);
   if (outputPath) lines.push(`outputPath=${outputPath}`);

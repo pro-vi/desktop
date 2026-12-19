@@ -534,6 +534,30 @@ test('mcp stdio library profile tracks, lists, syncs, and pages Gemini, Kimi, an
   assert.match(JSON.stringify(badGet), /transcript_mcp_response_invalid/);
 });
 
+test('MCP get and wait point to the verified answer even when the last page read named a different turn', async (t) => {
+  const run = {
+    id: 'reply', kind: 'query', status: 'success', phase: 'completed', revision: 3,
+    completionReceipt: {
+      version: 1, kind: 'assistant-response', responsePath: '/fixture/reply.md',
+      responseSha256: 'b'.repeat(64), capturedAt: 1_700_000_000_000
+    },
+    responseDebug: { providerMessageId: 'prior' },
+    outputManifest: { transcript: { state: 'ready', snapshotPath: '/fixture/chat.json', providerMessageId: 'final:assistant' } }
+  };
+  const get = async () => ({ body: { ok: true, run } });
+  const desktop = await startStubDesktop(t, { 'POST /runs/get': get, 'POST /runs/wait': get });
+  const client = await connectMcp(t, { ...desktop, profile: 'core' });
+  for (const name of ['agentify_get_run', 'agentify_wait_run']) {
+    await t.test(name, async () => {
+      const result = await client.callTool({ name, arguments: { runId: run.id, includeOutputText: false } });
+      assert.equal(result.isError || false, false);
+      const lines = result.content[0].text.split('\n');
+      assert.ok(lines.includes('transcript=/fixture/chat.json'));
+      assert.deepEqual(lines.filter(line => line.startsWith('turn=')), ['turn=final:assistant']);
+    });
+  }
+});
+
 test('mcp stdio core forwards optional profileScopeId on agentify_download_conversation_artifacts', async (t) => {
   const sampleKey = `ca2_${'a'.repeat(64)}`;
   const stub = await startStubDesktop(t, {

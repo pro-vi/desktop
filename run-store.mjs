@@ -532,6 +532,17 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
       .map((item) => summarizeRun(item));
   }
 
+  // Pending publications can be older than the recent runs shown in the UI.
+  function pendingTranscriptRuns() {
+    const pending = [];
+    for (const run of records.values()) {
+      if (!run.archivedAt && run.status === 'success' && run.outputManifest?.transcript?.state === 'pending') {
+        pending.push(safeClone(run));
+      }
+    }
+    return pending;
+  }
+
   // Every failed run, archived or not, by how well its failure is explained.
   function countFailures() {
     return countRunFailures(records.values());
@@ -574,6 +585,7 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
     get,
     getSummary,
     list,
+    pendingTranscriptRuns,
     countFailures,
     subscribe(listener) {
       if (typeof listener !== 'function') throw new Error('listener_required');

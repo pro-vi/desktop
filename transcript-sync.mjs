@@ -781,14 +781,15 @@ export function createTranscriptSyncService({
     }
   }
 
-  // Reads a committed snapshot for verification: which provider message ids
-  // its turns carry, the file's local path, and its counts. Callers anchor a
-  // run to a snapshot by checking the run's answer turn id among the ids.
+  // Only an assistant turn can verify that the snapshot contains the answer.
+  // The turn and character counts still describe the entire conversation.
   async function inspectSnapshot(snapshotRef) {
     const ref = parseSnapshotRef(snapshotRef);
     const snapshot = await blobs.getSnapshot(ref);
     return {
-      turnIds: (snapshot.turns || []).map((turn) => turn.identity?.providerMessageId).filter((id) => id),
+      turnIds: snapshot.turns
+        .filter((turn) => turn.role === 'assistant' && turn.identity?.providerMessageId)
+        .map((turn) => turn.identity.providerMessageId),
       snapshotPath: blobs.pathFor(ref),
       snapshotHash: ref.hash,
       contentHash: ref.contentHash,
