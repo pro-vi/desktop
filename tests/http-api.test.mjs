@@ -1911,7 +1911,11 @@ test('http-api: post-query sync re-enters shared tab ownership and publishes a r
   const controller = {
     runExclusive: async (operation) => await operation(),
     prepareChatEntry: async ({ chatUrl }) => { currentUrl = chatUrl; },
-    query: async () => ({ text: 'receipt-backed continuation', codeBlocks: [], meta: { completionEvidence: { source: 'assistant-node', observedAt: 1 } } }),
+    query: async () => ({
+      text: rawTurns[1].text,
+      codeBlocks: [],
+      meta: { providerMessageId: rawTurns[1].providerMessageId, completionEvidence: { source: 'assistant-node', observedAt: 1 } }
+    }),
     getUrl: async () => currentUrl,
     captureConversation: async () => {
       captureCalls += 1;
@@ -2006,6 +2010,7 @@ test('http-api: post-query sync re-enters shared tab ownership and publishes a r
     return run.data.run?.outputManifest?.transcript?.state === 'ready' ? run.data.run : null;
   });
   const transcript = record.outputManifest.transcript;
+  assert.equal(response.data.providerMessageId, rawTurns[1].providerMessageId);
   assert.equal(typeof transcript.snapshotPath, 'string');
   const snapshotFile = await fs.readFile(transcript.snapshotPath, 'utf8');
   assert.match(snapshotFile, /Fixture reply/);
