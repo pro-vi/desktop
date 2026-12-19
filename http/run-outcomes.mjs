@@ -37,10 +37,11 @@ function stagingMismatchDetail(firstDifference) {
 }
 
 // promptStaging keeps counts and positions only; `detail` quotes the prompt where the texts differ.
-export function stagingFailureFields(data) {
+export function stagingFailureFields(data, failure = null) {
   const diff = data?.firstDifference;
+  const detail = stagingMismatchDetail(diff);
   return {
-    detail: stagingMismatchDetail(diff),
+    detail: failure ? runFailureText(failure, { detail }).detail : detail,
     promptStaging: data
       ? { expectedChars: data.expectedChars, stagedChars: data.stagedChars, firstDifference: diff ? { at: diff.at, line: diff.line } : null }
       : null
@@ -200,8 +201,6 @@ const errorOutcome = (error, op, failure) => {
     return {
       ...base,
       status: 'error',
-      // The ChatGPT controller raises this after a send gesture,
-      // ProviderCore adapters when they clicked nothing.
       detail: failure.submission === 'not-submitted'
         ? 'The send action was never issued. No prompt was sent.'
         : 'The send action was issued, and the provider UI never acknowledged it. The prompt may have reached the provider: check the conversation before sending again.',

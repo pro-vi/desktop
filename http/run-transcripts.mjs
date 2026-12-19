@@ -5,12 +5,6 @@ import { locationFromConversationUrl } from '../provider-location.mjs';
 // the run record.
 
 export function createRunTranscripts({ transcriptSync, transcriptQuery = null, operationScopes, runStore }) {
-  function attachTranscriptState(runId, transcript) {
-    return Promise.resolve()
-      .then(() => runStore.attachTranscript(runId, transcript))
-      .catch(() => {});
-  }
-
   // Post-query transcript publication, fully detached from the caller's
   // response: resolve the conversation's transcript source (explicit
   // continuation sources win; otherwise the conversation is auto-tracked
@@ -41,6 +35,11 @@ export function createRunTranscripts({ transcriptSync, transcriptQuery = null, o
     ) {
       return;
     }
+    // Publication can fail without changing which answer the provider sent.
+    // Keep the ID (including an explicit null) for a later mode recheck.
+    const attach = async (transcript) => {
+      await runStore.attachTranscript(runId, { ...transcript, providerMessageId }).catch(() => {});
+    };
     const work = async () => {
       let sourceId = liveSourceId || null;
       if (!sourceId) {
@@ -49,7 +48,7 @@ export function createRunTranscripts({ transcriptSync, transcriptQuery = null, o
           location = locationFromConversationUrl(conversationUrl);
         } catch {}
         if (!location) {
-          await attachTranscriptState(runId, { state: 'not_applicable', reason: 'conversation_not_canonical' });
+          await attach({ state: 'not_applicable', reason: 'conversation_not_canonical' });
           return;
         }
         const resolved = await transcriptSync.resolveSource({
@@ -58,7 +57,7 @@ export function createRunTranscripts({ transcriptSync, transcriptQuery = null, o
           ...(profileScopeId ? { profileScopeId } : {})
         });
         if (resolved?.status !== 'resolved' || !resolved?.source?.id) {
-          await attachTranscriptState(runId, { state: 'not_applicable', reason: resolved?.reason || 'source_unresolved' });
+          await attach({ state: 'not_applicable', reason: resolved?.reason || 'source_unresolved' });
           return;
         }
         sourceId = resolved.source.id;
@@ -70,7 +69,7 @@ export function createRunTranscripts({ transcriptSync, transcriptQuery = null, o
       const result = await transcriptSync.sync(sourceId, 'post-query');
       const outcome = result?.outcome;
       if (outcome?.kind !== 'complete' || !outcome.snapshot) {
-        await attachTranscriptState(runId, {
+        await attach({
           state: 'failed',
           reason: outcome?.kind === 'partial'
             ? `partial_${outcome.reason || 'incomplete'}`
@@ -79,17 +78,16 @@ export function createRunTranscripts({ transcriptSync, transcriptQuery = null, o
         return;
       }
       if (!providerMessageId) {
-        await attachTranscriptState(runId, { state: 'failed', reason: 'answer_turn_unverified' });
+        await attach({ state: 'failed', reason: 'answer_turn_unverified' });
         return;
       }
       const snapshot = await transcriptSync.inspectSnapshot(outcome.snapshot);
       if (!snapshot.turnIds.includes(providerMessageId)) {
-        await attachTranscriptState(runId, { state: 'failed', reason: 'answer_turn_absent' });
+        await attach({ state: 'failed', reason: 'answer_turn_absent' });
         return;
       }
-      await attachTranscriptState(runId, {
+      await attach({
         state: 'ready',
-        providerMessageId,
         snapshotPath: snapshot.snapshotPath,
         snapshotHash: snapshot.snapshotHash,
         contentHash: snapshot.contentHash,
@@ -106,7 +104,7 @@ export function createRunTranscripts({ transcriptSync, transcriptQuery = null, o
         await work();
       }
     } catch {
-      await attachTranscriptState(runId, { state: 'failed', reason: 'transcript_sync_error' });
+      await attach({ state: 'failed', reason: 'transcript_sync_error' });
     }
   }
 

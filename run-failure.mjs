@@ -21,15 +21,10 @@ const code = (step, label, flags = {}) => Object.freeze({ step, label, ...flags 
 // show only when its attempt submitted nothing (runFailureText).
 const NOTHING_SENT = Object.freeze({ nothingSent: true });
 
-// Every code either producer (chatgpt-controller.mjs, provider-core.mjs, and
-// providers/**) throws, and the codes a run meets in http/** while it is
-// admitted or finalized: its own, and those of the modules it calls there (the
-// context packer, the tab manager, the provider slots). A code's step is where
-// it is raised when nothing stamped a step on the error; the code that runs a
-// step stamps its own. Whether the provider received the prompt is never looked
-// up here: `send_not_triggered` means nothing was clicked in ProviderCore
-// adapters and a send gesture that was never acknowledged in the ChatGPT
-// controller.
+// An error's recorded step takes precedence over its default here. The
+// submission record decides whether retrying can duplicate the prompt.
+// Gemini and Kimi can raise send_not_triggered before clicking. ChatGPT
+// raises it when none of the gestures received an acknowledgement.
 export const RUN_FAILURE_CODES = Object.freeze({
   // admission: the request, the tab, the provider slot, the packed context
   recipient_conflict: code('admission', 'Recipient conflict'),

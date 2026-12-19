@@ -534,8 +534,7 @@ export function createProviderTranscriptCapturePort({
           v2: true,
           preferBackend: true,
           identity,
-          maxCaptureBytes: captureLimit,
-          alreadyExclusive: true
+          maxCaptureBytes: captureLimit
         });
         const observedUrl =
           captured?.conversationUrl ||

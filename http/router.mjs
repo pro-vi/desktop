@@ -119,7 +119,7 @@ function mapErrorToHttp(error) {
   if (msg === 'attachment_upload_stalled') return { code: 409, body: { error: 'attachment_upload_stalled', data: safeData } };
   if (msg === 'missing_staged_prompt') return { code: 409, body: { error: 'missing_staged_prompt', data: safeData } };
   if (msg === 'prompt_focus_failed') return { code: 409, body: { error: msg, data: safeData } };
-  if (msg === 'prompt_staging_failed') return { code: 409, body: { error: msg, ...stagingFailureFields(safeData), data: safeData } };
+  if (msg === 'prompt_staging_failed') return { code: 409, body: { error: msg, ...stagingFailureFields(safeData, error.runFailure?.failure), data: safeData } };
   if (msg === 'send_not_triggered') return { code: 409, body: { error: 'send_not_triggered', data: safeData } };
   if (msg === 'composer_submit_disabled') return { code: 409, body: { error: 'composer_submit_disabled', data: safeData } };
   if (msg === 'submission_not_recorded') return { code: 500, body: { error: 'submission_not_recorded', data: safeData } };

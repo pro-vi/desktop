@@ -4,6 +4,7 @@ import { assertSameDotBinding, parseDotRunFields } from '../chatgpt-recipient.mj
 import { artifactsRoot, assertArtifactFileReady } from '../artifact-store.mjs';
 import { assertWithin } from '../orchestrator/security.mjs';
 import { runRecordPath } from '../run-store.mjs';
+import { transcriptAnswerId } from '../run-lifecycle.mjs';
 import { atomicWriteFile } from '../fs-utils.mjs';
 import { positiveIntOr } from './request-fields.mjs';
 import { successLabel } from './run-outcomes.mjs';
@@ -118,10 +119,8 @@ export function createSavedRuns({
       throw error;
     }
     const conversationUrl = run.conversationUrl;
-    const providerMessageId = run.responseDebug?.providerMessageId;
-    // The saved id is the wait loop's last snapshot; when it still equals the
-    // turn before the prompt, it does not name this run's answer.
-    if (!conversationUrl || !providerMessageId || providerMessageId === run.responseDebug?.preSendProviderMessageId) {
+    const providerMessageId = transcriptAnswerId(run);
+    if (!conversationUrl || !providerMessageId) {
       const error = new Error('run_answer_identity_missing');
       error.data = { runId: run.id, conversationUrl: conversationUrl || null, providerMessageId: providerMessageId || null };
       throw error;
