@@ -193,16 +193,10 @@ async function scanAndCheck(client, stateDir, expected) {
     assert.ok(folders.some((folder) => folder.name === name.split('/')[0]));
   }
   assert.equal(new Set(ingested.map((item) => item.id)).size, ingested.length);
-  const deadline = Date.now() + CALL_TIMEOUT_MS;
-  let records;
-  do {
-    records = (await listArtifacts({ stateDir })).filter((item) => item.kind === 'watch-file');
-    if (records.length >= expected.length) break;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  } while (Date.now() < deadline);
+  const records = (await listArtifacts({ stateDir })).filter((item) => item.kind === 'watch-file');
   assert.deepEqual(records.map(({ name }) => name).sort(), [...expected].sort());
   for (const item of ingested) {
-    assert.ok(records.some((record) => record.id === item.id && record.name === item.name));
+    assert.deepEqual(records.find((record) => record.id === item.id), item);
   }
   return { ingested, records };
 }
