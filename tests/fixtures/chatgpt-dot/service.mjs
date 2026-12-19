@@ -11,7 +11,9 @@ import { createProviderTabOperationLeases } from '../../../provider-tab-operatio
 import { writeState, writeToken } from '../../../state.mjs';
 import { binding, createNativeDotPage } from './native-page.mjs';
 
-export async function createDotServiceFixture({ native = createNativeDotPage(), stateDir = null } = {}) {
+export async function createDotServiceFixture({
+  native = createNativeDotPage(), stateDir = null, transcriptQuery, transcriptSync, catalogSync
+} = {}) {
   const ownsDirectory = stateDir === null;
   stateDir ||= await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-dot-messaging-'));
   const token = 'synthetic-dot-fixture-token';
@@ -26,7 +28,7 @@ export async function createDotServiceFixture({ native = createNativeDotPage(), 
     }
   });
   const defaultTabId = await tabs.createTab({ key: 'default', vendorId: 'chatgpt', url: 'https://chatgpt.com/' });
-  const api = await startHttpApi({ port: 0, token, serverId, tabs, defaultTabId, stateDir, providerTabOperations: createProviderTabOperationLeases(), getStatus: async () => ({ ok: true, url: 'https://chatgpt.com/' }), getSettings: async () => ({ maxInflightQueries: 3, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0 }) });
+  const api = await startHttpApi({ port: 0, token, serverId, tabs, defaultTabId, stateDir, transcriptQuery, transcriptSync, catalogSync, providerTabOperations: createProviderTabOperationLeases(), getStatus: async () => ({ ok: true, url: 'https://chatgpt.com/' }), getSettings: async () => ({ maxInflightQueries: 3, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0 }) });
   await writeToken(token, stateDir);
   await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
   const call = async (route, body, options = {}) => {

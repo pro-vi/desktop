@@ -444,6 +444,7 @@ export function createConversationRoutes({
         vendors,
         entryTarget
       });
+      await assertChatTarget(effectiveBody, url);
       const requestedProfileScopeId = resolveOptionalProfileScope(body.profileScopeId);
       const { scope, scopes: initialScopes } = requestOperationScopes(effectiveBody, { requestUrl: url });
       const op = {

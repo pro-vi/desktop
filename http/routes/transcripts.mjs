@@ -154,7 +154,7 @@ function safeCatalogImportSummary(value) {
 }
 
 export function createTranscriptRoutes({
-  tabs, defaultTabId, vendors, transcriptSync, transcriptRead, transcriptQuery = null, catalogSync, requestExportGrant,
+  tabs, defaultTabId, vendors, assertChatTarget, transcriptSync, transcriptRead, transcriptQuery = null, catalogSync, requestExportGrant,
   scopesForListedTab, distinctScopes, reserveOperationScopes, releaseOperationScopes, assertTabNotBusy
 }) {
   return {
@@ -201,6 +201,7 @@ export function createTranscriptRoutes({
         if (!catalogSync || typeof catalogSync.verifyByNavigation !== 'function') {
           throw catalogRequestError('catalog_service_unavailable');
         }
+        await assertChatTarget(body, url);
         return await catalogSync.verifyByNavigation(body.identity, body.key);
       });
     },
@@ -277,6 +278,7 @@ export function createTranscriptRoutes({
           throw transcriptRequestError();
         }
         if (!transcriptSync || typeof transcriptSync.track !== 'function') throw transcriptRequestError('transcript_service_unavailable');
+        await assertChatTarget(body, url);
         const scope = `key:${body.key}`;
         const advisoryTabId = advisoryTabIdForRequest({
           tabs,
@@ -407,6 +409,9 @@ export function createTranscriptRoutes({
         }
         if (!transcriptQuery || typeof transcriptQuery.query !== 'function') {
           throw transcriptRequestError('transcript_service_unavailable');
+        }
+        if ((body.key || body.tabId) && !body.snapshot && body.refresh !== 'never') {
+          await assertChatTarget(body, url);
         }
         const out = await transcriptQuery.query(body);
         assertNoForbiddenSecrets(out, { field: 'http.transcripts.query' });

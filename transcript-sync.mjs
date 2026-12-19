@@ -47,6 +47,7 @@ const COMPATIBILITY_CODES = new Set([
 const NAVIGATION_CODES = new Set([
   'invalid_chatgpt_url',
   'key_vendor_mismatch',
+  'recipient_conflict',
   'max_tabs_reached',
   'navigation_failed',
   'tab_busy',
@@ -441,7 +442,16 @@ async function withReservedCaptureTab({
   try {
     try {
       reserveScope(`key:${effectiveKey}`);
-      const existingTabId = requestedTabId || (tabs.listTabs?.() || []).find((tab) => tab?.key === effectiveKey)?.id || null;
+      // A sync may recover the key from a stored source. Recheck both the
+      // key and the selected tab before reusing an existing controller.
+      const inventory = tabs.listTabs?.() || [];
+      const keyedTab = inventory.find((tab) => tab?.key === effectiveKey);
+      const requestedTab = requestedTabId && inventory.find((tab) => tab?.id === requestedTabId);
+      for (const tab of [keyedTab, requestedTab]) {
+        if (tab?.recipient?.kind === 'dot') throw syncError('recipient_conflict');
+        if (tab?.vendorId && tab.vendorId !== resolvedVendorId) throw syncError('key_vendor_mismatch');
+      }
+      const existingTabId = requestedTabId || keyedTab?.id || null;
       if (existingTabId) reserveScope(`tab:${existingTabId}`);
       if (!existingTabId) {
         tabId = await tabs.ensureTab({

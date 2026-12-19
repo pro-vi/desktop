@@ -1051,3 +1051,35 @@ test('transcript sync: forget clears tail cache, removes local artifact index en
   );
   assert.equal(await localArtifactIndex.lookupByFileKey(fileDesc.fileKey), null);
 });
+
+for (const [reason, selector, code] of [
+  ['a key for another provider', { key: 'foreign' }, 'key_vendor_mismatch'],
+  ['a tab for another provider', { tabId: 'other' }, 'key_vendor_mismatch'],
+  ['a conflicting key alongside a valid tab', { key: 'foreign', tabId: 'matched' }, 'key_vendor_mismatch'],
+  ['a stored key now used for messaging', {}, 'recipient_conflict']
+]) {
+  test('transcript capture rejects ' + reason + ' before navigation', async (t) => {
+    const providerTabOperations = createProviderTabOperationLeases();
+    const input = trackInput();
+    const tabs = {
+      listTabs: () => [
+        { id: 'other', key: 'foreign', vendorId: 'gemini' },
+        { id: 'matched', key: 'chat', vendorId: 'chatgpt' },
+        { id: 'messages', key: 'inbox', vendorId: 'chatgpt', recipient: { kind: 'dot' } }
+      ],
+      ensureTab: t.mock.fn(),
+      getControllerById: t.mock.fn()
+    };
+    const port = createProviderTranscriptCapturePort({ tabs, providerTabOperations });
+    const key = Object.keys(selector).length ? 'chat' : 'inbox';
+    await assert.rejects(port.captureFull({
+      identity: input.identity,
+      location: input.location,
+      source: { key, target: { kind: 'owned-conversation', location: input.location } },
+      ...selector
+    }), (error) => error.code === code);
+    assert.equal(tabs.ensureTab.mock.callCount(), 0);
+    assert.equal(tabs.getControllerById.mock.callCount(), 0);
+    assert.equal(providerTabOperations.current('key:' + (selector.key || key)), null);
+  });
+}

@@ -37,6 +37,7 @@ const TRANSCRIPT_HTTP_STATUS_BY_ERROR_CODE = createStatusMap([
     'transcript_turn_not_found'
   ]],
   [409, [
+    'recipient_conflict',
     'key_vendor_mismatch',
     'conversation_scope_mismatch',
     'owned_conversation_required',
@@ -125,6 +126,7 @@ const CATALOG_HTTP_STATUS_BY_ERROR_CODE = createStatusMap([
     'catalog_import_grant_unavailable'
   ]],
   [409, [
+    'recipient_conflict',
     'catalog_import_active',
     'catalog_import_capacity_required',
     'catalog_import_manifest_conflict',

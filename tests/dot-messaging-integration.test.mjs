@@ -433,3 +433,60 @@ test('Ordinary key-only requests reject a live Dot tab after failed key persiste
   assert.equal(fixture.native.state.chatInputCount, 0);
   assert.equal((await fixture.call('/dot/read', {})).status, 200);
 });
+
+// Chat operations must leave messaging tabs alone, even if the tab closed
+// and only the saved recipient remains.
+for (const [route, fields, byTab] of [
+  ['/provider-options', {}, true],
+  ['/conversation-artifacts/download', { artifactKeys: ['ca2_' + 'a'.repeat(64)] }, true],
+  ['/transcripts/query', { refresh: 'full', chatUrl: 'https://chatgpt.com/c/fixture-chat' }, true],
+  ['/transcripts/track', { label: 'Thread', tags: [], profileScopeId: 'profile-main' }, false],
+  ['/catalog/verify', { identity: { provider: 'chatgpt', providerConversationId: 'fixture-chat', profileScopeId: 'profile-main' } }, false]
+]) {
+  const selectors = byTab ? ['tab id', 'open key', 'closed key'] : ['open key', 'closed key'];
+  for (const selector of selectors) {
+    test(`${route} refuses a Dot recipient selected by ${selector}`, async (t) => {
+      let called = false;
+      const unexpected = async () => { called = true; throw new Error('unexpected_chat_operation'); };
+      const fixture = await createDotServiceFixture({
+        transcriptQuery: { query: unexpected },
+        transcriptSync: { track: unexpected },
+        catalogSync: { verifyByNavigation: unexpected }
+      });
+      t.after(() => fixture.close());
+      assert.equal((await fixture.call('/dot/read', {})).status, 200);
+      const dot = fixture.tabs.listTabs().find((tab) => tab.key === 'personal-dot');
+      if (selector === 'closed key') {
+        await fixture.tabs.closeTab(dot.id);
+      } else {
+        const controller = fixture.tabs.getControllerById(dot.id);
+        controller.listProviderOptions = unexpected;
+        controller.downloadConversationArtifacts = unexpected;
+        controller.getUrl = unexpected;
+        controller.prepareChatEntry = unexpected;
+      }
+      const ids = () => fixture.tabs.listTabs().map((tab) => tab.id).sort();
+      const before = ids();
+      const target = selector === 'tab id' ? { tabId: dot.id } : { key: dot.key };
+      const response = await fixture.call(route, { ...target, ...fields });
+      assert.equal(called, false);
+      assert.deepEqual(ids(), before);
+      assert.equal(response.data.error, 'recipient_conflict');
+      assert.equal(response.status, 409);
+    });
+  }
+}
+
+test('offline transcript reads ignore tab hints and leave Dot available', async (t) => {
+  const fixture = await createDotServiceFixture({
+    transcriptQuery: { query: async () => ({ turns: [] }) }
+  });
+  t.after(() => fixture.close());
+  assert.equal((await fixture.call('/dot/read', {})).status, 200);
+  const result = await fixture.call('/transcripts/query', {
+    key: 'personal-dot', chatUrl: 'https://chatgpt.com/c/fixture-chat', refresh: 'never'
+  });
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.data.turns, []);
+  assert.equal((await fixture.call('/dot/read', {})).status, 200);
+});

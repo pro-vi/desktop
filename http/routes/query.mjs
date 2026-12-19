@@ -59,6 +59,7 @@ export function createQueryRoutes({
       const body = await parseBody(req);
       const timeoutMs = positiveIntOr(body?.timeoutMs, 30_000, 120_000);
       const effectiveBody = resolveBodyWithChatUrlVendor({ body, url, tabs, defaultTabId, vendors });
+      await assertChatTarget(effectiveBody, url);
       const { scope, scopes: initialScopes } = requestOperationScopes(effectiveBody, { requestUrl: url });
       const op = {
         id: crypto.randomUUID(),
