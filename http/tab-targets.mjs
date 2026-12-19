@@ -56,75 +56,48 @@ export function defaultVendor(vendors = []) {
   return rows.find((item) => String(item?.id || '').trim() === 'chatgpt') || rows[0] || builtinChatGPTVendor();
 }
 
-// Infers vendorId from a supplied chatUrl before reserving scopes or resolving
-// a tab, and fails closed if explicit model/vendorId/tabId/key selectors
-// disagree with the URL's provider.
+// Every explicit selector must agree with the URL, including when another
+// selector already names the right provider. Check before reserving a tab.
 export function resolveBodyWithChatUrlVendor({
   body,
   url = null,
   tabs,
   defaultTabId = null,
   vendors = [],
-  entryTarget = null
+  entryTarget = null,
+  mismatchCode = 'invalid_provider_url'
 } = {}) {
   const suppliedChatUrl = trimOrNull(body?.chatUrl);
-  const urlProvider = entryTarget?.provider || (suppliedChatUrl ? detectProviderFromUrl(suppliedChatUrl) : null);
-  if (suppliedChatUrl && !urlProvider) {
+  if (!suppliedChatUrl) return body;
+  const urlProvider = entryTarget?.provider || detectProviderFromUrl(suppliedChatUrl);
+  if (!urlProvider) {
     const error = new Error('invalid_provider_url');
     error.code = 'invalid_provider_url';
     error.data = { field: 'chatUrl', reason: 'unsupported_provider_url' };
     throw error;
   }
-  if (!urlProvider) return body;
-  const normalizedUrlProvider = normalizeVendorToken(urlProvider);
-  const explicitVendor = resolveVendor({ body, vendors });
-  if (explicitVendor && normalizeVendorToken(explicitVendor.id) !== normalizedUrlProvider) {
-    const error = new Error('invalid_provider_url');
-    error.code = 'invalid_provider_url';
-    error.data = {
-      vendorId: explicitVendor.id,
-      urlProvider,
-      reason: 'vendor_url_mismatch'
-    };
+  const checkProvider = (vendorId, reason, fields = {}) => {
+    if (!vendorId || normalizeVendorToken(vendorId) === normalizeVendorToken(urlProvider)) return;
+    const error = new Error(mismatchCode);
+    error.code = mismatchCode;
+    error.data = { ...fields, vendorId, urlProvider, reason };
     throw error;
+  };
+  for (const selector of [body.vendorId, body.model]) {
+    if (!trimOrNull(selector)) continue;
+    const vendor = resolveVendor({ body: { vendorId: selector }, vendors });
+    checkProvider(vendor.id, 'vendor_url_mismatch');
   }
-  const explicitTabId = trimOrNull(body?.tabId) || (url ? getTabIdFromUrl(url) : null);
-  if (explicitTabId) {
-    const tabMeta = getTabMeta(tabs, explicitTabId);
-    if (tabMeta?.vendorId && normalizeVendorToken(tabMeta.vendorId) !== normalizedUrlProvider) {
-      const error = new Error('invalid_provider_url');
-      error.code = 'invalid_provider_url';
-      error.data = {
-        tabId: explicitTabId,
-        vendorId: tabMeta.vendorId,
-        urlProvider,
-        reason: 'tab_url_mismatch'
-      };
-      throw error;
-    }
-    return body;
+  const tabId = trimOrNull(body.tabId) || (url ? getTabIdFromUrl(url) : null);
+  const key = trimOrNull(body.key);
+  if (tabId) checkProvider(getTabMeta(tabs, tabId)?.vendorId, 'tab_url_mismatch', { tabId });
+  if (key) {
+    const keyedTab = tabs?.listTabs?.()?.find((item) => item?.key === key);
+    checkProvider(keyedTab?.vendorId, 'key_url_mismatch', { key });
   }
-  if (explicitVendor) return body;
-  const explicitKey = trimOrNull(body?.key);
-  if (explicitKey) {
-    const keyedTab = (Array.isArray(tabs?.listTabs?.()) ? tabs.listTabs() : [])
-      .find((item) => item?.key === explicitKey) || null;
-    if (keyedTab?.vendorId && normalizeVendorToken(keyedTab.vendorId) !== normalizedUrlProvider) {
-      const error = new Error('invalid_provider_url');
-      error.code = 'invalid_provider_url';
-      error.data = {
-        key: explicitKey,
-        vendorId: keyedTab.vendorId,
-        urlProvider,
-        reason: 'key_url_mismatch'
-      };
-      throw error;
-    }
-  } else if (normalizedUrlProvider === 'chatgpt') {
+  if (!tabId && !key && urlProvider === 'chatgpt' && !body.vendorId && !body.model) {
     const defaultMeta = defaultTabId ? getTabMeta(tabs, defaultTabId) : null;
-    if (!defaultMeta?.vendorId && !defaultMeta?.url) {
-      return body;
-    }
+    if (!defaultMeta?.vendorId && !defaultMeta?.url) return body;
   }
   return { ...body, vendorId: urlProvider };
 }

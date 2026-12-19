@@ -6,7 +6,6 @@ import {
 } from '../../chatgpt-mode-intent.mjs';
 import { parsePickerRequest } from '../../picker-contract.mjs';
 import { ensureRunArtifactsDir } from '../../artifact-store.mjs';
-import { detectProviderFromUrl } from '../../providers/descriptors.mjs';
 import {
   hasScopedTabSelector,
   normalizeQueryModelIntent,
@@ -350,6 +349,7 @@ export function createQueryRoutes({
         assertLiveContinuationTabInventory(liveContinuationSource);
       }
       if (imageGeneration && suppliedChatUrl) throw new Error('chat_url_unsupported_for_image');
+      body = resolveBodyWithChatUrlVendor({ body, url, tabs, defaultTabId, vendors });
       const tabKey = liveContinuationSource?.key || (body.key ? String(body.key).trim() : '') ||
         (!body?.tabId && suppliedChatUrl ? derivedChatKey(suppliedChatUrl) : null);
       const settings = await getSettings?.() || {};
@@ -359,9 +359,7 @@ export function createQueryRoutes({
         : tabKey
           ? ((tabs.listTabs?.() || []).find((item) => item?.key === tabKey) || null)
           : null;
-      const inferredVendorId =
-        liveContinuationSource?.identity?.provider ||
-        (!explicitVendor && !advisoryTabMeta?.vendorId && suppliedChatUrl ? detectProviderFromUrl(suppliedChatUrl) : null);
+      const inferredVendorId = liveContinuationSource?.identity?.provider;
       const vendor =
         explicitVendor ||
         (inferredVendorId ? resolveVendor({ body: { vendorId: inferredVendorId }, vendors }) : null) ||
@@ -687,20 +685,14 @@ export function createQueryRoutes({
       const tabKey = (body.key ? String(body.key).trim() : '') ||
         (!body?.tabId && suppliedChatUrl ? derivedChatKey(suppliedChatUrl) : null);
       const requestedProfileScopeId = resolveOptionalProfileScope(body.profileScopeId);
-      const existingSendTab = body?.tabId
-        ? getTabMeta(tabs, String(body.tabId).trim() || null)
-        : tabKey
-          ? ((tabs.listTabs?.() || []).find((item) => item?.key === tabKey) || null)
-          : null;
-      const inferredSendVendorId =
-        !body?.vendorId && !body?.model && !existingSendTab?.vendorId && suppliedChatUrl
-          ? detectProviderFromUrl(suppliedChatUrl)
-          : null;
-      const sendBody = {
-        ...body,
-        ...(tabKey && !body.key ? { key: tabKey } : {}),
-        ...(inferredSendVendorId ? { vendorId: inferredSendVendorId } : {})
-      };
+      const sendBody = resolveBodyWithChatUrlVendor({
+        body: tabKey ? { ...body, key: tabKey } : body,
+        url,
+        tabs,
+        defaultTabId,
+        vendors,
+        mismatchCode: 'invalid_vendor'
+      });
       const { scope, scopes: initialScopes } = requestOperationScopes(sendBody, {
         overrideKey: tabKey,
         requestUrl: url

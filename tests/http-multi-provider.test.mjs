@@ -1177,6 +1177,32 @@ test('http-multi-provider: chatUrl infers vendorId before resolveTab and rejects
   assert.equal(ensureCalls.length, ensureBefore, 'conflicting chatUrl must never create or ensure a tab');
 });
 
+test('http-multi-provider: a matching vendor cannot hide a conflicting model, tab or key', async (t) => {
+  const chatUrl = 'https://gemini.google.com/u/1/app/0123456789abcdef';
+  const controllersByVendor = Object.fromEntries(VENDORS.map(({ id }) => [id, stubController(id)]));
+  const { port } = await startMultiProviderServer(t, { controllersByVendor });
+  for (const [pth, fields] of [
+    ['/provider-options', {}],
+    ['/read-conversation', {}],
+    ['/conversation-artifacts/download', { artifactKeys: [`ca2_${'a'.repeat(64)}`] }],
+    ['/query', { prompt: 'conflicting selectors' }],
+    ['/send', { text: 'conflicting selectors' }]
+  ]) {
+    for (const conflict of [{ model: 'kimi' }, { key: 'kimi-main' }, { tabId: 'tab-kimi' }]) {
+      await t.test(`${pth} with conflicting ${Object.keys(conflict)[0]}`, async () => {
+        const response = await httpJson({ port, pth, body: { vendorId: 'gemini', chatUrl, ...conflict, ...fields } });
+        assert.equal(response.status, 400);
+        assert.equal(response.data.error, pth === '/send' ? 'invalid_vendor' : 'invalid_provider_url');
+      });
+    }
+  }
+  for (const controller of Object.values(controllersByVendor)) {
+    for (const operation of ['options', 'readConversation', 'download', 'query', 'send']) {
+      assert.equal(controller.calls[operation].length, 0, operation);
+    }
+  }
+});
+
 test('http-multi-provider: response_reconcile_timeout redacts secrets in both HTTP 408 response and persisted run record', async (t) => {
   const bearerLeak = 'Bearer super_secret_reconcile_token_987654321';
   const signedLeak = 'https://files.oaiusercontent.com/file-leak123?se=2026-12-18&sig=SECRET_SIG_TOKEN';
