@@ -43,6 +43,7 @@ const OWNED_STATE_MARKER = '.agentify-transcript-e2e-owned.json';
 const HTTP_TIMEOUT_MS = 8_000;
 const CDP_TIMEOUT_MS = 8_000;
 const REQUIRED_LIBRARY_TOOLS = Object.freeze([
+  'agentify_query_transcript',
   'agentify_import_selected_chatgpt_export',
   'agentify_import_chatgpt_export',
   'agentify_list_chatgpt_imports',
@@ -1163,6 +1164,23 @@ async function exerciseMcp(stateDir) {
         .some(({ text }) => String(text).includes(TRANSCRIPT_SENTINEL)),
       true
     );
+    const query = async (params) => {
+      const result = await mcpCall(client.callTool({
+        name: 'agentify_query_transcript',
+        arguments: { identity: LIVE_IDENTITY, snapshot: page.structuredContent.snapshot, refresh: 'never', ...params }
+      }));
+      assert.equal(result.isError === true, false);
+      return result.structuredContent.turns;
+    };
+    const tail = await query({ tail: 1 });
+    assert.deepEqual(tail.map(({ ordinal }) => ordinal), [2]);
+    const prompts = await query({ roles: ['user'] });
+    assert.deepEqual(prompts.map(({ ordinal }) => ordinal), [0, 2]);
+    const exchange = await query({ turnId: prompts[0].turnId, includeReply: true });
+    assert.deepEqual(exchange.map(({ role }) => role), ['user', 'assistant']);
+    assert.equal(exchange[1].text.includes(TRANSCRIPT_SENTINEL), true);
+    const preceding = await query({ anchorTurnId: tail[0].turnId, relation: 'before' });
+    assert.deepEqual(preceding.map(({ turnId }) => turnId), exchange.map(({ turnId }) => turnId));
     const catalog = await mcpCall(client.callTool({
       name: 'agentify_list_chatgpt_catalog',
       arguments: { profileScopeId: PROFILE_SCOPE_ID, limit: 100 }
@@ -1602,7 +1620,8 @@ async function main() {
         arbitraryArchivePathsRejected: true,
         localForget: true,
         controlCenterMutationEvent: forgetUi.count === 0 && forgetUi.emptyVisible,
-        mcpSecondPageTranscriptPayload: true
+        mcpSecondPageTranscriptPayload: true,
+        mcpTranscriptTailRolesReplyAndAnchor: true
       },
       privacy: {
         privateModeCheck: modes.checked,
