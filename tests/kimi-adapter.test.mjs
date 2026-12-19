@@ -678,11 +678,34 @@ test('an answer qualifies only when idle, stopped, non-empty, settled and not re
   assert.deepEqual([unproved.isNew, unproved.status, unproved.proof], [false, 'unverified', null]);
 });
 
-test('an answer that finishes as the deadline passes still gets its settling time', async () => {
+test('an answer that finishes as the deadline passes still gets its settling time', async (t) => {
+  // The fixture advances one step per poll. Advance the clock at the same
+  // rate so VM execution time cannot consume the hard deadline first.
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000 });
+  const poll = () => t.mock.timers.tick(FAST_TIMINGS.pollMs);
+  let finished;
   const slow = makeKimi({
-    steps: [...Array(40).fill(() => {}), (state) => { state.turns.push(answer('late')); state.stop = false; }, () => {}]
+    steps: [...Array(40).fill(poll), (state) => {
+      poll();
+      state.turns.push(answer('late'));
+      state.stop = false;
+      finished = Date.now();
+    }, poll]
   });
   assert.equal((await slow.ask({ timeoutMs: 1 })).text, 'late');
+  assert.ok(Date.now() - finished >= FAST_TIMINGS.stableMs);
+});
+
+test('a still-generating answer cannot extend the hard deadline', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000 });
+  const slow = makeKimi({
+    steps: [() => {}, () => t.mock.timers.tick(FAST_TIMINGS.hardResponseMs)]
+  });
+  await assert.rejects(slow.ask({ timeoutMs: 1 }), (error) =>
+    error.code === 'timeout_waiting_for_response' &&
+    error.data.timeoutMs === FAST_TIMINGS.hardResponseMs &&
+    error.data.lastState.stopVisible === true
+  );
 });
 
 test('earlier turns that mount only after the composer are waited for, so none of them passes as new', async () => {
