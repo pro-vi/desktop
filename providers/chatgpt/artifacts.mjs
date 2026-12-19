@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { atomicWriteFile } from '../../fs-utils.mjs';
+import { dispatchCapturedDownload } from '../../browser-backend.mjs';
 import { locationFromConversationUrl, parseChatGptEntryTarget } from './location.mjs';
 import { chatgptMessageId, chatgptMessageRole } from './message-identity.mjs';
 import {
@@ -865,8 +866,9 @@ export async function downloadConversationArtifacts({ core, page }, {
       });
       continue;
     }
-    await core.chatPage.clickAt(stableTarget.x, stableTarget.y);
-    const downloaded = await capture.outcome;
+    const downloaded = await dispatchCapturedDownload(capture, (beforeInput) =>
+      core.chatPage.clickAt(stableTarget.x, stableTarget.y, beforeInput)
+    );
     if (downloaded?.status === 'size_limit_exceeded') {
       outcomes.push({
         status: 'size_limit_exceeded',

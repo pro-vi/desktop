@@ -963,7 +963,7 @@ class ChromeCdpPageAdapter {
       resolveReady(true);
     })();
 
-    return { ready, outcome, cancel: cancelCapture };
+    return { ready, outcome, cancel: cancelCapture, get closed() { return settled; } };
   }
 
   async setFileInputFiles(files) {

@@ -667,6 +667,7 @@ test('electron-browser-backend: beginDownloadCapture is ready before the provide
   t.after(async () => await fs.rm(outDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 
   const capture = session.page.beginDownloadCapture({ outDir, timeoutMs: 2_000, maxBytes: 1_024 });
+  assert.equal(capture.closed, false);
 
   assert.equal(await capture.ready, true);
   assert.equal(createdWindow.sessionListeners.get('will-download')?.length, 1);
@@ -676,6 +677,7 @@ test('electron-browser-backend: beginDownloadCapture is ready before the provide
   item.receivedBytes = 9;
   item.emitDone('completed');
   assert.equal((await capture.outcome).status, 'completed');
+  assert.equal(capture.closed, true);
 });
 
 test('electron-browser-backend: beginDownloadCapture cancels oversized files and removes partial output', async (t) => {

@@ -1,5 +1,28 @@
 const SUPPORTED_BROWSER_BACKENDS = ['electron', 'chrome-cdp'];
 
+// Capture can expire while the page reveals a menu or moves the pointer.
+// Check at the input boundary, then wait for the backend to release the
+// download directory even if the click or its validation failed.
+export async function dispatchCapturedDownload(capture, dispatch) {
+  const closed = new Error('download_capture_closed');
+  const beforeInput = () => {
+    if (capture.closed) throw closed;
+  };
+  try {
+    await dispatch(beforeInput);
+  } catch (error) {
+    if (error !== closed) {
+      capture.cancel?.();
+      await capture.outcome;
+      throw error;
+    }
+    const outcome = await capture.outcome;
+    // A file that arrived before the click cannot acknowledge this request.
+    return outcome?.status === 'completed' ? { status: 'unavailable' } : outcome;
+  }
+  return await capture.outcome;
+}
+
 export function rendererEvaluationError(details) {
   const description = details?.exception?.description || details?.text || 'renderer_evaluation_failed';
   const message = String(description).split('\n')[0];

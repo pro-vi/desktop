@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
+import { dispatchCapturedDownload } from '../../browser-backend.mjs';
 import { imagePixelSize } from '../../provider-core.mjs';
 import { geminiPageFunction } from './capture.mjs';
 import {
@@ -131,32 +132,21 @@ export function createGeminiImages({ selectors }) {
     throw geminiError('image_tool_not_confirmed', { stage, shown: shownMarks(state) });
   }
 
-  async function findDownloadControl(ctx, { answerRef, index, fail }) {
-    const locate = () => ctx.evalScript(locateImageDownload, { ...selectors, answerRef, index });
-    let target = await locate();
-    // A page can show an image's controls only while the pointer is over it.
-    if (target.found && !target.control && !target.menuButton && target.image) {
-      const { x, y, w, h } = target.image;
-      await ctx.page.moveMouse(Math.round(x + w / 2), Math.round(y + h / 2));
-      await ctx.sleep(Math.min(300, ctx.timings.menuMs));
-      target = await locate();
-    }
-    if (!target.control && !target.menuButton) throw fail('download_control_missing');
-    return target;
-  }
-
-  async function startDownload(ctx, target, fail) {
+  async function startDownload(ctx, target, fail, beforeInput) {
     if (target.control) {
-      await ctx.clickRect(target.control);
+      await ctx.clickRect(target.control, beforeInput);
       return;
     }
-    await ctx.clickRect(target.menuButton);
-    const item = await waitFor(ctx, () => ctx.evalScript(locateImageMenuDownload, selectors), (value) => !!value.rect);
-    if (!item.rect) {
-      await ctx.page.sendKey('Escape');
-      throw fail('download_control_missing');
+    if (!target.menuButton) throw fail('download_control_missing');
+    await ctx.clickRect(target.menuButton, beforeInput);
+    try {
+      const item = await waitFor(ctx, () => ctx.evalScript(locateImageMenuDownload, selectors), (value) => !!value.rect);
+      if (!item.rect) throw fail('download_control_missing');
+      await ctx.clickRect(item.rect, beforeInput);
+    } catch (error) {
+      await ctx.page.sendKey('Escape').catch(() => {});
+      throw error;
     }
-    await ctx.clickRect(item.rect);
   }
 
   // Saves one generated image through the page's own full-size download and
@@ -174,31 +164,36 @@ export function createGeminiImages({ selectors }) {
     const fail = (reason, extra = {}) => geminiError('image_download_failed', { reason, index, limitMs: timeoutMs, ...failureData, ...extra });
     if (typeof ctx.page.beginDownloadCapture !== 'function') throw fail('capture_unavailable');
     await fs.mkdir(outDir, { recursive: true });
+    const locate = () => ctx.evalScript(locateImageDownload, { ...selectors, answerRef, index });
+    const initial = await locate();
+    // Reveal hover-only controls before reserving the browser's download
+    // directory. Re-read the target after waiting for the reservation.
+    if (initial.found && !initial.control && !initial.menuButton && initial.image) {
+      const { x, y, w, h } = initial.image;
+      await ctx.page.moveMouse(Math.round(x + w / 2), Math.round(y + h / 2));
+      await ctx.sleep(Math.min(300, ctx.timings.menuMs));
+    }
+    ctx.throwIfStopRequested();
     // The browser backend takes only a download that a frame of this tab
     // started, so another tab's late file never lands here.
     const capture = ctx.page.beginDownloadCapture({ timeoutMs, outDir, maxBytes });
     if (!(await capture.ready)) {
       throw fail((await capture.outcome)?.status === 'busy' ? 'capture_busy' : 'capture_unavailable');
     }
-    let outcome = null;
+    const readyAt = Date.now();
     let clickedAt = null;
-    // An open capture holds the browser's download folder, which other tabs
-    // wait for: a step that throws must not leave it open.
-    try {
-      const target = await findDownloadControl(ctx, { answerRef, index, fail });
+    const outcome = await dispatchCapturedDownload(capture, async (beforeInput) => {
+      const target = await locate();
       await verify?.(target);
       clickedAt = Date.now();
-      await startDownload(ctx, target, fail);
-      outcome = await capture.outcome;
-    } finally {
-      if (!outcome) {
-        capture.cancel?.();
-        await capture.outcome;
-      }
-    }
+      await startDownload(ctx, target, fail, () => {
+        ctx.throwIfStopRequested();
+        beforeInput();
+      });
+    });
     const downloadMs = Date.now() - clickedAt;
     if (outcome?.status !== 'completed' || !outcome.path) {
-      throw fail(outcome?.status || 'unavailable', { waitedMs: downloadMs, ...(outcome?.maxBytes ? { maxBytes: outcome.maxBytes } : {}) });
+      throw fail(outcome?.status || 'unavailable', { waitedMs: Date.now() - readyAt, ...(outcome?.maxBytes ? { maxBytes: outcome.maxBytes } : {}) });
     }
     const bytes = await fs.readFile(outcome.path);
     const size = imagePixelSize(bytes);

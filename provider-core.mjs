@@ -464,14 +464,22 @@ export class ProviderCore {
     return await this.page.evaluate(pageScript(fn, args));
   }
 
-  async clickRect(rect) {
+  async clickRect(rect, beforeInput = null) {
     if (!rect || !(rect.w > 0) || !(rect.h > 0)) {
       throw namedError('click_target_missing');
     }
     const x = Math.round(rect.x + rect.w / 2);
     const y = Math.round(rect.y + rect.h / 2);
     await this.page.moveMouse(x, y);
+    if (beforeInput) await beforeInput();
     await this.page.mouseDown(x, y, { button: 'left', clickCount: 1 });
+    try {
+      if (beforeInput) await beforeInput();
+    } catch (error) {
+      // A release over the button would still trigger its action.
+      await this.page.mouseUp(-1, -1, { button: 'left', clickCount: 1 });
+      throw error;
+    }
     await this.page.mouseUp(x, y, { button: 'left', clickCount: 1 });
   }
 
@@ -1355,7 +1363,7 @@ export class ProviderCore {
       assertAttemptActive: assertAttemptActive || (() => this.#assertNotQuarantined()),
       isAttemptCurrent: (id) => Boolean(id && id === this.activeAttemptId && !this.isQuarantined()),
       evalScript: (fn, args = {}) => this.evalScript(fn, args),
-      clickRect: (rect) => this.clickRect(rect),
+      clickRect: (rect, beforeInput) => this.clickRect(rect, beforeInput),
       emitProgress: (patch) => this.emitProgress(patch),
       throwIfStopRequested: () => this.throwIfStopRequested(),
       sleep

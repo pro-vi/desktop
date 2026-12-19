@@ -614,7 +614,7 @@ class ElectronPageAdapter {
     timer = setTimeout(() => {
       finish({ status: 'timeout' }, { cancel: true, discard: true });
     }, Math.max(1, Number(timeoutMs) || 0));
-    return { ready, outcome, cancel: cancelCapture };
+    return { ready, outcome, cancel: cancelCapture, get closed() { return settled; } };
   }
 }
 

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  dispatchCapturedDownload,
   normalizeBrowserBackend,
   rendererEvaluationError,
   resolveBrowserBackend,
@@ -121,4 +122,29 @@ test('browser-backend: default chrome user data dir is non-empty', () => {
   const p = defaultChromeUserDataDir();
   assert.equal(typeof p, 'string');
   assert.ok(p.length > 0);
+});
+
+test('download capture: a result that arrived before the click cannot acknowledge it', async () => {
+  const capture = { closed: false, outcome: Promise.resolve({ status: 'completed', path: 'other-file' }) };
+  const outcome = await dispatchCapturedDownload(capture, (beforeInput) => {
+    capture.closed = true;
+    beforeInput();
+    assert.fail('the control must not be clicked');
+  });
+  assert.deepEqual(outcome, { status: 'unavailable' });
+});
+
+test('download capture: an input failure waits for cancellation cleanup before releasing the caller', async () => {
+  const cancelled = Promise.withResolvers();
+  const cleanup = Promise.withResolvers();
+  const capture = { closed: false, outcome: cleanup.promise, cancel: cancelled.resolve };
+  const failure = new Error('input_failed');
+  const result = dispatchCapturedDownload(capture, () => { throw failure; });
+  let finished = false;
+  const rejected = assert.rejects(result, (error) => error === failure).then(() => { finished = true; });
+  await cancelled.promise;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(finished, false);
+  cleanup.resolve({ status: 'cancelled' });
+  await rejected;
 });

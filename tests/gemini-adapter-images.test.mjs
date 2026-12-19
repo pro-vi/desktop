@@ -392,6 +392,45 @@ test('gemini images: a tool turned off by an upload or by typing stops the send'
   assert.equal(typing.state.sent, 0);
 });
 
+test('gemini images: the download window starts after the hover reveals the control', async () => {
+  const { state, page } = makeImagePage({
+    ui: 'angular',
+    timeline: [DRAWING, { stop: false, idle: true, progress: null, images: [{ ...LOADED, hoverOnly: true }] }]
+  });
+  const start = page.beginDownloadCapture;
+  page.beginDownloadCapture = (options) => {
+    assert.equal(state.hovering, true);
+    return start(options);
+  };
+  await draw(page);
+  assert.equal(state.saves.length, 1);
+});
+
+for (const [ui, input] of [
+  ['angular', 'moveMouse'], ['react', 'moveMouse'],
+  ['angular', 'mouseDown'], ['react', 'mouseDown']
+]) {
+  test('gemini images: ' + ui + ' cancels a download when capture expires during ' + input, async () => {
+    const { state, page } = makeImagePage({ ui });
+    let closed = false;
+    let expire;
+    const original = page[input].bind(page);
+    page[input] = async (...args) => {
+      await original(...args);
+      if (expire && (ui === 'angular' || state.menu)) expire();
+    };
+    page.beginDownloadCapture = () => {
+      const { promise, resolve } = Promise.withResolvers();
+      expire = () => { closed = true; resolve({ status: 'timeout' }); };
+      return { ready: Promise.resolve(true), outcome: promise, get closed() { return closed; }, cancel: expire };
+    };
+    await assert.rejects(draw(page), (error) => error.code === 'image_download_failed' && error.data.reason === 'timeout');
+    assert.equal(closed, true);
+    assert.equal(state.saves.length, 0);
+    if (input === 'mouseDown') assert.deepEqual(page.clicks.at(-1), [-1, -1]);
+  });
+}
+
 test('gemini images: a reference image named only by its tooltip is matched, and the request goes on', async () => {
   const reference = path.join(await outDir(), 'reference.jpeg');
   await fs.writeFile(reference, jpegBytes(2720, 1530));

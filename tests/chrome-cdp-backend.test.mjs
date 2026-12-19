@@ -263,6 +263,17 @@ test('chrome-cdp-backend: late open after cancel does not resurrect connection s
   assert.equal(conn.ws, null);
 });
 
+test('chrome-cdp-backend: capture closes before asynchronous cleanup finishes', async (t) => {
+  const { page } = await createDownloadTestPage();
+  const outDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-cdp-download-'));
+  t.after(() => fs.rm(outDir, { recursive: true }));
+  const capture = page.beginDownloadCapture({ outDir, timeoutMs: 2_000 });
+  assert.equal(await capture.ready, true);
+  capture.cancel();
+  assert.equal(capture.closed, true);
+  assert.equal((await capture.outcome).status, 'cancelled');
+});
+
 test('chrome-cdp-backend: beginDownloadCapture waits for CDP setup before declaring readiness', async (t) => {
   const { page, calls, listeners, emit } = await createDownloadTestPage();
   const outDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-chrome-capture-'));

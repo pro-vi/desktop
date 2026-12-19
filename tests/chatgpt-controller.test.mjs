@@ -8707,6 +8707,22 @@ test('chatgpt-controller: conversation download arms capture before clicking and
     reason: 'name_mismatch'
   }]);
   assert.equal(await fs.readFile(downloadedPath, 'utf8'), '# report\n');
+
+  const clicks = order.filter((event) => event === 'mouseDown').length;
+  let closed = false;
+  const expired = Promise.withResolvers();
+  page.beginDownloadCapture = () => ({
+    ready: Promise.resolve(true), outcome: expired.promise, get closed() { return closed; }
+  });
+  page.moveMouse = async () => {
+    closed = true;
+    expired.resolve({ status: 'timeout' });
+  };
+  const [late] = await controller.downloadConversationArtifacts({
+    artifactKeys: [descriptor.artifactKey], maxFiles: 1, maxBytesPerFile: 1_024, timeoutMs: 2_000, outDir
+  });
+  assert.equal(late.reason, 'timeout');
+  assert.equal(order.filter((event) => event === 'mouseDown').length, clicks);
 });
 
 test('chatgpt-controller: legacy transcript projection reads DOM windows while library capture stays canonical-only', async (t) => {
