@@ -14,6 +14,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
 import { ALL_MCP_TOOL_NAMES } from '../mcp-tool-profile.mjs';
+import { listArtifacts } from '../artifact-store.mjs';
 import { readState, readToken } from '../state.mjs';
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
@@ -184,6 +185,28 @@ async function writeReceipt(evidenceDir, receipt) {
   return receiptPath;
 }
 
+// The background watcher and the explicit scan race to ingest the same
+// files. Check the durable records from both, including any duplicates.
+async function scanAndCheck(client, stateDir, expected) {
+  const { ingested, folders } = await callTool(client, 'agentify_scan_watch_folder');
+  for (const name of expected) {
+    assert.ok(folders.some((folder) => folder.name === name.split('/')[0]));
+  }
+  assert.equal(new Set(ingested.map((item) => item.id)).size, ingested.length);
+  const deadline = Date.now() + CALL_TIMEOUT_MS;
+  let records;
+  do {
+    records = (await listArtifacts({ stateDir })).filter((item) => item.kind === 'watch-file');
+    if (records.length >= expected.length) break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  } while (Date.now() < deadline);
+  assert.deepEqual(records.map(({ name }) => name).sort(), [...expected].sort());
+  for (const item of ingested) {
+    assert.ok(records.some((record) => record.id === item.id && record.name === item.name));
+  }
+  return { ingested, records };
+}
+
 async function main() {
   const owned = await makeOwnedStateRoot();
   const evidenceDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-local-state-evidence-')));
@@ -231,14 +254,25 @@ async function main() {
     assert.equal(watchAfter.folders.filter(({ name }) => name === watchName).length, 1);
     assert.equal(watchAfter.folders.filter(({ name }) => name === decoyWatchName).length, 1);
 
-    const firstScan = await callTool(first.client, 'agentify_scan_watch_folder');
-    assert.equal(firstScan.ingested.filter(({ name }) => name === `${watchName}/sentinel.txt`).length, 1);
-    assert.equal(firstScan.ingested.filter(({ name }) => name === `${decoyWatchName}/decoy.txt`).length, 1);
-    const secondScan = await callTool(first.client, 'agentify_scan_watch_folder');
+    const target = `${watchName}/sentinel.txt`;
+    const decoy = `${decoyWatchName}/decoy.txt`;
+    const expected = [target, decoy];
+    const firstScan = await scanAndCheck(first.client, owned.stateDir, expected);
+    for (const [name, file] of [[target, fixturePath], [decoy, decoyPath]]) {
+      const record = firstScan.records.find((item) => item.name === name);
+      assert.equal(record.path, file);
+      assert.equal(record.meta.size, (await fs.stat(file)).size);
+    }
+    const secondScan = await scanAndCheck(first.client, owned.stateDir, expected);
     assert.equal(secondScan.ingested.length, 0);
+    assert.deepEqual(secondScan.records, firstScan.records);
     await fs.appendFile(fixturePath, `mutation-${nonce}\n`);
-    const thirdScan = await callTool(first.client, 'agentify_scan_watch_folder');
-    assert.deepEqual(thirdScan.ingested.map(({ name }) => name), [`${watchName}/sentinel.txt`]);
+    const thirdScan = await scanAndCheck(first.client, owned.stateDir, [...expected, target]);
+    assert.deepEqual(thirdScan.records.slice(1), firstScan.records);
+    assert.ok(thirdScan.ingested.every((item) => item.id === thirdScan.records[0].id));
+    assert.equal(thirdScan.records[0].name, target);
+    assert.equal(thirdScan.records[0].path, fixturePath);
+    assert.equal(thirdScan.records[0].meta.size, (await fs.stat(fixturePath)).size);
     const openedWatch = await callTool(first.client, 'agentify_open_watch_folder', { name: watchName });
     assert.equal(openedWatch.folder?.name, watchName);
 
@@ -383,7 +417,23 @@ async function main() {
     await closeClient(first);
     await closeClient(second);
     await closeClient(third);
-    if (cleanup === null) await cleanupOwnedStateRoot(owned).catch(() => {});
+    if (cleanup === null) {
+      // On assertion failure the watcher can still be running. Reconnect in
+      // case the token rotated, and keep the files if shutdown fails.
+      await assertOwnedStateRoot(owned);
+      const state = await readState(owned.stateDir);
+      if (state?.pid && state?.port && processIsAlive(state.pid)) {
+        const recovery = await connectClient(owned.stateDir, 'agentify-mcp-local-state-e2e-cleanup');
+        try {
+          await callTool(recovery.client, 'agentify_shutdown');
+          await waitForHealthDown(state);
+          await waitForProcessDown(state.pid);
+        } finally {
+          await closeClient(recovery);
+        }
+      }
+      await cleanupOwnedStateRoot(owned);
+    }
   }
 }
 
