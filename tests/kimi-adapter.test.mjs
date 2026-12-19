@@ -714,19 +714,25 @@ test('a still-generating answer cannot extend the hard deadline', async (t) => {
   );
 });
 
-test('earlier turns that mount only after the composer are waited for, so none of them passes as new', async () => {
+test('earlier turns that mount only after the composer are waited for, so none of them passes as new', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000 });
   const history = [user('ping'), answer('old')];
   const late = makeKimi({ history: [], reply: 'new' });
   let reads = 0;
   const evaluate = late.page.evaluate;
   late.page.evaluate = async (js) => {
-    if (js.includes('function readKimiTurns(') && (reads += 1) === 4) late.state.turns = [...history];
+    if (js.includes('function readKimiTurns(')) {
+      t.mock.timers.tick(FAST_TIMINGS.pollMs);
+      if (++reads === 4) late.state.turns = [...history];
+    }
     return await evaluate(js);
   };
   const { text, meta } = await late.ask({ chatUrl: CHAT_AI });
   assert.equal(text, 'new');
   assert.equal(meta.answerProof.overlapTurns, 2);
+});
 
+test('earlier turns that never settle stop the send', async () => {
   const never = makeKimi({ history: [] });
   await assert.rejects(never.ask({ chatUrl: CHAT_AI }), (error) => error.code === 'conversation_capture_timeout' && error.data.reason === 'earlier_turns_not_settled');
   nothingSent(never.state);
