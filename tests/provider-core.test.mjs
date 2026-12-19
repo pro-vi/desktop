@@ -261,6 +261,45 @@ test('late completion from a quarantined or timed-out attempt cannot advance a s
   assert.equal(second.meta.answerProof.providerMessageId, 'a-2');
 });
 
+test('the last unsettled tab operation keeps the tab unavailable, regardless of settlement order', async () => {
+  const core = new ProviderCore({ page: makeFakePage(), adapter: makeStubAdapter() });
+  const older = Promise.withResolvers();
+  const newer = Promise.withResolvers();
+  core.quarantineExclusiveUntil(older.promise);
+  core.quarantineExclusiveUntil(newer.promise);
+  newer.resolve();
+  await newer.promise;
+  await assert.rejects(core.runExclusive(() => assert.fail('overlap')), { code: 'tab_quarantined' });
+  older.reject(new Error('late navigation failure'));
+  await assert.rejects(older.promise, /late navigation failure/);
+  assert.equal(await core.runExclusive(() => 'settled'), 'settled');
+});
+
+test('a query arriving during another query cannot replace its attempt', async () => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const calls = [];
+  const adapter = makeStubAdapter({ state: {
+    async clickSendHook(ctx) {
+      calls.push(ctx.attemptId);
+      entered.resolve();
+      await release.promise;
+      return { acknowledged: true };
+    }
+  } });
+  const core = new ProviderCore({ page: makeFakePage(), adapter });
+  const first = core.query({ prompt: 'first' });
+  await entered.promise;
+  const next = core.query({ prompt: 'next' });
+  await new Promise((resolve) => setImmediate(resolve));
+  const activeCalls = calls.length;
+  release.resolve();
+  const results = await Promise.all([first, next]);
+  assert.equal(activeCalls, 1);
+  assert.deepEqual(calls, results.map(({ meta }) => meta.attemptId));
+  assert.notEqual(calls[0], calls[1]);
+});
+
 test('missing optional capabilities fail closed with typed unsupported errors', async () => {
   const core = new ProviderCore({
     page: makeFakePage('https://www.kimi.ai/chat/d5119f544a4282b90a070001'),

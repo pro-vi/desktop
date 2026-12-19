@@ -33,6 +33,7 @@ import {
   assertLocationMatchesScope,
   locationFromConversationUrl
 } from './provider-location.mjs';
+import { TabMutex } from './provider-tab-operation-leases.mjs';
 import { isSupportedProviderId } from './providers/descriptors.mjs';
 import {
   SUBMISSION_STAGES,
@@ -374,9 +375,10 @@ export class ProviderCore {
     this.onMutationStart = typeof onMutationStart === 'function' ? onMutationStart : null;
     this.onMutationResolved = typeof onMutationResolved === 'function' ? onMutationResolved : null;
     this.timings = Object.freeze({ ...DEFAULT_TIMINGS, ...(adapter.timings || {}), ...timings });
-    this.exclusiveTail = Promise.resolve();
+    this.mutex = new TabMutex();
     this.exclusiveStorage = new AsyncLocalStorage();
-    this.exclusiveToken = Symbol('ProviderCore.exclusive');
+    this.exclusiveToken = null;
+    this.pendingSettlements = new Set();
     this.blocked = false;
     this.quarantined = false;
     this.quarantineReason = null;
@@ -424,25 +426,45 @@ export class ProviderCore {
   }
 
   isQuarantined() {
-    return this.quarantined;
+    return this.quarantined || this.pendingSettlements.size > 0;
+  }
+
+  quarantineExclusiveUntil(operation, reason = 'operation_quarantined') {
+    const token = this.quarantine(reason);
+    const pending = Promise.resolve(operation);
+    this.pendingSettlements.add(pending);
+    const settle = () => {
+      this.pendingSettlements.delete(pending);
+      this.clearQuarantine(token);
+    };
+    void pending.then(settle, settle);
   }
 
   #assertNotQuarantined() {
-    if (this.quarantined) {
-      throw namedError('tab_quarantined', { vendorId: this.vendorId, reason: this.quarantineReason });
+    if (this.isQuarantined()) {
+      throw namedError(this.adapter.quarantineError || 'tab_quarantined', {
+        vendorId: this.vendorId,
+        reason: this.quarantineReason
+      });
     }
   }
 
-  // FIFO exclusive execution lock for this tab. Reentrant calls from the same
-  // async execution context run inline so nested controller operations cannot
-  // deadlock, while concurrent callers stay strictly serialized.
-  runExclusive(fn) {
-    if (this.exclusiveStorage.getStore() === this.exclusiveToken) {
-      return Promise.resolve().then(fn);
+  async runExclusive(fn) {
+    // A deferred callback inherits the context of its creator. Only the
+    // current acquisition can reenter, even on the same tab.
+    if (this.exclusiveToken && this.exclusiveStorage.getStore() === this.exclusiveToken) {
+      this.#assertNotQuarantined();
+      return await fn();
     }
-    const run = this.exclusiveTail.then(() => this.exclusiveStorage.run(this.exclusiveToken, fn));
-    this.exclusiveTail = run.catch(() => {});
-    return run;
+    return await this.mutex.run(async () => {
+      this.#assertNotQuarantined();
+      this.exclusiveToken = Symbol();
+      try {
+        return await this.exclusiveStorage.run(this.exclusiveToken, fn);
+      } finally {
+        this.exclusiveToken = null;
+      }
+    });
   }
 
   async evalScript(fn, args = {}) {
@@ -477,11 +499,7 @@ export class ProviderCore {
       await Promise.race([navPromise, deadline]);
     } catch (error) {
       if (timedOut) {
-        const token = this.quarantine('timeout_waiting_for_navigation');
-        void navPromise.then(
-          () => this.clearQuarantine(token),
-          () => this.clearQuarantine(token)
-        );
+        this.quarantineExclusiveUntil(navPromise, 'timeout_waiting_for_navigation');
       }
       throw error;
     } finally {
@@ -615,7 +633,7 @@ export class ProviderCore {
         complete: derivedComplete
       };
     };
-    return options.alreadyExclusive ? await execute() : await this.runExclusive(execute);
+    return await this.runExclusive(execute);
   }
 
   async prepareChatEntry({ chatUrl = null, projectUrl = null, timeoutMs = 30_000 } = {}) {
@@ -664,7 +682,11 @@ export class ProviderCore {
     });
   }
 
-  async #runAttempt({
+  #runAttempt(options) {
+    return this.runExclusive(() => this.#executeAttempt(options));
+  }
+
+  async #executeAttempt({
     kind,
     onProgress = null,
     recordSubmission = null,
@@ -672,6 +694,7 @@ export class ProviderCore {
     expectedProfileScopeId = null,
     execute
   }) {
+    if (this.currentRun) throw namedError('tab_busy');
     const attemptId = crypto.randomUUID();
     this.activeAttemptId = attemptId;
     const submission = createSubmissionAttempt({
@@ -737,7 +760,7 @@ export class ProviderCore {
       return nextStage;
     };
     const assertAttemptActive = () => {
-      if (this.activeAttemptId !== attemptId || this.quarantined) {
+      if (this.activeAttemptId !== attemptId || this.isQuarantined()) {
         throw namedError('stale_attempt_ignored', { attemptId, activeAttemptId: this.activeAttemptId });
       }
     };
@@ -1320,7 +1343,7 @@ export class ProviderCore {
       attemptId,
       submission,
       assertAttemptActive: assertAttemptActive || (() => this.#assertNotQuarantined()),
-      isAttemptCurrent: (id) => Boolean(id && id === this.activeAttemptId && !this.quarantined),
+      isAttemptCurrent: (id) => Boolean(id && id === this.activeAttemptId && !this.isQuarantined()),
       evalScript: (fn, args = {}) => this.evalScript(fn, args),
       clickRect: (rect) => this.clickRect(rect),
       emitProgress: (patch) => this.#emitProgress(patch),

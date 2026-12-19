@@ -60,6 +60,7 @@ export function createProviderControllerFactory({
       ? compatibilityBridge.uiContract.legacySelectors
       : selectors;
     const controller = new ChatGPTController({
+      tabId,
       page,
       selectors: controllerSelectors,
       vendorId: normalizedVendorId,

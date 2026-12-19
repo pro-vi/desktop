@@ -42,7 +42,7 @@ export function createChatGptAdapter({
   chatPage = null,
   controller = null
 } = {}) {
-  const getPage = (ctx) => chatPage || ctx?.chatPage || null;
+  const getPage = (ctx) => chatPage || ctx?.core?.chatPage || null;
   const requireChatPage = (ctx, method) => {
     const cp = getPage(ctx);
     if (!cp) {
@@ -68,6 +68,7 @@ export function createChatGptAdapter({
   return Object.freeze({
     id: 'chatgpt',
     name: 'ChatGPT',
+    quarantineError: 'tab_busy',
     defaultUrl: 'https://chatgpt.com/',
     location: chatgptLocation,
     entry: {

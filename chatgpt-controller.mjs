@@ -1,4 +1,3 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -20,7 +19,7 @@ import {
 import { modeIntentForResponseModeEvidence } from './providers/chatgpt/response-metadata.mjs';
 import { ProviderCore } from './provider-core.mjs';
 import { hasExplicitPickerRequest, mergeResolvedLegacyAliases, parsePickerRequest, pickerError } from './picker-contract.mjs';
-import { createChatGptAdapter } from './providers/chatgpt/adapter.mjs';
+import { chatgptAdapter } from './providers/chatgpt/adapter.mjs';
 import {
   applyChatGptTwoViewPicker,
   buildChatGptPickerVerification,
@@ -141,21 +140,6 @@ const NESTED_DOM_COLLECTION_HELPERS_JS = String.raw`
   };
 `;
 
-class Mutex {
-  #p = Promise.resolve();
-  async run(fn) {
-    const start = this.#p;
-    let release;
-    this.#p = new Promise((r) => (release = r));
-    await start;
-    try {
-      return await fn();
-    } finally {
-      release();
-    }
-  }
-}
-
 let nextPageTraceInstance = 0;
 
 const PAGE_TRACE_EVAL_METHODS = new Set(['evaluate', 'evaluateDeepResearch']);
@@ -252,12 +236,11 @@ function wrapPageForTrace(page, traceFile) {
   return proxy;
 }
 
-export class ChatGPTController {
-  #chatPage;
-
+export class ChatGPTController extends ProviderCore {
   constructor({
     page,
     selectors,
+    tabId = null,
     onBlocked,
     onUnblocked,
     stateDir,
@@ -275,13 +258,19 @@ export class ChatGPTController {
     modeReadRetryDelayMs = 2_000
   }) {
     const traceFile = process.env.AGENTIFY_PAGE_TRACE;
-    this.page = traceFile ? wrapPageForTrace(page, traceFile) : page;
+    const navigationMs = Math.floor(Number(navigationTimeoutMs));
+    super({
+      page: traceFile ? wrapPageForTrace(page, traceFile) : page,
+      adapter: chatgptAdapter,
+      tabId,
+      vendorId,
+      vendorName,
+      profileNamespace: typeof profileNamespace === 'string' && profileNamespace.trim() || 'profile-main',
+      onBlocked,
+      onUnblocked,
+      timings: { navigationMs: Number.isSafeInteger(navigationMs) && navigationMs >= 1 && navigationMs <= 5 * 60_000 ? navigationMs : 30_000 }
+    });
     this.selectors = selectors;
-    this.vendorId = vendorId;
-    this.vendorName = vendorName;
-    this.profileNamespace = typeof profileNamespace === 'string' && profileNamespace.trim()
-      ? profileNamespace.trim()
-      : 'profile-main';
     const parsedRecipient = parseChatGptRecipient(recipient);
     if (parsedRecipient.kind === 'dot' && vendorId !== 'chatgpt') throw new Error('recipient_conflict');
     Object.defineProperty(this, 'recipient', { value: parsedRecipient, enumerable: true });
@@ -294,11 +283,6 @@ export class ChatGPTController {
       parsedCaptureHostTimeoutMs >= 1 && parsedCaptureHostTimeoutMs <= 10 * 60_000
       ? parsedCaptureHostTimeoutMs
       : 330_000;
-    const parsedNavigationTimeoutMs = Math.floor(Number(navigationTimeoutMs));
-    this.navigationTimeoutMs = Number.isSafeInteger(parsedNavigationTimeoutMs) &&
-      parsedNavigationTimeoutMs >= 1 && parsedNavigationTimeoutMs <= 5 * 60_000
-      ? parsedNavigationTimeoutMs
-      : 30_000;
     const parsedResponseSettlementTimeoutMs = Math.floor(Number(responseSettlementTimeoutMs));
     this.responseSettlementTimeoutMs = Number.isSafeInteger(parsedResponseSettlementTimeoutMs) &&
       parsedResponseSettlementTimeoutMs >= 1 && parsedResponseSettlementTimeoutMs <= 30_000
@@ -310,89 +294,25 @@ export class ChatGPTController {
       ? parsedSubmitReadyTimeoutMs
       : 180_000;
     this.modeReadRetryDelayMs = modeReadRetryDelayMs;
-    this.onBlocked = onBlocked;
-    this.onUnblocked = onUnblocked;
     this.stateDir = stateDir;
-    this.mutex = new Mutex();
-    this.exclusiveStorage = new AsyncLocalStorage();
-    this.exclusiveToken = Symbol('ChatGPTController.exclusive');
-    this.exclusiveQuarantine = null;
-    this.blocked = false;
     this.blockedKind = null;
     this.serverId = null;
-    this.currentRun = null;
-    this.#chatPage = new ChatGPTPage(this, {
+    this.chatPage = new ChatGPTPage(this, {
       throwIfStopRequested: () => this.#throwIfStopRequested()
     });
-    this.compatibilityTerminalAttempts = this.#chatPage.compatibilityTerminalAttempts;
-    this.adapter = createChatGptAdapter({ chatPage: this.#chatPage, controller: this });
-    this.core = new ProviderCore({
-      page: this.page,
-      adapter: this.adapter,
-      vendorId: this.vendorId || 'chatgpt',
-      vendorName: this.vendorName || 'ChatGPT',
-      profileNamespace: this.profileNamespace,
-      onBlocked: this.onBlocked,
-      onUnblocked: this.onUnblocked
-    });
-  }
-
-  hasCapability(name) {
-    return this.core.hasCapability(name);
-  }
-
-  async listProviderOptions(options = {}) {
-    return await this.runExclusive(async () => await this.core.listProviderOptions(options));
+    this.compatibilityTerminalAttempts = this.chatPage.compatibilityTerminalAttempts;
   }
 
   async recordCompatibilityObservation(observation) {
-    return await this.#chatPage.recordCompatibilityObservation(observation);
+    return await this.chatPage.recordCompatibilityObservation(observation);
   }
 
   async finalizeCompatibilityTerminal(capabilityId, options) {
-    return await this.#chatPage.finalizeCompatibilityTerminal(capabilityId, options);
+    return await this.chatPage.finalizeCompatibilityTerminal(capabilityId, options);
   }
 
   async runCompatibilityCapability(capabilityId, operation, options) {
-    return await this.#chatPage.runCompatibilityCapability(capabilityId, operation, options);
-  }
-
-  async runExclusive(fn) {
-    if (this.exclusiveStorage.getStore() === this.exclusiveToken) {
-      if (this.exclusiveQuarantine !== null) {
-        const error = new Error('tab_busy');
-        error.code = 'tab_busy';
-        throw error;
-      }
-      return await fn();
-    }
-    return await this.mutex.run(async () => {
-      if (this.exclusiveQuarantine !== null) {
-        const error = new Error('tab_busy');
-        error.code = 'tab_busy';
-        throw error;
-      }
-      return await this.exclusiveStorage.run(this.exclusiveToken, fn);
-    });
-  }
-
-  quarantineExclusiveUntil(operation) {
-    const settling = Promise.resolve(operation).then(
-      () => undefined,
-      () => undefined
-    );
-    const prior = this.exclusiveQuarantine;
-    const quarantine = prior === null
-      ? settling
-      : Promise.all([prior, settling]).then(() => undefined);
-    this.exclusiveQuarantine = quarantine;
-    void quarantine.finally(() => {
-      if (this.exclusiveQuarantine === quarantine) this.exclusiveQuarantine = null;
-    });
-  }
-
-  async navigate(url) {
-    return await this.#chatPage.navigate(url);
+    return await this.chatPage.runCompatibilityCapability(capabilityId, operation, options);
   }
 
   #blockedState() {
@@ -408,29 +328,29 @@ export class ChatGPTController {
   }
 
   async prepareChatEntry(options = {}) {
-    return await prepareChatEntry(this.#chatPage, this.#stepRun(), this.#blockedState(), {
+    return await prepareChatEntry(this.chatPage, this.#stepRun(), this.#blockedState(), {
       ...options,
       ensureReady: (readyOptions) => this.ensureReady(readyOptions)
     });
   }
 
   async #navigateToNewDocument(url, deadline) {
-    return await navigateToNewDocument(this.#chatPage, url, deadline);
+    return await navigateToNewDocument(this.chatPage, url, deadline);
   }
 
   async #eval(js, options) {
-    return await this.#chatPage.eval(js, options);
+    return await this.chatPage.eval(js, options);
   }
 
   async readAnswerMode(options = {}) {
-    return await readAnswerMode(this.#chatPage, this.#stepRun(), {
+    return await readAnswerMode(this.chatPage, this.#stepRun(), {
       ...options,
       modeReadRetryDelayMs: this.modeReadRetryDelayMs
     });
   }
 
   async #evalDeepResearch(js) {
-    return await this.#chatPage.evalDeepResearch(js);
+    return await this.chatPage.evalDeepResearch(js);
   }
 
   async #readDeepResearchText({ maxChars = 200_000 } = {}) {
@@ -476,7 +396,7 @@ export class ChatGPTController {
   }
 
   async getUrl() {
-    return await this.#chatPage.getUrl();
+    return await this.chatPage.getUrl();
   }
 
   async runDotPageOperation(options = {}) {
@@ -601,15 +521,15 @@ export class ChatGPTController {
   }
 
   #transcriptDependencySelector(dependency, fallback = null) {
-    return this.#chatPage.transcriptDependencySelector(dependency, fallback);
+    return this.chatPage.transcriptDependencySelector(dependency, fallback);
   }
 
   async inspectConversationRoute() {
-    return await inspectConversationRoute(this.#chatPage);
+    return await inspectConversationRoute(this.chatPage);
   }
 
   async readPageText(options = {}) {
-    return await readPageText(this.#chatPage, {
+    return await readPageText(this.chatPage, {
       ...options,
       readDeepResearchText: (readOptions) => this.#readDeepResearchText(readOptions)
     });
@@ -617,17 +537,17 @@ export class ChatGPTController {
 
   async captureConversation(options = {}) {
     if (options?.v2 || options?.preferBackend) {
-      return await this.core.captureConversation({ ...options, alreadyExclusive: true });
+      return await super.captureConversation(options);
     }
-    return await captureConversation(this.#chatPage, options);
+    return await captureConversation(this.chatPage, options);
   }
 
   async #captureConversationBundle(options = {}) {
-    return await captureConversationBundle(this.#chatPage, options);
+    return await captureConversationBundle(this.chatPage, options);
   }
 
   async readConversationText(options = {}) {
-    return await readConversationText(this.#chatPage, options);
+    return await readConversationText(this.chatPage, options);
   }
 
   async #locateConversationArtifactTarget(descriptor, { timeoutMs = 20_000 } = {}) {
@@ -849,7 +769,7 @@ export class ChatGPTController {
         localArtifactIndex,
         outDir,
         captureLiveState: async () => {
-          const liveCapture = await captureChatGptConversationV2(this.#chatPage, {
+          const liveCapture = await captureChatGptConversationV2(this.chatPage, {
             mode: 'full',
             identity,
             preferBackend: true,
@@ -1061,7 +981,7 @@ export class ChatGPTController {
   }
 
   async #openComposerAction(options = {}) {
-    return await openComposerAction(this.#chatPage, this.#stepRun(), options);
+    return await openComposerAction(this.chatPage, this.#stepRun(), options);
   }
 
   async #applyPickerIntent({ pickerIntent, research = false, timeoutMs = 20_000 } = {}) {
@@ -1087,26 +1007,26 @@ export class ChatGPTController {
   }
 
   async detectChallenge() {
-    return await detectChallenge(this.#chatPage);
+    return await detectChallenge(this.chatPage);
   }
 
   async waitForPromptVisible(options = {}) {
-    return await waitForPromptVisible(this.#chatPage, this.#stepRun(), this.#blockedState(), options);
+    return await waitForPromptVisible(this.chatPage, this.#stepRun(), this.#blockedState(), options);
   }
 
   async ensureReady(options = {}) {
-    return await ensureReady(this.#chatPage, this.#stepRun(), this.#blockedState(), options);
+    return await ensureReady(this.chatPage, this.#stepRun(), this.#blockedState(), options);
   }
 
   async #ensureChat(options = {}) {
-    return await ensureChat(this.#chatPage, this.#stepRun(), this.#blockedState(), {
+    return await ensureChat(this.chatPage, this.#stepRun(), this.#blockedState(), {
       ...options,
       ensureReady: (readyOptions) => this.ensureReady(readyOptions)
     });
   }
 
   async #assertChatBeforeSend() {
-    return await assertChatBeforeSend(this.#chatPage, this.#stepRun());
+    return await assertChatBeforeSend(this.chatPage, this.#stepRun());
   }
 
   #throwIfStopRequested() {
@@ -1155,38 +1075,38 @@ export class ChatGPTController {
   }
 
   async #clickAt(x, y, beforeInput = null) {
-    await this.#chatPage.clickAt(x, y, beforeInput);
+    await this.chatPage.clickAt(x, y, beforeInput);
   }
 
   async #focusPrompt(options = {}) {
-    return await focusPrompt(this.#chatPage, this.#stepRun(), options);
+    return await focusPrompt(this.chatPage, this.#stepRun(), options);
   }
 
   async #typePrompt(prompt, options = {}) {
-    return await typePrompt(this.#chatPage, this.#stepRun(), prompt, options);
+    return await typePrompt(this.chatPage, this.#stepRun(), prompt, options);
   }
 
   async #readPromptDelivery(prompt) {
-    return await readPromptDelivery(this.#chatPage, prompt);
+    return await readPromptDelivery(this.chatPage, prompt);
   }
 
   async #typePromptAfterInlineResearchSelection(prompt) {
-    return await typePromptAfterInlineResearchSelection(this.#chatPage, this.#stepRun(), prompt);
+    return await typePromptAfterInlineResearchSelection(this.chatPage, this.#stepRun(), prompt);
   }
 
   async #clickSend() {
-    return await clickSend(this.#chatPage, this.#stepRun(), {
+    return await clickSend(this.chatPage, this.#stepRun(), {
       submitReadyTimeoutMs: this.submitReadyTimeoutMs,
       assertChatBeforeSend: () => this.#assertChatBeforeSend()
     });
   }
 
   async #attachFiles(files) {
-    return await attachFiles(this.#chatPage, this.#stepRun(), files);
+    return await attachFiles(this.chatPage, this.#stepRun(), files);
   }
 
   async #waitForAssistantStable(options = {}) {
-    return await waitForAssistantStable(this.#chatPage, this.#stepRun(), {
+    return await waitForAssistantStable(this.chatPage, this.#stepRun(), {
       ...options,
       readDeepResearchText: (readOptions) => this.#readDeepResearchText(readOptions),
       navigateToNewDocument: (url, deadline) => this.#navigateToNewDocument(url, deadline)
@@ -1194,7 +1114,7 @@ export class ChatGPTController {
   }
 
   async #readLastAssistantState(options = {}) {
-    return await readLastAssistantState(this.#chatPage, options);
+    return await readLastAssistantState(this.chatPage, options);
   }
 
   async query({
@@ -1378,7 +1298,7 @@ export class ChatGPTController {
       // on the Chat model (Instant / gpt-6-2) and hidden on Work models
       // (6.2 Sol Medium/High, 6.3 Astra Light/Medium/Pro). Close the menu,
       // switch the slider to Instant, and retry the "+" menu once.
-      await this.#chatPage.sendKey('Escape').catch(() => {});
+      await this.chatPage.sendKey('Escape').catch(() => {});
       await sleep(300);
       const remainingForMode = Math.max(2_000, Math.min(timeoutMs - (Date.now() - start), 12_000));
       const switched = await this.#applyPickerIntent({

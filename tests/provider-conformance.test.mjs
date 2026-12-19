@@ -10,6 +10,7 @@ import {
 } from '../conversation-identity.mjs';
 import { createTurnFileDescriptor } from '../conversation-artifact-contract.mjs';
 import { createLocalArtifactIndex } from '../local-artifact-index.mjs';
+import { createProviderControllerFactory } from '../provider-controller-factory.mjs';
 import {
   createPrivateLibraryBlobStore,
   makeTranscriptSnapshotV2
@@ -92,6 +93,28 @@ test('provider-conformance: built-in adapters match descriptors, registry, and v
     assert.equal(vendorEntry.status, 'supported');
   }
 });
+
+for (const vendorId of SUPPORTED_PROVIDER_IDS) {
+  test(`provider-conformance: ${vendorId} releases exclusive ownership before deferred callbacks run`, async () => {
+    const createController = createProviderControllerFactory();
+    const controller = await createController({ vendorId, tabId: 'tab', page: idlePage(SAMPLE_CONVERSATIONS[vendorId][0]) });
+    const events = [];
+    const trigger = Promise.withResolvers();
+    let callback;
+    await controller.runExclusive(async () => {
+      await controller.runExclusive(() => events.push('nested'));
+      callback = trigger.promise.then(() => controller.runExclusive(() => events.push('deferred')));
+    });
+    await controller.runExclusive(async () => {
+      events.push('next operation begins');
+      trigger.resolve();
+      await new Promise((resolve) => setImmediate(resolve));
+      events.push('next operation ends');
+    });
+    await callback;
+    assert.deepEqual(events, ['nested', 'next operation begins', 'next operation ends', 'deferred']);
+  });
+}
 
 test('provider-conformance: canonical scoped identities stay isolated across providers and scopes', () => {
   registerBuiltinProviderAdapters({ overwrite: true });

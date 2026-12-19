@@ -1,20 +1,6 @@
 import crypto from 'node:crypto';
 import { parseChatGptRecipient } from './chatgpt-recipient.mjs';
-
-class Mutex {
-  #p = Promise.resolve();
-  async run(fn) {
-    const start = this.#p;
-    let release;
-    this.#p = new Promise((r) => (release = r));
-    await start;
-    try {
-      return await fn();
-    } finally {
-      release();
-    }
-  }
-}
+import { TabMutex } from './provider-tab-operation-leases.mjs';
 
 function normalizeVendorToken(value) {
   return String(value || '')
@@ -46,7 +32,7 @@ export class TabManager {
     this.tabs = new Map(); // tabId -> { id, key, name, vendorId, vendorName, url, session, presenter, controller, createdAt, lastUsedAt }
     this.keyToId = new Map();
     this.forcedFocusTabs = new Set();
-    this.mutex = new Mutex();
+    this.mutex = new TabMutex();
     this.quitting = false;
   }
 

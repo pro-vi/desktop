@@ -1,5 +1,16 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
+// The tab inventory and each provider controller have separate FIFO queues.
+export class TabMutex {
+  #tail = Promise.resolve();
+
+  run(fn) {
+    const operation = this.#tail.then(() => fn());
+    this.#tail = operation.then(() => undefined, () => undefined);
+    return operation;
+  }
+}
+
 const OPERATION_FIELDS = Object.freeze([
   'id',
   'kind',

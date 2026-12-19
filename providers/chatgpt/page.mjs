@@ -374,7 +374,7 @@ export class ChatGPTPage {
   }
 
   get navigationTimeoutMs() {
-    return this.#controller.navigationTimeoutMs;
+    return this.#controller.timings.navigationMs;
   }
 
   get responseSettlementTimeoutMs() {
@@ -414,22 +414,7 @@ export class ChatGPTPage {
   }
 
   async navigate(url) {
-    const page = this.raw;
-    const navigation = Promise.resolve().then(async () => await page.navigate(url));
-    let timer = null;
-    const timeoutError = new Error('timeout_waiting_for_navigation');
-    timeoutError.data = { timeoutMs: this.navigationTimeoutMs };
-    const deadline = new Promise((_, reject) => {
-      timer = setTimeout(() => reject(timeoutError), this.navigationTimeoutMs);
-    });
-    try {
-      await Promise.race([navigation, deadline]);
-    } catch (error) {
-      if (error === timeoutError) this.#controller.quarantineExclusiveUntil(navigation);
-      throw error;
-    } finally {
-      if (timer !== null) clearTimeout(timer);
-    }
+    return await this.#controller.navigate(url);
   }
 
   async sendKey(key, { modifiers = [] } = {}) {
