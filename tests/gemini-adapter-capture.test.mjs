@@ -477,11 +477,24 @@ test('gemini capture: a link to a Google-hosted picture that the person typed st
   assert.equal((await core.captureConversation({ mode: 'full' })).turns[0].text, prompt);
 });
 
-test('gemini capture: turns that show before their text are waited for, and never taken for empty ones', async () => {
-  const chat = makeConversation({ textless: true });
-  setTimeout(() => { chat.state.textless = false; }, 5);
+test('gemini capture: turns that show before their text are waited for, and never taken for empty ones', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000 });
+  const chat = makeConversation({ textless: true, clock: t.mock.timers });
+  const { evaluate } = chat.page;
+  const readings = [];
+  chat.page.evaluate = async (js) => {
+    const value = await evaluate(js);
+    if (typeof value?.hasMessage === 'boolean') {
+      readings.push(value.hasMessage);
+      chat.state.textless = false;
+    }
+    return value;
+  };
   assert.equal((await chat.core.captureConversation({ mode: 'full' })).complete, true);
+  assert.deepEqual(readings.slice(0, 2), [false, true]);
+});
 
+test('gemini capture: permanently textless turns time out as unavailable', async () => {
   await assert.rejects(makeConversation({ textless: true }).core.captureConversation({ mode: 'full' }),
     (error) => error.code === 'conversation_capture_timeout' && error.data.reason === 'conversation_message_text_unavailable');
 });
