@@ -1189,8 +1189,10 @@ export async function captureConversationBundle(page, {
           left.role === right.role && left.text === right.text;
       };
       const isExactUnavailableTextHydration = (turn) => {
+        // Search units have no ordinal. The same id and role that let the
+        // merged text replace the empty turn must also clear its missing text.
         if (
-          !hasProviderPosition(turn) ||
+          (!searchUnitMarkup && !hasProviderPosition(turn)) ||
           !turn.providerMessageId ||
           typeof turn.text !== 'string' ||
           !turn.text.trim().length

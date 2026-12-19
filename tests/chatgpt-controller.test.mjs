@@ -12396,6 +12396,41 @@ test('chatgpt-controller: search-unit capture keeps the later reading of a messa
   assert.equal(capture.rawTurns.find(({ providerMessageId }) => providerMessageId === 'msg-005').text, 'Search unit turn 5');
 });
 
+test('chatgpt-controller: a search-unit message that fills in under its own id completes the first export', async () => {
+  const messages = searchUnitMessages(4);
+  let empty = true;
+  let observedEmpty = false;
+  const page = searchUnitConversationPage(messages, {
+    initialLoaded: 4,
+    textForRead: (message) => {
+      if (message.id !== 'msg-003' || !empty) return message.text;
+      observedEmpty = true;
+      return '';
+    },
+    onWait: () => { if (observedEmpty) empty = false; }
+  });
+  const controller = await searchUnitController(page);
+  const result = await controller.readConversationText({ includeTranscriptText: true, maxChars: 1 });
+  assert.equal(observedEmpty, true);
+  assert.equal(result.messageCount, 4);
+  assert.match(result.transcriptText, /Search unit turn 3/);
+  assert.equal(result.structuredCaptureReason, null);
+  assert.equal(result.complete, true);
+  assert.equal(result.previewTruncated, true);
+});
+
+test('chatgpt-controller: another search-unit reply cannot supply a missing message', async () => {
+  const messages = searchUnitMessages(4);
+  const page = searchUnitConversationPage(messages, {
+    initialLoaded: 4,
+    textForRead: (message) => message.id === 'msg-001' ? '' : message.text
+  });
+  const result = await (await searchUnitController(page)).readConversationText({ includeTranscriptText: true });
+  assert.equal(result.complete, false);
+  assert.equal(result.messageCount, 3);
+  assert.equal(result.structuredCaptureReason, 'conversation_message_text_unavailable');
+});
+
 test('chatgpt-controller: a search-unit unit holding several messages is one turn under its first id', async () => {
   const messages = searchUnitMessages(8);
   messages[3] = { ...messages[3], unitIds: 'msg-003 msg-003 msg-003b', selectionId: null, text: 'Reply and report' };
