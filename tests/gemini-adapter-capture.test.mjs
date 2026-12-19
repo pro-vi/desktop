@@ -172,7 +172,7 @@ function renderConversation(state) {
   return body;
 }
 
-function makeConversation({ ui = 'react', exchanges = EXCHANGES(), url = CHAT_URL, adapter = geminiAdapter, ...overrides } = {}) {
+function makeConversation({ ui = 'react', exchanges = EXCHANGES(), url = CHAT_URL, adapter = geminiAdapter, clock = null, ...overrides } = {}) {
   const state = {
     ui, exchanges, loadedFrom: 0, scrolls: false, scrollTop: 0, keepsOnly: null, stop: false, draws: true,
     stamps: {}, chipClicks: [], saves: [], card: null, cardShows: null, lastCard: null, imageMenu: null, menu: null,
@@ -185,6 +185,7 @@ function makeConversation({ ui = 'react', exchanges = EXCHANGES(), url = CHAT_UR
   page.evaluate = ((evaluate) => async (js) => {
     if (js.includes('requestAnimationFrame')) return state.draws;
     const value = await evaluate(js);
+    clock?.tick(FAST.pollMs);
     const marked = page.lastDocument.allNodes().filter((node) => node.hasAttribute('data-provider-sources'));
     for (const node of marked) {
       const owner = [...ancestors(node)].find((item) => item.getAttribute('id'))?.getAttribute('id');
@@ -444,8 +445,9 @@ test('gemini capture: citation links read for an answer do not change its transc
   assert.deepEqual(after.turns, before.turns);
 });
 
-test('gemini capture: opening every answer\'s citations is opt-in', async () => {
-  const { state, core } = makeConversation();
+test('gemini capture: opening every answer\'s citations is opt-in', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000 });
+  const { state, core } = makeConversation({ clock: t.mock.timers });
   const captured = await core.captureConversation({ mode: 'full', expandHistoricalInteractive: true });
   assert.deepEqual(state.chipClicks, [`${id(1)}:0`, `${id(1)}:1`, `${id(2)}:0`]);
   assert.deepEqual(captured.sources, { state: 'complete', reason: null });
@@ -587,12 +589,7 @@ test('gemini capture: the running answer\'s citations become numbered sources, o
   t.mock.timers.enable({ apis: ['Date'], now: 1_000 });
   for (const ui of ['react', 'angular']) {
     for (const staleCard of [false, true]) {
-      const chat = makeConversation({ ui, staleCard });
-      const evaluate = chat.page.evaluate;
-      chat.page.evaluate = (script) => {
-        t.mock.timers.tick(FAST.pollMs);
-        return evaluate(script);
-      };
+      const chat = makeConversation({ ui, staleCard, clock: t.mock.timers });
       const answer = await answerOf(chat, id(1));
       assert.equal(answer.markdown, 'Control blood sugar. [1](https://www.nih.gov/a) [2](https://pmc.ncbi.nlm.nih.gov/b)');
       assert.deepEqual(answer.sources.map((source) => [source.index, source.url, source.title]), [
@@ -629,16 +626,18 @@ test('gemini capture: citations stay closed unless they are asked for', async ()
   assertPassive(chat);
 });
 
-test('gemini capture: a card that will not close ends the reading instead of mislabeling the next chip', async () => {
-  const chat = makeConversation({ stickyCard: true });
+test('gemini capture: a card that will not close ends the reading instead of mislabeling the next chip', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000 });
+  const chat = makeConversation({ stickyCard: true, clock: t.mock.timers });
   const answer = await answerOf(chat, id(1));
   assert.deepEqual(chat.state.chipClicks, [`${id(1)}:0`]);
   assert.deepEqual([answer.meta.captureNotes.stopped, answer.meta.captureNotes.sourcesComplete], ['card_still_open', false]);
   assert.deepEqual(answer.sources.map((source) => source.url), ['https://www.nih.gov/a']);
 });
 
-test('gemini capture: a citation of an attached file is a source with a name and no address', async () => {
-  const chat = makeConversation({ exchanges: [{ id: id(1), prompt: 'Read it.', answer: 'It says yes.', chips: [[{ text: 'agreement.pdf' }]] }] });
+test('gemini capture: a citation of an attached file is a source with a name and no address', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000 });
+  const chat = makeConversation({ clock: t.mock.timers, exchanges: [{ id: id(1), prompt: 'Read it.', answer: 'It says yes.', chips: [[{ text: 'agreement.pdf' }]] }] });
   const answer = await answerOf(chat, id(1));
   assert.deepEqual(answer.sources.map((source) => [source.url, source.file]), [[null, 'agreement.pdf']]);
   assert.equal(answer.markdown, 'It says yes. [1]');
