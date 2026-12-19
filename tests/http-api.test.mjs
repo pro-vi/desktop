@@ -71,6 +71,28 @@ async function waitFor(check, { timeoutMs = 1_000, intervalMs = 10 } = {}) {
   throw new Error('wait_for_timeout');
 }
 
+// A successful run can still have a pending transcript. Wait on the
+// server's revision and publication notifications before reading it back.
+async function readFinishedRun(t, port, runId) {
+  let afterRevision = 0;
+  while (!t.signal.aborted) {
+    const { res, data } = await req({
+      port, token: 'secret', method: 'POST', pth: '/runs/wait', body: { runId, afterRevision }
+    });
+    if (res.status === 200) {
+      if (data.run.outputManifest?.transcript?.state !== 'pending') break;
+    } else {
+      assert.equal(res.status, 202);
+      assert.ok(data.run.revision > afterRevision);
+    }
+    afterRevision = data.run.revision;
+  }
+  t.signal.throwIfAborted();
+  const { res, data } = await req({ port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId } });
+  assert.equal(res.status, 200);
+  return data.run;
+}
+
 test('http-api: requires the shared provider tab operation coordinator', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-required-tab-operations-'));
   t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
@@ -1881,7 +1903,7 @@ test('http-api: post-query sync keeps its key reserved after releasing the provi
   await waitFor(() => providerTabOperations.snapshot().length === 0);
 });
 
-test('http-api: post-query sync re-enters shared tab ownership and publishes a real snapshot', async (t) => {
+test('http-api: post-query sync re-enters shared tab ownership and publishes a real snapshot', { timeout: 20_000 }, async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-real-post-sync-'));
   const conversationUrl = 'https://chatgpt.com/c/33333333-3333-8333-8333-333333333333';
   const location = locationFromConversationUrl(conversationUrl);
@@ -1992,8 +2014,7 @@ test('http-api: post-query sync re-enters shared tab ownership and publishes a r
   });
 
   assert.equal(response.res.status, 200);
-  await waitFor(async () => (await transcriptSync.list())[0]?.latestLiveSnapshot?.kind === 'snapshot');
-  await waitFor(() => captureCalls >= 1);
+  const record = await readFinishedRun(t, server.address().port, response.data.runId);
   assert.equal(captureCalls, 1);
   const [updated] = await transcriptSync.list();
   assert.equal(updated.latestLiveSnapshot?.kind, 'snapshot');
@@ -2002,17 +2023,8 @@ test('http-api: post-query sync re-enters shared tab ownership and publishes a r
 
   // The run record's transcript block reaches `ready` with a real local path
   // whose file exists on disk.
-  const record = await waitFor(async () => {
-    const run = await req({
-      port: server.address().port,
-      token: 'secret',
-      method: 'POST',
-      pth: '/runs/get',
-      body: { runId: response.data.runId }
-    });
-    return run.data.run?.outputManifest?.transcript?.state === 'ready' ? run.data.run : null;
-  });
   const transcript = record.outputManifest.transcript;
+  assert.equal(transcript.state, 'ready');
   assert.equal(response.data.providerMessageId, rawTurns[1].providerMessageId);
   assert.equal(typeof transcript.snapshotPath, 'string');
   const snapshotFile = await fs.readFile(transcript.snapshotPath, 'utf8');
@@ -3553,7 +3565,7 @@ test('http-api: runs get reloads query output manifest after restart', async (t)
   }
 });
 
-test('http-api: runs open saved conversations and retry exact materialized replay', async (t) => {
+test('http-api: runs open saved conversations and retry exact materialized replay', { timeout: 20_000 }, async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-runs-actions-'));
   const contextDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-runs-context-'));
   await fs.writeFile(path.join(contextDir, 'notes.txt'), 'context from disk\n', 'utf8');
@@ -3709,16 +3721,8 @@ test('http-api: runs open saved conversations and retry exact materialized repla
   assert.equal(conflict.data.error, 'tab_busy');
 
   releaseHeldQuery();
-  await waitFor(async () => {
-    const run = await req({
-      port,
-      token: 'secret',
-      method: 'POST',
-      pth: '/runs/get',
-      body: { runId: detachedRetry.data.runId }
-    });
-    return run.data.run?.status === 'success';
-  });
+  const detached = await readFinishedRun(t, port, detachedRetry.data.runId);
+  assert.equal(detached.status, 'success');
   const idle = await req({ port, token: 'secret', method: 'GET', pth: '/status' });
   assert.equal(idle.data.activeQuery, null);
   const afterDetachedCleanup = await req({
