@@ -2,6 +2,16 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { atomicWriteFile } from '../../fs-utils.mjs';
+import { locationFromConversationUrl, parseChatGptEntryTarget } from './location.mjs';
+import { chatgptMessageId, chatgptMessageRole } from './message-identity.mjs';
+import {
+  captureChatGptConversationV2,
+  captureConversationBundle,
+  chatgptFileCardName,
+  chatgptMessageArea,
+  chatgptOlderHistoryLoading,
+  chatgptStepMessageArea
+} from './capture.mjs';
 
 import {
   parseArtifactKey,
@@ -9,6 +19,8 @@ import {
 } from '../../conversation-artifact-contract.mjs';
 import {
   formatConversationIdentity,
+  identityFromOwnedLocation,
+  providerConversationIdFromOwnedLocation,
   parseConversationIdentity,
   sameConversationIdentity
 } from '../../conversation-identity.mjs';
@@ -60,7 +72,7 @@ function artifactError(code, data = {}) {
   return err;
 }
 
-export async function removeOwnedDownloadFile(outDir, filePath) {
+async function removeOwnedDownloadFile(outDir, filePath) {
   const root = path.resolve(String(outDir || ''));
   const candidate = path.resolve(String(filePath || ''));
   const relative = path.relative(root, candidate);
@@ -474,4 +486,434 @@ export async function downloadChatGptFileViaPage(page, {
     mime: effectiveMime,
     sha256
   };
+}
+
+async function locateConversationArtifactTarget(page, descriptor, { timeoutMs = 20_000 } = {}) {
+  const messageSelector = page.transcriptDependencySelector(
+    'transcript-message',
+    '[data-message-author-role]'
+  );
+  const ownerSelector = page.transcriptDependencySelector(
+    'transcript-message-id',
+    '[data-message-id]'
+  );
+  const turnOrdinalSelector = page.transcriptDependencySelector(
+    'transcript-turn-ordinal',
+    '[data-testid^="conversation-turn-"]'
+  );
+  const artifactDownloadSelector = page.transcriptDependencySelector(
+    'conversation-artifact-download-button',
+    'button[aria-label="Download file"]'
+  );
+  const artifactNamedButtonSelector = page.transcriptDependencySelector(
+    'conversation-artifact-named-button',
+    'button[aria-label]'
+  );
+  if (
+    !messageSelector ||
+    !ownerSelector ||
+    !turnOrdinalSelector ||
+    !artifactDownloadSelector ||
+    !artifactNamedButtonSelector
+  ) return { status: 'capture_unavailable' };
+  const cap = Math.max(1_000, Math.min(60_000, Math.floor(Number(timeoutMs) || 20_000)));
+  return await page.eval(`(async () => {
+    const operation = 'locate-conversation-artifact';
+    const target = ${JSON.stringify(descriptor)};
+    const messageSelector = ${JSON.stringify(messageSelector)};
+    const ownerSelector = ${JSON.stringify(ownerSelector)};
+    const turnOrdinalSelector = ${JSON.stringify(turnOrdinalSelector)};
+    const artifactDownloadSelector = ${JSON.stringify(artifactDownloadSelector)};
+    const artifactNamedButtonSelector = ${JSON.stringify(artifactNamedButtonSelector)};
+    const deadline = performance.now() + ${cap};
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const messageRole = ${chatgptMessageRole.toString()};
+    const providerMessageId = ${chatgptMessageId.toString()};
+    const cardName = ${chatgptFileCardName.toString()};
+    const messageAreaFor = ${chatgptMessageArea.toString()};
+    const stepArea = ${chatgptStepMessageArea.toString()};
+    const olderHistoryLoadingIn = ${chatgptOlderHistoryLoading.toString()};
+    // The search-unit markup has no turn ordinals: a card is found by its
+    // message id, and the column-reverse message area is stepped, not
+    // scrolled from a top at scrollTop 0.
+    const searchUnitMarkup = document.querySelector?.('[data-chatgpt-search-unit-key]') != null &&
+      document.querySelector?.(turnOrdinalSelector) == null;
+    const served = (node) => {
+      if (!node || node.isConnected === false || node.hidden === true) return false;
+      if (node.getAttribute?.('aria-hidden') === 'true' || node.hasAttribute?.('inert')) return false;
+      if (node.closest?.('[aria-hidden="true"], [inert]')) return false;
+      try {
+        const style = window.getComputedStyle?.(node);
+        return style?.display !== 'none' && style?.visibility !== 'hidden' &&
+          style?.visibility !== 'collapse' && style?.contentVisibility !== 'hidden';
+      } catch {
+        return false;
+      }
+    };
+    const turnOrdinal = (owner) => {
+      const matched = /^conversation-turn-(\d+)$/.exec(owner?.getAttribute?.('data-testid') || '');
+      return matched ? Number(matched[1]) : null;
+    };
+    const messageId = (node) => providerMessageId(node, ownerSelector) || null;
+    const isAssistant = (node) => String(messageRole(node) || '').trim().toLowerCase() === 'assistant';
+    const messagesIn = (owner) => {
+      const nodes = Array.from(owner?.querySelectorAll?.(messageSelector) || []);
+      if (owner?.matches?.(messageSelector)) nodes.unshift(owner);
+      return [...new Set(nodes)];
+    };
+    const artifactName = (scopeNode, downloadButton) => {
+      let container = downloadButton?.parentElement || null;
+      let depth = 0;
+      while (container && container !== scopeNode && depth < 8) {
+        const candidates = Array.from(container.querySelectorAll?.(artifactNamedButtonSelector) || [])
+          .filter((candidate) => candidate !== downloadButton && served(candidate))
+          .filter((candidate) => String(candidate.getAttribute?.('aria-label') || '').trim() !== 'Download file');
+        if (candidates.length === 1) return cardName(candidates[0].getAttribute?.('aria-label'), container);
+        if (candidates.length > 1) return null;
+        container = container.parentElement;
+        depth += 1;
+      }
+      return null;
+    };
+    const scrollParentFor = (node) => {
+      let current = node?.parentElement || null;
+      while (current) {
+        try {
+          const style = window.getComputedStyle?.(current);
+          if (/(auto|scroll)/.test(String(style?.overflowY || '')) && current.scrollHeight > current.clientHeight) {
+            return current;
+          }
+        } catch {}
+        current = current.parentElement;
+      }
+      return document.scrollingElement || document.documentElement;
+    };
+    let quietPasses = 0;
+    let searchDirection = 'up';
+    while (performance.now() < deadline) {
+      const owners = Array.from(document.querySelectorAll(turnOrdinalSelector)).filter(served);
+      const exactMessages = Array.from(document.querySelectorAll(messageSelector))
+        .filter(served)
+        .filter(isAssistant)
+        .filter((node) => messageId(node) === target.providerMessageId);
+      if (exactMessages.length > 1) return { status: 'capture_unavailable' };
+      const exactOwner = (searchUnitMarkup ? exactMessages[0] : null) ||
+        exactMessages[0]?.closest?.(turnOrdinalSelector) ||
+        owners.find((owner) => turnOrdinal(owner) === target.providerTurnIndex) || null;
+      if (exactOwner) {
+        const matchingMessages = (exactMessages.length ? exactMessages : messagesIn(exactOwner))
+          .filter(served)
+          .filter(isAssistant)
+          .filter((node) => messageId(node) === target.providerMessageId);
+        if (matchingMessages.length !== 1) return { status: 'capture_unavailable' };
+        const downloads = Array.from(exactOwner.querySelectorAll?.(artifactDownloadSelector) || []).filter(served);
+        const button = downloads[target.occurrenceWithinMessage] || null;
+        if (!button) return { status: 'capture_unavailable' };
+        const name = artifactName(exactOwner, button);
+        if (name !== target.name) return { status: 'name_mismatch' };
+        button.scrollIntoView?.({ block: 'center', inline: 'center' });
+        await wait(80);
+        const rectangle = button.getBoundingClientRect?.();
+        if (
+          Number(rectangle?.width || 0) > 0 &&
+          Number(rectangle?.height || 0) > 0
+        ) {
+          return {
+            status: 'found',
+            x: rectangle.left + rectangle.width / 2,
+            y: rectangle.top + rectangle.height / 2
+          };
+        }
+      }
+      if (searchUnitMarkup) {
+        // Search every served window: up to the top, then down to the bottom.
+        const nodes = Array.from(document.querySelectorAll(messageSelector));
+        const area = messageAreaFor(nodes);
+        const edge = searchDirection === 'up' ? nodes[0] : nodes[nodes.length - 1];
+        const moved = stepArea(area, edge, searchDirection);
+        await wait(200);
+        if (moved) {
+          quietPasses = 0;
+          continue;
+        }
+        if (searchDirection === 'up' && olderHistoryLoadingIn(area, nodes[0])) {
+          quietPasses = 0;
+          await wait(300);
+          continue;
+        }
+        quietPasses += 1;
+        if (quietPasses >= 3) {
+          if (searchDirection === 'down') return { status: 'not_found' };
+          searchDirection = 'down';
+          quietPasses = 0;
+        }
+        continue;
+      }
+      const ordinals = owners.map(turnOrdinal).filter(Number.isSafeInteger).sort((left, right) => left - right);
+      const scroller = scrollParentFor(exactOwner || owners[0] || document.body);
+      if (!scroller) return { status: 'capture_unavailable' };
+      const before = Number(scroller.scrollTop || 0);
+      const maximum = Math.max(0, Number(scroller.scrollHeight || 0) - Number(scroller.clientHeight || 0));
+      const step = Math.max(240, Math.floor(Number(scroller.clientHeight || 0) * 0.8));
+      const shouldMoveUp = ordinals.length === 0 || target.providerTurnIndex < ordinals[0];
+      const next = shouldMoveUp
+        ? Math.max(0, before - step)
+        : Math.min(maximum, before + step);
+      scroller.scrollTop = next;
+      await wait(140);
+      const after = Number(scroller.scrollTop || 0);
+      quietPasses = Math.abs(after - before) < 0.5 ? quietPasses + 1 : 0;
+      if (quietPasses >= 4) return { status: 'not_found' };
+    }
+    return { status: 'capture_unavailable' };
+  })()`);
+}
+
+export async function downloadConversationArtifacts({ core, page }, {
+  artifactKeys = [],
+  maxFiles = 6,
+  maxBytesPerFile = 100 * 1024 * 1024,
+  timeoutMs = 20_000,
+  profileScopeId = null,
+  localArtifactIndex = null,
+  outDir = path.join(core.stateDir, 'downloads')
+} = {}) {
+  const keys = Array.from(artifactKeys, String).slice(0, Math.max(0, Number(maxFiles) || 0));
+  if (!keys.length) return [];
+  let target;
+  try {
+    target = parseChatGptEntryTarget(await core.getUrl());
+    if (target?.kind !== 'canonical-conversation') throw new Error('not_canonical');
+  } catch {
+    return keys.map((artifactKey) => ({ status: 'conversation_changed', artifactKey }));
+  }
+  const ownedLocation = locationFromConversationUrl(target.chatUrl);
+  const providerConversationId = providerConversationIdFromOwnedLocation(ownedLocation);
+
+  const v2Keys = keys.filter((k) => k.startsWith('ca2_'));
+  const v1Keys = keys.filter((k) => !k.startsWith('ca2_'));
+  const outcomeByKey = new Map();
+
+  if (v2Keys.length > 0) {
+    const effectiveProfileScopeId = typeof profileScopeId === 'string' && profileScopeId.trim()
+      ? profileScopeId.trim()
+      : core.profileNamespace || 'profile-main';
+    const identity = identityFromOwnedLocation(effectiveProfileScopeId, ownedLocation);
+    const v2Outcome = await downloadChatGptConversationFiles({
+      identity,
+      conversationUrl: target.chatUrl,
+      providerConversationId,
+      artifactKeys: v2Keys,
+      localArtifactIndex,
+      outDir,
+      captureLiveState: async () => {
+        const liveCapture = await captureChatGptConversationV2(core.chatPage, {
+          mode: 'full',
+          identity,
+          preferBackend: true,
+          maxCaptureBytes: 16 * 1024 * 1024,
+          timeoutMs
+        }).catch(() => null);
+        const liveTurns = Array.isArray(liveCapture?.turns) ? liveCapture.turns : [];
+        return liveTurns.length > 0
+          ? { identity, turns: liveTurns }
+          : { identity, turns: [], captureUnavailable: true };
+      },
+      triggerBrowserDownload: async ({ descriptor, outDir: dir }) => {
+        const saved = await downloadChatGptFileViaPage(page, {
+          assetId: descriptor.providerAssetId,
+          conversationId: providerConversationId,
+          fileName: descriptor.name,
+          mime: descriptor.mime,
+          outDir: dir,
+          maxBytesPerFile,
+          timeoutMs
+        });
+        return saved?.ok
+          ? { path: saved.path, mime: saved.mime, bytes: saved.bytes, sha256: saved.sha256 }
+          : {
+              reason: saved?.reason || 'download_unavailable',
+              ...(saved?.maxBytes ? { maxBytes: saved.maxBytes } : {})
+            };
+      },
+      verifyAfterDownload: async () => {
+        try {
+          const postTarget = parseChatGptEntryTarget(await core.getUrl());
+          if (postTarget?.kind !== 'canonical-conversation') return false;
+          return providerConversationIdFromOwnedLocation(locationFromConversationUrl(postTarget.chatUrl)) === providerConversationId;
+        } catch {
+          return false;
+        }
+      }
+    });
+    for (const item of v2Outcome.results) {
+      if (item.status === 'saved') {
+        outcomeByKey.set(item.fileKey, {
+          status: 'downloaded',
+          artifactKey: item.fileKey,
+          filePath: item.path,
+          originalName: item.name,
+          mime: item.mime || null,
+          bytes: item.bytes,
+          sha256: item.sha256,
+          provenance: item.provenance
+        });
+      } else if (item.reason === 'conversation_changed' || item.reason === 'conversation_scope_mismatch') {
+        outcomeByKey.set(item.fileKey, { status: 'conversation_changed', artifactKey: item.fileKey });
+      } else if (item.reason === 'not_found') {
+        outcomeByKey.set(item.fileKey, { status: 'not_found', artifactKey: item.fileKey });
+      } else if (item.reason === 'size_limit_exceeded') {
+        outcomeByKey.set(item.fileKey, {
+          status: 'size_limit_exceeded',
+          artifactKey: item.fileKey,
+          maxBytes: item.maxBytes || maxBytesPerFile
+        });
+      } else {
+        const reason = item.reason === 'unavailable_on_provider'
+          ? 'download_unavailable'
+          : (item.reason || 'download_unavailable');
+        outcomeByKey.set(item.fileKey, { status: 'download_failed', artifactKey: item.fileKey, reason });
+      }
+    }
+    if (v1Keys.length === 0) {
+      return keys.map((k) => outcomeByKey.get(k) || { status: 'not_found', artifactKey: k });
+    }
+  }
+
+  const bundle = await captureConversationBundle(core.chatPage, {
+    maxCaptureBytes: 16 * 1024 * 1024,
+    providerConversationId
+  });
+  if (bundle.artifactInventory.status !== 'complete') {
+    return keys.map((artifactKey) => outcomeByKey.get(artifactKey) || ({
+      status: 'download_failed',
+      artifactKey,
+      reason: 'capture_unavailable'
+    }));
+  }
+  const descriptorByKey = new Map(
+    bundle.artifactInventory.items.map((descriptor) => [descriptor.artifactKey, descriptor])
+  );
+  const outcomes = [];
+  for (const artifactKey of v1Keys) {
+    const descriptor = descriptorByKey.get(artifactKey);
+    if (!descriptor) {
+      outcomes.push({ status: 'not_found', artifactKey });
+      continue;
+    }
+    const firstTarget = await locateConversationArtifactTarget(core.chatPage, descriptor, { timeoutMs });
+    if (firstTarget?.status !== 'found') {
+      outcomes.push({
+        status: firstTarget?.status === 'name_mismatch' || firstTarget?.status === 'capture_unavailable'
+          ? 'download_failed'
+          : 'not_found',
+        artifactKey,
+        ...(firstTarget?.status === 'name_mismatch'
+          ? { reason: 'name_mismatch' }
+          : firstTarget?.status === 'capture_unavailable'
+            ? { reason: 'capture_unavailable' }
+            : {})
+      });
+      continue;
+    }
+    if (typeof page?.beginDownloadCapture !== 'function') {
+      outcomes.push({ status: 'download_failed', artifactKey, reason: 'download_unavailable' });
+      continue;
+    }
+    const capture = page.beginDownloadCapture({
+      timeoutMs,
+      outDir,
+      maxBytes: maxBytesPerFile
+    });
+    const captureReady = await capture.ready;
+    if (!captureReady) {
+      await capture.outcome;
+      outcomes.push({ status: 'download_failed', artifactKey, reason: 'download_unavailable' });
+      continue;
+    }
+    const stableTarget = await locateConversationArtifactTarget(core.chatPage, descriptor, {
+      timeoutMs: Math.min(timeoutMs, 5_000)
+    });
+    let currentConversationId = null;
+    try {
+      const currentTarget = parseChatGptEntryTarget(await core.getUrl());
+      if (currentTarget?.kind === 'canonical-conversation') {
+        currentConversationId = providerConversationIdFromOwnedLocation(
+          locationFromConversationUrl(currentTarget.chatUrl)
+        );
+      }
+    } catch {}
+    if (currentConversationId !== providerConversationId) {
+      capture.cancel?.();
+      await capture.outcome;
+      outcomes.push({ status: 'conversation_changed', artifactKey });
+      continue;
+    }
+    if (stableTarget?.status !== 'found') {
+      capture.cancel?.();
+      await capture.outcome;
+      outcomes.push({
+        status: stableTarget?.status === 'name_mismatch' || stableTarget?.status === 'capture_unavailable'
+          ? 'download_failed'
+          : 'not_found',
+        artifactKey,
+        ...(stableTarget?.status === 'name_mismatch'
+          ? { reason: 'name_mismatch' }
+          : stableTarget?.status === 'capture_unavailable'
+            ? { reason: 'capture_unavailable' }
+            : {})
+      });
+      continue;
+    }
+    await core.chatPage.clickAt(stableTarget.x, stableTarget.y);
+    const downloaded = await capture.outcome;
+    if (downloaded?.status === 'size_limit_exceeded') {
+      outcomes.push({
+        status: 'size_limit_exceeded',
+        artifactKey,
+        maxBytes: downloaded.maxBytes
+      });
+      continue;
+    }
+    if (downloaded?.status !== 'completed') {
+      outcomes.push({
+        status: 'download_failed',
+        artifactKey,
+        reason: downloaded?.status === 'timeout'
+          ? 'timeout'
+          : downloaded?.status === 'unavailable'
+            ? 'download_unavailable'
+            : 'interrupted'
+      });
+      continue;
+    }
+    const suggestedName = String(downloaded.suggestedName || downloaded.name || '').trim();
+    if (suggestedName !== descriptor.name) {
+      await removeOwnedDownloadFile(outDir, downloaded.path);
+      outcomes.push({ status: 'download_failed', artifactKey, reason: 'name_mismatch' });
+      continue;
+    }
+    outcomes.push({
+      status: 'downloaded',
+      artifactKey,
+      filePath: downloaded.path,
+      originalName: descriptor.name,
+      mime: downloaded.mime || null,
+      provenance: {
+        schemaVersion: descriptor.schemaVersion,
+        artifactKey,
+        conversationUrl: target.chatUrl,
+        providerConversationId: descriptor.providerConversationId,
+        providerMessageId: descriptor.providerMessageId,
+        providerTurnIndex: descriptor.providerTurnIndex,
+        occurrenceWithinMessage: descriptor.occurrenceWithinMessage,
+        name: descriptor.name,
+        kind: descriptor.kind
+      }
+    });
+  }
+  for (const outcome of outcomes) {
+    if (outcome?.artifactKey) outcomeByKey.set(outcome.artifactKey, outcome);
+  }
+  return keys.map((k) => outcomeByKey.get(k) || { status: 'not_found', artifactKey: k });
 }

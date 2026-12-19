@@ -4,7 +4,12 @@
 // chatgpt-controller.mjs does not drop it from checks.
 export const CHATGPT_CONTROLLER_MODULES = Object.freeze([
   'chatgpt-controller.mjs',
+  'provider-core.mjs',
   'providers/chatgpt/adapter.mjs',
+  'providers/chatgpt/location.mjs',
+  'providers/chatgpt/dot.mjs',
+  'providers/chatgpt/research.mjs',
+  'providers/chatgpt/media.mjs',
   'providers/chatgpt/page.mjs',
   'providers/chatgpt/entry.mjs',
   'providers/chatgpt/picker.mjs',

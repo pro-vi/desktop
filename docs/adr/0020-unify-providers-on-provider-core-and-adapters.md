@@ -26,11 +26,11 @@ Replace the two-engine split with one shared **`ProviderCore`** (`provider-core.
 `ProviderCore` enforces *when* an operation may proceed, *which* evidence is required before advancing, and *what* happens when evidence is missing—without pretending that ChatGPT, Gemini, and Kimi prove success the same way:
 
 - **Shared in `ProviderCore`:**
-  - Exclusive tab serialization (`Mutex` with timeout quarantine) and bounded navigation.
+  - A FIFO lock per tab (`TabMutex`) and bounded navigation. Only the active operation can reenter the lock. A timeout prevents new work until the underlying operation settles.
   - Readiness, challenge, and needs-attention state machine (delegating site-specific challenge probes and `blockedUrls` to the adapter).
   - **Monotonic 5-stage submission lifecycle (`run-failure.mjs`):**
     `not_submitted → dispatch_possible → submission_observed → answer_identified → answer_qualified`.
-    `ProviderCore` records `dispatch_possible` synchronously *before* invoking `adapter.composer.clickSend`, binding the attempt to `{ scopedIdentity, documentUrl, preSendBaseline, confirmedPicker, preSendStopToken }`. Any error, stop, navigation, or timeout after `dispatch_possible` preserves that state; retry must verify whether the prompt landed before resending, and late events from a timed-out/quarantined operation can never qualify a subsequent run.
+    The core records `dispatch_possible` before the first input that can submit the prompt. It waits for the run record to save `unknown` before allowing that input. A single-click adapter enters this stage before `clickSend`. The ChatGPT adapter uses the same check for form submission, pointer input and keyboard fallbacks, including Shift+Return while typing. The attempt keeps the document URL, scoped identity, pre-send baseline, confirmed selection and any stop-control token. A new chat acquires its identity when the provider assigns a conversation URL. Any error, stop, navigation, or timeout after `dispatch_possible` preserves that state; retry must verify whether the prompt landed before resending, and late events from a timed-out/quarantined operation can never qualify a subsequent run.
   - Optional capabilities (`research`, `imageGen`, `picker`) execute inside the same `ProviderCore` run/submission lifecycle and may never silently override an already-confirmed caller selection.
   - Pointer/keyboard primitives, base64 `DataTransfer` upload + 4-tier chip matching, `compareStagedPrompt`, ADR 0014 prompt delivery, shared DOM-to-Markdown serializer, `imagePixelSize`, and shared `pageScript` / `pageHelpers` (`page-script.mjs`).
 - **Explicit on each `ProviderAdapter`:**

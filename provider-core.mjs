@@ -513,7 +513,7 @@ export class ProviderCore {
 
   async readPageText({ maxChars = 200_000 } = {}) {
     if (typeof this.adapter.capture.readPageText === 'function') {
-      return await this.adapter.capture.readPageText(this.#adapterContext(), { maxChars });
+      return await this.adapter.capture.readPageText(this.adapterContext(), { maxChars });
     }
     const cap = Math.max(0, Math.floor(Number(maxChars) || 0));
     const result = await this.evalScript(readPageText, { maxChars: cap });
@@ -523,7 +523,7 @@ export class ProviderCore {
   }
 
   async detectChallenge() {
-    const ctx = this.#adapterContext();
+    const ctx = this.adapterContext();
     const state = await this.adapter.entry.detectPageState(ctx);
     const blockedUrls = this.adapter.entry.blockedUrls || [];
     const blockedUrl = blockedUrls.some((pattern) => pattern.test(String(state?.url || '')));
@@ -557,11 +557,11 @@ export class ProviderCore {
   }
 
   async ensureReady({ timeoutMs = 10 * 60_000 } = {}) {
-    await this.#emitProgress({ phase: 'waiting_for_ready', blocked: false, blockedKind: null, blockedTitle: null });
+    await this.emitProgress({ phase: 'waiting_for_ready', blocked: false, blockedKind: null, blockedTitle: null });
     const start = Date.now();
     let last = null;
     while (Date.now() - start < timeoutMs) {
-      this.#throwIfStopRequested();
+      this.throwIfStopRequested();
       last = await this.detectChallenge().catch(() => null);
       if (last?.promptVisible) {
         await this.#exitBlockedStateIfNeeded();
@@ -585,7 +585,7 @@ export class ProviderCore {
     }
     let clicked = false;
     if (typeof this.adapter.composer.clickStop === 'function') {
-      clicked = Boolean(await this.adapter.composer.clickStop(this.#adapterContext()).catch(() => false));
+      clicked = Boolean(await this.adapter.composer.clickStop(this.adapterContext()).catch(() => false));
     }
     return { ok: true, requested: Boolean(this.currentRun) || clicked, clicked };
   }
@@ -595,7 +595,7 @@ export class ProviderCore {
   async listProviderOptions({ timeoutMs = 30_000 } = {}) {
     return await this.runExclusive(async () => {
       this.#assertNotQuarantined();
-      const ctx = this.#adapterContext();
+      const ctx = this.adapterContext();
       const ready = await this.ensureReady({ timeoutMs });
       const raw = await this.adapter.picker.listOptions(ctx, { ready });
       return createProviderOptionsSnapshot({
@@ -617,7 +617,7 @@ export class ProviderCore {
       this.#assertNotQuarantined();
       const mode = options.mode === 'tail' ? 'tail' : 'full';
       const expandHistoricalInteractive = options.expandHistoricalInteractive === true;
-      const ctx = this.#adapterContext();
+      const ctx = this.adapterContext();
       const captured = await this.adapter.capture.captureConversation(ctx, {
         ...options,
         mode,
@@ -639,7 +639,7 @@ export class ProviderCore {
   async prepareChatEntry({ chatUrl = null, projectUrl = null, timeoutMs = 30_000 } = {}) {
     return await this.runExclusive(async () => {
       this.#assertNotQuarantined();
-      const ctx = this.#adapterContext();
+      const ctx = this.adapterContext();
       if (typeof this.adapter.entry.prepareEntry === 'function') {
         await this.adapter.entry.prepareEntry(ctx, { chatUrl, projectUrl, timeoutMs });
       } else {
@@ -739,12 +739,12 @@ export class ProviderCore {
     };
     const recordDispatch = submission.recordDispatchPossible;
     submission.recordDispatchPossible = async (details = null) => {
-      this.#throwIfStopRequested();
+      this.throwIfStopRequested();
       assertAttemptActive();
       const first = submission.stage === 'not_submitted';
       const stage = await recordDispatch(details);
       if (first) await startMutation(details?.documentUrl || submission.documentUrl);
-      this.#throwIfStopRequested();
+      this.throwIfStopRequested();
       assertAttemptActive();
       return stage;
     };
@@ -755,7 +755,7 @@ export class ProviderCore {
     };
 
     try {
-      const ctx = this.#adapterContext({ attemptId, submission, assertAttemptActive, kind, options });
+      const ctx = this.adapterContext({ attemptId, submission, assertAttemptActive, kind, options });
       const result = await execute(ctx);
       if (!mutationStarted && submission.stage !== 'not_submitted') {
         const url = result.meta?.conversationUrl || result.conversationUrl ||
@@ -855,7 +855,7 @@ export class ProviderCore {
     }
     let confirmedPicker = null;
     if (applyPicker && hasExplicitPickerRequest(pickerIntent) && !pickerIntent.optOut) {
-      await this.#emitProgress({ phase: 'applying_picker' });
+      await this.emitProgress({ phase: 'applying_picker' });
       confirmedPicker = await this.adapter.picker.applySelection(ctx, pickerIntent, {
         timeoutMs: Math.min(timeoutMs, 20_000),
         research,
@@ -868,7 +868,7 @@ export class ProviderCore {
           availableOptions: confirmedPicker?.availableOptions || null
         });
       }
-      await this.#emitProgress({ phase: 'picker_confirmed', pickerConfirmation: confirmedPicker });
+      await this.emitProgress({ phase: 'picker_confirmed', pickerConfirmation: confirmedPicker });
       await this.adapter.picker.reportSelection?.(ctx, pickerIntent, confirmedPicker);
     }
     submission.confirmedPicker = confirmedPicker;
@@ -914,7 +914,7 @@ export class ProviderCore {
         });
       }
     }
-    this.#throwIfStopRequested();
+    this.throwIfStopRequested();
     assertAttemptActive();
 
     // A single click can be recorded here. A composer that tries multiple
@@ -1011,7 +1011,7 @@ export class ProviderCore {
     const cap = this.requireCapability('conversationArtifacts');
     return await this.runExclusive(async () => {
       this.#assertNotQuarantined();
-      const ctx = this.#adapterContext();
+      const ctx = this.adapterContext();
       const result = await cap.download(ctx, options);
       assertNoForbiddenSecrets(result, { field: 'downloadConversationArtifacts' });
       return result;
@@ -1083,7 +1083,7 @@ export class ProviderCore {
 
         // 6. Wait for provider-specific new assistant turn + qualification evidence
         submission.step = 'wait';
-        await this.#emitProgress({ phase: 'waiting_for_response' });
+        await this.emitProgress({ phase: 'waiting_for_response' });
         const waited = await this.#waitForQualification(ctx, {
           baseline,
           timeoutMs,
@@ -1155,7 +1155,7 @@ export class ProviderCore {
           }
         };
         assertNoForbiddenSecrets(result, { field: 'queryResult' });
-        await this.#emitProgress({ phase: 'answer_captured' });
+        await this.emitProgress({ phase: 'answer_captured' });
         return result;
       }
     });
@@ -1166,7 +1166,7 @@ export class ProviderCore {
     const hardMs = Math.max(timeoutMs, this.timings.hardResponseMs);
     let lastState = null;
     while (Date.now() - start < hardMs) {
-      this.#throwIfStopRequested();
+      this.throwIfStopRequested();
       ctx.assertAttemptActive();
       const state = await this.adapter.wait.pollTurnState(ctx, baseline, { imageGeneration, timeoutMs });
       ctx.assertAttemptActive();
@@ -1209,7 +1209,7 @@ export class ProviderCore {
 
   async #attachFiles(ctx, files) {
     if (!Array.isArray(files) || !files.length) return [];
-    await this.#emitProgress({ phase: 'uploading_files' });
+    await this.emitProgress({ phase: 'uploading_files' });
     if (typeof this.adapter.composer.attachFiles === 'function') {
       return await this.adapter.composer.attachFiles(ctx, files);
     }
@@ -1263,7 +1263,7 @@ export class ProviderCore {
     let after = null;
     let match = null;
     while (Date.now() - start < this.timings.uploadMs) {
-      this.#throwIfStopRequested();
+      this.throwIfStopRequested();
       await sleep(this.timings.pollMs);
       after = typeof this.adapter.composer.readAttachmentChips === 'function'
         ? await this.adapter.composer.readAttachmentChips(ctx)
@@ -1286,8 +1286,8 @@ export class ProviderCore {
 
   async stagePrompt(ctx, { prompt, baseline }) {
     const selectors = this.adapter.selectors || {};
-    this.#throwIfStopRequested();
-    await this.#emitProgress({ phase: 'typing_prompt' });
+    this.throwIfStopRequested();
+    await this.emitProgress({ phase: 'typing_prompt' });
     const composer = await this.evalScript(readComposer, selectors);
     if (!composer?.found) throw namedError('prompt_focus_failed', { reason: 'composer_not_found' });
     await this.clickRect(composer.rect);
@@ -1305,11 +1305,11 @@ export class ProviderCore {
       await this.page.sendKey('Backspace');
       const lines = prompt.split('\n');
       for (let i = 0; i < lines.length; i += 1) {
-        this.#throwIfStopRequested();
+        this.throwIfStopRequested();
         if (lines[i]) await this.page.insertText(lines[i]);
         if (i < lines.length - 1) {
           await ctx.submission.recordDispatchPossible({ reason: 'shift_enter_newline' });
-          this.#throwIfStopRequested();
+          this.throwIfStopRequested();
           await this.page.sendKey('Enter', { modifiers: ['shift'] });
         }
       }
@@ -1342,7 +1342,7 @@ export class ProviderCore {
     throw namedError('prompt_staging_failed', mismatch);
   }
 
-  #adapterContext({ attemptId = null, submission = null, assertAttemptActive = null, kind = null, options = {} } = {}) {
+  adapterContext({ attemptId = null, submission = null, assertAttemptActive = null, kind = null, options = {} } = {}) {
     const ctx = {
       core: this,
       kind,
@@ -1359,21 +1359,24 @@ export class ProviderCore {
       isAttemptCurrent: (id) => Boolean(id && id === this.activeAttemptId && !this.isQuarantined()),
       evalScript: (fn, args = {}) => this.evalScript(fn, args),
       clickRect: (rect) => this.clickRect(rect),
-      emitProgress: (patch) => this.#emitProgress(patch),
-      throwIfStopRequested: () => this.#throwIfStopRequested(),
+      emitProgress: (patch) => this.emitProgress(patch),
+      throwIfStopRequested: () => this.throwIfStopRequested(),
       sleep
     };
     ctx.waitFor = (read, accept, options) => waitFor(ctx, read, accept, options);
     return ctx;
   }
 
-  #throwIfStopRequested() {
+  throwIfStopRequested() {
     if (this.currentRun?.requested) {
-      throw namedError('query_aborted', { reason: this.currentRun.reason || 'user_stop' });
+      throw namedError('query_aborted', {
+        reason: this.currentRun.reason || 'user_stop',
+        requestedAt: this.currentRun.requestedAt || null
+      });
     }
   }
 
-  async #emitProgress(patch) {
+  async emitProgress(patch) {
     if (!this.currentRun?.onProgress) return;
     try {
       await this.currentRun.onProgress(patch);
@@ -1383,14 +1386,14 @@ export class ProviderCore {
   async #enterBlockedState(info) {
     if (this.blocked) return;
     this.blocked = true;
-    await this.#emitProgress({ phase: 'blocked', blocked: true, blockedKind: info?.kind || 'ui' });
+    await this.emitProgress({ phase: 'blocked', blocked: true, blockedKind: info?.kind || 'ui' });
     try { await this.onBlocked?.(info); } catch {}
   }
 
   async #exitBlockedStateIfNeeded() {
     if (!this.blocked) return;
     this.blocked = false;
-    await this.#emitProgress({ blocked: false, blockedKind: null, blockedTitle: null });
+    await this.emitProgress({ blocked: false, blockedKind: null, blockedTitle: null });
     try { await this.onUnblocked?.(); } catch {}
   }
 }

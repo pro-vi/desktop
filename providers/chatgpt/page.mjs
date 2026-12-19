@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
+import fsSync from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { evaluateChatGptAnchor } from '../../chatgpt-compatibility-resolver.mjs';
-import { freshRunAttempt } from '../../run-failure.mjs';
 
 export const EVALUATION_TERMINATION_TIMEOUT_MS = 5_000;
 
@@ -255,79 +257,110 @@ export function buildFindChatGptPromptScript(promptSelector, { defineVisible = f
   };`;
 }
 
-// Builds one controller run attempt with progress emission, stop checks, and
-// submission evidence tracking from run-failure.mjs.
-export function createControllerRun({ kind, step = 'navigate', onProgress = null, recordSubmission = null } = {}) {
-  const run = {
-    kind,
-    requested: false,
-    requestedAt: null,
-    reason: null,
-    onProgress,
-    ...freshRunAttempt(step, recordSubmission),
-    async progress(patch) {
-      if (!run.onProgress || !patch || typeof patch !== 'object') return;
-      try {
-        await run.onProgress({ ...patch });
-      } catch {}
-    },
-    throwIfStopRequested() {
-      if (!run.requested) return;
-      const err = new Error('query_aborted');
-      err.data = {
-        reason: run.reason || 'user_stop',
-        requestedAt: run.requestedAt || null
-      };
-      throw err;
+let nextPageTraceInstance = 0;
+
+const PAGE_TRACE_EVAL_METHODS = new Set(['evaluate', 'evaluateDeepResearch']);
+const PAGE_TRACE_INPUT_METHODS = new Set([
+  'sendKey',
+  'insertText',
+  'moveMouse',
+  'mouseDown',
+  'mouseUp',
+  'setFileInputFiles'
+]);
+const PAGE_TRACE_UUID_V4_RE = /[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/gi;
+const PAGE_TRACE_EPOCH_MS_RE = /\b1[7-9]\d{11}\b/g;
+
+function normalizeTraceTempPath(value) {
+  if (typeof value !== 'string') return value;
+  const roots = [os.tmpdir()];
+  try {
+    const realTmp = fsSync.realpathSync(os.tmpdir());
+    if (realTmp && !roots.includes(realTmp)) roots.push(realTmp);
+  } catch {}
+  for (const root of roots) {
+    const prefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`;
+    if (value.startsWith(prefix)) {
+      const rest = value.slice(prefix.length).split(path.sep);
+      if (rest.length > 1) {
+        rest[0] = rest[0].replace(/-[A-Za-z0-9]{6}$/, '-<tmp>');
+      }
+      return `<tmpdir>/${rest.join('/')}`;
     }
-  };
-  return run;
+  }
+  return value;
 }
 
-// Live view over a controller's currentRun when it is absent or a plain
-// object without progress/stop methods. Reads and writes step and submission
-// fields directly on the underlying run so send gestures never record onto a
-// copy.
-export function createLiveRunView(getRun, { progress, throwIfStopRequested }) {
-  let fallbackStep = null;
-  let fallbackSubmission = 'not-submitted';
-  let fallbackRecordedSubmission;
+// Records ordered script hashes and input gestures per controller instance when
+// AGENTIFY_PAGE_TRACE names an output file.
+export function wrapPageForTrace(page, traceFile) {
+  const instance = ++nextPageTraceInstance;
+  const writeLine = (record) => {
+    fsSync.appendFileSync(traceFile, `${JSON.stringify(record)}\n`, 'utf8');
+  };
+  writeLine({ instance, kind: 'init' });
+  if (!page || typeof page !== 'object') return page;
+
+  const uuids = new Map();
+  const timestamps = new Map();
+  const normalizeVolatile = (text) => String(text)
+    .replace(PAGE_TRACE_UUID_V4_RE, (match) => {
+      const key = match.toLowerCase();
+      if (!uuids.has(key)) uuids.set(key, `<uuid:${uuids.size + 1}>`);
+      return uuids.get(key);
+    })
+    .replace(PAGE_TRACE_EPOCH_MS_RE, (match) => {
+      if (!timestamps.has(match)) timestamps.set(match, `<ts:${timestamps.size + 1}>`);
+      return timestamps.get(match);
+    });
+  const sha256 = (text) => crypto.createHash('sha256').update(text).digest('hex');
+
+  const proxy = new Proxy(page, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (typeof value !== 'function') return value;
+      if (PAGE_TRACE_EVAL_METHODS.has(prop)) {
+        return function tracedEval(script, ...rest) {
+          if (this === proxy) {
+            if (typeof script === 'function') {
+              const payload = `fn:${normalizeVolatile(script.toString())}\0${normalizeVolatile(JSON.stringify(rest))}`;
+              writeLine({ instance, kind: 'eval', method: prop, form: 'function', digest: sha256(payload) });
+            } else {
+              const digest = sha256(normalizeVolatile(String(script)));
+              const argsJson = rest.length ? normalizeVolatile(JSON.stringify(rest)) : null;
+              writeLine({ instance, kind: 'eval', method: prop, form: 'string', digest, ...(argsJson ? { args: argsJson } : {}) });
+            }
+          }
+          return Reflect.apply(value, target, [script, ...rest]);
+        };
+      }
+      if (PAGE_TRACE_INPUT_METHODS.has(prop)) {
+        return function tracedInput(...args) {
+          if (this === proxy) {
+            const tracedArgs = prop === 'setFileInputFiles' && Array.isArray(args[0])
+              ? [args[0].map(normalizeTraceTempPath), ...args.slice(1)]
+              : args;
+            writeLine({ instance, kind: 'input', method: prop, args: normalizeVolatile(JSON.stringify(tracedArgs)) });
+          }
+          return Reflect.apply(value, target, args);
+        };
+      }
+      return function forwardedMethod(...args) {
+        return Reflect.apply(value, target, args);
+      };
+    }
+  });
+  return proxy;
+}
+
+export function chatGptStepRun(ctx) {
   return {
-    get step() {
-      const current = getRun();
-      return current ? (current.step ?? null) : fallbackStep;
-    },
-    get requested() {
-      return !!getRun()?.requested;
-    },
-    set step(value) {
-      const current = getRun();
-      if (current) current.step = value;
-      else fallbackStep = value;
-    },
-    get submission() {
-      const current = getRun();
-      return current ? (current.submission ?? 'not-submitted') : fallbackSubmission;
-    },
-    set submission(value) {
-      const current = getRun();
-      if (current) current.submission = value;
-      else fallbackSubmission = value;
-    },
-    get recordSubmission() {
-      return getRun()?.recordSubmission;
-    },
-    get recordedSubmission() {
-      const current = getRun();
-      return current ? current.recordedSubmission : fallbackRecordedSubmission;
-    },
-    set recordedSubmission(value) {
-      const current = getRun();
-      if (current) current.recordedSubmission = value;
-      else fallbackRecordedSubmission = value;
-    },
-    progress,
-    throwIfStopRequested
+    get requested() { return ctx.core?.currentRun?.requested === true; },
+    set preSendStopToken(value) { ctx.submission.preSendStopToken = value; },
+    throwIfStopRequested: ctx.throwIfStopRequested,
+    progress: ctx.emitProgress,
+    recordDispatchPossible: ctx.submission?.recordDispatchPossible,
+    recordSubmissionObserved: ctx.submission?.recordSubmissionObserved
   };
 }
 

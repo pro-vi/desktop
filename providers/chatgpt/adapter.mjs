@@ -1,6 +1,8 @@
 import { normalizeChatGptModeIntent } from '../../chatgpt-mode-intent.mjs';
 import { isQualifiedCompletionEvidence } from '../../chatgpt-completion-evidence.mjs';
-import { sleep } from './page.mjs';
+import { chatGptStepRun, sleep } from './page.mjs';
+import * as dot from './dot.mjs';
+import { activateResearchMode, readDeepResearchText } from './research.mjs';
 import * as chatgptLocation from './location.mjs';
 import {
   assertChatBeforeSend,
@@ -19,6 +21,7 @@ import {
 import {
   attachFiles,
   clickSend,
+  clickVisibleStop,
   readLastUserMessageText,
   typePrompt,
   typePromptAfterInlineResearchSelection
@@ -37,13 +40,8 @@ import {
   captureChatGptBackendConversation,
   projectChatGptBackendPages
 } from './backend-parser.mjs';
-import {
-  downloadChatGptConversationFiles,
-  revalidateChatGptFileDescriptor
-} from './artifacts.mjs';
-import {
-  modeIntentForResponseModeEvidence
-} from './response-metadata.mjs';
+import { downloadConversationArtifacts } from './artifacts.mjs';
+import { modeIntentForResponseModeEvidence } from './response-metadata.mjs';
 
 function buildResearchMeta({ activated = false, error = null, tabId = null, conversationUrl = null, debug = null } = {}) {
   return {
@@ -53,15 +51,9 @@ function buildResearchMeta({ activated = false, error = null, tabId = null, conv
       error: error ? String(error) : null,
       tabId: tabId || null,
       conversationUrl: conversationUrl || null,
-      debug: debug && typeof debug === 'object' ? safeClone(debug) : null
+      debug: debug && typeof debug === 'object' ? structuredClone(debug) : null
     }
   };
-}
-
-function safeClone(value) {
-  return globalThis.structuredClone
-    ? globalThis.structuredClone(value)
-    : JSON.parse(JSON.stringify(value));
 }
 
 export function createChatGptAdapter({ chatPage = null } = {}) {
@@ -76,15 +68,6 @@ export function createChatGptAdapter({ chatPage = null } = {}) {
     }
     return cp;
   };
-  const getRun = (ctx) => ({
-    get requested() { return ctx.core?.currentRun?.requested === true; },
-    set preSendStopToken(value) { ctx.submission.preSendStopToken = value; },
-    throwIfStopRequested: ctx.throwIfStopRequested,
-    progress: ctx.emitProgress,
-    recordDispatchPossible: ctx.submission?.recordDispatchPossible,
-    recordSubmissionObserved: ctx.submission?.recordSubmissionObserved
-  });
-
   return Object.freeze({
     id: 'chatgpt',
     name: 'ChatGPT',
@@ -107,7 +90,7 @@ export function createChatGptAdapter({ chatPage = null } = {}) {
       },
       ensureSurface: async (ctx, { timeoutMs, ready } = {}) => {
         const cp = requireChatPage(ctx, 'entry.ensureSurface');
-        return await ensureChat(cp, getRun(ctx), ctx.core, { timeoutMs, ready });
+        return await ensureChat(cp, chatGptStepRun(ctx), ctx.core, { timeoutMs, ready });
       }
     },
     picker: {
@@ -158,21 +141,22 @@ export function createChatGptAdapter({ chatPage = null } = {}) {
       }
     },
     composer: {
+      clickStop: (ctx) => clickVisibleStop(requireChatPage(ctx, 'composer.clickStop')),
       recordsDispatchPerGesture: true,
       finishSend,
       attachFiles: async (ctx, files) => {
         const cp = requireChatPage(ctx, 'composer.attachFiles');
-        return await attachFiles(cp, getRun(ctx), files);
+        return await attachFiles(cp, chatGptStepRun(ctx), files);
       },
       stagePrompt: async (ctx, { prompt }) => {
         const cp = requireChatPage(ctx, 'composer.stagePrompt');
         const type = ctx.research?.inlinePromptSelection ? typePromptAfterInlineResearchSelection : typePrompt;
-        await type(cp, getRun(ctx), prompt);
+        await type(cp, chatGptStepRun(ctx), prompt);
         return { attempts: 1 };
       },
       clickSend: async (ctx) => {
         const cp = requireChatPage(ctx, 'composer.clickSend');
-        const run = getRun(ctx);
+        const run = chatGptStepRun(ctx);
         const { sendDebug, sendReceipt } = await clickSend(cp, run, {
           submitReadyTimeoutMs: ctx.core.submitReadyTimeoutMs,
           assertChatBeforeSend: () => assertChatBeforeSend(cp, run)
@@ -193,7 +177,7 @@ export function createChatGptAdapter({ chatPage = null } = {}) {
         const cp = requireChatPage(ctx, 'wait.readBaseline');
         if (ctx.kind === 'send') return null;
         const preSendDeepResearchText = ctx.research
-          ? await ctx.core.readDeepResearchText().catch(() => '')
+          ? await readDeepResearchText(cp).catch(() => '')
           : '';
         const baseline = await readLastAssistantState(cp, { durableObservation: ctx.options.durableObservation });
         return { ...baseline, preSendDeepResearchText };
@@ -202,7 +186,7 @@ export function createChatGptAdapter({ chatPage = null } = {}) {
         const cp = requireChatPage(ctx, 'wait.pollTurnState');
         const { durableObservation, reconcileGraceMs, recoveryTimeoutMs, backstopSlackMs } = ctx.options;
         const sendReceipt = ctx.submission.sendReceipt;
-        const result = await waitForAssistantStable(cp, getRun(ctx), {
+        const result = await waitForAssistantStable(cp, chatGptStepRun(ctx), {
           timeoutMs,
           imageGeneration,
           durableObservation,
@@ -220,7 +204,7 @@ export function createChatGptAdapter({ chatPage = null } = {}) {
           ...(ctx.research ? {
             deepResearchObservation: true,
             preSendDeepResearchText: baseline.preSendDeepResearchText,
-            readDeepResearchText: (options) => ctx.core.readDeepResearchText(options),
+            readDeepResearchText: (options) => readDeepResearchText(cp, options),
             minimumTimeoutMs: 60 * 60_000,
             minimumStableMs: 60_000,
             extraThinkingPattern: '\\bresearching\\b|\\bsearching(?: the web)?\\b|\\breading sources?\\b|\\bclarifying\\b|\\bgathering\\b'
@@ -276,12 +260,10 @@ export function createChatGptAdapter({ chatPage = null } = {}) {
       imageGen: {
         download: (ctx, opts) => ctx.core.downloadLastAssistantImages(opts)
       },
-      research: { enableMode: enableResearch },
-      dot: {
-        prepareEntry: (ctx, opts) => ctx.core.prepareDotEntry(opts),
-        readMessages: (ctx, opts) => ctx.core.readDotMessages(opts),
-        talk: (ctx, opts) => ctx.core.talkDot(opts)
+      research: {
+        enableMode: (ctx, options) => enableResearch(ctx, requireChatPage(ctx, 'research.enableMode'), chatGptStepRun(ctx), options)
       },
+      dot,
       backendTranscript: {
         capture: async (ctx, opts = {}) => await captureChatGptBackendConversation({
           page: ctx.page,
@@ -290,22 +272,7 @@ export function createChatGptAdapter({ chatPage = null } = {}) {
         }),
         projectPages: projectChatGptBackendPages
       },
-      conversationArtifacts: {
-        download: async (ctx, opts = {}) => {
-          if (
-            opts?.v2 ||
-            (Array.isArray(opts?.artifactKeys) &&
-              opts.artifactKeys.some((k) => String(k).startsWith('ca2_')) &&
-              typeof opts.captureLiveState === 'function' &&
-              typeof opts.triggerBrowserDownload === 'function')
-          ) {
-            return await downloadChatGptConversationFiles(opts);
-          }
-          return await ctx.core.downloadConversationArtifacts(opts);
-        },
-        downloadV2: downloadChatGptConversationFiles,
-        revalidateDescriptor: revalidateChatGptFileDescriptor
-      }
+      conversationArtifacts: { download: downloadConversationArtifacts }
     }
   });
 }
@@ -345,9 +312,9 @@ async function readResponseMetadata(ctx, { pickerIntent, captured, conversationU
   };
 }
 
-async function enableResearch(ctx, { confirmedPicker }) {
+async function enableResearch(ctx, page, run, { confirmedPicker }) {
   try {
-    const activation = await ctx.core.activateResearchMode({ timeoutMs: 30_000, confirmedPicker });
+    const activation = await activateResearchMode(ctx, page, run, { timeoutMs: 30_000, confirmedPicker });
     const meta = buildResearchMeta({ activated: true, conversationUrl: await ctx.core.getUrl().catch(() => null) });
     await ctx.emitProgress({ phase: 'activating_research_mode', researchMeta: meta });
     return { ...activation, meta };
@@ -394,7 +361,7 @@ async function finishSend(ctx, { stopAfterSend, timeoutMs }) {
     const start = Date.now();
     while (Date.now() - start < 2500) {
       ctx.throwIfStopRequested();
-      if (await ctx.core.clickVisibleStop()) break;
+      if (await ctx.core.adapter.composer.clickStop(ctx)) break;
       await sleep(120);
     }
   }

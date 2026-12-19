@@ -475,6 +475,27 @@ export async function typePromptAfterInlineResearchSelection(page, run, prompt) 
   await typeHuman(page, run, prompt);
 }
 
+export async function clickVisibleStop(page) {
+  if (page.recipient.kind === 'dot') return false;
+  const stopSel = JSON.stringify(page.selectors.stopButton);
+  return await page.eval(`(() => {
+    const visible = (n) => {
+      if (!n) return false;
+      const r = n.getBoundingClientRect();
+      const style = window.getComputedStyle(n);
+      return r.width > 0 && r.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+    };
+    const stop = Array.from(document.querySelectorAll(${stopSel})).find(visible);
+    if (!stop) return false;
+    try {
+      stop.click();
+      return true;
+    } catch {
+      return false;
+    }
+  })()`);
+}
+
 // `observed` keeps what the page showed at the last read and the notices
 // seen during the wait, so a send that is never acknowledged names what the
 // page showed.
