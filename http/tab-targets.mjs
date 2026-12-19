@@ -209,7 +209,7 @@ export function createTabTargets({
     return vendors.find((item) => normalizeVendorToken(item?.id || '') === token) || defaultVendor(vendors);
   };
 
-  const resolveRunTab = async ({ run, show = false } = {}) => {
+  const resolveRunTab = async ({ run, show = false, initialTabUrl = null } = {}) => {
     const vendor = vendorForId(run?.vendorId);
     const key = String(run?.key || '').trim() || null;
     if (key) {
@@ -217,7 +217,7 @@ export function createTabTargets({
         key,
         name: key,
         show,
-        url: vendor?.url,
+        url: initialTabUrl || vendor?.url,
         vendorId: vendor?.id || run?.vendorId || null,
         vendorName: vendor?.name || run?.vendorName || null,
         projectUrl: run?.projectUrl || null,
@@ -248,7 +248,7 @@ export function createTabTargets({
       return await tabs.createTab({
         name: run?.vendorName || vendor.name || vendor.id,
         show,
-        url: vendor.url,
+        url: initialTabUrl || vendor.url,
         vendorId: vendor.id,
         vendorName: vendor.name,
         projectUrl: run?.projectUrl || null,

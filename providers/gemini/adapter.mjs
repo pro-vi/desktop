@@ -129,7 +129,7 @@ export function createGeminiAdapter({ profile: givenProfile } = {}) {
     attemptOf(ctx).chatUrl = conversationUrl;
     await ctx.emitProgress({ phase: conversationUrl ? 'resuming_conversation' : 'opening_fresh_chat' });
     const currentUrl = await ctx.page.getUrl().catch(() => '');
-    await ctx.core.navigate(conversationUrl || geminiLocation.freshChatUrl(currentUrl));
+    await ctx.core.navigate(conversationUrl || geminiLocation.freshChatUrl(currentUrl, ctx.options?.expectedProfileScopeId));
   }
 
   // The page must be the conversation asked for, in the same account slot,
@@ -231,6 +231,7 @@ export function createGeminiAdapter({ profile: givenProfile } = {}) {
     // Everything on the page at this moment came before the send, turns that
     // loaded while the prompt was typed included.
     const now = await readTurns(ctx);
+    await ctx.assertPageScope(now.url);
     const known = new Set([...(baseline?.exchangeIds || []), ...now.exchangeIds]);
     const beforeSend = {
       exchangeIds: [...known],
@@ -242,7 +243,11 @@ export function createGeminiAdapter({ profile: givenProfile } = {}) {
     requireSendReady(send);
     ctx.throwIfStopRequested();
     ctx.assertAttemptActive();
-    await ctx.clickRect(send.rect);
+    await ctx.clickRect(send.rect, async () => {
+      await ctx.assertPageScope();
+      ctx.throwIfStopRequested();
+      ctx.assertAttemptActive();
+    });
     // Only a new user turn or a stop control proves the send; a composer can
     // empty for a moment and refill when a provider refuses.
     const seen = (state) => (state.userTurns > beforeSend.userTurns || (state.lastUserExchangeId && !known.has(state.lastUserExchangeId))
@@ -297,13 +302,30 @@ export function createGeminiAdapter({ profile: givenProfile } = {}) {
     return state;
   }
 
-  async function qualifyCompletion(state, _baseline, _ctx, { imageGeneration = false, turnProof = null } = {}) {
+  // Use the location observed with the answer. A fresh image request starts
+  // without a conversation id, but its account slot is already known.
+  function imageReplyUrl(ctx, url) {
+    try {
+      const location = locationFromConversationUrl(url);
+      geminiLocation.assertLocationMatchesScope(location, ctx.inputScope);
+      return location.conversationUrl;
+    } catch {
+      return null;
+    }
+  }
+
+  async function qualifyCompletion(state, _baseline, ctx, { imageGeneration = false, turnProof = null } = {}) {
     if (!state?.stable) return { qualified: false };
     const answer = state.lastAssistant;
     if (answer.error) throw geminiError('provider_response_error', { preview: answer.text.slice(0, 180) });
     if (imageGeneration && !answer.images.length) {
       // Words and no image: a refusal, or a question back.
-      throw geminiError('image_not_generated', { preview: answer.text.slice(0, 180), answerText: answer.text.slice(0, 4000), imageModel: state.imageModel });
+      throw geminiError('image_not_generated', {
+        preview: answer.text.slice(0, 180),
+        answerText: answer.text.slice(0, 4000),
+        imageModel: state.imageModel,
+        conversationUrl: imageReplyUrl(ctx, state.url)
+      });
     }
     const source = imageGeneration ? 'image-output' : 'assistant-node';
     return {
@@ -344,7 +366,11 @@ export function createGeminiAdapter({ profile: givenProfile } = {}) {
       captureConversation: capture.captureConversation,
       // The core calls this for the answer it just waited for, the one answer
       // whose citation chips are opened.
-      captureAnswer: (ctx, options = {}) => capture.captureAnswer(ctx, { expandCitations: true, ...options })
+      captureAnswer: async (ctx, options = {}) => {
+        const answer = await capture.captureAnswer(ctx, { expandCitations: true, ...options });
+        if (options.imageGeneration) answer.meta.conversationUrl = imageReplyUrl(ctx, options.waited?.state?.url);
+        return answer;
+      }
     }),
     capabilities: Object.freeze({
       imageGen: images,

@@ -751,8 +751,9 @@ export class ProviderCore {
       }
     };
 
+    let ctx;
     try {
-      const ctx = this.adapterContext({ attemptId, submission, assertAttemptActive, kind, options });
+      ctx = this.adapterContext({ attemptId, submission, assertAttemptActive, kind, options });
       ctx.emitProgress = async (patch) => {
         if (patch?.conversationUrl && submission.stage !== 'not_submitted' && !mutationStarted) {
           assertAttemptActive();
@@ -781,6 +782,7 @@ export class ProviderCore {
       } catch {}
       throw error;
     } finally {
+      await ctx?.inputGuard?.dispose().catch(() => {});
       if (this.currentRun === run) this.currentRun = null;
       if (this.activeAttemptId === attemptId) this.activeAttemptId = null;
     }
@@ -840,8 +842,20 @@ export class ProviderCore {
 
     const ready = await this.ensureReady({ timeoutMs });
     submission.documentUrl = ready.url || (await this.getUrl().catch(() => null));
-    if (expectedProfileScopeId) {
-      getProviderDescriptor(this.adapter.id).location.assertPageScope(submission.documentUrl, expectedProfileScopeId);
+    // A fresh chat can identify its account before it has a conversation id.
+    const pageScope = this.adapter.location.profileScopeForPage?.(submission.documentUrl, profileScope);
+    ctx.inputScope = expectedProfileScopeId || pageScope;
+    await ctx.assertPageScope(submission.documentUrl);
+    if (pageScope && imageGeneration && submission.recordSubmission) {
+      const record = submission.recordSubmission;
+      submission.recordSubmission = (state) => record(state, pageScope);
+    }
+    if (pageScope && typeof this.page.beginNavigationGuard === 'function') {
+      ctx.inputGuard = await this.page.beginNavigationGuard((url) => {
+        this.adapter.location.assertPageScope(url, pageScope);
+        return true;
+      });
+      await ctx.assertPageScope();
     }
     const location = this.#ownedLocation(submission.documentUrl);
     if (location && !submission.scopedIdentity) {
@@ -1247,20 +1261,30 @@ export class ProviderCore {
       ? await this.adapter.composer.revealFileInput(ctx)
       : null;
     const selectors = this.adapter.selectors || {};
-    let injected = await this.evalScript(injectFiles, {
-      ...selectors,
-      files: prepared.map(({ name, mime, data }) => ({ name, mime, data }))
-    });
-    if (!injected?.ok && injected?.reason === 'file_input_single') {
-      for (const file of prepared) {
-        injected = await this.evalScript(injectFiles, {
-          ...selectors,
-          files: [{ name: file.name, mime: file.mime, data: file.data }]
-        });
-        if (!injected?.ok) break;
+    const inject = async (batch) => {
+      const current = ctx.inputScope ? await this.getUrl() : null;
+      await ctx.assertPageScope(current);
+      const url = current ? new URL(current) : null;
+      const result = await this.evalScript(injectFiles, {
+        ...selectors,
+        ...(url ? { expectedPage: url.origin + url.pathname } : {}),
+        files: batch.map(({ name, mime, data }) => ({ name, mime, data }))
+      });
+      if (result?.reason === 'conversation_scope_mismatch') throw namedError(result.reason);
+      return result;
+    };
+    let injected;
+    try {
+      injected = await inject(prepared);
+      if (!injected?.ok && injected?.reason === 'file_input_single') {
+        for (const file of prepared) {
+          injected = await inject([file]);
+          if (!injected?.ok) break;
+        }
       }
+    } finally {
+      await revealed?.close?.();
     }
-    await revealed?.close?.();
     if (!injected?.ok) {
       throw namedError('attachment_input_missing', { reason: injected?.reason || 'file_input_not_found' });
     }
@@ -1293,13 +1317,15 @@ export class ProviderCore {
     const selectors = this.adapter.selectors || {};
     this.throwIfStopRequested();
     await this.emitProgress({ phase: 'typing_prompt' });
+    await ctx.assertPageScope();
     const composer = await this.evalScript(readComposer, selectors);
     if (!composer?.found) throw namedError('prompt_focus_failed', { reason: 'composer_not_found' });
-    await this.clickRect(composer.rect);
+    await this.clickRect(composer.rect, ctx.assertPageScope);
     const focus = await this.evalScript(focusComposer, selectors);
     if (!focus?.found) throw namedError('prompt_focus_failed', { reason: 'composer_not_found' });
     let mismatch = null;
     for (let attempt = 1; attempt <= 2; attempt += 1) {
+      await ctx.assertPageScope();
       await this.page.sendKey('A', { modifiers: [process.platform === 'darwin' ? 'meta' : 'control'] });
       await this.evalScript((a, h) => {
         const node = h.first(a.composer);
@@ -1307,14 +1333,19 @@ export class ProviderCore {
         if (node.matches?.('textarea, input')) node.select?.();
         else window.getSelection?.()?.selectAllChildren(node);
       }, selectors).catch(() => {});
+      await ctx.assertPageScope();
       await this.page.sendKey('Backspace');
       const lines = prompt.split('\n');
       for (let i = 0; i < lines.length; i += 1) {
         this.throwIfStopRequested();
-        if (lines[i]) await this.page.insertText(lines[i]);
+        if (lines[i]) {
+          await ctx.assertPageScope();
+          await this.page.insertText(lines[i]);
+        }
         if (i < lines.length - 1) {
           await ctx.submission.recordDispatchPossible({ reason: 'shift_enter_newline' });
           this.throwIfStopRequested();
+          await ctx.assertPageScope();
           await this.page.sendKey('Enter', { modifiers: ['shift'] });
         }
       }
@@ -1338,7 +1369,10 @@ export class ProviderCore {
       if (!mismatch) return { attempts: attempt };
       if (mismatch.trailingExtra > 0) {
         const trimmed = mismatch.trailingExtra;
-        for (let i = 0; i < trimmed; i += 1) await this.page.sendKey('Backspace');
+        for (let i = 0; i < trimmed; i += 1) {
+          await ctx.assertPageScope();
+          await this.page.sendKey('Backspace');
+        }
         const retrimmed = await this.evalScript(readComposer, selectors);
         mismatch = compareStagedPrompt(prompt, retrimmed?.text, { usesValue: retrimmed?.usesValue });
         if (!mismatch) return { attempts: attempt, trimmedTrailingChars: trimmed };
@@ -1362,6 +1396,12 @@ export class ProviderCore {
       submission,
       assertAttemptActive: assertAttemptActive || (() => this.#assertNotQuarantined()),
       isAttemptCurrent: (id) => Boolean(id && id === this.activeAttemptId && !this.isQuarantined()),
+      assertPageScope: async (url) => {
+        if (ctx.inputGuard && !ctx.inputGuard.isStable()) throw namedError('conversation_scope_mismatch');
+        if (ctx.inputScope && (url || !ctx.inputGuard)) {
+          getProviderDescriptor(this.adapter.id).location.assertPageScope(url ?? await this.getUrl(), ctx.inputScope);
+        }
+      },
       evalScript: (fn, args = {}) => this.evalScript(fn, args),
       clickRect: (rect, beforeInput) => this.clickRect(rect, beforeInput),
       emitProgress: (patch) => this.emitProgress(patch),

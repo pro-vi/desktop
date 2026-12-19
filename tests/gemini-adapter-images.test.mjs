@@ -392,6 +392,173 @@ test('gemini images: a tool turned off by an upload or by typing stops the send'
   assert.equal(typing.state.sent, 0);
 });
 
+for (const [description, start, served, expected] of [
+  ['default account', '/app', '/app/abcdef1010101010', '/app/abcdef1010101010'],
+  ['numbered account', '/u/2/app', '/u/2/app/abcdef1010101010?view=detail#top', '/u/2/app/abcdef1010101010'],
+  ['unassigned chat', '/app', '/app', null],
+  ['different account', '/u/2/app', '/u/1/app/abcdef1010101010', null],
+  ['unrelated page', '/app', 'https://example.org/app/abcdef1010101010', null]
+]) {
+  test('gemini images: text-only response preserves only its own chat URL on the ' + description, async () => {
+    const site = 'https://gemini.google.com';
+    const answerText = 'What color should it be?';
+    const { page, state } = makeImagePage({ timeline: [DRAWING, { stop: false, idle: true, progress: null, text: answerText }] });
+    page.url = site + start;
+    const click = page.mouseUp.bind(page);
+    page.mouseUp = async (...args) => {
+      await click(...args);
+      if (state.sent) page.url = new URL(served, site).href;
+    };
+    await assert.rejects(draw(page), (error) => {
+      assert.equal(error.code, 'image_not_generated');
+      assert.equal(error.data.answerText, answerText);
+      assert.equal(error.data.conversationUrl ?? null, expected && site + expected);
+      return true;
+    });
+    assert.equal(state.sent, 1);
+    assert.equal(state.captures.length, 0);
+  });
+}
+
+test('gemini images: a new tab still on the blank page opens the requested account slot', async () => {
+  const { page, state } = makeImagePage({ imageTool: true, timeline: [{ stop: false, idle: true, text: 'Which color?' }] });
+  page.url = 'about:blank';
+  await assert.rejects(draw(page, { expectedProfileScopeId: 'profile-main:acct-2' }), { code: 'image_not_generated' });
+  assert.deepEqual(page.navigations, ['https://gemini.google.com/u/2/app']);
+  assert.equal(state.sent, 1);
+});
+
+for (const stage of ['uploading_files', 'typing_prompt']) {
+  test('gemini images: check the account before ' + stage, async () => {
+    const { page, state } = makeImagePage({ imageTool: true });
+    page.url = 'https://gemini.google.com/u/2/app';
+    const file = path.join(await outDir(), 'example.txt');
+    await fs.writeFile(file, 'fixture');
+    let changed = false;
+    await assert.rejects(draw(page, {
+      expectedProfileScopeId: 'profile-main:acct-2',
+      attachments: stage === 'uploading_files' ? [file] : [],
+      onProgress: async ({ phase }) => {
+        if (phase !== stage) return;
+        changed = true;
+        page.url = 'https://gemini.google.com/u/1/app';
+      }
+    }), { code: 'conversation_scope_mismatch' });
+    assert.equal(changed, true);
+    assert.equal(state.sent, 0);
+    assert.equal(state.composerText, '');
+    assert.deepEqual(state.chips, []);
+  });
+}
+
+for (const stage of ['sending', 'moveMouse', 'mouseDown']) {
+  test('gemini images: an account switch during ' + stage + ' prevents a send', async () => {
+    const { page, state } = makeImagePage({ imageTool: true });
+    page.url = 'https://gemini.google.com/u/2/app';
+    let sending = false;
+    const switchAccount = () => { page.url = 'https://gemini.google.com/u/1/app'; };
+    if (stage !== 'sending') {
+      const input = page[stage].bind(page);
+      page[stage] = async (...args) => {
+        await input(...args);
+        if (sending) switchAccount();
+      };
+    }
+    await assert.rejects(draw(page, {
+      expectedProfileScopeId: 'profile-main:acct-2',
+      onProgress: async ({ phase }) => {
+        if (phase !== 'sending') return;
+        sending = true;
+        if (stage === 'sending') switchAccount();
+      }
+    }), { code: 'conversation_scope_mismatch' });
+    assert(sending);
+    assert.equal(state.sent, 0);
+  });
+}
+
+test('gemini images: a fresh unpinned request stays in the account slot that showed its composer', async () => {
+  const { page, state } = makeImagePage({ imageTool: true });
+  page.url = 'https://gemini.google.com/u/2/app';
+  await assert.rejects(draw(page, {
+    onProgress: async ({ phase }) => {
+      if (phase === 'typing_prompt') page.url = 'https://gemini.google.com/u/1/app';
+    }
+  }), { code: 'conversation_scope_mismatch' });
+  assertNothingTyped(state);
+});
+
+test('gemini images: an account change just before the browser receives files rejects the upload', async () => {
+  const { page, state } = makeImagePage({ imageTool: true });
+  const file = path.join(await outDir(), 'example.txt');
+  await fs.writeFile(file, 'fixture');
+  page.url = 'https://gemini.google.com/u/2/app';
+  const evaluate = page.evaluate;
+  let changed = false;
+  page.evaluate = (script) => {
+    if (script.includes('input.files = transfer.files')) {
+      changed = true;
+      page.url = 'https://gemini.google.com/u/1/app';
+    }
+    return evaluate(script);
+  };
+  await assert.rejects(draw(page, { attachments: [file], expectedProfileScopeId: 'profile-main:acct-2' }),
+    { code: 'conversation_scope_mismatch' });
+  assert(changed);
+  assert.deepEqual(state.chips, []);
+  assertNothingTyped(state);
+});
+
+for (const stage of ['focus', 'backspace', 'newline']) {
+  test('gemini images: a slot change at ' + stage + ' prevents further composer input', async () => {
+    const { page, state } = makeImagePage({ imageTool: true });
+    page.url = 'https://gemini.google.com/u/2/app';
+    const initial = page.url;
+    const change = () => { page.url = 'https://gemini.google.com/u/1/app'; };
+    const moved = page.moveMouse;
+    page.moveMouse = async (...args) => {
+      await moved(...args);
+      if (stage === 'focus') change();
+    };
+    const sentKey = page.sendKey;
+    const writes = [];
+    page.sendKey = async (key, options) => {
+      if (page.url !== initial) writes.push(key);
+      if (key === 'Enter' && options?.modifiers?.includes('shift')) state.composerText += '\n';
+      else await sentKey(key, options);
+      if (stage === 'backspace' && key === 'Backspace') change();
+    };
+    const insert = page.insertText;
+    page.insertText = async (text) => {
+      if (page.url !== initial) writes.push('text');
+      await insert(text);
+    };
+    await assert.rejects(draw(page, {
+      prompt: 'red\nbicycle',
+      expectedProfileScopeId: 'profile-main:acct-2',
+      recordSubmission: async () => { if (stage === 'newline') change(); }
+    }), { code: 'conversation_scope_mismatch' });
+    assert.notEqual(page.url, initial);
+    assert.deepEqual(writes, []);
+    assert.equal(state.sent, 0);
+  });
+}
+
+test('gemini images: a tab change after the download cannot replace the answer URL', async () => {
+  const { page, state } = makeImagePage({ imageTool: true });
+  const original = 'https://gemini.google.com/u/2/app/abcdef1234567890';
+  page.url = 'https://gemini.google.com/u/2/app';
+  const send = page.mouseUp.bind(page);
+  page.mouseUp = async (...args) => {
+    await send(...args);
+    if (state.sent) page.url = state.saves.length ? 'https://gemini.google.com/u/1/app/abcdeffedcba1234' : original;
+  };
+  const result = await draw(page);
+  assert.equal(state.saves.length, 1);
+  assert.notEqual(page.url, original);
+  assert.equal(result.meta.conversationUrl, original);
+});
+
 test('gemini images: the download window starts after the hover reveals the control', async () => {
   const { state, page } = makeImagePage({
     ui: 'angular',

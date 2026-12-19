@@ -79,15 +79,13 @@ function accountSlot(pathname) {
   return pathname.match(/^\/u\/(\d+)(?:\/|$)/)?.[1] ?? null;
 }
 
-export function freshChatUrl(currentUrl = null) {
-  if (currentUrl) {
-    try {
-      const parsed = parseUrl(currentUrl, { field: 'currentUrl' });
-      const slot = accountSlot(parsed.pathname);
-      if (slot) return `https://${GEMINI_HOST}/u/${slot}/app`;
-    } catch {}
-  }
-  return `https://${GEMINI_HOST}/app`;
+export function freshChatUrl(currentUrl = null, fallbackScope = null) {
+  let page = null;
+  try { page = parseUrl(currentUrl, { field: 'currentUrl' }); } catch {}
+  // A newly opened tab can still be blank. Only use the requested slot
+  // until the page itself identifies one.
+  const slot = page ? accountSlot(page.pathname) : ACCT_SCOPE_PATTERN.exec(fallbackScope || '')?.[2];
+  return slot ? `https://${GEMINI_HOST}/u/${slot}/app` : `https://${GEMINI_HOST}/app`;
 }
 
 export function decodeGeminiLocation(input) {
@@ -134,6 +132,20 @@ export function providerConversationIdFromLocation(location) {
 
 export function canonicalProfileScopeId(location, { profileNamespace = 'profile-main' } = {}) {
   const canonical = locationFromConversationUrl(conversationUrlForLocation(location));
+  return scopeForSlot(canonical.accountIndex, profileNamespace);
+}
+
+function pageSlot(url) {
+  const page = parseUrl(url, { field: 'currentUrl' });
+  if (!page) throw scopeError('conversation_not_served');
+  return Number(accountSlot(page.pathname) ?? 0);
+}
+
+function profileScopeForPage(url, profileNamespace) {
+  return scopeForSlot(pageSlot(url), profileNamespace);
+}
+
+function scopeForSlot(accountIndex, profileNamespace) {
   const raw = String(profileNamespace || '').trim();
   if (FOREIGN_SCOPE_PATTERN.test(raw)) {
     throw scopeError('foreign_provider_scope', { profileScopeId: raw });
@@ -141,16 +153,16 @@ export function canonicalProfileScopeId(location, { profileNamespace = 'profile-
   const existing = ACCT_SCOPE_PATTERN.exec(raw);
   if (existing) {
     const slot = Number(existing[2]);
-    if (slot !== canonical.accountIndex) {
+    if (slot !== accountIndex) {
       throw scopeError('account_slot_mismatch', {
         profileScopeId: raw,
-        expectedAccountIndex: canonical.accountIndex,
+        expectedAccountIndex: accountIndex,
         actualAccountIndex: slot
       });
     }
     return raw;
   }
-  return `${raw}:acct-${canonical.accountIndex}`;
+  return `${raw}:acct-${accountIndex}`;
 }
 
 export function assertLocationMatchesScope(location, profileScopeId) {
@@ -159,9 +171,7 @@ export function assertLocationMatchesScope(location, profileScopeId) {
 }
 
 function assertPageScope(url, profileScopeId) {
-  const page = parseUrl(url, { field: 'currentUrl' });
-  if (!page) throw scopeError('conversation_not_served');
-  assertAccountScope(Number(accountSlot(page.pathname) ?? 0), profileScopeId);
+  assertAccountScope(pageSlot(url), profileScopeId);
 }
 
 function assertAccountScope(accountIndex, profileScopeId) {
@@ -225,6 +235,7 @@ export const geminiLocation = Object.freeze({
   freshChatUrl,
   providerConversationIdFromLocation,
   canonicalProfileScopeId,
+  profileScopeForPage,
   assertLocationMatchesScope,
   assertPageScope,
   resolveLocation: resolveGeminiLocation,

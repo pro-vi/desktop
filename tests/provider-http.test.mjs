@@ -341,15 +341,15 @@ test('oneshot-http: a refusal after Kimi took the prompt says so and keeps its s
 });
 
 // A Gemini tab beside ChatGPT's default tab, each with its own controller.
-async function startWithGemini(t, { gemini, chatgpt = null, geminiTab = true }) {
+async function startWithGemini(t, { gemini, chatgpt = null, geminiTab = true, transcriptQuery = null }) {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-oneshot-image-http-'));
   const listed = [
     { id: 't0', key: 'default', vendorId: 'chatgpt', vendorName: 'ChatGPT' },
     ...(geminiTab ? [{ id: 'tg', key: 'gemini-images', vendorId: 'gemini', vendorName: 'Gemini' }] : [])
   ];
   const opened = [];
-  const open = async ({ key, vendorId }) => {
-    opened.push(vendorId);
+  const open = async ({ key, vendorId, url }) => {
+    opened.push({ vendorId, url });
     return listed.find((tab) => tab.key === key)?.id || (vendorId === 'gemini' ? 'tg' : 't0');
   };
   const tabs = {
@@ -364,6 +364,7 @@ async function startWithGemini(t, { gemini, chatgpt = null, geminiTab = true }) 
     port: 0,
     token: 'secret',
     tabs,
+    transcriptQuery,
     vendors: [...VENDORS, { id: 'gemini', name: 'Gemini', url: 'https://gemini.google.com/', status: 'supported' }],
     defaultTabId: 't0',
     serverId: 'sid-test',
@@ -457,6 +458,84 @@ test('oneshot-http: a text answer in place of an image keeps its text in the run
   assert.equal(run.imageDebug.answerText, answerText);
   assert.equal(run.conversationUrl, 'https://gemini.google.com/app/abc');
 });
+
+test('Gemini image runs never substitute a later tab URL for an unassigned answer', async (t) => {
+  const gemini = engineController(async ({ imageOutDir }) => {
+    const name = 'Gemini_Generated_Image_a.jpeg';
+    const file = path.join(imageOutDir, name);
+    const bytes = Buffer.from('synthetic jpeg');
+    await fs.writeFile(file, bytes);
+    const result = imageResult({ images: [{ path: file, name, mime: 'image/jpeg', bytes: bytes.length, sha256: 'a'.repeat(64), width: 16, height: 16 }] });
+    result.meta.conversationUrl = null;
+    return result;
+  });
+  gemini.getUrl = async () => 'https://gemini.google.com/u/1/app/1111111111111111';
+  const { port } = await startWithGemini(t, { gemini });
+  const post = (pth, body) => req({ port, method: 'POST', pth, body });
+  const response = await post('/query', { prompt: 'A bicycle', vendorId: 'gemini', key: 'gemini-images', imageGeneration: true });
+  assert.equal(response.status, 200);
+  const run = (await post('/runs/get', { runId: response.data.runId })).data.run;
+  assert.equal(run.status, 'success');
+  assert.equal(run.conversationUrl, null);
+  assert.equal(run.completionReceipt.conversationUrl, null);
+});
+
+test('Gemini image retry keeps the account but does not continue a text-only answer', async (t) => {
+  const conversationUrl = 'https://gemini.google.com/u/2/app/abcdef1010101010';
+  const gemini = engineController(async () => {
+    const error = new Error('image_not_generated');
+    error.data = { answerText: 'Which color?', conversationUrl };
+    throw error;
+  });
+  const { port, opened, stateDir } = await startWithGemini(t, { gemini });
+  const post = (pth, body) => req({ port, method: 'POST', pth, body });
+  const first = await post('/query', { prompt: 'A bicycle', vendorId: 'gemini', key: 'gemini-images', imageGeneration: true });
+  assert.equal(first.data.error, 'image_not_generated');
+  const [original] = (await post('/runs/list', {})).data.runs;
+  assert.equal(original.conversationUrl, conversationUrl);
+  assert.equal(gemini.calls.query.length, 1);
+  const retry = await post('/runs/retry', { runId: original.id, confirmResend: true });
+  assert.equal(retry.data.error, 'image_not_generated');
+  assert.equal(gemini.calls.query.length, 2);
+  const [, replay] = gemini.calls.query;
+  assert.equal(replay.imageGeneration, true);
+  assert.equal(replay.prompt, 'A bicycle');
+  assert.equal(replay.chatUrl, undefined);
+  assert.equal(replay.expectedProfileScopeId, 'profile-main:acct-2');
+  assert.deepEqual(opened.at(-1), { vendorId: 'gemini', url: 'https://gemini.google.com/u/2/app' });
+  const retried = (await post('/runs/list', {})).data.runs.find((run) => run.retryOf === original.id);
+  const record = JSON.parse(await fs.readFile(path.join(stateDir, 'runs', retried.id + '.json'), 'utf8'));
+  assert.equal(record.logicalRequest.profileScopeId, 'profile-main:acct-2');
+});
+
+for (const [source, scope] of [['requested', 'profile-work:acct-2'], ['observed', 'profile-main:acct-2']]) {
+  test('Gemini image retry uses the ' + source + ' slot when no chat ID was assigned', async (t) => {
+    const gemini = engineController(async ({ recordSubmission }) => {
+      if (source === 'observed') {
+        await recordSubmission('unknown', scope);
+        await recordSubmission('submitted');
+      }
+      const error = new Error('image_not_generated');
+      error.data = { answerText: 'Which color?' };
+      throw error;
+    });
+    // Include HTTP's submission wrapper when the controller doesn't track its own mutations.
+    const transcriptQuery = { onMutationStart: async () => {} };
+    const { port, opened } = await startWithGemini(t, { gemini, transcriptQuery });
+    const post = (pth, body) => req({ port, method: 'POST', pth, body });
+    const response = await post('/query', {
+      prompt: 'A bicycle', vendorId: 'gemini', key: 'gemini-images', imageGeneration: true,
+      ...(source === 'requested' ? { profileScopeId: scope } : {})
+    });
+    assert.equal(response.data.error, 'image_not_generated');
+    const [original] = (await post('/runs/list', {})).data.runs;
+    assert.equal(original.conversationUrl, null);
+    const retry = await post('/runs/retry', { runId: original.id, confirmResend: true });
+    assert.equal(retry.data.error, 'image_not_generated');
+    assert.equal(opened.at(-1).url, 'https://gemini.google.com/u/2/app');
+    assert.equal(gemini.calls.query.at(-1).expectedProfileScopeId, scope);
+  });
+}
 
 test('oneshot-http: a latest-image download on a Gemini tab is refused, and a ChatGPT image query gets no image folder', async (t) => {
   const gemini = engineController(async () => assert.fail('no query expected'));

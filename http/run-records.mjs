@@ -98,8 +98,14 @@ export function createRunRecords({
   // A producer's send evidence goes straight to the store: run summaries leave
   // `submission` out, so a runs-changed event would show nothing new. A
   // finished run takes no write, and its producer must not send.
-  const runSubmissionRecorder = (runId) => async (state) => {
-    const saved = await runStore.patch(runId, { submission: state });
+  const runSubmissionRecorder = (runId) => async (state, inputScope) => {
+    // Persist the sending slot with the first gesture, even if no chat URL
+    // materializes or the page moves while the answer is being saved.
+    const request = inputScope && state === 'unknown' ? runStore.get(runId)?.logicalRequest : null;
+    const saved = await runStore.patch(runId, {
+      submission: state,
+      ...(request ? { logicalRequest: { ...request, profileScopeId: inputScope } } : {})
+    });
     if (saved?.finishedAt) throw new Error('run_finished');
   };
 

@@ -238,6 +238,9 @@ export function readAttachments(a, h) {
 }
 
 export function injectFiles(a, h) {
+  if (a.expectedPage && location.origin + location.pathname !== a.expectedPage) {
+    return { ok: false, reason: 'conversation_scope_mismatch' };
+  }
   const inputs = h.all(a.fileInput).filter((node) => String(node.getAttribute('type') || '').toLowerCase() === 'file');
   if (!inputs.length) return { ok: false, reason: 'file_input_not_found' };
   const input = inputs[inputs.length - 1];

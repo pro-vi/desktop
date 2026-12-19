@@ -7,6 +7,7 @@ import { getBundle } from '../bundle-store.mjs';
 import { CONTEXT_LIMIT_CAPS, prepareQueryContext } from '../context-packer.mjs';
 import { identityFromOwnedLocation } from '../conversation-identity.mjs';
 import { locationFromConversationUrl } from '../provider-location.mjs';
+import { getProviderDescriptor } from '../providers/descriptors.mjs';
 import {
   legacySubmissionFromStage,
   savedRunSubmission,
@@ -361,9 +362,9 @@ export async function withSubmissionMutationTracking({
       expectedDocumentUrl: trimOrNull(urlCandidate) || trimOrNull(documentUrl) || null
     }).catch(() => {});
   };
-  const wrappedRecordSubmission = async (state) => {
+  const wrappedRecordSubmission = async (state, inputScope) => {
     if (typeof baseRecordSubmission === 'function') {
-      await baseRecordSubmission(state);
+      await baseRecordSubmission(state, inputScope);
     }
     if (state && state !== 'not-submitted') {
       await ensureMutationStarted();
@@ -530,9 +531,11 @@ export function createQueryRun({
         durableObservation: true
       }));
       noteProviderReturned(op);
-      const servedUrl = extractConversationUrl(queryResult?.meta?.conversationUrl) || (typeof controller.getUrl === 'function'
-        ? await controller.getUrl().catch(() => savedConversationUrl || null)
-        : savedConversationUrl || null);
+      const answerUrl = queryResult?.meta?.conversationUrl;
+      const servedUrl = !isChatGpt && imageGeneration && answerUrl === null ? null
+        : extractConversationUrl(answerUrl) || (typeof controller.getUrl === 'function'
+          ? await controller.getUrl().catch(() => savedConversationUrl || null)
+          : savedConversationUrl || null);
       return { result: queryResult, conversationUrl: servedUrl };
     });
     const result = execution.result;
@@ -748,9 +751,21 @@ export function createQueryRun({
     const liveContinuationUrl = trimOrNull(original?.logicalRequest?.chatUrl);
     const persistKeyLocationForRun = !imageGeneration;
     const originalProjectUrl = original.projectUrl || savedMeta?.projectUrl || null;
-    const originalConversationUrl = hasLiveContinuation
+    let initialTabUrl = null;
+    let retryProfileScopeId = resolveOptionalProfileScope(original.logicalRequest?.profileScopeId);
+    let retryConversationUrl = hasLiveContinuation
       ? liveContinuationUrl
       : original.conversationUrl || (imageGeneration ? null : savedMeta?.conversationUrl || null);
+    // A saved image response is useful for inspection. Replaying the prompt
+    // starts a fresh Gemini chat and must stay in the original account.
+    if (imageGeneration && original.vendorId === 'gemini') {
+      const { location } = getProviderDescriptor('gemini');
+      if (!retryProfileScopeId && retryConversationUrl) {
+        retryProfileScopeId = location.profileScopeForPage(retryConversationUrl, 'profile-main');
+      }
+      initialTabUrl = location.freshChatUrl(null, retryProfileScopeId);
+      retryConversationUrl = null;
+    }
     const storedPickerIntent = original.logicalRequest?.pickerIntent
       ? parsePickerRequest({ pickerIntent: original.logicalRequest.pickerIntent })
       : parsePickerRequest({
@@ -835,10 +850,11 @@ export function createQueryRun({
     let detachedRetryStarted = false;
     try {
       tabId = await resolveRunTab({
+        initialTabUrl,
         run: {
           ...original,
           projectUrl: originalProjectUrl,
-          conversationUrl: originalConversationUrl,
+          conversationUrl: retryConversationUrl,
           modeIntent: retryModeIntent,
           modelIntent: originalModelIntent,
           pickerIntent: retryPickerIntent,
@@ -879,12 +895,13 @@ export function createQueryRun({
         projectUrl: originalProjectUrl,
         modeIntent: retryModeIntent,
         modelIntent: originalModelIntent,
-        conversationUrl: originalConversationUrl,
+        conversationUrl: retryConversationUrl,
         promptPreview: op.promptPreview,
         startedAt: op.startedAt,
         retryOf: original.id,
         logicalRequest: {
           ...(original.logicalRequest || {}),
+          ...(retryProfileScopeId ? { profileScopeId: retryProfileScopeId } : {}),
           source,
           fireAndForget: !!fireAndForget,
           timeoutMs: effectiveTimeoutMs,
@@ -920,7 +937,7 @@ export function createQueryRun({
         projectUrl: originalProjectUrl,
         modeIntent: retryModeIntent,
         modelIntent: originalModelIntent,
-        conversationUrl: originalConversationUrl,
+        conversationUrl: retryConversationUrl,
         persistKeyLocation: persistKeyLocationForRun,
         ...(nextKind === 'research'
           ? { researchMeta: defaultResearchMeta({ tabId, outputDir }) }
@@ -929,13 +946,9 @@ export function createQueryRun({
       const controller = tabs.getControllerById(tabId);
       const effectiveVendorId = normalizeVendorToken(tabMeta?.vendorId || original.vendorId || 'chatgpt');
       const isChatGpt = effectiveVendorId === 'chatgpt';
-      const retryProfileScopeId = resolveOptionalProfileScope(original.logicalRequest?.profileScopeId);
-      const retryTargetConversationUrl =
-        originalConversationUrl ||
-        (!isChatGpt ? trimOrNull(original.logicalRequest?.chatUrl) : null) ||
-        null;
+      const retryTargetConversationUrl = retryConversationUrl ||
+        (!isChatGpt && !imageGeneration ? trimOrNull(original.logicalRequest?.chatUrl) : null);
       const executeRetry = async () => {
-        const imageGeneration = !!original.logicalRequest?.imageGeneration;
         if (nextKind === 'research') {
           return await executeResearchFlow({
             op,
