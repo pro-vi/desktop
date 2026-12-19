@@ -10574,7 +10574,7 @@ test('http-api: a run without a provider answer ID can sync its chat but cannot 
     port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId: query.data.runId }
   });
   assert.equal(saved.data.run.status, 'success');
-  assert.deepEqual(saved.data.run.outputManifest.transcript, { state: 'failed', reason: 'answer_turn_unverified' });
+  assert.deepEqual(saved.data.run.outputManifest.transcript, { state: 'failed', reason: 'answer_turn_unverified', providerMessageId: null });
   assert.equal(query.data.transcript.snapshotPath, undefined);
 });
 
@@ -10596,6 +10596,7 @@ test('http-api: transcript publication is answer-anchored and explicit about eve
     return transcript?.state === 'failed' ? transcript : null;
   });
   assert.equal(absent.reason, 'answer_turn_absent');
+  assert.equal(absent.providerMessageId, 'message-2');
   assert.equal(absent.snapshotPath, undefined);
 
   // Publication still in flight: the record shows its durable `pending`
@@ -10770,7 +10771,7 @@ test('http-api: a query result that reports a missing prompt line keeps it on th
 
 test('http-api: a mode recheck verifies a finished unverified run from its saved answer identity', async (t) => {
   const conversationUrl = 'https://chatgpt.com/c/recheck-conversation';
-  const seedRun = async (stateDir, id, { modeIntent = 'extended-pro', modeVerification = 'unverified', preSendProviderMessageId = 'prompt-before', readFailures = null } = {}) => {
+  const seedRun = async (stateDir, id, { modeIntent = 'extended-pro', modeVerification = 'unverified', preSendProviderMessageId = 'prompt-before', readFailures = null, transcript = null } = {}) => {
     const dir = path.join(stateDir, 'artifacts', 'runs', id);
     await fs.mkdir(dir, { recursive: true });
     const responsePath = path.join(dir, 'assistant_response.md');
@@ -10798,7 +10799,7 @@ test('http-api: a mode recheck verifies a finished unverified run from its saved
       startedAt: Date.now() - 2000,
       finishedAt: Date.now() - 1000,
       responseDebug: { version: 1, providerMessageId: 'answer-message', preSendProviderMessageId },
-      outputManifest: { dir, responsePath, metadataPath, ...modeFields },
+      outputManifest: { dir, responsePath, metadataPath, ...modeFields, ...(transcript ? { transcript } : {}) },
       completionReceipt: { version: 1, kind: 'assistant-response', responsePath, metadataPath, artifactIds: [], responseSha256: 'a'.repeat(64), conversationUrl, capturedAt: Date.now() - 1000 }
     }));
     return { metadataPath, runPath: path.join(stateDir, 'runs', `${id}.json`) };
@@ -10838,6 +10839,33 @@ test('http-api: a mode recheck verifies a finished unverified run from its saved
     return { navigations, reads, recheck: async (runId) => await req({ port, token: 'secret', method: 'POST', pth: '/runs/recheck-mode', body: { runId } }), get: async (runId) => await req({ port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId } }) };
   };
   const evidence = (modelSlug) => ({ responseModeEvidence: { source: 'response_metadata', conversationId: 'recheck-conversation', providerMessageId: 'answer-message', modelSlug, resolvedModelSlug: null, requestedModelSlug: null }, unverifiedReason: 'model_slug_unrecognized' });
+
+  await t.test('a recovered answer takes precedence over the last page read', async (t) => {
+    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-recovered-mode-'));
+    t.after(() => fs.rm(stateDir, { recursive: true, force: true }));
+    const transcript = { state: 'ready', providerMessageId: 'recovered-answer' };
+    await seedRun(stateDir, 'recovered', { transcript, preSendProviderMessageId: 'answer-message' });
+    const api = await startWith(t, stateDir, async () => {
+      const observed = evidence('gpt-5-6-pro');
+      observed.responseModeEvidence.providerMessageId = transcript.providerMessageId;
+      return observed;
+    });
+    const response = await api.recheck('recovered');
+    assert.equal(response.res.status, 200);
+    assert.equal(response.data.modeVerification, 'observed');
+    assert.deepEqual(api.reads, [{ conversationUrl, providerMessageId: 'recovered-answer', servedUrl: conversationUrl }]);
+  });
+
+  await t.test('an explicitly unidentified reply cannot reuse a stale debug turn', async (t) => {
+    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-missing-mode-'));
+    t.after(() => fs.rm(stateDir, { recursive: true, force: true }));
+    await seedRun(stateDir, 'unidentified', { transcript: { state: 'pending', providerMessageId: null } });
+    const api = await startWith(t, stateDir, async () => evidence('gpt-5-6-pro'));
+    const response = await api.recheck('unidentified');
+    assert.equal(response.res.status, 409);
+    assert.equal(response.data.error, 'run_answer_identity_missing');
+    assert.deepEqual(api.reads, []);
+  });
 
   await t.test('a recheck keeps the failed reads the run recorded when it completed', async (t) => {
     const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-mode-recheck-'));
@@ -11168,6 +11196,19 @@ async function failedSyncRun(t, controller, body = {}) {
   const saved = JSON.parse(await fs.readFile(path.join(stateDir, 'runs', `${runs[0].id}.json`), 'utf8'));
   return { response, run: runs[0], saved, outcome: status.runtime.lastOutcomes[0], usage };
 }
+
+test('http-api: staging failure after possible input reports the same uncertainty as the saved run', async (t) => {
+  const controller = failingQueryController('prompt_staging_failed', {
+    failureStep: 'send', failureSubmission: 'unknown',
+    data: { firstDifference: { at: 2, line: 1, expected: 'probe' } }
+  });
+  const { response, saved } = await failedSyncRun(t, controller);
+  assert.equal(response.res.status, 409);
+  assert.equal(response.data.failure.submission, 'unknown');
+  assert.equal(response.data.detail, saved.detail);
+  assert.doesNotMatch(response.data.detail, /No prompt was sent/);
+  assert.match(response.data.detail, /on line 1/);
+});
 
 test('http-api: a run that ends on a stamped error records its failure, and its label and detail claim nothing was sent only with not-submitted', async (t) => {
   const cases = [

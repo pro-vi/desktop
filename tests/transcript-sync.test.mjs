@@ -192,8 +192,7 @@ test('transcript capture port: recreation, navigation, and capture share one exc
     v2: true,
     preferBackend: true,
     identity: input.identity,
-    maxCaptureBytes: 123_456,
-    alreadyExclusive: true
+    maxCaptureBytes: 123_456
   });
 });
 
