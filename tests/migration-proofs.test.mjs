@@ -17,6 +17,7 @@ import { evaluateChatGptAnchor } from '../chatgpt-compatibility-resolver.mjs';
 import { normalizePersistedChatGptKeyMeta, resolveChatGptChatProfile } from '../chatgpt-mode-intent.mjs';
 import { MODE_READ_LIMIT, modeIntentForResponseModeEvidence } from '../chatgpt-response-mode.mjs';
 import { readChatGptResponseMetadataFromPage } from '../providers/chatgpt/response-metadata.mjs';
+import { attachFiles } from '../providers/chatgpt/send.mjs';
 import { ChromeCdpBrowserBackend } from '../chrome-cdp-backend.mjs';
 import {
   freshRunAttempt,
@@ -650,6 +651,50 @@ test('Stop at the first owned URL settles the new conversation as uncertain', as
     }
   }), (err) => err.message === 'query_aborted' && err.failureSubmission === 'submitted');
   assert.deepEqual(events, [['profile-work', assigned], 'stop', 'submission_uncertain']);
+});
+
+test('ChatGPT matches each requested file to a distinct visible attachment', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-chip-match-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const files = ['a.txt', 'data.txt'].map((name) => path.join(dir, name));
+  for (const file of files) await fs.writeFile(file, 'fixture');
+  for (const { label, shown, valid } of [
+    { label: 'two distinct attachments', shown: ['data.txt', 'a.txt'], valid: true },
+    { label: 'two unnamed previews with separate removal controls', shown: ['', ''], valid: true },
+    { label: 'one unnamed preview with two actions', shown: [''], valid: false },
+    { label: 'only the longer filename', shown: ['data.txt'], valid: false },
+    { label: 'two copies of the same filename', shown: ['data.txt', 'data.txt'], valid: false },
+    { label: 'an extra attachment from another draft', shown: ['a.txt', 'data.txt', 'extra.txt'], valid: false },
+    { label: 'unrelated attachments', shown: ['other.txt', 'foreign.txt'], valid: false }
+  ]) {
+    await t.test(label, async (t) => {
+      t.mock.timers.enable({ apis: ['Date'], now: 1_000 });
+      const browser = createChatGptVmPage({
+        render: () => shown.map((name) => makeNode('div', {
+          attrs: { 'data-testid': 'attachment' },
+          children: [
+            makeNode('div', { attrs: { 'data-testid': 'file-name' }, text: name }),
+            makeNode('button', { attrs: { 'aria-label': 'Remove file' } }),
+            makeNode('button', { attrs: { 'aria-label': 'Preview' } })
+          ]
+        }))
+      });
+      const page = {
+        selectors: SELECTORS,
+        runCompatibilityCapability: (_id, operation) => operation(),
+        async eval(script) {
+          if (script.includes('upload_menu_item_visible')) return { action: 'file_input_ready' };
+          if (script.includes('const fileData =')) return { ok: true, count: files.length };
+          const status = await browser.evaluate(script);
+          t.mock.timers.tick(30_001);
+          return status;
+        }
+      };
+      const attempt = attachFiles(page, { progress() {}, throwIfStopRequested() {} }, files);
+      if (valid) await attempt;
+      else await assert.rejects(attempt, /attachment_upload_stalled/);
+    });
+  }
 });
 
 test('the production ChatGPT controller binds dispatch, mutation and qualified reply to one attempt', async () => {

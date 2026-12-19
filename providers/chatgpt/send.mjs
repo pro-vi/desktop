@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { matchAttachments } from '../../provider-core.mjs';
 import {
   HOST_DOM_COLLECTION_HELPERS_JS,
   buildFindChatGptPromptScript,
@@ -1129,8 +1130,7 @@ async function attachFilesImpl(page, run, files, diagnostics) {
   }
 
   // Wait for file upload to complete or detect/dismiss error dialogs.
-  const sendSel = JSON.stringify(page.selectors.sendButton);
-  const expectedNamesJson = JSON.stringify(expectedNames);
+  const expected = expectedNames.map((name) => ({ name }));
   const deadline = Date.now() + 30_000;
   diagnostics.stage = 'wait_upload';
   let lastStatus = null;
@@ -1138,7 +1138,7 @@ async function attachFilesImpl(page, run, files, diagnostics) {
   while (Date.now() < deadline) {
     run.throwIfStopRequested();
     await sleep(500);
-    const status = await page.eval(`(() => {
+    const observation = await page.eval(`(() => {
         ${buildFindChatGptPromptScript(page.selectors.promptTextarea, { defineVisible: true })}
         const prompt = findChatGptPrompt();
         const composerRoot =
@@ -1160,33 +1160,44 @@ async function attachFilesImpl(page, run, files, diagnostics) {
         }
 
         const root = composerRoot || document;
-        const send = Array.from(root.querySelectorAll(${sendSel})).find(visible) || Array.from(document.querySelectorAll(${sendSel})).find(visible);
-        const sendReady = send ? !send.disabled : false;
-        const expectedNames = ${expectedNamesJson};
-        const attachmentNodes = Array.from(root.querySelectorAll('[data-testid*="attachment" i], [data-testid*="file" i], [data-testid*="upload" i], [role="progressbar"], progress'));
-        const attachmentControlNodes = Array.from(root.querySelectorAll(
+        const attachmentNodes = Array.from(root.querySelectorAll('[data-testid*="attachment" i], [data-testid*="file" i], [data-testid*="upload" i], [role="progressbar"], progress')).filter(visible);
+        const removalControls = Array.from(root.querySelectorAll(
           '[aria-label*="remove" i], [aria-label*="delete" i], [data-testid*="attachment" i] button, [data-testid*="file" i] button'
-        )).filter(visible);
+        )).filter((node) => visible(node) && /remove|delete/i.test(node.getAttribute('aria-label') || node.innerText || ''));
         const liveNodes = Array.from(root.querySelectorAll('[role="status"], [aria-live], [data-testid*="upload" i], [aria-label*="upload" i], [class*="upload" i], [class*="progress" i]'));
-        const attachmentText = attachmentNodes
-          .map((n) => (n?.innerText || n?.textContent || '').trim())
-          .filter(Boolean)
-          .join(' ');
+        // A tray, a file chip and its name can all match the selectors.
+        // Count each visible label once, even when its ancestors repeat it.
+        const labels = new Map();
+        for (const node of attachmentNodes) {
+          const text = (node.innerText || node.textContent || '').trim();
+          if (!text) continue;
+          labels.set(node, text);
+          for (let parent = node.parentElement; parent && parent !== root; parent = parent.parentElement) {
+            labels.delete(parent);
+          }
+        }
         const pendingText = [...attachmentNodes, ...liveNodes]
           .map((n) => (n?.innerText || n?.textContent || '').trim())
           .filter(Boolean)
           .join(' ');
         const pending = /upload|processing|analyz|pending|scanning|\b\d{1,3}%\b/i.test(pendingText);
         const errorText = /already uploaded|upload failed|failed to upload|couldn't upload|unsupported|too large|too many files/i.test(pendingText) ? pendingText : '';
-        const chipCount = attachmentNodes.length;
-        const attachmentControlCount = attachmentControlNodes.length;
-        const matchedNames = expectedNames.filter((name) => attachmentText.includes(name));
-        const done = !pending && (
-          matchedNames.length >= expectedNames.length ||
-          attachmentControlCount >= expectedNames.length
-        );
-        return { dismissed: false, done, pending, pendingText, dialogText, chipCount, attachmentControlCount, errorText, matchedNames };
+        return {
+          dismissed: false, pending, pendingText, dialogText, errorText,
+          chipCount: attachmentNodes.length,
+          attachmentControlCount: removalControls.length,
+          items: Array.from(labels.values(), (text) => ({ text }))
+        };
       })()`, { captureExceptions: true });
+    const match = matchAttachments(expected, { items: observation?.items });
+    // An unnamed preview (for example an image) can have only a Remove
+    // control. Controls cannot override contradictory filename evidence.
+    const unnamed = !observation?.items?.length && observation?.attachmentControlCount === expected.length;
+    const status = {
+      ...observation,
+      done: !observation?.dismissed && !observation?.pending && !observation?.errorText && (match.done || unnamed),
+      matchedNames: match.report.filter((file) => file.matchedBy).map((file) => file.name)
+    };
     lastStatus = status;
     const uploadSig = JSON.stringify({
       dismissed: !!status?.dismissed,
@@ -1243,7 +1254,7 @@ async function attachFilesImpl(page, run, files, diagnostics) {
           matchedNames: Array.isArray(status?.matchedNames) ? status.matchedNames : []
         }
       });
-      return;
+      return match.report;
     }
   }
   const err = new Error('attachment_upload_stalled');
