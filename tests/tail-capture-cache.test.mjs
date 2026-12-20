@@ -44,6 +44,25 @@ test('tail capture cache stores partial windows with null ordinal and windowOrdi
   assert.equal(cache.size(), 0);
 });
 
+test('ephemeral complete snapshots expire and cannot cross scopes or survive a forgotten source', () => {
+  let now = 0;
+  const cache = createTailCaptureCache({ ttlMs: 10, clock: () => now });
+  const identity = sampleIdentity();
+  const other = { ...identity, profileScopeId: 'other' };
+  const snapshot = { identity, turns: sampleTurns };
+  const entry = { identity, snapshot, sourceLifetimeId: 'life-1' };
+  assert.equal(cache.set({ ...entry, identity: other }).stored, false);
+  assert.equal(cache.set(entry).stored, true);
+  assert.equal(cache.get(identity).snapshot, snapshot);
+  assert.equal(cache.get(other), null);
+  now += 10;
+  assert.equal(cache.get(identity), null);
+  assert.equal(cache.set(entry).stored, true);
+  cache.invalidateLifetime('life-1');
+  assert.equal(cache.get(identity), null);
+  assert.equal(cache.set(entry).stored, false);
+});
+
 test('tail capture cache rejects stale generation, pending send, navigation drift, revoked lifetime, and secrets', () => {
   const cache = createTailCaptureCache();
   const identity = sampleIdentity();

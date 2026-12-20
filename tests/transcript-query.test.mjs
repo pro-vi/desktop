@@ -273,6 +273,17 @@ test('the privacy check runs on the source message before a search or preview ca
   assert.doesNotThrow(() => queryTranscript({ ...input, query: { search: 'User prompt' } }));
 });
 
+test('paging rechecks changed source text even when the object or identifier is reused', () => {
+  const input = makeConversation(1);
+  const turn = { ...input.turns[0] };
+  const read = t => queryTranscript({ ...input, turns: [t], query: { search: 'prompt' } });
+  assert.equal(read(turn).turns.length, 1);
+  const text = turn.text + 'x'.repeat(600) + ' https://files.oaiusercontent.com/example';
+  assert.throws(() => read({ ...turn, text }), /privacy_projection_forbidden/);
+  turn.text = text;
+  assert.throws(() => read(turn), /privacy_projection_forbidden/);
+});
+
 test('cursor_accepts_reordered_identical_roles and rejects mismatched roles or snapshot hashes', () => {
   const conv = makeConversation(5);
   const page1 = queryTranscript({

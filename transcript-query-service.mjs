@@ -27,8 +27,7 @@ import {
 import {
   matchesTurnRef,
   parseTranscriptQuery,
-  queryTranscript,
-  selectTranscriptQueryFileKeys
+  prepareTranscriptQuery
 } from './transcript-query.mjs';
 import { createTailCaptureCache } from './tail-capture-cache.mjs';
 
@@ -250,54 +249,44 @@ export function createTranscriptQueryService({
     return loaded[0];
   }
 
-  async function queryFromLoadedSnapshot({ identity, ref, snapshot, query, source }) {
+  async function queryWithDownloads(input, source, snapshot, capturedAt) {
+    const page = prepareTranscriptQuery({
+      ...input,
+      responseMetadata: {
+        identity: input.identity,
+        snapshot,
+        capturedAt,
+        liveSourceId: source?.id || null,
+        sourceKey: source?.key || null
+      }
+    });
+    return page.render(await buildLocalArtifactLookup(localArtifactIndex, page.fileKeys()));
+  }
+
+  function queryFromLoadedSnapshot({ identity, ref, snapshot, query, source }) {
     const projected = projectSnapshotToQueryModel(snapshot);
-    const queryInput = {
+    return queryWithDownloads({
       sourceKind: 'snapshot',
       identity,
       snapshotHash: projected.snapshotHash,
-      coverage: 'complete',
-      hasEarlierInSource: false,
-      hasLaterInSource: false,
       turns: projected.turns,
       filesStateByTurn: projected.filesStateByTurn,
       query
-    };
-    const selectedFileKeys = selectTranscriptQueryFileKeys(queryInput);
-    const localArtifactLookup = await buildLocalArtifactLookup(localArtifactIndex, selectedFileKeys);
-    const responseMetadata = {
-      identity,
-      snapshot: ref || null,
-      capturedAt: projected.capturedAt,
-      liveSourceId: source?.id || null,
-      sourceKey: source?.key || null
-    };
-    return queryTranscript({ ...queryInput, localArtifactLookup, responseMetadata });
+    }, source, ref || null, projected.capturedAt);
   }
 
-  async function queryFromTailEntry({ identity, entry, query, source }) {
-    const queryInput = {
+  function queryFromTailEntry({ identity, entry, query, source }) {
+    return queryWithDownloads({
       sourceKind: 'live-window',
       identity,
       captureGeneration: entry.captureGeneration,
       windowId: entry.windowId,
-      coverage: 'tail-only',
       hasEarlierInSource: entry.hasEarlier,
       hasLaterInSource: entry.hasLater,
       turns: entry.turns,
       filesStateByTurn: entry.filesStateByTurn,
       query
-    };
-    const selectedFileKeys = selectTranscriptQueryFileKeys(queryInput);
-    const localArtifactLookup = await buildLocalArtifactLookup(localArtifactIndex, selectedFileKeys);
-    const responseMetadata = {
-      identity,
-      snapshot: null,
-      capturedAt: entry.capturedAt,
-      liveSourceId: source?.id || null,
-      sourceKey: source?.key || null
-    };
-    return queryTranscript({ ...queryInput, localArtifactLookup, responseMetadata });
+    }, source, null, entry.capturedAt);
   }
 
   async function executeGuardedCapture({

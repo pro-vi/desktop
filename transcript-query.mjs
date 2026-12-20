@@ -371,6 +371,15 @@ function passageStart(text, matchStart, width, literalLength) {
   return start > 0 && text.codePointAt(start - 1) > 0xffff ? start + 1 : start;
 }
 
+// A pass belongs to the original text, never to a turn ID. The cache does
+// not keep the turn alive, and changing its text requires a fresh check.
+const checkedText = new WeakMap();
+function checkMessageText(turn) {
+  if (checkedText.get(turn) === turn.text) return;
+  assertNoForbiddenSecrets(turn.text, { field: 'turn.text' });
+  checkedText.set(turn, turn.text);
+}
+
 // Keep one page, its anchor and one lookahead. Scan each message from the
 // left even when paging backward so adjacent hits group the same way.
 function searchPassages(turns, { search, previewChars, direction, cursor, limit }) {
@@ -387,21 +396,21 @@ function searchPassages(turns, { search, previewChars, direction, cursor, limit 
     const turn = turns[i];
     // Older snapshots can contain a URL whose identifying prefix would
     // disappear from an excerpt. Check before matching, including on misses.
-    assertNoForbiddenSecrets(turn.text, { field: 'turn.text' });
+    checkMessageText(turn);
     const anchor = page.length ? undefined : cursor?.matchStart;
     const remaining = capacity - page.length;
     // Forward pages stop once full. For a backward page, keep only the
     // last matching offsets in a ring the size of the remaining page.
     const offsets = [];
     let count = 0;
-    pattern.lastIndex = 0;
+    // Forward continuation starts at a verified literal in this snapshot.
+    // A reverse page must group earlier matches from the start of the turn.
+    pattern.lastIndex = backward ? 0 : (anchor ?? 0);
     let match;
     while ((match = pattern.exec(turn.text))) {
-      if (backward || anchor === undefined || match.index >= anchor) {
-        offsets[count % remaining] = match.index;
-        count++;
-        if (backward ? match.index === anchor : count === remaining) break;
-      }
+      offsets[count % remaining] = match.index;
+      count++;
+      if (backward ? match.index === anchor : count === remaining) break;
       const start = passageStart(turn.text, match.index, previewChars, search.length);
       const end = endOffset(turn.text, start + previewChars);
       // Even overlapping matches need a new passage if they cross the
@@ -424,11 +433,12 @@ function projectTurnForResponse(turn, {
   filesStateByTurn,
   includeFiles,
   previewChars,
+  requestedStart,
   localLookup
 }) {
   const fullText = String(turn.text || '');
-  if (turn.matchStart === undefined) assertNoForbiddenSecrets(fullText, { field: 'turn.text' });
-  const textStart = turn.textStart ?? 0;
+  if (turn.matchStart === undefined) checkMessageText(turn);
+  const textStart = turn.textStart ?? requestedStart ?? 0;
   const remaining = fullText.slice(textStart);
   const text = previewChars === null ? remaining : prefix(remaining, previewChars);
   const rawAttachments = Array.isArray(turn.attachments) ? turn.attachments : [];
@@ -450,7 +460,7 @@ function projectTurnForResponse(turn, {
     createdAt: turn.createdAt ?? null,
     modelMeta: turn.modelMeta ?? null,
     text,
-    ...(turn.textStart !== undefined ? { textStart } : {}),
+    ...(turn.textStart !== undefined || requestedStart !== undefined ? { textStart } : {}),
     ...(turn.matchStart !== undefined ? { matchStart: turn.matchStart } : {}),
     ...(text.length < fullText.length ? { textTruncated: true, fullTextChars: fullText.length } : {}),
     filesState,
@@ -592,7 +602,6 @@ function selectQueryTurns({
       if (textStart > target.text.length || target.text.codePointAt(textStart - 1) > 0xffff) {
         throw queryError('transcript_query_invalid', { field: 'textStart' });
       }
-      selectedRaw = [{ ...target, textStart }];
     }
     if (query.includeReply && target.role === 'user') {
       const paired = [];
@@ -719,34 +728,7 @@ function selectQueryTurns({
   };
 }
 
-export function selectTranscriptQueryFileKeys({
-  sourceKind = 'snapshot',
-  identity,
-  snapshotHash = null,
-  captureGeneration = 0,
-  windowId = null,
-  coverage = sourceKind === 'snapshot' ? 'complete' : 'tail-only',
-  hasEarlierInSource = false,
-  hasLaterInSource = false,
-  turns = [],
-  query: rawQuery = {}
-} = {}) {
-  const query = parseTranscriptQuery(rawQuery);
-  if (!query.includeFiles) return [];
-  const identityKey = typeof identity === 'string' ? identity : formatConversationIdentity(identity);
-  const isPartial = sourceKind !== 'snapshot' || coverage !== 'complete';
-  const { selectedRaw } = selectQueryTurns({
-    identityKey,
-    sourceKind,
-    snapshotHash,
-    captureGeneration,
-    windowId,
-    isPartial,
-    hasEarlierInSource,
-    hasLaterInSource,
-    turns,
-    query
-  });
+function selectedFileKeys(selectedRaw) {
   const keys = new Set();
   for (const turn of selectedRaw) {
     for (const file of turn.attachments || []) {
@@ -759,7 +741,13 @@ export function selectTranscriptQueryFileKeys({
   return [...keys];
 }
 
-export function queryTranscript({
+export function queryTranscript(input = {}) {
+  return prepareTranscriptQuery(input).render(input.localArtifactLookup);
+}
+
+// Resolve the selection once. Local download metadata can change its byte
+// size, so render only after looking up the selected files.
+export function prepareTranscriptQuery({
   sourceKind = 'snapshot',
   identity,
   snapshotHash = null,
@@ -770,7 +758,6 @@ export function queryTranscript({
   hasLaterInSource = false,
   turns = [],
   filesStateByTurn = {},
-  localArtifactLookup = null,
   responseMetadata = {},
   query: rawQuery = {}
 } = {}) {
@@ -791,16 +778,9 @@ export function queryTranscript({
     query
   });
 
-  const projectedChrono = selection.selectedRaw.map((turn) => projectTurnForResponse(turn, {
-    isPartial,
-    filesStateByTurn,
-    includeFiles: query.includeFiles,
-    previewChars: query.previewChars,
-    localLookup: localArtifactLookup
-  }));
-
+  const selected = selection.selectedRaw;
   const backward = query.direction === 'backward' || query.relation === 'before';
-  const pivot = selection.pivot ?? (backward ? Math.max(0, projectedChrono.length - 1) : 0);
+  const pivot = selection.pivot ?? (backward ? Math.max(0, selected.length - 1) : 0);
 
   function envelope(start, end, truncatedByBytes) {
     const result = {
@@ -815,7 +795,7 @@ export function queryTranscript({
       windowTurnCount: turns.length,
       turns: [],
       hasEarlier: selection.hasEarlier || start > 0,
-      hasLater: selection.hasLater || end < projectedChrono.length,
+      hasLater: selection.hasLater || end < selected.length,
       truncatedByBytes,
       nextCursor: null,
       prevCursor: null
@@ -837,16 +817,29 @@ export function queryTranscript({
     // A partial window may advertise older history beyond the cached page.
     // Only the next cursor may lead out of the window.
     if (backward ? result.hasEarlier : result.hasLater) {
-      result.nextCursor = cursor(query.direction, projectedChrono[backward ? start : end - 1]);
+      result.nextCursor = cursor(query.direction, selected[backward ? start : end - 1]);
     }
     if (backward ? later : earlier) {
-      result.prevCursor = cursor(backward ? 'forward' : 'backward', projectedChrono[backward ? end - 1 : start]);
+      result.prevCursor = cursor(backward ? 'forward' : 'backward', selected[backward ? end - 1 : start]);
     }
     return result;
   }
 
-  const result = fitResponse(projectedChrono, pivot, query.maxResponseBytes, envelope, query.relation === 'around');
-  if (query.order === 'reverse') result.turns.reverse();
-  assertNoForbiddenSecrets(result, { field: 'queryResult' });
-  return result;
+  return {
+    fileKeys: () => query.includeFiles ? selectedFileKeys(selected) : [],
+    render(localLookup) {
+      const projected = selected.map(turn => projectTurnForResponse(turn, {
+        isPartial,
+        filesStateByTurn,
+        includeFiles: query.includeFiles,
+        previewChars: query.previewChars,
+        requestedStart: query.textStart,
+        localLookup
+      }));
+      const result = fitResponse(projected, pivot, query.maxResponseBytes, envelope, query.relation === 'around');
+      if (query.order === 'reverse') result.turns.reverse();
+      assertNoForbiddenSecrets(result, { field: 'queryResult' });
+      return result;
+    }
+  };
 }
