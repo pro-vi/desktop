@@ -429,27 +429,40 @@ export function createTranscriptQueryService({
           }
         }
 
-        // Complete capture for an ad-hoc untracked conversation (no source registered).
-        tailCache.evict(identityKey);
+        await cacheCapture({ snapshot });
         return { kind: 'snapshot', ref: null, snapshot, source: null };
       }
 
-      // Partial tail window: NEVER commit to immutable blob store; conditionally
-      // cache in TailCaptureCache only when generation, lifetime, and idle state match.
+      async function cacheCapture(content) {
+        const latest = await store.getGenerationState(identityKey);
+        if (latest.sourceLifetimeId !== startGenState.sourceLifetimeId) throw serviceError('transcript_source_forgotten');
+        const cached = tailCache.set({
+          ...content,
+          identity: identityKey,
+          sourceLifetimeId: startGenState.sourceLifetimeId,
+          startGeneration: startGenState.mutationGeneration,
+          currentGeneration: latest.mutationGeneration,
+          mutationState: latest.mutationState === 'submission_uncertain' ? 'idle' : latest.mutationState,
+          expectedDocumentUrl,
+          actualDocumentUrl
+        });
+        if (!cached.stored) {
+          throw serviceError(
+            cached.reason === 'source_forgotten' ? 'transcript_source_forgotten'
+              : cached.reason === 'navigation_changed' ? 'conversation_navigation_changed'
+                : cached.reason === 'mutation_pending' ? 'transcript_mutation_pending'
+                  : 'transcript_stale_capture'
+          );
+        }
+        return cached.entry;
+      }
+
       const normalized = extractNormalizedLiveCaptureV2(captured, identity);
       const capturedAt = typeof captured.capturedAt === 'string' && captured.capturedAt.trim()
         ? captured.capturedAt.trim()
         : now();
       const filesStateByTurn = buildFilesStateByTurn(normalized, captured.filesStateByTurn);
-      const latestGen = await store.getGenerationState(identityKey);
-      const cached = tailCache.set({
-        identity: identityKey,
-        sourceLifetimeId: startGenState.sourceLifetimeId,
-        startGeneration: startGenState.mutationGeneration,
-        currentGeneration: latestGen.mutationGeneration,
-        mutationState: latestGen.mutationState === 'submission_uncertain' ? 'idle' : latestGen.mutationState,
-        expectedDocumentUrl,
-        actualDocumentUrl,
+      const entry = await cacheCapture({
         turns: normalized.turns,
         hasEarlier: captured.hasEarlier !== undefined ? Boolean(captured.hasEarlier) : true,
         hasLater: Boolean(captured.hasLater),
@@ -457,15 +470,7 @@ export function createTranscriptQueryService({
         captureSource: normalizeObservationCaptureSource(captured.captureSource),
         capturedAt
       });
-      if (!cached.stored) {
-        throw serviceError(
-          cached.reason === 'source_forgotten' ? 'transcript_source_forgotten'
-            : cached.reason === 'navigation_changed' ? 'conversation_navigation_changed'
-              : cached.reason === 'mutation_pending' ? 'transcript_mutation_pending'
-                : 'transcript_stale_capture'
-        );
-      }
-      return { kind: 'tail', entry: cached.entry, source };
+      return { kind: 'tail', entry, source };
     })();
 
     const bucket = mode === 'full' ? inFlightFull : inFlightTail;
@@ -556,7 +561,7 @@ export function createTranscriptQueryService({
           sourceLifetimeId: genState.sourceLifetimeId,
           mutationState: genState.mutationState === 'pending_send' ? 'pending_send' : 'idle'
         });
-        if (!cached) throw serviceError('transcript_cursor_mismatch');
+        if (!cached || cached.snapshot) throw serviceError('transcript_cursor_mismatch');
         return await queryFromTailEntry({ identity, entry: cached, query: parsedQuery, source });
       }
 
@@ -633,14 +638,19 @@ export function createTranscriptQueryService({
         }
       }
 
-      // Fresh partial tail cache serves tail-eligible queries with zero browser work.
-      if (!needsComplete && freshnessVerified) {
+      if (freshnessVerified || parsedQuery.cursor) {
         const cached = tailCache.get(identityKey, {
           currentGeneration: genState.mutationGeneration,
           sourceLifetimeId: genState.sourceLifetimeId,
           mutationState: 'idle'
         });
-        if (cached) {
+        // A new explicit key or tab can request tracking. A URL-only read
+        // stays ephemeral, and a cursor must refer to the same capture.
+        if (cached?.snapshot && !source && (parsedQuery.cursor || (!rawRequest.key && !rawRequest.tabId))) {
+          return await queryFromLoadedSnapshot({ identity, ref: null, snapshot: cached.snapshot, query: parsedQuery, source });
+        }
+        if (!source && parsedQuery.cursor) throw serviceError('transcript_cursor_mismatch');
+        if (!needsComplete && cached && !cached.snapshot) {
           if (parsedQuery.mode === 'turn') {
             const hasTurn = cached.turns.some((t) => matchesTurnRef(t, parsedQuery.turnId));
             if (hasTurn) {

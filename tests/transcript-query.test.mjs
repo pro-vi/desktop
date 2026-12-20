@@ -132,6 +132,24 @@ test('transcript query supports roles outline with previewChars and anchor befor
   assert.throws(() => parseTranscriptQuery({ snapshot: 'a'.repeat(64), refresh: 'tail' }), /transcript_query_conflict/);
 });
 
+test('a search result reopens by exact turn ID even when a different message uses it as a provider ID', () => {
+  const { identity, snapshotHash } = makeConversation(1);
+  const raw = [
+    { providerMessageId: 'provider:real', role: 'user', text: 'Other message' },
+    { providerMessageId: 'real', role: 'assistant', text: 'Some detail here' }
+  ];
+  for (const rawTurns of [raw, [...raw].reverse()]) {
+    const { turns } = normalizeLiveCaptureV2({ identity, rawTurns });
+    const read = query => queryTranscript({ identity, snapshotHash, turns, query }).turns;
+    const [hit] = read({ search: 'detail' });
+    const [opened] = read({ turnId: hit.turnId, textStart: hit.matchStart });
+    assert.equal(opened.text, 'detail here');
+    assert.equal(opened.role, 'assistant');
+    assert.equal(read({ anchorTurnId: hit.turnId, beforeCount: 0, afterCount: 0 })[0].role, 'assistant');
+    assert.equal(read({ turnId: 'real' })[0].turnId, hit.turnId);
+  }
+});
+
 test('search finds literal text beyond the preview, preserving the original role, text and file counts', () => {
   const input = makeConversation(4, { textPad: '🧱'.repeat(300) + ' 档案 [A+b].* = 37\n' + '🧱'.repeat(300) });
   const query = { search: '[a+B].*', roles: ['assistant'], previewChars: 36 };
@@ -453,6 +471,23 @@ test('a turn preview stops on a Unicode boundary, even when the byte limit clips
     assert.ok(turn.text.length > 16 && text.startsWith(turn.text));
     assert.ok(turn.text.isWellFormed());
     assert.ok(Buffer.byteLength(JSON.stringify(page)) <= maxResponseBytes);
+  }
+});
+
+test('around slices keep the other side when one neighbor exceeds the byte limit', () => {
+  const input = makeConversation(2);
+  for (const side of ['before', 'after']) {
+    const texts = ['x'.repeat(4000), 'target', 'first reply', 'second reply'];
+    if (side === 'after') texts.reverse();
+    const turns = input.turns.map((t, i) => ({ ...t, text: texts[i] }));
+    const page = queryTranscript({
+      ...input, turns, query: { anchorTurnId: texts.indexOf('target'), maxResponseBytes: 2000 }
+    });
+    assert.deepEqual(page.turns.map(t => t.text), texts.filter(t => !t.startsWith('x')));
+    assert.equal(page.truncatedByBytes, true);
+    assert.equal(page.hasEarlier, side === 'before');
+    assert.equal(page.hasLater, side === 'after');
+    assert.ok(Buffer.byteLength(JSON.stringify(page)) <= 2000);
   }
 });
 

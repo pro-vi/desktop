@@ -329,6 +329,11 @@ function findTurnIndex(turns, turnRef, { isPartial }) {
   if (typeof turnRef === 'number' && isPartial) {
     throw queryError('transcript_ordinal_requires_complete', { turnId: turnRef });
   }
+  // A provider ID can itself be another message's canonical turn ID.
+  if (typeof turnRef === 'string') {
+    const exact = turns.findIndex(t => t.turnId === turnRef);
+    if (exact >= 0) return exact;
+  }
   return turns.findIndex((t) => matchesTurnRef(t, turnRef));
 }
 
@@ -490,7 +495,7 @@ function jsonBytes(value) {
   return Buffer.byteLength(JSON.stringify(value));
 }
 
-function fitResponse(turns, pivot, maxBytes, envelope) {
+function fitResponse(turns, pivot, maxBytes, envelope, around) {
   // Grow a contiguous range from the requested turn, or the page's leading
   // edge. Measure turns once. The cursors can change size or disappear when
   // the range reaches a boundary, so check the largest possible range first.
@@ -498,11 +503,27 @@ function fitResponse(turns, pivot, maxBytes, envelope) {
   let start = pivot;
   let end = pivot;
   let bytes = 0;
-  while (start > 0 || end < turns.length) {
-    const takeLeft = start > 0 && (end === turns.length || pivot - start < end - pivot);
-    const turn = turns[takeLeft ? --start : end++];
-    bytes += jsonBytes(turn) + (ranges.length ? 1 : 0);
-    if (bytes > maxBytes) break;
+  let left = 0;
+  let right = turns.length;
+  while (start > left || end < right) {
+    const takeLeft = start > left && (end === right || pivot - start < end - pivot);
+    const nextStart = takeLeft ? start - 1 : start;
+    const nextEnd = takeLeft ? end : end + 1;
+    const turn = turns[takeLeft ? nextStart : end];
+    const available = around
+      ? maxBytes - jsonBytes(envelope(nextStart, nextEnd, nextEnd - nextStart < turns.length))
+      : maxBytes;
+    const cost = turn.text.length > available - bytes ? Infinity : jsonBytes(turn) + (ranges.length ? 1 : 0);
+    if (bytes + cost > available) {
+      // A large neighbor closes just its side of an around slice.
+      if (!around || !ranges.length) break;
+      if (takeLeft) left = start;
+      else right = end;
+      continue;
+    }
+    start = nextStart;
+    end = nextEnd;
+    bytes += cost;
     ranges.push({ start, end, bytes });
   }
   for (const range of ranges.reverse()) {
@@ -524,7 +545,7 @@ function fitResponse(turns, pivot, maxBytes, envelope) {
   // UTF-8 and never return an empty prefix in place of a nonempty message.
   const turn = turns[pivot];
   // Clipping a search hit could cut out the literal or skip another hit
-  // grouped into this passage. Retry with a larger budget instead.
+  // grouped into this passage.
   if (turn.matchStart !== undefined) throw queryError('transcript_query_budget_too_small');
   const clipped = { ...turn, text: '', textTruncated: true, fullTextChars: turn.fullTextChars ?? turn.text.length };
   result.turns.push(clipped);
@@ -634,6 +655,7 @@ function selectQueryTurns({
     }
     return {
       selectedRaw,
+      pivot: query.relation === 'around' ? selectedRaw.indexOf(turns[anchorIdx]) : null,
       hasEarlier,
       hasLater,
       pageMeta: null
@@ -778,9 +800,7 @@ export function queryTranscript({
   }));
 
   const backward = query.direction === 'backward' || query.relation === 'before';
-  const pivot = query.relation === 'around'
-    ? selection.selectedRaw.findIndex(turn => matchesTurnRef(turn, query.anchorTurnId))
-    : backward ? Math.max(0, projectedChrono.length - 1) : 0;
+  const pivot = selection.pivot ?? (backward ? Math.max(0, projectedChrono.length - 1) : 0);
 
   function envelope(start, end, truncatedByBytes) {
     const result = {
@@ -825,7 +845,7 @@ export function queryTranscript({
     return result;
   }
 
-  const result = fitResponse(projectedChrono, pivot, query.maxResponseBytes, envelope);
+  const result = fitResponse(projectedChrono, pivot, query.maxResponseBytes, envelope, query.relation === 'around');
   if (query.order === 'reverse') result.turns.reverse();
   assertNoForbiddenSecrets(result, { field: 'queryResult' });
   return result;

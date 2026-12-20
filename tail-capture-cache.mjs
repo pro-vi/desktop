@@ -3,11 +3,9 @@ import { formatConversationIdentity } from './conversation-identity.mjs';
 import { sameConversationDocumentUrl } from './provider-location.mjs';
 import { assertNoForbiddenSecrets } from './privacy-projection.mjs';
 
-// Ephemeral in-memory cache strictly for non-complete bounded tail captures.
-// Entries are never committed to the durable transcript store, are bound to
-// canonical scoped identity + source lifetime + mutation generation + document
-// URL, and mark turns with `ordinal: null` + `windowOrdinal` so partial window
-// indices never masquerade as conversation-wide ordinals.
+// A partial tail has only window-relative ordinals. An untracked complete
+// capture keeps its exact snapshot in memory so a cursor can resume without
+// recapturing the page or adding the conversation to the library.
 export function createTailCaptureCache({
   maxEntries = 64,
   ttlMs = 10 * 60_000,
@@ -56,6 +54,7 @@ export function createTailCaptureCache({
     mutationState = 'idle',
     expectedDocumentUrl = null,
     actualDocumentUrl = null,
+    snapshot = null,
     windowId = null,
     turns = [],
     hasEarlier = true,
@@ -82,27 +81,28 @@ export function createTailCaptureCache({
     if (expectedDocumentUrl && actualDocumentUrl && !sameConversationDocumentUrl(expectedDocumentUrl, actualDocumentUrl)) {
       return { stored: false, reason: 'navigation_changed' };
     }
-    if (!Array.isArray(turns) || turns.length === 0) {
+    if (snapshot && keyFor(snapshot.identity) !== identityKey) {
+      return { stored: false, reason: 'identity_mismatch' };
+    }
+    if (!snapshot && (!Array.isArray(turns) || turns.length === 0)) {
       return { stored: false, reason: 'empty_window' };
     }
-    assertNoForbiddenSecrets(turns, { field: 'tailCapture.turns' });
-    const projectedTurns = Object.freeze(turns.map((turn, idx) => Object.freeze({
-      ...turn,
-      ordinal: null,
-      windowOrdinal: idx
-    })));
-    const entry = Object.freeze({
-      identityKey,
-      sourceLifetimeId,
-      captureGeneration: startGeneration,
+    assertNoForbiddenSecrets(snapshot || turns, { field: 'capture' });
+    const content = snapshot ? { snapshot } : {
       windowId: windowId || `win_${crypto.randomBytes(8).toString('hex')}`,
-      documentUrl: actualDocumentUrl || expectedDocumentUrl || null,
-      turns: projectedTurns,
+      turns: Object.freeze(turns.map((turn, idx) => Object.freeze({ ...turn, ordinal: null, windowOrdinal: idx }))),
       hasEarlier: Boolean(hasEarlier),
       hasLater: Boolean(hasLater),
       filesStateByTurn: Object.freeze({ ...(filesStateByTurn || {}) }),
       captureSource,
-      capturedAt,
+      capturedAt
+    };
+    const entry = Object.freeze({
+      ...content,
+      identityKey,
+      sourceLifetimeId,
+      captureGeneration: startGeneration,
+      documentUrl: actualDocumentUrl || expectedDocumentUrl || null,
       expiresAt: clock() + ttlMs
     });
     // Re-insert to keep Map ordered by recency.

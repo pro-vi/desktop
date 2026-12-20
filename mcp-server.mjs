@@ -1362,7 +1362,7 @@ registerTool(
       tabId: z.string().optional().describe('Optional tab id hint for live capture.'),
       snapshot: transcriptSnapshotRefSchema.optional().describe('Pin query offline to a specific immutable snapshot ref (implies refresh="never").'),
       turnId: z.union([z.string().min(1), z.number().int().nonnegative()]).optional().describe('Direct turn lookup by turnId, providerMessageId, or complete-snapshot ordinal.'),
-      textStart: z.number().int().nonnegative().optional().describe('Read one turnId from a UTF-16 offset. Continue at textStart + text.length. Omit includeReply.'),
+      textStart: z.number().int().nonnegative().optional().describe('UTF-16 offset for one turnId without includeReply. Continue at (textStart ?? 0) + text.length only while below fullTextChars.'),
       includeReply: z.boolean().optional().describe('With turnId on a user turn, also return the paired assistant reply turns.'),
       anchorTurnId: z.union([z.string().min(1), z.number().int().nonnegative()]).optional().describe('Anchor turn for before/after/around slicing.'),
       relation: z.enum(['before', 'after', 'around']).optional().describe('Anchor slice direction (default "around").'),
@@ -1374,11 +1374,11 @@ registerTool(
       order: z.enum(['chronological', 'reverse']).optional().describe('Returned turn order (default "chronological").'),
       roles: z.array(z.enum(['user', 'assistant', 'system', 'tool'])).min(1).optional().describe('Filter turns by role (escalates to full capture under refresh="auto").'),
       search: z.string().min(1).max(TRANSCRIPT_SEARCH_PREVIEW_CHARS).optional().describe(`Case-insensitive literal in complete history. Returns passages (default ${TRANSCRIPT_SEARCH_PREVIEW_CHARS} chars) with turnId. Omit turnId and anchorTurnId.`),
-      cursor: transcriptQueryCursorSchema.optional().describe('Pass nextCursor or prevCursor with the same roles, search and search previewChars.'),
-      limit: z.number().int().min(1).max(100).optional().describe('Maximum turns or matching passages (default 20).'),
+      cursor: transcriptQueryCursorSchema.optional().describe('Pass nextCursor or prevCursor instead of tail. Keep roles, search and search previewChars.'),
+      limit: z.number().int().min(1).max(100).optional().describe('Page size in turns or passages (default 20, overridden by tail).'),
       previewChars: z.number().int().min(16).max(50_000).optional().describe('Characters per preview. Must fit the search literal.'),
       includeFiles: z.boolean().optional().describe('Include attachments and artifacts with fileKey (default off for search, on otherwise).'),
-      maxResponseBytes: z.number().int().min(512).max(2 * 1024 * 1024).optional().describe('Structured result byte limit (default 200000).'),
+      maxResponseBytes: z.number().int().min(512).max(2 * 1024 * 1024).optional().describe('Structured bytes (default 200000). Increase if a whole search passage cannot fit.'),
       refresh: z.enum(['auto', 'tail', 'full', 'never']).optional().describe('Freshness mode: auto (locally observed freshness), tail (live bounded tail), full (live full capture), or never (offline snapshot only).')
     }).strict()
   },
@@ -1389,7 +1389,16 @@ registerTool(
       body: request
     });
     assertNoForbiddenSecrets(data, { field: 'mcp.queryTranscript' });
-    const turns = Array.isArray(data?.turns) ? data.turns : [];
+    const turns = data?.turns;
+    if (!Array.isArray(turns) || (request.search && (
+      data.coverage !== 'complete' || typeof data.hasEarlier !== 'boolean' || typeof data.hasLater !== 'boolean' ||
+      (!turns.length && (data.hasEarlier || data.hasLater || data.truncatedByBytes)) ||
+      turns.some(t => !t?.turnId || !t.role || typeof t.text !== 'string' ||
+        !Number.isSafeInteger(t.textStart) || !Number.isSafeInteger(t.matchStart) ||
+        t.textStart < 0 || t.matchStart < t.textStart || t.matchStart + request.search.length > t.textStart + t.text.length)
+    ))) {
+      throw transcriptMcpError('transcript_mcp_response_invalid');
+    }
     const count = request.search ? 'passages' : 'turns';
     const header = `coverage=${data?.coverage || 'unknown'} ${count}=${turns.length} hasEarlier=${!!data?.hasEarlier} hasLater=${!!data?.hasLater}${data?.truncatedByBytes ? ' truncatedByBytes=true' : ''}`;
     const lines = [header];
@@ -1397,9 +1406,10 @@ registerTool(
     const rendered = turns.map((turn) => {
       const filesCount = (turn.attachmentCount ?? turn.attachments?.length ?? 0) + (turn.artifactCount ?? turn.artifacts?.length ?? 0);
       const fileTag = filesCount > 0 ? ` [files:${filesCount}]` : '';
+      const position = request.search ? ` matchStart=${turn.matchStart}` : '';
       const start = turn.textStart ?? 0;
       const clip = turn.textTruncated ? ` truncated ${start}..${start + turn.text.length}/${turn.fullTextChars}` : '';
-      return `[${turn.turnId}] (${turn.role}${fileTag}${clip}) ${turn.text || ''}`;
+      return `[${turn.turnId}] (${turn.role}${fileTag}${position}${clip}) ${turn.text || ''}`;
     });
     return {
       content: [{ type: 'text', text: [...lines, ...rendered].join('\n') }],

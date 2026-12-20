@@ -121,6 +121,34 @@ test('provider options explain a hidden menu without echoing provider data or op
   assert.deepEqual(stub.received.map((call) => call.path), ['/provider-options', '/provider-options']);
 });
 
+test('transcript search distinguishes a genuine miss from incomplete or malformed HTTP successes', async (t) => {
+  const empty = { coverage: 'complete', turns: [], hasEarlier: false, hasLater: false, nextCursor: null, prevCursor: null };
+  const bad = [
+    {},
+    { coverage: 'complete' },
+    { ...empty, coverage: 'tail-only' },
+    { ...empty, turns: [{ text: 'unusable reply' }] },
+    { ...empty, hasLater: true }
+  ];
+  const stub = await startStubDesktop(t, {
+    'POST /transcripts/query': async ({ body }) => ({ body: bad[body.search] ?? empty })
+  });
+  const client = await connectMcp(t, { stateDir: stub.stateDir, profile: 'library', clients: stub.clients });
+  const call = search => client.callTool({
+    name: 'agentify_query_transcript',
+    arguments: { chatUrl: 'https://chatgpt.com/c/11111111-2222-4333-8444-555555555555', search }
+  });
+  const absent = await call('absent');
+  assert.deepEqual(absent.structuredContent.turns, []);
+  assert.match(absent.content[0].text, /coverage=complete passages=0/);
+  for (const i of bad.keys()) {
+    const failure = await call(String(i));
+    assert.equal(failure.isError, true);
+    assert.match(failure.content[0].text, /transcript_mcp_response_invalid/);
+    assert.doesNotMatch(JSON.stringify(failure), /unusable reply/);
+  }
+});
+
 test('transcript text exposes clipping and a usable cursor for another match in the same turn', async (t) => {
   const chatUrl = 'https://chatgpt.com/c/11111111-2222-4333-8444-555555555555';
   const nextCursor = {
@@ -147,6 +175,7 @@ test('transcript text exposes clipping and a usable cursor for another match in 
   const preview = await call({ previewChars: 16 });
   assert.match(preview.content[0].text, /truncated.*16\/800/);
   const first = await call({ search: 'size', limit: 1 });
+  assert.match(first.content[0].text, /matchStart=100/);
   assert.match(first.content[0].text, /100.*Size 32/);
   const cursor = JSON.parse(first.content[0].text.match(/^nextCursor=(.+)$/m)[1]);
   assert.deepEqual(cursor, nextCursor);

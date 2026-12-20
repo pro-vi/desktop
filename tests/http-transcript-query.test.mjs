@@ -254,6 +254,43 @@ test('search bypasses a cached tail, then pages and reuses a complete snapshot o
   assert.deepEqual(h.calls, { tail: 1, full: 1 });
 });
 
+test('URL-only search keeps an untracked capture for paging without adding a library source', async (t) => {
+  const chatUrl = 'https://chatgpt.com/c/22222222-3333-4444-8555-666666666666';
+  const identity = identityFromOwnedLocation('profile-main', locationFromConversationUrl(chatUrl));
+  let captures = 0;
+  const h = await createQueryHarness(t, {
+    captureFullImpl: async () => ({
+      conversationUrl: chatUrl, captureSource: 'backend', status: 'complete',
+      capturedAt: new Date(1_760_000_000_000 + ++captures).toISOString(),
+      rawTurns: [{ role: 'assistant', providerMessageId: 'a', text: 'old value ' + 'x'.repeat(500) + ' new value' }]
+    })
+  });
+  const search = { chatUrl, search: 'value', limit: 1 };
+  const first = await h.query(search);
+  assert.equal(first.status, 200);
+  assert.equal(first.data.snapshot, null);
+  assert.ok(first.data.nextCursor);
+  const cursor = first.data.nextCursor;
+  const next = await h.query({ ...search, cursor });
+  assert.equal(next.status, 200);
+  assert.equal(next.data.snapshotHash, first.data.snapshotHash);
+  assert.ok(next.data.turns[0].text.endsWith('new value'));
+  const { turnId, matchStart } = next.data.turns[0];
+  const follow = await h.query({ chatUrl, turnId, textStart: matchStart });
+  assert.equal(follow.data.turns[0].text, 'value');
+  assert.equal(follow.data.snapshotHash, first.data.snapshotHash);
+  assert.equal(captures, 1);
+  assert.equal(await h.store.findSource(identity), null);
+  assert.equal((await h.query({ ...search, refresh: 'never' })).data.error, 'transcript_no_complete_snapshot');
+  const fresh = await h.query({ ...search, refresh: 'full' });
+  assert.equal(captures, 2);
+  assert.notEqual(fresh.data.snapshotHash, first.data.snapshotHash);
+  assert.equal((await h.query({ ...search, cursor })).data.error, 'transcript_cursor_mismatch');
+  await h.transcriptQuery.onMutationStart(identity);
+  await h.transcriptQuery.onMutationResolved(identity);
+  assert.equal((await h.query({ ...search, cursor: fresh.data.nextCursor })).data.error, 'transcript_cursor_mismatch');
+});
+
 test('the byte limit covers snapshot metadata and both cursors in the HTTP result', async (t) => {
   const { query } = await createQueryHarness(t);
   const first = await query({ limit: 1 });
