@@ -214,10 +214,13 @@ function makeImagePage({ ui = 'react', timeline = IMAGE_TIMELINE, ...overrides }
       const step = state.timeline[0];
       const exchange = state.exchanges.at(-1);
       exchange.turn ||= {};
-      state.stepStartedAt ??= Date.now();
+      // A pause during one page read must not consume the entire drawing
+      // step before the first answer poll can observe the model label.
+      const observedAt = Date.now();
+      state.stepStartedAt ??= observedAt;
       state.stop = step.stop;
       for (const key of ['progress', 'images', 'idle', 'text']) if (key in step) exchange.turn[key] = step[key];
-      if (state.timeline.length > 1 && Date.now() - state.stepStartedAt >= (step.holdMs || 0)) {
+      if (state.timeline.length > 1 && observedAt - state.stepStartedAt >= (step.holdMs || 0)) {
         state.timeline.shift();
         state.stepStartedAt = null;
       }
