@@ -383,11 +383,10 @@ class DownloadTurns {
 }
 
 class ChromeCdpPageAdapter {
-  constructor({ client, targetId, sessionId, windowId = null, downloadTurns, downloadTab }) {
+  constructor({ client, targetId, sessionId, downloadTurns, downloadTab }) {
     this.client = client;
     this.targetId = targetId;
     this.sessionId = sessionId;
-    this.windowId = windowId;
     this.downloadTurns = downloadTurns;
     this.downloadTab = downloadTab;
     this.closed = false;
@@ -1013,19 +1012,30 @@ class ChromeCdpPageAdapter {
     throw err;
   }
 
-  async bringToFront() {
-    await this.client.send('Page.bringToFront', {}, this.sessionId).catch(() => {});
-    if (this.windowId != null) {
-      await this.client.send('Browser.setWindowBounds', { windowId: this.windowId, bounds: { windowState: 'normal' } }).catch(() => {});
-      this.minimized = false;
+  async #setWindowState(windowState) {
+    if (this.closed) return false;
+    try {
+      if (windowState === 'normal') {
+        await this.client.send('Page.bringToFront', {}, this.sessionId);
+      }
+      // A tab can move between windows. The original window may now
+      // contain only other tabs.
+      const window = await this.client.send('Browser.getWindowForTarget', { targetId: this.targetId });
+      if (!Number.isFinite(window?.windowId)) return false;
+      await this.client.send('Browser.setWindowBounds', { windowId: window.windowId, bounds: { windowState } });
+      this.minimized = windowState === 'minimized';
+      return true;
+    } catch {
+      return false;
     }
   }
 
-  async minimize() {
-    if (this.windowId == null) return false;
-    await this.client.send('Browser.setWindowBounds', { windowId: this.windowId, bounds: { windowState: 'minimized' } }).catch(() => {});
-    this.minimized = true;
-    return true;
+  bringToFront() {
+    return this.#setWindowState('normal');
+  }
+
+  minimize() {
+    return this.#setWindowState('minimized');
   }
 
   isMinimized() {
@@ -1251,23 +1261,16 @@ export class ChromeCdpBrowserBackend {
       const sessionId = String(attach?.sessionId || '').trim();
       if (!sessionId) throw new Error('chrome_cdp_attach_failed');
 
-      let windowId = null;
-      try {
-        const browserWindow = await this.client.send('Browser.getWindowForTarget', { targetId });
-        if (browserWindow && Number.isFinite(browserWindow.windowId)) windowId = browserWindow.windowId;
-      } catch {}
-
       const page = new ChromeCdpPageAdapter({
         client: this.client,
         targetId,
         sessionId,
-        windowId,
         downloadTurns: this.downloadTurns,
         downloadTab: (frameId) => this.downloadTab(frameId)
       });
       await page.initialize({ userAgent: this.userAgent });
-      if (show) await page.bringToFront().catch(() => {});
-      else await page.minimize().catch(() => {});
+      if (show) await page.bringToFront();
+      else await page.minimize();
 
       this.tabClosers.set(targetId, () => {
         page.markClosed();

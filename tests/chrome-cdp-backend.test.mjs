@@ -104,6 +104,42 @@ async function createDownloadTestPage() {
   return { page: session.page, calls, listeners, emit, client };
 }
 
+test('show and minimize follow a Chrome tab to its current window', async () => {
+  const { page, client } = await createDownloadTestPage();
+  const changed = [];
+  let windowId = 31;
+  client.send = async (method, params, sessionId) => {
+    if (method === 'Page.bringToFront') assert.equal(sessionId, 'session-download');
+    if (method === 'Browser.getWindowForTarget') {
+      assert.equal(params.targetId, 'target-download');
+      return { windowId };
+    }
+    if (method === 'Browser.setWindowBounds') changed.push([params.windowId, params.bounds.windowState]);
+    return {};
+  };
+  await page.bringToFront();
+  windowId = 42;
+  await page.minimize();
+  assert.deepEqual(changed, [[31, 'normal'], [42, 'minimized']]);
+});
+
+test('a failed Chrome activation never restores a window or marks the tab visible', async () => {
+  for (const failure of ['Page.bringToFront', 'Browser.getWindowForTarget', 'Browser.setWindowBounds']) {
+    const { page, client } = await createDownloadTestPage();
+    const commands = [];
+    client.send = async method => {
+      commands.push(method);
+      if (method === failure) throw new Error('command_failed');
+      return { windowId: 9 };
+    };
+    assert.equal(page.isMinimized(), true);
+    assert.equal(await page.bringToFront(), false);
+    assert.equal(page.isMinimized(), true);
+    assert.equal(commands.at(-1), failure);
+    if (failure !== 'Browser.setWindowBounds') assert.ok(!commands.includes('Browser.setWindowBounds'));
+  }
+});
+
 test('chrome-cdp-backend: attachment evaluations retain native exception details', async () => {
   const { page, client } = await createDownloadTestPage();
   client.send = async () => ({ exceptionDetails: { text: 'Uncaught', exception: { className: 'TypeError', description: 'TypeError: synthetic_failure' } } });

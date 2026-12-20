@@ -196,6 +196,36 @@ test('transcript capture port: recreation, navigation, and capture share one exc
   });
 });
 
+test('failed presentation stops a visible transcript read before capture and releases the tab', async () => {
+  const input = trackInput();
+  let failure = 'refused';
+  let captures = 0;
+  const controller = {
+    runExclusive: async fn => fn(),
+    getUrl: async () => 'https://chatgpt.com/c/sync-thread',
+    captureConversation: async () => { captures++; return completeCapture(); }
+  };
+  const tabs = {
+    ensureTab: async () => 'owned',
+    getControllerById: () => controller,
+    getWindowById: () => ({
+      isMinimized: () => true,
+      restore: async () => {
+        if (failure === 'throw') throw new Error('internal presenter details');
+        return !failure;
+      }
+    })
+  };
+  const port = createProviderTranscriptCapturePort({ tabs, providerTabOperations: createProviderTabOperationLeases() });
+  for (failure of ['refused', 'throw']) {
+    await assert.rejects(port.captureFull({ ...input, show: true }), e => e.code === 'transcript_tab_show_failed');
+    assert.equal(captures, 0);
+  }
+  failure = null;
+  await port.captureFull({ ...input, show: true });
+  assert.equal(captures, 1);
+});
+
 test('visible reads show only the verified conversation inside its reservation', async () => {
   const input = trackInput();
   const events = [];

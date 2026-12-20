@@ -60,6 +60,7 @@ const TRANSCRIPT_HTTP_STATUS_BY_ERROR_CODE = createStatusMap([
     'transcript_commit_stale_generation',
     'conversation_navigation_changed',
     'transcript_capture_incomplete',
+    'transcript_tab_show_failed',
     'transcript_commit_incomplete_capture'
   ]],
   [413, [

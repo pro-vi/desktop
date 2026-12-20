@@ -546,8 +546,13 @@ export function createProviderTranscriptCapturePort({
           if (!url) throw syncError('conversation_scope_mismatch');
           verifyObservedConversationIdentity(identity, url);
           const presenter = tabs.getWindowById(tabId);
-          if (presenter.isMinimized?.()) await presenter.restore();
-          else await presenter.show();
+          let shown;
+          try {
+            shown = presenter.isMinimized?.() ? await presenter.restore() : await presenter.show();
+          } catch {
+            throw syncError('transcript_tab_show_failed');
+          }
+          if (shown === false) throw syncError('transcript_tab_show_failed');
         }
         const captured = await controller.captureConversation({
           mode,
