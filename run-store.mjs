@@ -397,8 +397,14 @@ function mergeResearchMeta(current, patchData) {
 export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) {
   const records = new Map();
   let unreadableCount = 0;
+  let lastSelection = null;
   const writeQueues = new Map();
   const listeners = new Set();
+
+  function remember(record) {
+    records.set(record.id, record);
+    lastSelection = null;
+  }
 
   function enqueueRunOp(runId, fn) {
     const id = assertRunId(runId);
@@ -417,13 +423,14 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
     if (!next.id) throw new Error('missing_run_id');
     assertRunLifecycle(next, { requireCompletionReceipt: true });
     await writeFile(runRecordPath(stateDir, next.id), `${JSON.stringify(next, null, 2)}\n`);
-    records.set(next.id, next);
+    remember(next);
     for (const listener of listeners) listener(safeClone(next));
     return safeClone(next);
   }
 
   async function load() {
     records.clear();
+    lastSelection = null;
     unreadableCount = 0;
     let names = [];
     try {
@@ -439,7 +446,7 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
         const record = normalizeLoadedRun(raw);
         assertRunId(record.id);
         assertRunLifecycle(record, { requireCompletionReceipt: true });
-        records.set(record.id, record);
+        remember(record);
       } catch {
         unreadableCount++;
       }
@@ -590,19 +597,11 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
       .map((item) => summarizeRun(item));
   }
 
-  function listPage({
-    view = 'brief', includeArchived = false, limit = view === 'summary' ? 100 : 20,
-    key, vendorId, status, kind, search, cursor
-  } = {}) {
-    if (
-      !['brief', 'preview', 'summary'].includes(view) || typeof includeArchived !== 'boolean' ||
-      !Number.isSafeInteger(limit) || limit < 1 || limit > 500 ||
-      [key, vendorId, kind, search].some(value => value !== undefined && (typeof value !== 'string' || !value.trim() || !value.isWellFormed())) ||
-      search?.length > TRANSCRIPT_SEARCH_PREVIEW_CHARS ||
-      (status !== undefined && !['active', 'failed', ...RUN_STATUSES].includes(status))
-    ) throw new Error('invalid_run_filter');
-
-    const filters = { includeArchived, key, vendorId, status, kind };
+  // Keep one ordered set of references for successive pages. A different
+  // query or any change to the records discards it. No query text is kept.
+  function selectRuns(filters, search) {
+    const filterHash = createHash('sha256').update(JSON.stringify([filters, search])).digest('hex');
+    if (lastSelection?.filterHash === filterHash) return lastSelection;
     const pattern = search && transcriptSearchPattern(search);
     const searchCoverage = { original: 0, previewOnly: 0, unavailable: 0 };
     const matches = [];
@@ -628,15 +627,31 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
       if (LIVE_RUN_STATUSES.includes(run.status)) activeCount++;
     }
     matches.sort((a, b) => b.updatedAt - a.updatedAt);
+    const hash = createHash('sha256').update(filterHash).update(JSON.stringify(matches.map(r => r.id)));
+    lastSelection = { filterHash, hash, matches, activeCount, searchCoverage };
+    return lastSelection;
+  }
+
+  function listPage({
+    view = 'brief', includeArchived = false, limit = view === 'summary' ? 100 : 20,
+    key, vendorId, status, kind, search, cursor
+  } = {}) {
+    if (
+      !['brief', 'preview', 'summary'].includes(view) || typeof includeArchived !== 'boolean' ||
+      !Number.isSafeInteger(limit) || limit < 1 || limit > 500 ||
+      [key, vendorId, kind, search].some(value => value !== undefined && (typeof value !== 'string' || !value.trim() || !value.isWellFormed())) ||
+      search?.length > TRANSCRIPT_SEARCH_PREVIEW_CHARS ||
+      (status !== undefined && !['active', 'failed', ...RUN_STATUSES].includes(status))
+    ) throw new Error('invalid_run_filter');
 
     // A run can move while the caller pages. Reject an offset if the
     // selection or its order changed, rather than silently skipping a run.
     if (cursor !== undefined && typeof cursor !== 'string') throw new Error('run_cursor_mismatch');
+    const { matches, activeCount, searchCoverage, hash } = selectRuns({ includeArchived, key, vendorId, status, kind }, search);
     const offset = cursor === undefined ? 0 : Number(cursor.split('.')[0]);
     const end = Math.min(matches.length, offset + limit);
     const result = { total: matches.length, activeCount, nextCursor: null };
     if (cursor !== undefined || end < matches.length) {
-      const hash = createHash('sha256').update(JSON.stringify([filters, search, matches.map(r => r.id)]));
       const position = index => `${index}.${hash.copy().update(String(index)).digest('base64url')}`;
       if (cursor !== undefined && (!Number.isSafeInteger(offset) || offset < 1 || offset >= matches.length || cursor !== position(offset))) {
         throw new Error('run_cursor_mismatch');
@@ -644,7 +659,7 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
       if (end < matches.length) result.nextCursor = position(end);
     }
     if (unreadableCount) result.unreadableCount = unreadableCount;
-    if (pattern) result.searchCoverage = searchCoverage;
+    if (search) result.searchCoverage = { ...searchCoverage };
     result.runs = matches.slice(offset, end).map(run => {
       if (view !== 'summary') return briefRun(run, view);
       const summary = summarizeRun(run);
