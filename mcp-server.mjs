@@ -2020,18 +2020,18 @@ registerTool(
   'agentify_list_runs',
   {
     description: [
-      'Find runs across saved history, newest update first. Repeat filters with cursor=nextCursor. Active counts cover all matches. Use detail for diagnostics.',
-      enabledTools.has('agentify_get_run') && 'For a saved answer use agentify_get_run with runId and answerOnly=true.',
-      enabledTools.has('agentify_query_transcript') && 'For chat context pass the URL as chatUrl and any profileScopeId to agentify_query_transcript.'
+      'Newest runs first. Counts cover all matches. Repeat filters with cursor=nextCursor. Use detail for full summaries.',
+      enabledTools.has('agentify_get_run') && 'Read the saved answer with agentify_get_run({runId,answerOnly:true}).',
+      enabledTools.has('agentify_query_transcript') && 'Read chat context with agentify_query_transcript({chatUrl,profileScopeId}).'
     ].filter(Boolean).join(' '),
     inputSchema: z.object({
       key: z.string().min(1).optional(), vendorId: z.string().min(1).optional(),
       kind: z.string().min(1).optional(), status: z.enum(['active', 'failed', ...RUN_STATUSES]).optional(),
-      search: z.string().min(1).max(TRANSCRIPT_SEARCH_PREVIEW_CHARS).optional().describe('Literal, case-insensitive prompt text. Excludes Dot, packed files and replies. Older runs may only have a preview.'),
+      search: z.string().min(1).max(TRANSCRIPT_SEARCH_PREVIEW_CHARS).optional().describe('Case-insensitive literal in prompts or older previews. Excludes Dot, packed files and replies.'),
       includeArchived: z.boolean().optional(), cursor: z.string().min(1).optional(),
-      limit: z.number().int().min(1).max(500).optional().describe('Default 20, or 100 with detail.'),
-      includePreview: z.boolean().optional().describe('Show saved prompt previews for browsing.'),
-      detail: z.boolean().optional().describe('Include the full summary array with previews and diagnostics.')
+      limit: z.number().int().min(1).max(500).optional().describe('Default 20, 100 with detail.'),
+      includePreview: z.boolean().optional().describe('Show prompt previews.'),
+      detail: z.boolean().optional()
     }).strict()
   },
   async ({ detail, includePreview, limit = detail ? 100 : 20, ...filters }) => {
@@ -2093,14 +2093,14 @@ async function getVerifiedAnswer(conn, runId, textStart = 0, maxOutputChars = TR
 registerTool(
   'agentify_get_run',
   {
-    description: 'Fetch one non-blocking durable-run snapshot with answer-artifact and JSON-transcript paths for selective local reading. Do not poll this to await completion; call agentify_wait_run instead. Set full=true only for replay/debug.',
+    description: 'Read one run with answer and JSON-transcript paths. Do not poll this to await completion. Use agentify_wait_run.',
     inputSchema: {
-      runId: z.string().describe('Durable run id.'),
-      answerOnly: z.boolean().optional().describe('Read verified saved markdown from a successful query or research run. Defaults to 384 characters.'),
-      textStart: z.number().int().nonnegative().optional().describe('With answerOnly, continue at the returned end offset while below outputChars.'),
-      full: z.boolean().optional().describe('Return the full durable replay/debug record. Defaults to false for low-token polling.'),
-      includeOutputText: z.boolean().optional().describe('Include saved response markdown from outputManifest.responsePath, capped by maxOutputChars.'),
-      maxOutputChars: z.number().optional().describe('UTF-16 units for answerOnly (2–1000000) or includeOutputText (default 200000).')
+      runId: z.string(),
+      answerOnly: z.boolean().optional().describe('Verified excerpt of successful query or research output. Default 384.'),
+      textStart: z.number().int().nonnegative().optional().describe('With answerOnly, continue at end offset while below outputChars.'),
+      full: z.boolean().optional().describe('Replay and debug record.'),
+      includeOutputText: z.boolean().optional().describe('Include saved Markdown with run metadata.'),
+      maxOutputChars: z.number().optional().describe('UTF-16 units. Range 2–1000000 for answerOnly. Default 200000 for includeOutputText.')
     }
   },
   async ({ runId, full, includeOutputText, maxOutputChars, answerOnly, textStart }) => {
