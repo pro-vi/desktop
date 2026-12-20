@@ -286,6 +286,21 @@ test('a direct read can continue from the end of an excerpt through a byte-clipp
   assert.throws(() => read({ textStart: 16, turnId: 0, includeReply: true }), /transcript_query_conflict/);
 });
 
+test('search shares the available context between nearby occurrences in the same passage', () => {
+  const input = makeConversation(1);
+  const pair = 'Reading A: 21' + 'x'.repeat(150) + 'READING B: 34';
+  const text = 'L'.repeat(400) + pair + 'R'.repeat(400);
+  const turns = [{ ...input.turns[0], text }];
+  const { turns: hits } = queryTranscript({ ...input, turns, query: { search: 'reading' } });
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].matchStart, 400);
+  assert.equal(hits[0].text.length, 384);
+  assert.ok(hits[0].text.includes('L'.repeat(90) + pair + 'R'.repeat(90)));
+  const [whole] = queryTranscript({ ...input, turns, query: { search: 'B: 34', previewChars: text.length } }).turns;
+  assert.equal(whole.textStart, 0);
+  assert.equal(whole.text, text);
+});
+
 test('search groups nearby matches and never infers absence from a partial window', () => {
   const input = makeConversation(1);
   const text = 'İß [a] [a] ' + 'y'.repeat(400) + '[a]';

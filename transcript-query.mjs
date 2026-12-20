@@ -360,6 +360,24 @@ function passageStart(text, matchStart, width, literalLength) {
   return start > 0 && text.codePointAt(start - 1) > 0xffff ? start + 1 : start;
 }
 
+function excerptStart(text, matchStart, width, literalLength, pattern) {
+  if (text.length <= width || matchStart === 0) return 0;
+  const start = passageStart(text, matchStart, width, literalLength);
+  if (start + width >= text.length) return start;
+
+  // Share context between the first and last hits already grouped into
+  // this passage. Only inspect the selected excerpt, never the full suffix.
+  const group = text.slice(matchStart, endOffset(text, start + width));
+  let last = 0;
+  pattern.lastIndex = 0;
+  let match;
+  while ((match = pattern.exec(group))) {
+    last = match.index;
+    pattern.lastIndex = last + (group.codePointAt(last) > 0xffff ? 2 : 1);
+  }
+  return passageStart(text, matchStart, width, literalLength + last);
+}
+
 // Neither the privacy check nor a passage boundary survives a text change.
 const checkedTurns = new WeakMap();
 function checkMessageText(turn) {
@@ -426,7 +444,8 @@ function searchPassages(turns, query) {
     }
     for (let j = 0; j < offsets.length; j++) {
       const matchStart = offsetAt(j);
-      page.push({ ...turn, matchStart, textStart: passageStart(turn.text, matchStart, previewChars, search.length) });
+      const textStart = excerptStart(turn.text, matchStart, previewChars, search.length, pattern);
+      page.push({ ...turn, matchStart, textStart });
     }
   }
   return backward ? page.reverse() : page;
