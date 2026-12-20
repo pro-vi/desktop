@@ -470,7 +470,7 @@ ChatGPT, Gemini, and Kimi use `ProviderCore` for tab ownership, sending, and ans
 
 - **Live picker discovery (`agentify_provider_options`, `POST /provider-options`):** read-only discovery of available models (including ChatGPT's View 2 models and `Older models` submenu, Gemini's Base UI models + `Thinking level`, and Kimi's models + `Thinking effort`), conditionally compatible effort/slider steps, workspace surfaces (`chat` / `work`), and tools (ADR 0021). If a picker fails with `pageVisibility: hidden`, show that tab and retry discovery. The `browser` and `full` profiles expose `agentify_show` for this.
 - **Fail-closed multi-axis selection on `agentify_query` (`POST /query`):** pass `modelIntent`, `effort` (`string | number`, including ChatGPT slider step `0..5`), `surface` (`"chat" | "work"`), `fast` (`true` fails closed where no Fast control exists; `false` is allowed as a no-op with `unverified` / `no_fast_control` provenance), and/or legacy `modeIntent`. Requested axes are confirmed before Send and reported per axis in `outputManifest.pickerVerification` (`observed`, `composer_confirmed`, `unverified`, or `mismatch`).
-- **Multi-turn continuation and queryable `Transcript v2` (`agentify_query_transcript`, `POST /transcripts/query`):** pass `chatUrl` to continue a thread on ChatGPT, Gemini (preserving `/u/<n>/` account slot), or Kimi (preserving `kimi.ai` vs `kimi.com` origin). Query any conversation by `tail`, `roles`, `turnId + includeReply`, or `anchorTurnId` (`before` / `after` / `around`) with per-turn `attachments[]` and `artifacts[]` carrying scoped `ca2_` file keys (ADR 0022). Explicit browser-owned file downloads (`agentify_download_conversation_artifacts`, with optional `profileScopeId`) join local paths without changing snapshot hashes. A run reports `transcript.state: "ready"` only when the snapshot includes its assistant message ID. If a complete snapshot lacks a reliable answer ID, the transcript record reports `answer_turn_unverified`. A partial capture keeps its own failure reason. The saved answer remains available in both cases.
+- **Multi-turn continuation and queryable `Transcript v2` (`agentify_query_transcript`, `POST /transcripts/query`):** pass `chatUrl` to continue a thread on ChatGPT, Gemini (preserving `/u/<n>/` account slot), or Kimi (preserving `kimi.ai` vs `kimi.com` origin). [Find a passage](#find-a-passage-in-one-conversation) with `search` or query by `tail`, `roles`, `turnId + includeReply`, or `anchorTurnId` (`before` / `after` / `around`) with per-turn `attachments[]` and `artifacts[]` carrying scoped `ca2_` file keys (ADR 0022). Explicit browser-owned file downloads (`agentify_download_conversation_artifacts`, with optional `profileScopeId`) join local paths without changing snapshot hashes. A run reports `transcript.state: "ready"` only when the snapshot includes its assistant message ID. If a complete snapshot lacks a reliable answer ID, the transcript record reports `answer_turn_unverified`. A partial capture keeps its own failure reason. The saved answer remains available in both cases.
 
 Legacy `modeIntent` aliases remain supported across all three providers:
 
@@ -481,6 +481,24 @@ Legacy `modeIntent` aliases remain supported across all three providers:
 | Kimi | `instant`, `k2.8-preview`, `k3`, `k3.1-pro` (or explicit `modelIntent` + `effort`: `Standard` / `High`) |
 
 An unsupported, disabled, ambiguous, or incompatible picker combination fails closed before anything is typed (`model_intent_unsupported`, `effort_intent_unsupported`, `picker_intent_ambiguous`, `surface_incompatible_with_model`, `fast_toggle_unsupported`, `picker_confirmation_failed`) with live `availableOptions`. Deep research stays ChatGPT-only (refused when paired with explicit `surface: "work"` or a Work-only model). Image requests run on ChatGPT and Gemini (Kimi refuses with `image_generation_unsupported`); see "Gemini images" below. Beside `assistant_response.md` (Markdown with inline links and a Sources list), Gemini and Kimi runs write `assistant_response.txt`, `sources.json`, and `tool_use.json` with `toolUseCounts` and `pickerVerification`.
+
+#### Find a passage in one conversation
+
+With a ChatGPT, Gemini or Kimi URL, use `agentify_query_transcript` (`POST /transcripts/query`). Each example is a separate read.
+
+```js
+agentify_query_transcript({ chatUrl, search: "retry interval", roles: ["assistant"] })
+agentify_query_transcript({ chatUrl, search: "retry interval", tail: 1 })
+agentify_query_transcript({ chatUrl, roles: ["user"], previewChars: 120 })
+agentify_query_transcript({ chatUrl, turnId, includeReply: true })
+```
+
+- Search looks for a case-insensitive literal in message text. It returns passages of up to 384 UTF-16 units by default. Set `previewChars` to change the length. Nearby matches can share a passage. Distant matches can repeat a `turnId`. Set `includeFiles: true` to get file descriptors with a search.
+- Search needs complete history. The default `refresh: "auto"` can capture it. Use `"never"` for saved snapshots only, `"full"` for out-of-band browser edits. A partial capture cannot establish absence.
+- A minimized Gemini tab can stop drawing frames before it verifies the start of a scrollable chat. If a live read returns `transcript_capture_incomplete`, retry with `refresh: "full", show: true` when bringing the verified conversation to the front is appropriate. Showing a tab is opt-in. A saved read never shows it.
+- Use `tail` for the last matching passages. To read every match, request up to `limit: 100` passages at a time. For another page replace `tail` with `cursor: nextCursor` and keep the same search, roles and preview size. Pass the returned `snapshot` when present to pin subsequent reads. A URL-only read of an untracked thread can expire from memory. Restart the search if its cursor expires.
+- Each passage has `textStart` and `matchStart` offsets in the original message. To read more, query its `turnId` with `textStart` and `previewChars`, omitting `search` and `includeReply`. Continue at `(textStart ?? 0) + text.length` only while that offset is below `fullTextChars`.
+- `maxResponseBytes` limits the serialized structured result, including metadata and cursors. Increase it on `transcript_query_budget_too_small`. Search keeps a whole passage or reports that error.
 
 #### Gemini images
 

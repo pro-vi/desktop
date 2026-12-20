@@ -124,6 +124,58 @@ is the tracker; implementation commits reference their L-id.
   compatibility capabilities) must pass `detail: true`.
 - Status: shipped (L6 → `docs/plans/2026-12-15-001` U3, 2026-12-15).
 
+### Find a specific passage
+
+A caller with a conversation URL and a remembered phrase can pass `search`
+to `agentify_query_transcript`. It selects excerpts from complete history
+before serializing the response. A caller with a saved snapshot path can
+already filter the file locally.
+
+An offline comparison used the core MCP client over stdio, the HTTP service
+and synthetic snapshots of 2, 46 and 120 turns. The 15 tasks covered literal
+phrases, corrections, user versus assistant text, wrong-role decoys, long
+turns and absent phrases. A hit needed the expected words in the right
+message in both result views. An absence needed complete coverage.
+
+| Read strategy | Correct | Calls | Request + text tokens | Request + result bytes |
+|---|---:|---:|---:|---:|
+| 20-turn pages with clipped-turn recovery | 15/15 | 45 | 470,572 | 5,111,726 |
+| Up to 100 turns and 2 MiB per page | 15/15 | 17 | 360,029 | 3,920,535 |
+| 120-character outlines alone | 1/15 | 36 | 33,337 | 442,803 |
+| Outlines followed by large pages as needed | 15/15 | 53 | 393,366 | 4,363,338 |
+| Literal search | 15/15 | 16 | 5,709 | 70,360 |
+
+The first four rows used `7b1cc42`, the last used `cf9baab`. Both readers
+received the same role constraints and omitted file descriptors.
+The token count covers serialized arguments plus MCP text using
+`o200k_base` (tiktoken 0.14.0). Bytes include the arguments and both MCP
+result views as JSON. Client-side filtering, schema discovery, browser
+capture time and model reasoning are outside these measurements. The task
+mix deliberately favors long messages. These figures do not estimate a
+typical session or a bill.
+
+A second comparison measured what a client would pass to a model after
+filtering the same results locally. The client kept each matching passage
+with its turn ID, role and offset. Both methods passed all 15 tasks. The
+large-page strategy used
+5,885 tokens including arguments and the search used 5,567. The returned
+text alone used 4,731 and 4,719 tokens respectively. This excludes the cost
+of writing the filter. Client code can already avoid most of the context
+cost. Server-side search also avoids transferring unrelated messages.
+
+When every user message matched, the default 20 passages took two calls
+and 3,195 tokens. The large page took one call and 3,145 tokens. Using
+`limit: 100` for that exhaustive search took one call and 2,861 tokens.
+Keep a smaller page for a targeted lookup with many possible matches.
+
+The first excerpt alone missed a later correction in the same message.
+Keeping separate passages let the caller recover it. A 256-unit preview
+missed context before and after other matches, while 384 retained both on
+this set. Use `textStart` with the returned `turnId` for more context.
+Across ten follow-up reads of up to 768 units, it returned the requested
+text in 33,088 bytes, compared with 89,372 bytes for a wider
+search and 920,731 for whole answers.
+
 ## Who polls `/runs/wait`
 
 - Measured: `tool-usage.json` held 3,639,412 `/runs/wait` calls, 1 of them an
