@@ -1,11 +1,12 @@
 import crypto from 'node:crypto';
 import { formatConversationIdentity } from './conversation-identity.mjs';
 import { assertNoForbiddenSecrets } from './privacy-projection.mjs';
-import { TRANSCRIPT_TURN_ROLES } from './transcript-contract.mjs';
+import { TRANSCRIPT_TURN_MAX_TEXT_CHARS, TRANSCRIPT_TURN_ROLES } from './transcript-contract.mjs';
 
 export const TRANSCRIPT_QUERY_DEFAULT_LIMIT = 20;
 export const TRANSCRIPT_QUERY_MAX_LIMIT = 100;
 export const TRANSCRIPT_QUERY_DEFAULT_AROUND = 2;
+export const TRANSCRIPT_SEARCH_PREVIEW_CHARS = 384;
 export const TRANSCRIPT_QUERY_DEFAULT_MAX_RESPONSE_BYTES = 200_000;
 export const TRANSCRIPT_QUERY_MIN_RESPONSE_BYTES = 512;
 export const TRANSCRIPT_QUERY_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -60,11 +61,12 @@ function normalizeRoles(roles) {
   return Object.freeze([...unique].sort());
 }
 
-export function computeFilterHash({ roles = null, direction = 'forward', order = 'chronological' } = {}) {
+export function computeFilterHash({ roles = null, direction = 'forward', order = 'chronological', search, previewChars } = {}) {
   return sha256(JSON.stringify({
     roles: roles ? [...roles].sort() : null,
     direction,
-    order
+    order,
+    ...(search ? { search, previewChars } : {})
   }));
 }
 
@@ -105,7 +107,10 @@ export function parseTranscriptQueryCursor(cursor) {
     throw queryError('transcript_cursor_mismatch', { reason: 'invalid_cursor_fields' });
   }
   if (cursor.kind === 'snapshot') {
-    if (typeof cursor.snapshotHash !== 'string' || !/^[a-f0-9]{64}$/.test(cursor.snapshotHash)) {
+    if (
+      typeof cursor.snapshotHash !== 'string' || !/^[a-f0-9]{64}$/.test(cursor.snapshotHash) ||
+      (cursor.matchStart !== undefined && (!Number.isSafeInteger(cursor.matchStart) || cursor.matchStart < 0))
+    ) {
       throw queryError('transcript_cursor_mismatch', { reason: 'invalid_snapshot_hash' });
     }
     return Object.freeze({
@@ -114,6 +119,7 @@ export function parseTranscriptQueryCursor(cursor) {
       identityKey: cursor.identityKey,
       snapshotHash: cursor.snapshotHash,
       anchorTurnId: cursor.anchorTurnId,
+      ...(cursor.matchStart !== undefined ? { matchStart: cursor.matchStart } : {}),
       direction: cursor.direction,
       order: cursor.order,
       filterHash: cursor.filterHash
@@ -147,7 +153,14 @@ export function parseTranscriptQuery(input = {}) {
   const hasTail = input.tail !== undefined && input.tail !== null;
   const hasCursor = input.cursor !== undefined && input.cursor !== null;
   const hasSnapshotPin = input.snapshot !== undefined && input.snapshot !== null;
+  const hasSearch = input.search !== undefined;
 
+  if (input.textStart !== undefined && (!hasTurnId || input.includeReply)) {
+    throw queryError('transcript_query_conflict', { fields: ['textStart', hasTurnId ? 'includeReply' : 'turnId'] });
+  }
+  if (hasSearch && (hasTurnId || hasAnchor || input.includeReply)) {
+    throw queryError('transcript_query_conflict', { fields: ['search', hasTurnId ? 'turnId' : hasAnchor ? 'anchorTurnId' : 'includeReply'] });
+  }
   if (hasTurnId && hasAnchor) {
     throw queryError('transcript_query_conflict', { fields: ['turnId', 'anchorTurnId'] });
   }
@@ -173,10 +186,16 @@ export function parseTranscriptQuery(input = {}) {
   }
 
   const roles = normalizeRoles(input.roles);
-  const includeFiles = input.includeFiles !== undefined ? Boolean(input.includeFiles) : true;
+  const includeFiles = input.includeFiles !== undefined ? Boolean(input.includeFiles) : !hasSearch;
   const previewChars = input.previewChars === undefined || input.previewChars === null
-    ? null
+    ? (hasSearch ? TRANSCRIPT_SEARCH_PREVIEW_CHARS : null)
     : parseIntInRange(input.previewChars, 'previewChars', { min: 16, max: 100_000 });
+  if (hasSearch && (
+    typeof input.search !== 'string' || !input.search.trim() || !input.search.isWellFormed() ||
+    input.search.length > Math.min(TRANSCRIPT_SEARCH_PREVIEW_CHARS, previewChars)
+  )) {
+    throw queryError('transcript_query_invalid', { field: 'search' });
+  }
   const maxResponseBytes = input.maxResponseBytes === undefined || input.maxResponseBytes === null
     ? TRANSCRIPT_QUERY_DEFAULT_MAX_RESPONSE_BYTES
     : parseIntInRange(input.maxResponseBytes, 'maxResponseBytes', {
@@ -192,6 +211,8 @@ export function parseTranscriptQuery(input = {}) {
     return markParsedQuery({
       mode: 'turn',
       turnId,
+      textStart: input.textStart === undefined ? undefined :
+        parseIntInRange(input.textStart, 'textStart', { min: 0, max: TRANSCRIPT_TURN_MAX_TEXT_CHARS }),
       includeReply: Boolean(input.includeReply),
       roles,
       includeFiles,
@@ -250,6 +271,10 @@ export function parseTranscriptQuery(input = {}) {
   }
 
   const cursor = parseTranscriptQueryCursor(input.cursor);
+  if (cursor && hasSearch !== (cursor.matchStart !== undefined)) {
+    throw queryError('transcript_cursor_mismatch', { reason: 'filter_mismatch' });
+  }
+  if (hasSearch && refresh === 'tail') throw queryError('transcript_full_capture_required');
   const tail = hasTail ? parseIntInRange(input.tail, 'tail', { min: 1, max: TRANSCRIPT_QUERY_MAX_LIMIT }) : null;
   const direction = input.direction || (hasTail ? 'backward' : cursor?.direction || 'forward');
   if (!DIRECTIONS.includes(direction)) {
@@ -268,10 +293,12 @@ export function parseTranscriptQuery(input = {}) {
     throw queryError('transcript_full_capture_required', { reason: 'tail_with_roles_requires_complete' });
   }
   const requiresCompleteHistory =
+    hasSearch ||
     roles !== null ||
     direction === 'forward';
   return markParsedQuery({
     mode: 'page',
+    search: input.search,
     direction,
     tail,
     order,
@@ -324,9 +351,67 @@ function attachLocalDownload(descriptor, localLookup) {
   });
 }
 
-function prefix(text, end) {
+function endOffset(text, limit) {
   // A preview length is a JavaScript string offset. Keep surrogate pairs intact.
-  return text.slice(0, end > 0 && text.codePointAt(end - 1) > 0xffff ? end - 1 : end);
+  const end = Math.min(text.length, limit);
+  return end > 0 && text.codePointAt(end - 1) > 0xffff ? end - 1 : end;
+}
+
+function prefix(text, end) {
+  return text.slice(0, endOffset(text, end));
+}
+
+function passageStart(text, matchStart, width, literalLength) {
+  const start = Math.max(0, matchStart - Math.floor((width - literalLength) / 2));
+  return start > 0 && text.codePointAt(start - 1) > 0xffff ? start + 1 : start;
+}
+
+// Keep one page, its anchor and one lookahead. Scan each message from the
+// left even when paging backward so adjacent hits group the same way.
+function searchPassages(turns, { search, previewChars, direction, cursor, limit }) {
+  const pattern = new RegExp(search.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&'), 'giu');
+  const backward = direction === 'backward';
+  let i = backward ? turns.length - 1 : 0;
+  if (cursor) {
+    i = turns.findIndex(t => t.turnId === cursor.anchorTurnId);
+    if (i < 0) throw queryError('transcript_cursor_mismatch');
+  }
+  const page = [];
+  const capacity = limit + 1 + (cursor ? 1 : 0);
+  for (; i >= 0 && i < turns.length && page.length < capacity; i += backward ? -1 : 1) {
+    const turn = turns[i];
+    // Older snapshots can contain a URL whose identifying prefix would
+    // disappear from an excerpt. Check before matching, including on misses.
+    assertNoForbiddenSecrets(turn.text, { field: 'turn.text' });
+    const anchor = page.length ? undefined : cursor?.matchStart;
+    const remaining = capacity - page.length;
+    // Forward pages stop once full. For a backward page, keep only the
+    // last matching offsets in a ring the size of the remaining page.
+    const offsets = [];
+    let count = 0;
+    pattern.lastIndex = 0;
+    let match;
+    while ((match = pattern.exec(turn.text))) {
+      if (backward || anchor === undefined || match.index >= anchor) {
+        offsets[count % remaining] = match.index;
+        count++;
+        if (backward ? match.index === anchor : count === remaining) break;
+      }
+      const start = passageStart(turn.text, match.index, previewChars, search.length);
+      const end = endOffset(turn.text, start + previewChars);
+      // Even overlapping matches need a new passage if they cross the
+      // right edge. Never restart inside a surrogate pair.
+      const next = end - search.length + 1;
+      pattern.lastIndex = turn.text.codePointAt(next - 1) > 0xffff ? next + 1 : next;
+    }
+    const offsetAt = j => offsets[backward ? (count - 1 - j) % remaining : j];
+    if (anchor !== undefined && offsetAt(0) !== anchor) throw queryError('transcript_cursor_mismatch');
+    for (let j = 0; j < offsets.length; j++) {
+      const matchStart = offsetAt(j);
+      page.push({ ...turn, matchStart, textStart: passageStart(turn.text, matchStart, previewChars, search.length) });
+    }
+  }
+  return backward ? page.reverse() : page;
 }
 
 function projectTurnForResponse(turn, {
@@ -337,8 +422,10 @@ function projectTurnForResponse(turn, {
   localLookup
 }) {
   const fullText = String(turn.text || '');
-  const clippedByPreview = previewChars !== null && fullText.length > previewChars;
-  const text = clippedByPreview ? prefix(fullText, previewChars) : fullText;
+  if (turn.matchStart === undefined) assertNoForbiddenSecrets(fullText, { field: 'turn.text' });
+  const textStart = turn.textStart ?? 0;
+  const remaining = fullText.slice(textStart);
+  const text = previewChars === null ? remaining : prefix(remaining, previewChars);
   const rawAttachments = Array.isArray(turn.attachments) ? turn.attachments : [];
   const rawArtifacts = Array.isArray(turn.artifacts) ? turn.artifacts : [];
   const filesState =
@@ -358,7 +445,9 @@ function projectTurnForResponse(turn, {
     createdAt: turn.createdAt ?? null,
     modelMeta: turn.modelMeta ?? null,
     text,
-    ...(clippedByPreview ? { textTruncated: true, fullTextChars: fullText.length } : {}),
+    ...(turn.textStart !== undefined ? { textStart } : {}),
+    ...(turn.matchStart !== undefined ? { matchStart: turn.matchStart } : {}),
+    ...(text.length < fullText.length ? { textTruncated: true, fullTextChars: fullText.length } : {}),
     filesState,
     attachmentCount: rawAttachments.length,
     artifactCount: rawArtifacts.length
@@ -370,7 +459,7 @@ function projectTurnForResponse(turn, {
   return out;
 }
 
-function makeCursor({ sourceKind, identityKey, snapshotHash, captureGeneration, windowId, anchorTurnId, direction, order, filterHash }) {
+function makeCursor({ sourceKind, identityKey, snapshotHash, captureGeneration, windowId, anchorTurnId, matchStart, direction, order, filterHash }) {
   if (sourceKind === 'snapshot') {
     return Object.freeze({
       schemaVersion: 2,
@@ -378,6 +467,7 @@ function makeCursor({ sourceKind, identityKey, snapshotHash, captureGeneration, 
       identityKey,
       snapshotHash,
       anchorTurnId,
+      ...(matchStart !== undefined ? { matchStart } : {}),
       direction,
       order,
       filterHash
@@ -433,6 +523,9 @@ function fitResponse(turns, pivot, maxBytes, envelope) {
   // Only a single turn can be clipped. Account for JSON escaping as well as
   // UTF-8 and never return an empty prefix in place of a nonempty message.
   const turn = turns[pivot];
+  // Clipping a search hit could cut out the literal or skip another hit
+  // grouped into this passage. Retry with a larger budget instead.
+  if (turn.matchStart !== undefined) throw queryError('transcript_query_budget_too_small');
   const clipped = { ...turn, text: '', textTruncated: true, fullTextChars: turn.fullTextChars ?? turn.text.length };
   result.turns.push(clipped);
   const available = maxBytes - jsonBytes(result);
@@ -460,6 +553,7 @@ function selectQueryTurns({
   turns,
   query
 }) {
+  if (isPartial && query.search) throw queryError('transcript_full_capture_required');
   if (isPartial && query.mode === 'page' && query.roles !== null) {
     throw queryError('transcript_full_capture_required', { reason: 'role_filter_requires_complete' });
   }
@@ -472,6 +566,13 @@ function selectQueryTurns({
     if (idx < 0) throw queryError('transcript_turn_not_found', { turnId: query.turnId });
     const target = turns[idx];
     let selectedRaw = [target];
+    if (query.textStart !== undefined) {
+      const { textStart } = query;
+      if (textStart > target.text.length || target.text.codePointAt(textStart - 1) > 0xffff) {
+        throw queryError('transcript_query_invalid', { field: 'textStart' });
+      }
+      selectedRaw = [{ ...target, textStart }];
+    }
     if (query.includeReply && target.role === 'user') {
       const paired = [];
       if (target.exchangeId) {
@@ -540,12 +641,11 @@ function selectQueryTurns({
   }
 
   // Paginated listing / tail
-  const filterHash = computeFilterHash({
-    roles: query.roles,
-    direction: query.direction,
-    order: query.order
-  });
-  const filtered = query.roles ? turns.filter((t) => query.roles.includes(t.role)) : turns;
+  const scoped = query.roles ? turns.filter((t) => query.roles.includes(t.role)) : turns;
+  if (query.cursor && query.cursor.filterHash !== computeFilterHash(query)) {
+    throw queryError('transcript_cursor_mismatch', { reason: 'filter_mismatch' });
+  }
+  const filtered = query.search ? searchPassages(scoped, query) : scoped;
   let startIdx = 0;
   let endIdx = filtered.length;
 
@@ -563,10 +663,7 @@ function selectQueryTurns({
         throw queryError('transcript_cursor_mismatch', { reason: 'live_window_expired' });
       }
     }
-    if (c.filterHash !== filterHash) {
-      throw queryError('transcript_cursor_mismatch', { reason: 'filter_mismatch' });
-    }
-    const anchorPos = filtered.findIndex((t) => t.turnId === c.anchorTurnId);
+    const anchorPos = filtered.findIndex((t) => t.turnId === c.anchorTurnId && t.matchStart === c.matchStart);
     if (anchorPos < 0) {
       throw queryError('transcript_cursor_mismatch', { reason: 'anchor_not_found' });
     }
@@ -712,6 +809,7 @@ export function queryTranscript({
     const cursor = (direction, turn) => makeCursor({
       sourceKind, identityKey, snapshotHash, captureGeneration, windowId,
       anchorTurnId: turn.turnId,
+      matchStart: turn.matchStart,
       direction,
       order: query.order,
       filterHash: computeFilterHash({ ...query, direction })

@@ -224,6 +224,37 @@ async function createQueryHarness(t, {
   };
 }
 
+test('search bypasses a cached tail, then pages and reuses a complete snapshot offline', async (t) => {
+  const h = await createQueryHarness(t);
+  const query = options => httpRequest({
+    port: h.port, pth: '/transcripts/query', body: { chatUrl: h.chatUrl, ...options }
+  });
+  const tail = await query({ tail: 1 });
+  assert.equal(tail.data.coverage, 'tail-only');
+  assert.equal((await query({ search: 'reply', refresh: 'tail' })).data.error, 'transcript_full_capture_required');
+  assert.equal((await query({ search: 'reply', refresh: 'never' })).data.error, 'transcript_no_complete_snapshot');
+  assert.deepEqual(h.calls, { tail: 1, full: 0 });
+  const first = await query({ search: 'REPLY', direction: 'backward', limit: 1 });
+  assert.equal(first.status, 200);
+  assert.equal(first.data.coverage, 'complete');
+  assert.equal(first.data.turns[0].text, 'Second reply');
+  assert.ok(first.data.nextCursor && first.data.snapshot);
+  assert.equal(first.data.nextCursor.matchStart, 7);
+  assert.ok(!JSON.stringify(first.data.nextCursor).includes('REPLY'));
+  const next = await query({ search: 'REPLY', cursor: first.data.nextCursor, snapshot: first.data.snapshot });
+  assert.equal(next.data.turns[0].text, 'First reply');
+  assert.equal(next.data.nextCursor, null);
+  assert.equal((await query({ search: 'REPLY', cursor: tail.data.nextCursor })).data.error, 'transcript_cursor_mismatch');
+  const missing = await query({ search: 'unseen', refresh: 'never' });
+  assert.equal(missing.data.coverage, 'complete');
+  assert.deepEqual(missing.data.turns, []);
+  assert.deepEqual(h.calls, { tail: 1, full: 1 });
+  await h.transcriptQuery.onMutationStart(h.identity);
+  const pending = await query({ search: 'absent', pendingWaitMs: 0 });
+  assert.equal(pending.data.error, 'transcript_mutation_pending');
+  assert.deepEqual(h.calls, { tail: 1, full: 1 });
+});
+
 test('the byte limit covers snapshot metadata and both cursors in the HTTP result', async (t) => {
   const h = await createQueryHarness(t);
   const query = options => httpRequest({

@@ -1179,6 +1179,14 @@ async function exerciseMcp(stateDir) {
     const exchange = await query({ turnId: prompts[0].turnId, includeReply: true });
     assert.deepEqual(exchange.map(({ role }) => role), ['user', 'assistant']);
     assert.equal(exchange[1].text.includes(TRANSCRIPT_SENTINEL), true);
+    const hits = await query({ search: TRANSCRIPT_SENTINEL.toLowerCase(), roles: ['assistant'] });
+    assert.deepEqual(hits.map(t => t.turnId), [exchange[1].turnId]);
+    assert.equal(hits[0].matchStart, exchange[1].text.indexOf(TRANSCRIPT_SENTINEL));
+    const excerpt = await query({
+      turnId: hits[0].turnId, textStart: hits[0].matchStart, previewChars: TRANSCRIPT_SENTINEL.length
+    });
+    assert.equal(excerpt[0].text === TRANSCRIPT_SENTINEL, true);
+    assert.deepEqual(await query({ search: TRANSCRIPT_SENTINEL, roles: ['user'] }), []);
     const preceding = await query({ anchorTurnId: tail[0].turnId, relation: 'before' });
     assert.deepEqual(preceding.map(({ turnId }) => turnId), exchange.map(({ turnId }) => turnId));
     const catalog = await mcpCall(client.callTool({

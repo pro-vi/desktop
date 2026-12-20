@@ -53,6 +53,7 @@ import { isFailedRunStatus, transcriptAnswerId } from './run-lifecycle.mjs';
 import { runFailureLine } from './run-failure.mjs';
 import { resolveMcpToolProfile } from './mcp-tool-profile.mjs';
 import { isSafeLibraryHttpErrorCode } from './library-http-errors.mjs';
+import { TRANSCRIPT_SEARCH_PREVIEW_CHARS } from './transcript-query.mjs';
 import { CONTEXT_LIMIT_CAPS } from './context-packer.mjs';
 
 const server = new McpServer({ name: 'agentify-desktop', version: '0.1.0' });
@@ -1330,6 +1331,7 @@ const transcriptQueryCursorSchema = z.discriminatedUnion('kind', [
     identityKey: z.string().min(1),
     snapshotHash: z.string().regex(TRANSCRIPT_SHA256),
     anchorTurnId: z.string().min(1),
+    matchStart: z.number().int().nonnegative().optional(),
     direction: z.enum(['forward', 'backward']),
     order: z.enum(['chronological', 'reverse']),
     filterHash: z.string().min(1)
@@ -1351,7 +1353,7 @@ registerTool(
   'agentify_query_transcript',
   {
     description:
-      'Primary queryable chat-log reader across ChatGPT, Gemini, and Kimi. Supports bounded tail reads without scrolling from turn 0 (tail, direction="backward"), compact role-filtered outlines (roles=["user"], previewChars), direct turn lookup with paired reply (turnId, includeReply=true), anchor slicing (anchorTurnId, relation="before"|"after"|"around"), per-turn file descriptors (attachments[] and artifacts[] with ca2_ fileKey handles and filesState), dual continuation cursors, and aggregate maxResponseBytes budgeting (default 200000). Use agentify_read_conversation instead only when you want a forced live capture exported to a local Markdown/JSON file, and use agentify_download_conversation_artifacts to download specific ca2_ file keys.',
+      'Read one ChatGPT, Gemini or Kimi chat by chatUrl or identity. Use search for a phrase, tail for recent turns, roles with previewChars for an outline, turnId with includeReply for an exchange, or anchorTurnId for context. Use agentify_read_conversation for a live file export.',
     inputSchema: z.object({
       identity: transcriptIdentitySchema.optional().describe('Canonical multi-provider conversation identity.'),
       chatUrl: z.string().url().optional().describe('Canonical ChatGPT, Gemini, or Kimi conversation URL.'),
@@ -1360,6 +1362,7 @@ registerTool(
       tabId: z.string().optional().describe('Optional tab id hint for live capture.'),
       snapshot: transcriptSnapshotRefSchema.optional().describe('Pin query offline to a specific immutable snapshot ref (implies refresh="never").'),
       turnId: z.union([z.string().min(1), z.number().int().nonnegative()]).optional().describe('Direct turn lookup by turnId, providerMessageId, or complete-snapshot ordinal.'),
+      textStart: z.number().int().nonnegative().optional().describe('Read one turnId from a UTF-16 offset. Continue at textStart + text.length. Omit includeReply.'),
       includeReply: z.boolean().optional().describe('With turnId on a user turn, also return the paired assistant reply turns.'),
       anchorTurnId: z.union([z.string().min(1), z.number().int().nonnegative()]).optional().describe('Anchor turn for before/after/around slicing.'),
       relation: z.enum(['before', 'after', 'around']).optional().describe('Anchor slice direction (default "around").'),
@@ -1367,35 +1370,39 @@ registerTool(
       afterCount: z.number().int().min(0).max(100).optional().describe('Turns after anchor when relation="around" (default 2).'),
       includeAnchor: z.boolean().optional().describe('Include the anchor turn itself for before/after slices.'),
       direction: z.enum(['forward', 'backward']).optional().describe('Pagination direction.'),
-      tail: z.number().int().min(1).max(100).optional().describe('Read the latest N turns directly from tail without scrolling from turn 0.'),
+      tail: z.number().int().min(1).max(100).optional().describe('Latest N turns, or last N matching passages with search.'),
       order: z.enum(['chronological', 'reverse']).optional().describe('Returned turn order (default "chronological").'),
       roles: z.array(z.enum(['user', 'assistant', 'system', 'tool'])).min(1).optional().describe('Filter turns by role (escalates to full capture under refresh="auto").'),
-      cursor: transcriptQueryCursorSchema.optional().describe('Continuation cursor returned by a prior agentify_query_transcript response.'),
-      limit: z.number().int().min(1).max(100).optional().describe('Maximum turns to return (default 20, max 100).'),
-      previewChars: z.number().int().min(1).max(50_000).optional().describe('Truncate each turn text to at most N characters for compact outlines.'),
-      includeFiles: z.boolean().optional().describe('Include per-turn attachments[] and artifacts[] descriptors (default true).'),
-      maxResponseBytes: z.number().int().min(512).max(2 * 1024 * 1024).optional().describe('Aggregate serialized response byte budget (default 200000).'),
+      search: z.string().min(1).max(TRANSCRIPT_SEARCH_PREVIEW_CHARS).optional().describe(`Case-insensitive literal in complete history. Returns passages (default ${TRANSCRIPT_SEARCH_PREVIEW_CHARS} chars) with turnId. Omit turnId and anchorTurnId.`),
+      cursor: transcriptQueryCursorSchema.optional().describe('Pass nextCursor or prevCursor with the same roles, search and search previewChars.'),
+      limit: z.number().int().min(1).max(100).optional().describe('Maximum turns or matching passages (default 20).'),
+      previewChars: z.number().int().min(16).max(50_000).optional().describe('Characters per preview. Must fit the search literal.'),
+      includeFiles: z.boolean().optional().describe('Include attachments and artifacts with fileKey (default off for search, on otherwise).'),
+      maxResponseBytes: z.number().int().min(512).max(2 * 1024 * 1024).optional().describe('Structured result byte limit (default 200000).'),
       refresh: z.enum(['auto', 'tail', 'full', 'never']).optional().describe('Freshness mode: auto (locally observed freshness), tail (live bounded tail), full (live full capture), or never (offline snapshot only).')
     }).strict()
   },
   async (request) => {
-    const conn = await getConn();
-    const data = await requestJson({
-      ...conn,
+    const data = await requestTranscriptJson({
       method: 'POST',
       path: '/transcripts/query',
       body: request
     });
     assertNoForbiddenSecrets(data, { field: 'mcp.queryTranscript' });
     const turns = Array.isArray(data?.turns) ? data.turns : [];
-    const header = `coverage=${data?.coverage || 'unknown'} turns=${turns.length} hasEarlier=${!!data?.hasEarlier} hasLater=${!!data?.hasLater}${data?.truncatedByBytes ? ' truncatedByBytes=true' : ''}`;
+    const count = request.search ? 'passages' : 'turns';
+    const header = `coverage=${data?.coverage || 'unknown'} ${count}=${turns.length} hasEarlier=${!!data?.hasEarlier} hasLater=${!!data?.hasLater}${data?.truncatedByBytes ? ' truncatedByBytes=true' : ''}`;
+    const lines = [header];
+    if (request.search && data.nextCursor) lines.push(`nextCursor=${JSON.stringify(data.nextCursor)}`);
     const rendered = turns.map((turn) => {
-      const filesCount = (turn.attachments?.length || 0) + (turn.artifacts?.length || 0);
+      const filesCount = (turn.attachmentCount ?? turn.attachments?.length ?? 0) + (turn.artifactCount ?? turn.artifacts?.length ?? 0);
       const fileTag = filesCount > 0 ? ` [files:${filesCount}]` : '';
-      return `[${turn.turnId}] (${turn.role}${fileTag}) ${turn.text || ''}`;
+      const start = turn.textStart ?? 0;
+      const clip = turn.textTruncated ? ` truncated ${start}..${start + turn.text.length}/${turn.fullTextChars}` : '';
+      return `[${turn.turnId}] (${turn.role}${fileTag}${clip}) ${turn.text || ''}`;
     });
     return {
-      content: [{ type: 'text', text: [header, ...rendered].join('\n') }],
+      content: [{ type: 'text', text: [...lines, ...rendered].join('\n') }],
       structuredContent: data
     };
   }

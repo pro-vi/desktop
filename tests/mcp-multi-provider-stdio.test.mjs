@@ -121,6 +121,40 @@ test('provider options explain a hidden menu without echoing provider data or op
   assert.deepEqual(stub.received.map((call) => call.path), ['/provider-options', '/provider-options']);
 });
 
+test('transcript text exposes clipping and a usable cursor for another match in the same turn', async (t) => {
+  const chatUrl = 'https://chatgpt.com/c/11111111-2222-4333-8444-555555555555';
+  const nextCursor = {
+    kind: 'snapshot', schemaVersion: 2, identityKey: 'chatgpt:profile-main:fixture',
+    snapshotHash: 'e'.repeat(64), anchorTurnId: 'provider:a', matchStart: 100,
+    direction: 'forward', order: 'chronological', filterHash: 'f'.repeat(64)
+  };
+  const stub = await startStubDesktop(t, {
+    'POST /transcripts/query': async ({ body }) => ({
+      body: {
+        coverage: 'complete', hasEarlier: !!body.cursor, hasLater: !body.cursor,
+        nextCursor: body.search && !body.cursor ? nextCursor : null,
+        turns: [{
+          turnId: 'provider:a', role: 'assistant', fullTextChars: 800, textTruncated: true,
+          textStart: body.search ? (body.cursor ? 500 : 100) : 0,
+          text: body.search ? (body.cursor ? 'Size 48' : 'Size 32') : 'Opening sentence'
+        }]
+      }
+    })
+  });
+  const client = await connectMcp(t, { stateDir: stub.stateDir, profile: 'core', clients: stub.clients });
+  const call = args => client.callTool({ name: 'agentify_query_transcript', arguments: { chatUrl, ...args } });
+  const preview = await call({ previewChars: 16 });
+  assert.match(preview.content[0].text, /truncated.*16\/800/);
+  const first = await call({ search: 'size', limit: 1 });
+  assert.match(first.content[0].text, /100.*Size 32/);
+  const cursor = JSON.parse(first.content[0].text.match(/^nextCursor=(.+)$/m)[1]);
+  assert.deepEqual(cursor, nextCursor);
+  const next = await call({ search: 'size', cursor });
+  assert.match(next.content[0].text, /500.*Size 48/);
+  assert.doesNotMatch(next.content[0].text, /nextCursor=/);
+  assert.deepEqual(stub.received.at(-1).body, { chatUrl, search: 'size', cursor });
+});
+
 test('mcp stdio core (16 tools) and library (12 tools) expose multi-provider query, options, and transcript tools with privacy protection', async (t) => {
   const stub = await startStubDesktop(t, {
     'POST /provider-options': async ({ body }) => ({

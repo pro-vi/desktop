@@ -132,6 +132,128 @@ test('transcript query supports roles outline with previewChars and anchor befor
   assert.throws(() => parseTranscriptQuery({ snapshot: 'a'.repeat(64), refresh: 'tail' }), /transcript_query_conflict/);
 });
 
+test('search finds literal text beyond the preview, preserving the original role, text and file counts', () => {
+  const input = makeConversation(4, { textPad: '🧱'.repeat(300) + ' 档案 [A+b].* = 37\n' + '🧱'.repeat(300) });
+  const query = { search: '[a+B].*', roles: ['assistant'], previewChars: 36 };
+  const result = queryTranscript({ ...input, query });
+  assert.deepEqual(result.turns.map(t => t.ordinal), [1, 3, 5, 7]);
+  for (const t of result.turns) {
+    const original = input.turns[t.ordinal].text;
+    assert.equal(t.matchStart, original.indexOf('[A+b].*'));
+    assert.equal(t.text, original.slice(t.textStart, t.textStart + t.text.length));
+    assert.ok(t.text.isWellFormed() && t.text.length <= 36);
+    assert.match(t.text, /档案 \[A\+b\]\.\* = 37/);
+    assert.equal(t.textTruncated, true);
+    assert.equal(t.fullTextChars, original.length);
+  }
+  assert.equal(result.turns[2].artifactCount, 1);
+  assert.equal(result.turns[2].artifacts, undefined);
+  const files = queryTranscript({ ...input, query: { ...query, includeFiles: true } });
+  assert.equal(files.turns[2].artifacts[0].name, 'diagram.png');
+  assert.deepEqual(queryTranscript({ ...input, query: { search: 'diagram.png' } }).turns, []);
+  assert.deepEqual(queryTranscript({ ...input, query: { search: 'User prompt', roles: ['assistant'] } }).turns, []);
+});
+
+test('search cursors distinguish corrections in one answer, both ways, even when bytes shorten a page', () => {
+  const input = makeConversation(1);
+  const notes = ['Monday', 'Tuesday', 'Friday', 'Saturday'];
+  const text = notes.map(day => '🧱'.repeat(400) + 'Deadline ' + day).join(' ');
+  const turns = [{ ...input.turns[1], text }];
+  const read = query => queryTranscript({ ...input, turns, query: { search: 'deadline', ...query } });
+  const all = read({});
+  assert.equal(all.turns.length, notes.length);
+  const positions = all.turns.map(t => t.matchStart);
+  assert.deepEqual(positions, [...text.matchAll(/Deadline/g)].map(m => m.index));
+  for (const [i, t] of all.turns.entries()) assert.ok(t.text.includes(notes[i]));
+  const first = read({ limit: 1 });
+  const second = read({ cursor: first.nextCursor, limit: 1 });
+  assert.equal(second.turns[0].matchStart, positions[1]);
+  const back = read({ cursor: second.prevCursor, limit: 1 });
+  assert.deepEqual(back.turns, first.turns);
+  const tail = read({ tail: 2, order: 'reverse' });
+  assert.deepEqual(tail.turns.map(t => t.matchStart), positions.slice(2).reverse());
+  assert.deepEqual(read({ cursor: tail.nextCursor }).turns.map(t => t.matchStart), positions.slice(0, 2).reverse());
+  for (const changed of [{ search: 'Monday' }, { search: undefined }, { previewChars: 120 }, { roles: ['assistant'] }]) {
+    assert.throws(() => read({ cursor: first.nextCursor, ...changed }), /transcript_cursor_mismatch/);
+  }
+  assert.throws(() => read({ cursor: { ...first.nextCursor, matchStart: 1 } }), /transcript_cursor_mismatch/);
+  const maxResponseBytes = Buffer.byteLength(JSON.stringify(second));
+  const budgeted = read({ maxResponseBytes, cursor: first.nextCursor });
+  assert.ok(budgeted.truncatedByBytes && budgeted.turns.length === 1);
+  assert.deepEqual(budgeted.turns, second.turns);
+  assert.ok(Buffer.byteLength(JSON.stringify(budgeted)) <= maxResponseBytes);
+  assert.equal(read({ cursor: budgeted.nextCursor }).turns[0].matchStart, positions[2]);
+  assert.throws(() => read({ maxResponseBytes: 512 }), /transcript_query_budget_too_small/);
+});
+
+test('a direct read can continue from the end of an excerpt through a byte-clipped message', () => {
+  const input = makeConversation(1);
+  const text = '🧱'.repeat(300) + 'interval=37 ' + '你好\n"🧱'.repeat(300);
+  const turns = [{ ...input.turns[0], text }];
+  const read = query => queryTranscript({ ...input, turns, query }).turns[0];
+  const hit = read({ search: 'interval' });
+  let start = hit.textStart + hit.text.length;
+  const parts = [];
+  const expected = text.slice(start);
+  while (start < text.length) {
+    const chunk = read({ turnId: hit.turnId, textStart: start, maxResponseBytes: 1400 });
+    assert.equal(chunk.textStart, start);
+    assert.ok(chunk.text.length && chunk.text.isWellFormed());
+    assert.equal(chunk.fullTextChars, text.length);
+    parts.push(chunk.text);
+    start += chunk.text.length;
+  }
+  assert.equal(parts.join(''), expected);
+  assert.ok(parts.length > 1);
+  assert.equal(read({ turnId: 0, textStart: hit.matchStart, previewChars: 16 }).text, text.slice(hit.matchStart, hit.matchStart + 16));
+  for (const textStart of [1, -1, 2.5, '10', text.length + 1]) {
+    assert.throws(() => read({ turnId: 0, textStart }), /transcript_query_invalid/);
+  }
+  assert.throws(() => read({ textStart: 16 }), /transcript_query_conflict/);
+  assert.throws(() => read({ textStart: 16, turnId: 0, includeReply: true }), /transcript_query_conflict/);
+});
+
+test('search groups nearby matches and never infers absence from a partial window', () => {
+  const input = makeConversation(1);
+  const text = 'İß [a] [a] ' + 'y'.repeat(400) + '[a]';
+  const turns = [{ ...input.turns[0], text }];
+  const page = queryTranscript({ ...input, turns, query: { search: '[a]' } });
+  assert.deepEqual(page.turns.map(t => t.matchStart), [text.indexOf('[a]'), text.lastIndexOf('[a]')]);
+  assert.ok(page.turns[0].text.includes('[a] [a]'));
+  assert.throws(() => queryTranscript({ ...input, sourceKind: 'live-window', query: { direction: 'backward', search: 'missing' } }),
+    /transcript_full_capture_required/);
+  for (const search of ['', '   ', 8, {}, '\uD83E', 'x'.repeat(385)]) {
+    assert.throws(() => parseTranscriptQuery({ search }), /transcript_query_invalid/);
+  }
+  assert.throws(() => parseTranscriptQuery({ search: 'x'.repeat(17), previewChars: 16 }), /transcript_query_invalid/);
+  for (const other of [{ turnId: 0 }, { anchorTurnId: 'a-0' }, { includeReply: true }]) {
+    assert.throws(() => parseTranscriptQuery({ search: 'text', ...other }), /transcript_query_conflict/);
+  }
+});
+
+test('overlapping literals remain visible across excerpt edges without splitting a surrogate pair', () => {
+  const input = makeConversation(1);
+  for (const unit of ['a', '🎥']) {
+    const search = unit.repeat(16 / unit.length);
+    const turns = [{ ...input.turns[0], text: search + unit }];
+    const result = queryTranscript({ ...input, turns, query: { search, previewChars: 16 } });
+    assert.deepEqual(result.turns.map(t => t.matchStart), [0, unit.length]);
+    for (const t of result.turns) assert.equal(t.text, search);
+  }
+});
+
+test('the privacy check runs on the source message before a search or preview can split a URL', () => {
+  const input = makeConversation(1);
+  const text = 'Opening paragraph ' + 'x'.repeat(500) +
+    ' https://files.oaiusercontent.com/' + 'z'.repeat(500) + 'ending';
+  const turns = [{ ...input.turns[0], text }];
+  for (const query of [{ turnId: 0, previewChars: 16 }, { turnId: 0, maxResponseBytes: 900 },
+    { search: 'ending' }, { search: 'absent' }]) {
+    assert.throws(() => queryTranscript({ ...input, turns, query }), /privacy_projection_forbidden/);
+  }
+  assert.doesNotThrow(() => queryTranscript({ ...input, query: { search: 'User prompt' } }));
+});
+
 test('cursor_accepts_reordered_identical_roles and rejects mismatched roles or snapshot hashes', () => {
   const conv = makeConversation(5);
   const page1 = queryTranscript({
