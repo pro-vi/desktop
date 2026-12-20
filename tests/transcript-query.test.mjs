@@ -317,6 +317,32 @@ test('budgeted before-anchor queries set hasEarlier without false hasLater and s
   assert.ok(Buffer.byteLength(JSON.stringify(clippedFinalTurn), 'utf8') <= 1500);
 });
 
+test('a turn preview stops on a Unicode boundary, even when the byte limit clips it again', () => {
+  const input = makeConversation(1);
+  const text = 'x'.repeat(15) + '🧱' + '\n"\\\t你好🧱'.repeat(600);
+  const turns = [{ ...input.turns[0], text }];
+  const preview = queryTranscript({ ...input, turns, query: { turnId: 0, previewChars: 16 } });
+  assert.equal(preview.turns[0].text, 'x'.repeat(15));
+  for (const maxResponseBytes of [1400, 1401, 2048, 4096]) {
+    const page = queryTranscript({ ...input, turns, query: { turnId: 0, previewChars: 3000, maxResponseBytes } });
+    const [turn] = page.turns;
+    assert.equal(turn.fullTextChars, text.length);
+    assert.ok(turn.text.length > 16 && text.startsWith(turn.text));
+    assert.ok(turn.text.isWellFormed());
+    assert.ok(Buffer.byteLength(JSON.stringify(page)) <= maxResponseBytes);
+  }
+});
+
+test('tight byte limits still select the requested around anchor before its neighbors', () => {
+  const input = makeConversation(4, { textPad: 'x'.repeat(4000) });
+  const page = queryTranscript({ ...input, query: { anchorTurnId: 4, maxResponseBytes: 1800 } });
+  assert.deepEqual(page.turns.map(t => t.ordinal), [4]);
+  assert.equal(page.truncatedByBytes, true);
+  assert.equal(page.hasEarlier, true);
+  assert.equal(page.hasLater, true);
+  assert.ok(Buffer.byteLength(JSON.stringify(page)) <= 1800);
+});
+
 test('transcript query service hits tail cache by bare providerMessageId, exposes capturedAt, skips local index when includeFiles is false, and wakes on mutation resolve', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-tq-service-'));
   t.after(async () => await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));

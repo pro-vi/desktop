@@ -324,6 +324,11 @@ function attachLocalDownload(descriptor, localLookup) {
   });
 }
 
+function prefix(text, end) {
+  // A preview length is a JavaScript string offset. Keep surrogate pairs intact.
+  return text.slice(0, end > 0 && text.codePointAt(end - 1) > 0xffff ? end - 1 : end);
+}
+
 function projectTurnForResponse(turn, {
   isPartial,
   filesStateByTurn,
@@ -333,7 +338,7 @@ function projectTurnForResponse(turn, {
 }) {
   const fullText = String(turn.text || '');
   const clippedByPreview = previewChars !== null && fullText.length > previewChars;
-  const text = clippedByPreview ? fullText.slice(0, previewChars) : fullText;
+  const text = clippedByPreview ? prefix(fullText, previewChars) : fullText;
   const rawAttachments = Array.isArray(turn.attachments) ? turn.attachments : [];
   const rawArtifacts = Array.isArray(turn.artifacts) ? turn.artifacts : [];
   const filesState =
@@ -391,58 +396,56 @@ function makeCursor({ sourceKind, identityKey, snapshotHash, captureGeneration, 
   });
 }
 
-function applyResponseByteBudget(projectedTurns, maxResponseBytes, {
-  envelopeOverheadBytes = 512,
-  admitFromEnd = false
-} = {}) {
-  const turnBudget = Math.max(256, maxResponseBytes - envelopeOverheadBytes);
-  const scanList = admitFromEnd ? projectedTurns.slice().reverse() : projectedTurns;
-  const admitted = [];
-  let usedBytes = 2; // "[]"
-  let truncatedByBytes = false;
+function jsonBytes(value) {
+  return Buffer.byteLength(JSON.stringify(value));
+}
 
-  for (let i = 0; i < scanList.length; i += 1) {
-    const turn = scanList[i];
-    const serialized = JSON.stringify(turn);
-    const turnBytes = Buffer.byteLength(serialized, 'utf8') + (admitted.length > 0 ? 1 : 0);
-    if (admitted.length > 0 && usedBytes + turnBytes > turnBudget) {
-      truncatedByBytes = true;
-      break;
-    }
-    if (admitted.length === 0 && usedBytes + turnBytes > turnBudget) {
-      // Always admit at least 1 turn, clipping its text cleanly to fit budget.
-      const fullLen = turn.fullTextChars ?? turn.text.length;
-      const baseWithoutText = Buffer.byteLength(JSON.stringify({
-        ...turn,
-        text: '',
-        textTruncated: true,
-        fullTextChars: fullLen
-      }), 'utf8');
-      const availableTextBytes = Math.max(16, turnBudget - 2 - baseWithoutText - 16);
-      let clippedText = turn.text;
-      if (Buffer.byteLength(clippedText, 'utf8') > availableTextBytes) {
-        clippedText = clippedText.slice(0, availableTextBytes);
-        while (clippedText.length > 16 && Buffer.byteLength(clippedText, 'utf8') > availableTextBytes) {
-          clippedText = clippedText.slice(0, Math.max(16, Math.floor(clippedText.length * 0.85)));
-        }
-      }
-      const clipped = {
-        ...turn,
-        text: clippedText,
-        textTruncated: true,
-        fullTextChars: fullLen
-      };
-      admitted.push(clipped);
-      usedBytes += Buffer.byteLength(JSON.stringify(clipped), 'utf8');
-      truncatedByBytes = true;
-      if (i + 1 < scanList.length) break;
-      continue;
-    }
-    admitted.push(turn);
-    usedBytes += turnBytes;
+function fitResponse(turns, pivot, maxBytes, envelope) {
+  // Grow a contiguous range from the requested turn, or the page's leading
+  // edge. Measure turns once. The cursors can change size or disappear when
+  // the range reaches a boundary, so check the largest possible range first.
+  const ranges = [];
+  let start = pivot;
+  let end = pivot;
+  let bytes = 0;
+  while (start > 0 || end < turns.length) {
+    const takeLeft = start > 0 && (end === turns.length || pivot - start < end - pivot);
+    const turn = turns[takeLeft ? --start : end++];
+    bytes += jsonBytes(turn) + (ranges.length ? 1 : 0);
+    if (bytes > maxBytes) break;
+    ranges.push({ start, end, bytes });
   }
-  const kept = admitFromEnd ? admitted.reverse() : admitted;
-  return { turns: kept, truncatedByBytes };
+  for (const range of ranges.reverse()) {
+    const result = envelope(range.start, range.end, range.end - range.start < turns.length);
+    if (jsonBytes(result) + range.bytes <= maxBytes) {
+      result.turns = turns.slice(range.start, range.end);
+      return result;
+    }
+  }
+
+  const result = envelope(pivot, pivot + (turns.length ? 1 : 0), true);
+  if (!turns.length) {
+    result.truncatedByBytes = false;
+    if (jsonBytes(result) > maxBytes) throw queryError('transcript_query_budget_too_small');
+    return result;
+  }
+
+  // Only a single turn can be clipped. Account for JSON escaping as well as
+  // UTF-8 and never return an empty prefix in place of a nonempty message.
+  const turn = turns[pivot];
+  const clipped = { ...turn, text: '', textTruncated: true, fullTextChars: turn.fullTextChars ?? turn.text.length };
+  result.turns.push(clipped);
+  const available = maxBytes - jsonBytes(result);
+  let low = 0;
+  let high = Math.min(available, turn.text.length);
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (jsonBytes(prefix(turn.text, mid)) - 2 <= available) low = mid;
+    else high = mid - 1;
+  }
+  clipped.text = prefix(turn.text, low);
+  if (!clipped.text) throw queryError('transcript_query_budget_too_small');
+  return result;
 }
 
 function selectQueryTurns({
@@ -593,7 +596,7 @@ function selectQueryTurns({
     selectedRaw: filtered.slice(startIdx, endIdx),
     hasEarlier: isPartial ? Boolean(hasEarlierInSource) : false,
     hasLater: isPartial ? Boolean(hasLaterInSource) : false,
-    pageMeta: { filtered, filterHash, startIdx, endIdx }
+    pageMeta: { filtered, startIdx }
   };
 }
 
@@ -649,6 +652,7 @@ export function queryTranscript({
   turns = [],
   filesStateByTurn = {},
   localArtifactLookup = null,
+  responseMetadata = {},
   query: rawQuery = {}
 } = {}) {
   const identityKey = typeof identity === 'string' ? identity : formatConversationIdentity(identity);
@@ -676,137 +680,55 @@ export function queryTranscript({
     localLookup: localArtifactLookup
   }));
 
-  const cursorReserveBytes = query.mode === 'page' ? 640 : 0;
-  const envelopeOverheadBytes = Buffer.byteLength(JSON.stringify({
-    identityKey,
-    sourceKind,
-    coverage,
-    snapshotHash: sourceKind === 'snapshot' ? snapshotHash : null,
-    windowId: sourceKind === 'live-window' ? windowId : null,
-    captureGeneration: sourceKind === 'live-window' ? captureGeneration : null,
-    totalTurns: isPartial ? null : turns.length,
-    windowTurnCount: turns.length,
-    turns: [],
-    hasEarlier: true,
-    hasLater: true,
-    truncatedByBytes: true,
-    nextCursor: null,
-    prevCursor: null
-  }), 'utf8') + cursorReserveBytes;
+  const backward = query.direction === 'backward' || query.relation === 'before';
+  const pivot = query.relation === 'around'
+    ? selection.selectedRaw.findIndex(turn => matchesTurnRef(turn, query.anchorTurnId))
+    : backward ? Math.max(0, projectedChrono.length - 1) : 0;
 
-  const admitFromEnd = query.mode === 'page'
-    ? query.direction === 'backward'
-    : (query.mode === 'anchor' && query.relation === 'before');
-
-  const budgeted = applyResponseByteBudget(projectedChrono, query.maxResponseBytes, {
-    envelopeOverheadBytes,
-    admitFromEnd
-  });
-
-  const emittedTurns = query.order === 'reverse'
-    ? budgeted.turns.slice().reverse()
-    : budgeted.turns;
-  const emittedCount = emittedTurns.length;
-
-  let hasEarlier = selection.hasEarlier;
-  let hasLater = selection.hasLater;
-  let nextCursor = null;
-  let prevCursor = null;
-
-  if (query.mode === 'page') {
-    const { filtered, filterHash, startIdx, endIdx } = selection.pageMeta;
-    let emittedEarliestIdx = startIdx;
-    let emittedLatestIdx = endIdx - 1;
-    if (emittedCount > 0 && budgeted.truncatedByBytes) {
-      const keptIds = new Set(budgeted.turns.map((t) => t.turnId));
-      const keptIndices = [];
-      for (let i = startIdx; i < endIdx; i += 1) {
-        if (keptIds.has(filtered[i].turnId)) keptIndices.push(i);
-      }
-      if (keptIndices.length > 0) {
-        emittedEarliestIdx = keptIndices[0];
-        emittedLatestIdx = keptIndices.at(-1);
-      }
+  function envelope(start, end, truncatedByBytes) {
+    const result = {
+      ...responseMetadata,
+      identityKey,
+      sourceKind,
+      coverage,
+      snapshotHash: sourceKind === 'snapshot' ? snapshotHash : null,
+      windowId: sourceKind === 'live-window' ? windowId : null,
+      captureGeneration: sourceKind === 'live-window' ? captureGeneration : null,
+      totalTurns: isPartial ? null : turns.length,
+      windowTurnCount: turns.length,
+      turns: [],
+      hasEarlier: selection.hasEarlier || start > 0,
+      hasLater: selection.hasLater || end < projectedChrono.length,
+      truncatedByBytes,
+      nextCursor: null,
+      prevCursor: null
+    };
+    if (!selection.pageMeta || start === end) return result;
+    const { filtered, startIdx } = selection.pageMeta;
+    const earlier = startIdx + start > 0;
+    const later = startIdx + end < filtered.length;
+    result.hasEarlier ||= earlier;
+    result.hasLater ||= later;
+    const cursor = (direction, turn) => makeCursor({
+      sourceKind, identityKey, snapshotHash, captureGeneration, windowId,
+      anchorTurnId: turn.turnId,
+      direction,
+      order: query.order,
+      filterHash: computeFilterHash({ ...query, direction })
+    });
+    // A partial window may advertise older history beyond the cached page.
+    // Only the next cursor may lead out of the window.
+    if (backward ? result.hasEarlier : result.hasLater) {
+      result.nextCursor = cursor(query.direction, projectedChrono[backward ? start : end - 1]);
     }
-    hasEarlier = emittedCount > 0
-      ? (emittedEarliestIdx > 0 || (isPartial && Boolean(hasEarlierInSource)))
-      : (isPartial && Boolean(hasEarlierInSource));
-    hasLater = emittedCount > 0
-      ? (emittedLatestIdx + 1 < filtered.length || (isPartial && Boolean(hasLaterInSource)))
-      : (isPartial && Boolean(hasLaterInSource));
-
-    if (query.direction === 'forward' && hasLater && emittedCount > 0) {
-      nextCursor = makeCursor({
-        sourceKind,
-        identityKey,
-        snapshotHash,
-        captureGeneration,
-        windowId,
-        anchorTurnId: filtered[emittedLatestIdx].turnId,
-        direction: 'forward',
-        order: query.order,
-        filterHash
-      });
-    } else if (query.direction === 'backward' && hasEarlier && emittedCount > 0) {
-      nextCursor = makeCursor({
-        sourceKind,
-        identityKey,
-        snapshotHash,
-        captureGeneration,
-        windowId,
-        anchorTurnId: filtered[emittedEarliestIdx].turnId,
-        direction: 'backward',
-        order: query.order,
-        filterHash
-      });
+    if (backward ? later : earlier) {
+      result.prevCursor = cursor(backward ? 'forward' : 'backward', projectedChrono[backward ? end - 1 : start]);
     }
-    if (query.direction === 'forward' && emittedEarliestIdx > 0 && emittedCount > 0) {
-      prevCursor = makeCursor({
-        sourceKind,
-        identityKey,
-        snapshotHash,
-        captureGeneration,
-        windowId,
-        anchorTurnId: filtered[emittedEarliestIdx].turnId,
-        direction: 'backward',
-        order: query.order,
-        filterHash: computeFilterHash({ roles: query.roles, direction: 'backward', order: query.order })
-      });
-    } else if (query.direction === 'backward' && emittedLatestIdx + 1 < filtered.length && emittedCount > 0) {
-      prevCursor = makeCursor({
-        sourceKind,
-        identityKey,
-        snapshotHash,
-        captureGeneration,
-        windowId,
-        anchorTurnId: filtered[emittedLatestIdx].turnId,
-        direction: 'forward',
-        order: query.order,
-        filterHash: computeFilterHash({ roles: query.roles, direction: 'forward', order: query.order })
-      });
-    }
-  } else {
-    const droppedByBytes = budgeted.turns.length < projectedChrono.length;
-    hasEarlier = hasEarlier || (admitFromEnd && droppedByBytes);
-    hasLater = hasLater || (!admitFromEnd && droppedByBytes);
+    return result;
   }
 
-  const result = {
-    identityKey,
-    sourceKind,
-    coverage,
-    snapshotHash: sourceKind === 'snapshot' ? snapshotHash : null,
-    windowId: sourceKind === 'live-window' ? windowId : null,
-    captureGeneration: sourceKind === 'live-window' ? captureGeneration : null,
-    totalTurns: isPartial ? null : turns.length,
-    windowTurnCount: turns.length,
-    turns: emittedTurns,
-    hasEarlier,
-    hasLater,
-    truncatedByBytes: budgeted.truncatedByBytes,
-    nextCursor,
-    prevCursor
-  };
+  const result = fitResponse(projectedChrono, pivot, query.maxResponseBytes, envelope);
+  if (query.order === 'reverse') result.turns.reverse();
   assertNoForbiddenSecrets(result, { field: 'queryResult' });
   return result;
 }

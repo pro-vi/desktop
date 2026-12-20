@@ -265,17 +265,14 @@ export function createTranscriptQueryService({
     };
     const selectedFileKeys = selectTranscriptQueryFileKeys(queryInput);
     const localArtifactLookup = await buildLocalArtifactLookup(localArtifactIndex, selectedFileKeys);
-    const result = queryTranscript({ ...queryInput, localArtifactLookup });
-    const out = {
-      ...result,
+    const responseMetadata = {
       identity,
       snapshot: ref || null,
       capturedAt: projected.capturedAt,
       liveSourceId: source?.id || null,
       sourceKey: source?.key || null
     };
-    assertNoForbiddenSecrets(out, { field: 'transcriptQuery.snapshotResponse' });
-    return out;
+    return queryTranscript({ ...queryInput, localArtifactLookup, responseMetadata });
   }
 
   async function queryFromTailEntry({ identity, entry, query, source }) {
@@ -293,17 +290,14 @@ export function createTranscriptQueryService({
     };
     const selectedFileKeys = selectTranscriptQueryFileKeys(queryInput);
     const localArtifactLookup = await buildLocalArtifactLookup(localArtifactIndex, selectedFileKeys);
-    const result = queryTranscript({ ...queryInput, localArtifactLookup });
-    const out = {
-      ...result,
+    const responseMetadata = {
       identity,
       snapshot: null,
       capturedAt: entry.capturedAt,
       liveSourceId: source?.id || null,
       sourceKey: source?.key || null
     };
-    assertNoForbiddenSecrets(out, { field: 'transcriptQuery.tailResponse' });
-    return out;
+    return queryTranscript({ ...queryInput, localArtifactLookup, responseMetadata });
   }
 
   async function executeGuardedCapture({
@@ -538,6 +532,9 @@ export function createTranscriptQueryService({
             sourceKey: source?.key || null
           };
           assertNoForbiddenSecrets(pendingOut, { field: 'transcriptQuery.pendingMutation' });
+          if (Buffer.byteLength(JSON.stringify(pendingOut)) > parsedQuery.maxResponseBytes) {
+            throw serviceError('transcript_query_budget_too_small');
+          }
           return pendingOut;
         }
         throw serviceError('transcript_mutation_pending');

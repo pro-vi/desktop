@@ -26,6 +26,7 @@ const TRANSCRIPT_HTTP_STATUS_BY_ERROR_CODE = createStatusMap([
     'transcript_page_limit',
     'transcript_query_conflict',
     'transcript_query_invalid',
+    'transcript_query_budget_too_small',
     'transcript_anchor_filtered_out',
     'transcript_ordinal_requires_complete'
   ]],
