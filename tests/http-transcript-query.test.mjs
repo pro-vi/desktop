@@ -225,6 +225,30 @@ async function createQueryHarness(t, {
   };
 }
 
+test('show is explicit and reaches only a live transcript capture', async (t) => {
+  const shown = [];
+  const h = await createQueryHarness(t, {
+    captureFullImpl: async ({ show }) => {
+      shown.push(show);
+      return {
+        status: 'complete', conversationUrl: h.chatUrl,
+        rawTurns: [{ role: 'assistant', text: 'Target message', providerMessageId: 'result' }]
+      };
+    }
+  });
+  assert.equal((await h.query({ show: 'true' })).data.error, 'transcript_query_invalid');
+  assert.equal((await h.query({ search: 'target' })).status, 200);
+  const live = await h.query({ search: 'target', show: true, refresh: 'full' });
+  assert.equal(live.status, 200);
+  assert.ok(live.data.snapshot);
+  for (const options of [{}, { refresh: 'never' }, { snapshot: live.data.snapshot }]) {
+    const saved = await h.query({ search: 'target', show: true, ...options });
+    assert.equal(saved.status, 200);
+    assert.equal(saved.data.turns[0].text, 'Target message');
+  }
+  assert.deepEqual(shown, [false, true]);
+});
+
 test('search bypasses a cached tail, then pages and reuses a complete snapshot offline', async (t) => {
   const h = await createQueryHarness(t);
   const { query } = h;

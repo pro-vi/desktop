@@ -7,7 +7,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 
 import { locationFromConversationUrl } from './provider-location.mjs';
-import { PROVIDER_DESCRIPTORS, SUPPORTED_PROVIDER_IDS } from './providers/descriptors.mjs';
+import { detectProviderFromUrl, PROVIDER_DESCRIPTORS, SUPPORTED_PROVIDER_IDS } from './providers/descriptors.mjs';
 import { assertNoForbiddenSecrets, detectForbiddenSecret, sanitizeBrowserText } from './privacy-projection.mjs';
 import { DOT_OPERATION_SCHEMAS, parseDotOperationRequest, parseDotMessageBatch, parseDotDelivery, parseDotRunFields } from './chatgpt-recipient.mjs';
 import { waitForDotMessages } from './dot-message-waiter.mjs';
@@ -1408,15 +1408,25 @@ registerTool(
       previewChars: z.number().int().min(16).max(50_000).optional().describe('Characters per preview. Must fit the search literal.'),
       includeFiles: z.boolean().optional().describe('Include attachments and artifacts with fileKey (default off for search, on otherwise).'),
       maxResponseBytes: z.number().int().min(512).max(2 * 1024 * 1024).optional().describe('Structured bytes (default 200000). Increase if a whole search passage cannot fit.'),
+      show: z.boolean().optional().describe('Bring the verified tab to the front during live capture. Saved reads stay offline.'),
       refresh: z.enum(['auto', 'tail', 'full', 'never']).optional().describe('Freshness mode: auto (locally observed freshness), tail (live bounded tail), full (live full capture), or never (offline snapshot only).')
     }).strict()
   },
   async (request) => {
-    const data = await requestTranscriptJson({
-      method: 'POST',
-      path: '/transcripts/query',
-      body: request
-    });
+    let data;
+    try {
+      data = await requestTranscriptJson({ method: 'POST', path: '/transcripts/query', body: request });
+    } catch (error) {
+      if (error.code !== 'transcript_capture_incomplete' || request.show) throw error;
+      const provider = request.identity?.provider ?? detectProviderFromUrl(request.chatUrl);
+      if (provider !== 'gemini') throw error;
+      const next = 'If Gemini is minimized, retry with refresh="full" and show=true to bring the chat to the front. Use refresh="never" for saved history only.';
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `${error.code}. ${next}` }],
+        structuredContent: { error: error.code, next }
+      };
+    }
     assertNoForbiddenSecrets(data, { field: 'mcp.queryTranscript' });
     const turns = data?.turns;
     if (!Array.isArray(turns) || (request.search && !validSearchPage(data, request))) {

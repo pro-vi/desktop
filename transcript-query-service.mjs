@@ -297,8 +297,9 @@ export function createTranscriptQueryService({
     source,
     key = null,
     tabId = null,
+    show = false,
     startGenState,
-    bypassCoalescing = false
+    bypassCoalescing = show
   }) {
     const coalesceKey = `${identityKey}:${startGenState.mutationGeneration}:${startGenState.sourceLifetimeId}`;
     if (!bypassCoalescing) {
@@ -330,6 +331,7 @@ export function createTranscriptQueryService({
         location: location || source?.target?.location || null,
         source,
         key: key || source?.key || null,
+        show,
         tabId
       });
       if (!captured || typeof captured !== 'object') {
@@ -476,6 +478,9 @@ export function createTranscriptQueryService({
 
   async function query(rawRequest = {}) {
     if (!isRecord(rawRequest)) throw serviceError('transcript_request_invalid');
+    if (rawRequest.show !== undefined && typeof rawRequest.show !== 'boolean') {
+      throw serviceError('transcript_query_invalid', { field: 'show' });
+    }
     const releaseInteractive = beginInteractiveWork();
     try {
       const { identity, location } = resolveRequestedIdentity(rawRequest);
@@ -555,6 +560,14 @@ export function createTranscriptQueryService({
         return await queryFromTailEntry({ identity, entry: cached, query: parsedQuery, source });
       }
 
+      // A visible capture must show the caller's reserved tab, so it
+      // cannot join a background read of the same conversation.
+      const target = {
+        identity, identityKey, location, source,
+        key: rawRequest.key || null,
+        tabId: rawRequest.tabId || null,
+        show: rawRequest.show === true
+      };
       // Explicit `refresh: 'tail'`: bypasses store and cache, runs bounded tail capture,
       // and NEVER triggers implicit full traversal.
       if (parsedQuery.refresh === 'tail') {
@@ -562,13 +575,8 @@ export function createTranscriptQueryService({
           throw serviceError('transcript_full_capture_required');
         }
         const captured = await executeGuardedCapture({
+          ...target,
           mode: 'tail',
-          identity,
-          identityKey,
-          location,
-          source,
-          key: rawRequest.key || null,
-          tabId: rawRequest.tabId || null,
           startGenState: genState,
           bypassCoalescing: true
         });
@@ -591,17 +599,7 @@ export function createTranscriptQueryService({
 
       // Explicit `refresh: 'full'`: forces fresh full capture & conditional commit.
       if (parsedQuery.refresh === 'full') {
-        const captured = await executeGuardedCapture({
-          mode: 'full',
-          identity,
-          identityKey,
-          location,
-          source,
-          key: rawRequest.key || null,
-          tabId: rawRequest.tabId || null,
-          startGenState: genState,
-          bypassCoalescing: false
-        });
+        const captured = await executeGuardedCapture({ ...target, mode: 'full', startGenState: genState });
         if (captured.kind !== 'snapshot') {
           throw serviceError('transcript_capture_incomplete');
         }
@@ -651,16 +649,7 @@ export function createTranscriptQueryService({
       }
 
       // Run live bounded tail or full capture depending on query requirements.
-      let captured = await executeGuardedCapture({
-        mode: captureMode,
-        identity,
-        identityKey,
-        location,
-        source,
-        key: rawRequest.key || null,
-        tabId: rawRequest.tabId || null,
-        startGenState: genState
-      });
+      let captured = await executeGuardedCapture({ ...target, mode: captureMode, startGenState: genState });
 
       // If a string turnId lookup ran a tail capture first and the turn sits earlier, escalate to full.
       if (
@@ -672,16 +661,7 @@ export function createTranscriptQueryService({
       ) {
         const freshGen = await store.getGenerationState(identityKey);
         captureMode = 'full';
-        captured = await executeGuardedCapture({
-          mode: captureMode,
-          identity,
-          identityKey,
-          location,
-          source,
-          key: rawRequest.key || null,
-          tabId: rawRequest.tabId || null,
-          startGenState: freshGen
-        });
+        captured = await executeGuardedCapture({ ...target, mode: captureMode, startGenState: freshGen });
       }
 
       if (captured.kind === 'snapshot') {

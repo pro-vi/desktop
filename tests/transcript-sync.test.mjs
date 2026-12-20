@@ -196,6 +196,41 @@ test('transcript capture port: recreation, navigation, and capture share one exc
   });
 });
 
+test('visible reads show only the verified conversation inside its reservation', async () => {
+  const input = trackInput();
+  const events = [];
+  let url = 'https://chatgpt.com/c/sync-thread';
+  const controller = {
+    runExclusive: async fn => {
+      events.push('start');
+      try { return await fn(); } finally { events.push('end'); }
+    },
+    prepareChatEntry: async () => { events.push('prepare'); },
+    getUrl: async () => { events.push('url'); return url; },
+    captureConversation: async () => { events.push('capture'); return completeCapture(); }
+  };
+  const tabs = {
+    ensureTab: async options => {
+      assert.equal(options.show, false);
+      return 'owned';
+    },
+    getControllerById: () => controller,
+    getWindowById: id => {
+      assert.equal(id, 'owned');
+      return { show: async () => { await Promise.resolve(); events.push('show'); } };
+    }
+  };
+  const port = createProviderTranscriptCapturePort({ tabs, providerTabOperations: createProviderTabOperationLeases() });
+  await port.captureFull(input);
+  assert.deepEqual(events.splice(0), ['start', 'prepare', 'capture', 'end']);
+  await port.captureFull({ ...input, show: true });
+  assert.deepEqual(events.splice(0), ['start', 'prepare', 'url', 'show', 'capture', 'end']);
+  for (url of ['https://chatgpt.com/c/elsewhere', '']) {
+    await assert.rejects(port.captureFull({ ...input, show: true }), /conversation_scope_mismatch/);
+    assert.deepEqual(events.splice(0), ['start', 'prepare', 'url', 'end']);
+  }
+});
+
 test('transcript capture port: shared tab ownership rejects capture before navigation', async () => {
   const providerTabOperations = createProviderTabOperationLeases();
   providerTabOperations.reserve('tab:tab-1', {

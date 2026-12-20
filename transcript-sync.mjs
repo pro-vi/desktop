@@ -522,6 +522,7 @@ export function createProviderTranscriptCapturePort({
     source = null,
     key = null,
     tabId: requestedTabId = null,
+    show = false,
     kind = `transcript-query-${mode}`,
     operationSource = 'transcript-query',
     mapErrors = false
@@ -538,7 +539,16 @@ export function createProviderTranscriptCapturePort({
       operationSource,
       timeoutMs,
       mapErrors,
-      runCapture: async ({ controller, conversationUrl }) => {
+      runCapture: async ({ controller, conversationUrl, tabId }) => {
+        if (show === true) {
+          // A reused tab can still contain a different private conversation.
+          const url = await controller.getUrl?.();
+          if (!url) throw syncError('conversation_scope_mismatch');
+          verifyObservedConversationIdentity(identity, url);
+          const presenter = tabs.getWindowById(tabId);
+          if (presenter.isMinimized?.()) await presenter.restore();
+          else await presenter.show();
+        }
         const captured = await controller.captureConversation({
           mode,
           v2: true,

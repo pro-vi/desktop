@@ -121,6 +121,29 @@ test('provider options explain a hidden menu without echoing provider data or op
   assert.deepEqual(stub.received.map((call) => call.path), ['/provider-options', '/provider-options']);
 });
 
+test('Gemini incomplete history offers a visible retry without retrying or revealing the request', async (t) => {
+  const stub = await startStubDesktop(t, {
+    'POST /transcripts/query': async () => ({ status: 409, body: { error: 'transcript_capture_incomplete' } })
+  });
+  const client = await connectMcp(t, { stateDir: stub.stateDir, profile: 'core', clients: stub.clients });
+  const chatUrl = 'https://gemini.google.com/app/1234567890abcdef';
+  const call = args => client.callTool({
+    name: 'agentify_query_transcript', arguments: { chatUrl, search: 'private phrase', ...args }
+  });
+  const first = await call({});
+  assert.equal(first.isError, true);
+  assert.equal(stub.received.length, 1);
+  assert.equal(first.structuredContent?.error, 'transcript_capture_incomplete');
+  assert.match(first.content[0].text, /show=true/);
+  assert.doesNotMatch(JSON.stringify(first), /private phrase|1234567890abcdef/);
+  const again = await call({ show: true, refresh: 'full' });
+  assert.equal(again.isError, true);
+  assert.doesNotMatch(again.content[0].text, /show=true/);
+  assert.equal(stub.received.at(-1).body.show, true);
+  const other = await call({ chatUrl: 'https://chatgpt.com/c/11111111-2222-4333-8444-555555555555' });
+  assert.doesNotMatch(other.content[0].text, /show=true/);
+});
+
 test('search verifies the literal and the presence of the next page in each direction', async (t) => {
   const hit = { turnId: 'provider:a', text: 'size 10', textStart: 0, matchStart: 0, role: 'assistant' };
   const only = { coverage: 'complete', turns: [hit], hasEarlier: false, hasLater: false, nextCursor: null, prevCursor: null };

@@ -47,6 +47,7 @@ const TRANSCRIPT_REQUEST_KEYS = Object.freeze({
     'includeFiles',
     'maxResponseBytes',
     'refresh',
+    'show',
     'pendingWaitMs'
   ]),
   forget: Object.freeze(['sourceId', 'confirm'])
