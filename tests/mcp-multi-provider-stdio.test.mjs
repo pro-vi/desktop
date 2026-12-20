@@ -135,6 +135,7 @@ test('transcript text exposes clipping and a usable cursor for another match in 
         nextCursor: body.search && !body.cursor ? nextCursor : null,
         turns: [{
           turnId: 'provider:a', role: 'assistant', fullTextChars: 800, textTruncated: true,
+          ...(body.search ? { matchStart: body.cursor ? 500 : 100 } : {}),
           textStart: body.search ? (body.cursor ? 500 : 100) : 0,
           text: body.search ? (body.cursor ? 'Size 48' : 'Size 32') : 'Opening sentence'
         }]

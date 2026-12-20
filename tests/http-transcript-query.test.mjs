@@ -220,15 +220,14 @@ async function createQueryHarness(t, {
     localArtifactIndex,
     transcriptQuery,
     calls,
+    query: options => httpRequest({ port, pth: '/transcripts/query', body: { chatUrl, ...options } }),
     getListOptionsCalls: () => listOptionsCalls
   };
 }
 
 test('search bypasses a cached tail, then pages and reuses a complete snapshot offline', async (t) => {
   const h = await createQueryHarness(t);
-  const query = options => httpRequest({
-    port: h.port, pth: '/transcripts/query', body: { chatUrl: h.chatUrl, ...options }
-  });
+  const { query } = h;
   const tail = await query({ tail: 1 });
   assert.equal(tail.data.coverage, 'tail-only');
   assert.equal((await query({ search: 'reply', refresh: 'tail' })).data.error, 'transcript_full_capture_required');
@@ -256,10 +255,7 @@ test('search bypasses a cached tail, then pages and reuses a complete snapshot o
 });
 
 test('the byte limit covers snapshot metadata and both cursors in the HTTP result', async (t) => {
-  const h = await createQueryHarness(t);
-  const query = options => httpRequest({
-    port: h.port, pth: '/transcripts/query', body: { chatUrl: h.chatUrl, ...options }
-  });
+  const { query } = await createQueryHarness(t);
   const first = await query({ limit: 1 });
   assert.equal(first.status, 200);
   const args = { refresh: 'never', cursor: first.data.nextCursor, limit: 1 };

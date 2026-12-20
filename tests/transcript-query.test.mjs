@@ -195,13 +195,14 @@ test('a direct read can continue from the end of an excerpt through a byte-clipp
   let start = hit.textStart + hit.text.length;
   const parts = [];
   const expected = text.slice(start);
-  while (start < text.length) {
+  while (true) {
     const chunk = read({ turnId: hit.turnId, textStart: start, maxResponseBytes: 1400 });
     assert.equal(chunk.textStart, start);
     assert.ok(chunk.text.length && chunk.text.isWellFormed());
     assert.equal(chunk.fullTextChars, text.length);
     parts.push(chunk.text);
     start += chunk.text.length;
+    if (start >= chunk.fullTextChars) break;
   }
   assert.equal(parts.join(''), expected);
   assert.ok(parts.length > 1);
