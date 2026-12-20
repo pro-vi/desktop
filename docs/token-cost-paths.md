@@ -176,6 +176,54 @@ Across ten follow-up reads of up to 768 units, it returned the requested
 text in 33,088 bytes, compared with 89,372 bytes for a wider
 search and 920,731 for whole answers.
 
+### Find a run from its original request
+
+`agentify_list_runs` applies the filters before the limit and returns
+compact rows by default. A caller who remembers words from a request can
+find a `runId` and use `agentify_get_run({ runId, answerOnly: true })` to
+read the saved response, even if the current chat has changed.
+
+An offline comparison used the core MCP profile over stdio, the HTTP server
+and 735 synthetic runs. The reference was `95506e5` and the new reader was
+`c375865`. Counts use `o200k_base` (tiktoken 0.14.0) on JSON arguments and
+MCP text. Bytes cover arguments and the complete MCP result as JSON,
+including structured data. They exclude protocol framing. Each row totals
+12 successful tasks.
+
+| Task | Strategy | Calls | Tokens | Bytes |
+|---|---|---:|---:|---:|
+| Locate runs | Original summaries, known minimum limit | 12 | 375,134 | 2,081,518 |
+| Locate runs | Filter before paging | 12 | 4,074 | 21,455 |
+| Find requests and read replies | Original summaries, known minimum limit, existing output read | 24 | 223,022 | 1,284,401 |
+| Find requests and read replies | Filter first, existing output read | 24 | 4,160 | 73,465 |
+| Find requests and read replies | Filter first, verified answer excerpts | 24 | 1,862 | 13,642 |
+
+The location tasks checked IDs, order, status, conversation URL, archive
+visibility, retries, submission evidence and incomplete delivery notices.
+The reference knew the exact number of recent rows needed for every
+lookup. On a fixed page of 20 rows the old summaries used 33,900 tokens,
+compact rows used 2,112 and compact rows with the same prompt previews used
+2,715. Use `detail: true` for diagnostics.
+
+The reply tasks were a separate set. Each used a prompt fragment followed
+by a read capped at 128 characters. The short saved answer had to match
+in both result views despite different current chat text. Six additional
+requests beyond the original 500-row limit were reachable through search
+and are excluded from the comparison. Temporary path names can change
+token counts in the original results.
+
+A client that already selects the matching ID and answer in code used
+894 tokens including arguments on the reference and 966 with verified
+reads. The new filters cost input tokens. They still reduce data transfer.
+The core tool definitions grew from 6,061 to 6,254 tokens, counted once
+as serialized tool definitions. These experiments measure tool data.
+They exclude model reasoning, actual provider traffic and billing.
+
+The run store reuses one ordered match set between pages. A different
+filter set or a write invalidates it. Each verified answer call reads
+and checks the complete saved file before returning a range, so request
+a larger `maxOutputChars` when reading a whole answer.
+
 ## Who polls `/runs/wait`
 
 - Measured: `tool-usage.json` held 3,639,412 `/runs/wait` calls, 1 of them an

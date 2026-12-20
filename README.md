@@ -482,6 +482,22 @@ Legacy `modeIntent` aliases remain supported across all three providers:
 
 An unsupported, disabled, ambiguous, or incompatible picker combination fails closed before anything is typed (`model_intent_unsupported`, `effort_intent_unsupported`, `picker_intent_ambiguous`, `surface_incompatible_with_model`, `fast_toggle_unsupported`, `picker_confirmation_failed`) with live `availableOptions`. Deep research stays ChatGPT-only (refused when paired with explicit `surface: "work"` or a Work-only model). Image requests run on ChatGPT and Gemini (Kimi refuses with `image_generation_unsupported`); see "Gemini images" below. Beside `assistant_response.md` (Markdown with inline links and a Sources list), Gemini and Kimi runs write `assistant_response.txt`, `sources.json`, and `tool_use.json` with `toolUseCounts` and `pickerVerification`.
 
+#### Find a saved answer without the chat URL
+
+Search the request you sent. Both calls use saved data and send no prompts.
+
+```js
+agentify_list_runs({ search: "retry interval", status: "success", limit: 3 })
+agentify_get_run({ runId, answerOnly: true, maxOutputChars: 600 })
+```
+
+Pick the matching `runId` from the first result. The second call checks the saved Markdown against the completion receipt, then reads up to 600 UTF-16 units. The default is 384. Each call verifies the whole file. Use a larger `maxOutputChars` to read longer replies in one call. To continue, pass `textStart` equal to the returned end offset while it is below `outputChars`. A missing receipt, missing or changed file, invalid UTF-8 or privacy refusal gives an error. A chat can change after the run. For conversation context use `conversationUrl` as `chatUrl` with any `profileScopeId`.
+
+- `search` matches a case-insensitive literal of up to 384 UTF-16 units in original prompts and sent text. It excludes Dot messages, files packed into context and replies. `searchCoverage` counts requests searched in full, previews only, and requests without text. An `unreadableCount` flags files skipped on load. A miss with incomplete coverage cannot establish that nothing was sent.
+- Use `key`, `vendorId`, `kind` and `status` as exact filters. `status: "active"` groups queued, running and blocked runs. `"failed"` groups stopped, interrupted and error runs. Check `failure.submission` before a retry. Unknown, submitted or missing evidence means sending again can duplicate the request.
+- The default returns 20 compact rows, newest update first. `total` and `activeCount` cover all matches. Add `includeArchived: true` for archived runs. Pass `nextCursor` as `cursor` with the same filters for more rows. If the set or order changes, restart without a cursor.
+- Add `includePreview: true` to browse prompt previews. Clients that parsed the former JSON array in the first text block can request `detail: true` for full summaries and the former 100-row default. Both formats expose `structuredContent.runs`. The maximum page size is 500. The raw `/runs/list` endpoint retains its ordinary summary response. Use `view: "brief"`, `"preview"` or `"summary"` for the paginated response.
+
 #### Find a passage in one conversation
 
 With a ChatGPT, Gemini or Kimi URL, use `agentify_query_transcript` (`POST /transcripts/query`). Each example is a separate read.
