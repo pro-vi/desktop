@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { formatConversationIdentity } from './conversation-identity.mjs';
+import { DEFAULT_SNAPSHOT_CACHE_MAX_BYTES } from './library-blob-store.mjs';
 import { sameConversationDocumentUrl } from './provider-location.mjs';
 import { assertNoForbiddenSecrets } from './privacy-projection.mjs';
 
@@ -8,11 +9,13 @@ import { assertNoForbiddenSecrets } from './privacy-projection.mjs';
 // recapturing the page or adding the conversation to the library.
 export function createTailCaptureCache({
   maxEntries = 64,
+  maxSnapshotBytes = DEFAULT_SNAPSHOT_CACHE_MAX_BYTES,
   ttlMs = 10 * 60_000,
   clock = () => Date.now()
 } = {}) {
   const entries = new Map();
   const revokedLifetimes = new Set();
+  let expiryTimer = null;
 
   function keyFor(identity) {
     return typeof identity === 'string' ? identity : formatConversationIdentity(identity);
@@ -25,11 +28,26 @@ export function createTailCaptureCache({
     }
   }
 
+  function scheduleExpiry() {
+    if (expiryTimer || !entries.size) return;
+    const delay = entries.values().next().value.expiresAt - clock();
+    expiryTimer = setTimeout(() => {
+      expiryTimer = null;
+      pruneExpired();
+      scheduleExpiry();
+    }, Math.max(1, delay));
+    expiryTimer.unref?.();
+  }
+
   function evictOldestIfFull() {
-    while (entries.size > maxEntries) {
-      const oldestKey = entries.keys().next().value;
-      if (oldestKey === undefined) break;
-      entries.delete(oldestKey);
+    let bytes = 0;
+    for (const entry of entries.values()) bytes += entry.snapshotBytes;
+    for (const [key, entry] of entries) {
+      if (entries.size <= maxEntries && bytes <= maxSnapshotBytes) break;
+      if (entries.size > maxEntries || entry.snapshot) {
+        entries.delete(key);
+        bytes -= entry.snapshotBytes;
+      }
     }
   }
 
@@ -88,6 +106,8 @@ export function createTailCaptureCache({
       return { stored: false, reason: 'empty_window' };
     }
     assertNoForbiddenSecrets(snapshot || turns, { field: 'capture' });
+    const snapshotBytes = snapshot ? Buffer.byteLength(JSON.stringify(snapshot)) : 0;
+    if (snapshotBytes > maxSnapshotBytes) return { stored: false, reason: 'snapshot_too_large' };
     const content = snapshot ? { snapshot } : {
       windowId: windowId || `win_${crypto.randomBytes(8).toString('hex')}`,
       turns: Object.freeze(turns.map((turn, idx) => Object.freeze({ ...turn, ordinal: null, windowOrdinal: idx }))),
@@ -99,6 +119,7 @@ export function createTailCaptureCache({
     };
     const entry = Object.freeze({
       ...content,
+      snapshotBytes,
       identityKey,
       sourceLifetimeId,
       captureGeneration: startGeneration,
@@ -109,6 +130,7 @@ export function createTailCaptureCache({
     entries.delete(identityKey);
     entries.set(identityKey, entry);
     evictOldestIfFull();
+    scheduleExpiry();
     return { stored: true, entry };
   }
 
@@ -142,6 +164,10 @@ export function createTailCaptureCache({
     evict,
     invalidateLifetime,
     size: () => { pruneExpired(); return entries.size; },
-    clear: () => { entries.clear(); }
+    clear: () => {
+      entries.clear();
+      clearTimeout(expiryTimer);
+      expiryTimer = null;
+    }
   });
 }

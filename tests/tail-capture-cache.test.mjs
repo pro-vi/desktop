@@ -63,6 +63,35 @@ test('ephemeral complete snapshots expire and cannot cross scopes or survive a f
   assert.equal(cache.set(entry).stored, false);
 });
 
+test('untracked snapshots evict the oldest complete capture by serialized bytes', () => {
+  const identity = sampleIdentity();
+  const other = { ...identity, profileScopeId: 'second' };
+  const snapshot = { identity, turns: sampleTurns };
+  const next = { identity: other, turns: sampleTurns };
+  const limit = Buffer.byteLength(JSON.stringify(snapshot)) + Buffer.byteLength(JSON.stringify(next));
+  const cache = createTailCaptureCache({ maxSnapshotBytes: limit - 1 });
+  assert.equal(cache.set({ identity, snapshot }).stored, true);
+  assert.equal(cache.set({ identity: other, snapshot: next }).stored, true);
+  assert.equal(cache.get(identity), null);
+  assert.equal(cache.get(other).snapshot, next);
+  const large = { ...snapshot, turns: [{ ...sampleTurns[0], text: '你'.repeat(limit) }] };
+  assert.equal(cache.set({ identity, snapshot: large }).reason, 'snapshot_too_large');
+  assert.equal(cache.get(other).snapshot, next);
+});
+
+test('a timer drops expired captures while the reader is idle', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let now = 0;
+  const cache = createTailCaptureCache({ ttlMs: 10, clock: () => now });
+  const identity = sampleIdentity();
+  cache.set({ identity, snapshot: { identity, turns: sampleTurns } });
+  now += 10;
+  t.mock.timers.tick(10);
+  // A lookup at the original time cannot itself evict the entry.
+  now = 0;
+  assert.equal(cache.get(identity), null);
+});
+
 test('tail capture cache rejects stale generation, pending send, navigation drift, revoked lifetime, and secrets', () => {
   const cache = createTailCaptureCache();
   const identity = sampleIdentity();
