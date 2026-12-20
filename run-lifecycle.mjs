@@ -37,6 +37,16 @@ export function isFailedRunStatus(status) {
   return FAILED_RUN_STATUSES.includes(String(status || '').trim().toLowerCase());
 }
 
+export function matchesRunFilters(run, { includeArchived, key, vendorId, status, kind }) {
+  if (!includeArchived && run.archivedAt) return false;
+  if (key && key !== run.key) return false;
+  if (vendorId && vendorId !== run.vendorId) return false;
+  if (kind && kind !== run.kind) return false;
+  if (status === 'active') return LIVE_RUN_STATUSES.includes(run.status);
+  if (status === 'failed') return isFailedRunStatus(run.status);
+  return !status || status === run.status;
+}
+
 export function normalizeRunStatus(value, { fallback = 'queued' } = {}) {
   const status = String(value || '').trim().toLowerCase();
   if (RUN_STATUSES.includes(status)) return status;

@@ -62,11 +62,12 @@ export function createRunRecords({
   const unconfirmedRunTerminals = new Set();
   const terminalFailureWaiters = new Map();
 
-  const runsSnapshot = ({ includeArchived = false, limit = 100 } = {}) => runStore.list({ includeArchived, limit }).map((run) => (
+  const withTerminalWarning = (run) => (
     unconfirmedRunTerminals.has(run.id)
       ? { ...run, terminalStatusUnconfirmed: true, label: 'Run status unconfirmed' }
       : run
-  ));
+  );
+  const runsSnapshot = (options) => runStore.list(options).map(withTerminalWarning);
   const emitRunsChanged = () => {
     try {
       onRunsChanged?.(runsSnapshot());
@@ -205,9 +206,15 @@ export function createRunRecords({
     return runsSnapshot({ includeArchived, limit });
   };
 
+  const listRunPage = async (options) => {
+    await runsReady;
+    const page = runStore.listPage(options);
+    return { ...page, runs: page.runs.map(withTerminalWarning) };
+  };
+
   return {
     unconfirmedRunTerminals, terminalFailureWaiters, emitRunsChanged, runsReady, createRunRecord,
     patchRunRecord, runSubmissionRecorder, finalizeRunRecord, archiveRunRecord, runRecordForId,
-    getRunRecordOrThrow, getRunSummaryOrThrow, waitForRunTransition, listRunsAction
+    getRunRecordOrThrow, getRunSummaryOrThrow, waitForRunTransition, listRunsAction, listRunPage
   };
 }

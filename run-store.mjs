@@ -1,7 +1,12 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 
 import { atomicWriteFile } from './fs-utils.mjs';
+import { PROFILE_SCOPE_ID_PATTERN } from './conversation-identity.mjs';
+import { assertNoForbiddenSecrets } from './privacy-projection.mjs';
+import { TRANSCRIPT_PROVIDER_MESSAGE_ID_PATTERN } from './transcript-contract.mjs';
+import { TRANSCRIPT_SEARCH_PREVIEW_CHARS, transcriptSearchPattern } from './transcript-query.mjs';
 import {
   DOT_SUBMISSION_STATES,
   MODE_READ_LIMIT,
@@ -12,12 +17,15 @@ import {
 import { countRunFailures, parseRunFailure, restartRunFailure, strongerSubmission } from './run-failure.mjs';
 import {
   LIVE_RUN_STATUSES,
+  RUN_STATUSES,
   assertRunLifecycle,
   isFailedRunStatus,
   isTerminalRunStatus,
+  matchesRunFilters,
   normalizeRunKind,
   normalizeRunStatus,
   phaseForRunStatus,
+  transcriptAnswerId,
   validateCompletionReceipt,
   validateCompletionVerification
 } from './run-lifecycle.mjs';
@@ -322,6 +330,41 @@ export function summarizeRun(run, { includeResearchMeta = false } = {}) {
   return record;
 }
 
+// Project straight from the normalized record. Listing candidates should
+// never copy replay inputs, provider diagnostics or output manifests.
+function briefRun(run, view) {
+  const { id, kind, status, vendorId, key, updatedAt, conversationUrl } = run;
+  const row = { id, kind, status, vendorId, key, updatedAt, conversationUrl };
+  if (LIVE_RUN_STATUSES.includes(status)) {
+    row.phase = run.phase;
+    if (run.stopRequested) row.stopRequested = true;
+  }
+  if (run.archivedAt) row.archivedAt = run.archivedAt;
+  if (run.retryOf) row.retryOf = run.retryOf;
+  if (run.failure) {
+    const { step, code, submission } = run.failure;
+    row.failure = { step, code, submission };
+  }
+  if (run.promptDelivery?.checked === true && run.promptDelivery.complete === false) row.promptDeliveryIncomplete = true;
+  if (run.recipient?.kind === 'dot') {
+    row.conversationUrl = null;
+    row.recipient = { kind: 'dot' };
+    row.dotSubmission = { state: run.dotSubmission.state };
+    return row;
+  }
+  if (view === 'preview' && run.promptPreview) row.promptPreview = run.promptPreview.toWellFormed();
+  if (conversationUrl) {
+    const scope = run.logicalRequest?.profileScopeId;
+    if (typeof scope === 'string' && PROFILE_SCOPE_ID_PATTERN.test(scope)) row.profileScopeId = scope;
+    // Only a published transcript attests that the answer is in the saved chat.
+    if (status === 'success' && run.outputManifest?.transcript?.state === 'ready' && (scope == null || row.profileScopeId)) {
+      const answerId = transcriptAnswerId(run);
+      if (typeof answerId === 'string' && TRANSCRIPT_PROVIDER_MESSAGE_ID_PATTERN.test(answerId)) row.turnId = 'provider:' + answerId;
+    }
+  }
+  return row;
+}
+
 function mergeResearchMeta(current, patchData) {
   const currentMeta = normalizeObject(current?.researchMeta);
   const nextMeta = normalizeObject(patchData?.researchMeta);
@@ -342,6 +385,7 @@ function mergeResearchMeta(current, patchData) {
 
 export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) {
   const records = new Map();
+  let unreadableCount = 0;
   const writeQueues = new Map();
   const listeners = new Set();
 
@@ -369,6 +413,7 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
 
   async function load() {
     records.clear();
+    unreadableCount = 0;
     let names = [];
     try {
       names = await fs.readdir(runsDir(stateDir));
@@ -381,10 +426,15 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
       try {
         const raw = JSON.parse(await fs.readFile(path.join(runsDir(stateDir), name), 'utf8'));
         const record = normalizeLoadedRun(raw);
-        if (!record.id) continue;
+        if (!record.id) {
+          unreadableCount++;
+          continue;
+        }
         assertRunLifecycle(record, { requireCompletionReceipt: true });
         records.set(record.id, record);
-      } catch {}
+      } catch {
+        unreadableCount++;
+      }
     }
   }
 
@@ -532,6 +582,67 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
       .map((item) => summarizeRun(item));
   }
 
+  function listPage({
+    view = 'brief', includeArchived = false, limit = view === 'summary' ? 100 : 20,
+    key, vendorId, status, kind, search, cursor
+  } = {}) {
+    if (
+      !['brief', 'preview', 'summary'].includes(view) || typeof includeArchived !== 'boolean' ||
+      !Number.isSafeInteger(limit) || limit < 1 || limit > 500 ||
+      [key, vendorId, kind, search].some(value => value !== undefined && (typeof value !== 'string' || !value.trim() || !value.isWellFormed())) ||
+      search?.length > TRANSCRIPT_SEARCH_PREVIEW_CHARS ||
+      (status !== undefined && !['active', 'failed', ...RUN_STATUSES].includes(status))
+    ) throw new Error('invalid_run_filter');
+
+    const filters = { includeArchived, key, vendorId, status, kind };
+    const pattern = search && transcriptSearchPattern(search);
+    const searchCoverage = { original: 0, previewOnly: 0, unavailable: 0 };
+    const matches = [];
+    let activeCount = 0;
+    for (const run of records.values()) {
+      if (!matchesRunFilters(run, filters)) continue;
+      if (pattern) {
+        // Search only authored requests. Packed context can mention the
+        // phrase in an attached file, and Dot messages are private.
+        if (run.recipient?.kind === 'dot') continue;
+        const original = run.kind === 'send' ? run.logicalRequest?.text : run.logicalRequest?.prompt;
+        const hasOriginal = typeof original === 'string' && original.length > 0;
+        const text = hasOriginal ? original : run.promptPreview;
+        if (!text) {
+          searchCoverage.unavailable++;
+          continue;
+        }
+        if (hasOriginal) searchCoverage.original++;
+        else searchCoverage.previewOnly++;
+        pattern.lastIndex = 0;
+        if (!pattern.test(text)) continue;
+      }
+      matches.push(run);
+      if (LIVE_RUN_STATUSES.includes(run.status)) activeCount++;
+    }
+    matches.sort((a, b) => b.updatedAt - a.updatedAt);
+
+    // A run can move while the caller pages. Reject an offset if the
+    // selection or its order changed, rather than silently skipping a run.
+    if (cursor !== undefined && typeof cursor !== 'string') throw new Error('run_cursor_mismatch');
+    const offset = cursor === undefined ? 0 : Number(cursor.split('.')[0]);
+    const end = Math.min(matches.length, offset + limit);
+    const result = { total: matches.length, activeCount, nextCursor: null };
+    if (cursor !== undefined || end < matches.length) {
+      const hash = createHash('sha256').update(JSON.stringify([filters, search, matches.map(r => r.id)]));
+      const position = index => `${index}.${hash.copy().update(String(index)).digest('base64url')}`;
+      if (cursor !== undefined && (!Number.isSafeInteger(offset) || offset < 1 || offset >= matches.length || cursor !== position(offset))) {
+        throw new Error('run_cursor_mismatch');
+      }
+      if (end < matches.length) result.nextCursor = position(end);
+    }
+    if (unreadableCount) result.unreadableCount = unreadableCount;
+    if (pattern) result.searchCoverage = searchCoverage;
+    result.runs = matches.slice(offset, end).map(r => view === 'summary' ? summarizeRun(r) : briefRun(r, view));
+    assertNoForbiddenSecrets(result, { field: 'runList' });
+    return result;
+  }
+
   // Pending publications can be older than the recent runs shown in the UI.
   function pendingTranscriptRuns() {
     const pending = [];
@@ -585,6 +696,7 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
     get,
     getSummary,
     list,
+    listPage,
     pendingTranscriptRuns,
     countFailures,
     subscribe(listener) {

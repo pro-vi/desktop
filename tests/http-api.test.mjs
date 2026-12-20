@@ -3277,6 +3277,90 @@ test('http-api: a failed mode selection keeps its record and a retry can name an
   assert.deepEqual(queries[2], { prompt: 'a long reply, sent once', modeIntent: null });
 });
 
+test('run pages filter at the server and leave ordinary HTTP and Control Center listings intact', async t => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-list-runs-'));
+  const directory = path.join(stateDir, 'runs');
+  await fs.mkdir(directory);
+  const rows = [
+    { id: 'first', updatedAt: 100, key: 'boats', archivedAt: 150 },
+    { id: 'second', updatedAt: 200, key: 'boats' },
+    { id: 'third', updatedAt: 300, key: 'boats' },
+    { id: 'fourth', updatedAt: 400, key: 'boats-extra' }
+  ];
+  for (const row of rows) {
+    await fs.writeFile(path.join(directory, row.id + '.json'), JSON.stringify({
+      ...row, kind: 'query', vendorId: 'gemini', status: 'error', startedAt: 1,
+      logicalRequest: { prompt: 'Start ' + 'x'.repeat(200) + ' low tide' },
+      promptPreview: 'Start', detail: 'Detailed failure', attachmentDebug: { marker: 'internal-only' }
+    }));
+  }
+  await fs.writeFile(path.join(directory, 'invalid.json'), 'incomplete');
+  const server = await startHttpApi({
+    port: 0, token: 'secret', stateDir, serverId: 'run-pages',
+    providerTabOperations: createProviderTabOperationLeases(), tabs: { listTabs: () => [] },
+    defaultTabId: 't0', getStatus: async () => ({ ok: true })
+  });
+  t.after(() => closeServerAndRemoveState(server, stateDir));
+  const list = (body, query = '') => req({
+    port: server.address().port, token: 'secret', method: body ? 'POST' : 'GET', pth: '/runs/list' + query, body
+  });
+  const old = await list();
+  assert.deepEqual(old.data.runs, await server.listRuns({}));
+  assert.equal(old.data.runs[0].attachmentDebug.marker, 'internal-only');
+  const options = { view: 'brief', key: 'boats', search: 'Low Tide', limit: 1 };
+  const first = await list(options);
+  assert.equal(first.data.total, 2);
+  assert.equal(first.data.unreadableCount, 1);
+  assert.equal(first.data.runs[0].id, 'third');
+  assert.equal(first.data.activeCount, 0);
+  assert.doesNotMatch(JSON.stringify(first.data), /tide|Detailed failure|internal-only|Start/);
+  const next = await list({ ...options, cursor: first.data.nextCursor });
+  assert.deepEqual(next.data.runs.map(r => r.id), ['second']);
+  assert.equal(next.data.nextCursor, null);
+  const archived = await list(null, '?view=brief&includeArchived=true&key=boats');
+  assert.deepEqual(archived.data.runs.map(r => r.id), ['third', 'second', 'first']);
+  const mismatch = await list({ ...options, cursor: first.data.nextCursor, status: 'active' });
+  assert.equal(mismatch.res.status, 409);
+  assert.equal(mismatch.data.error, 'run_cursor_mismatch');
+  for (const bad of [{ status: 'invalid' }, { search: '   ' }, { key: [] }, { view: 'invalid' }, { limit: 0 }, { includeArchived: 'true' }]) {
+    const invalid = await list({ ...options, ...bad });
+    assert.equal(invalid.res.status, 400);
+    assert.equal(invalid.data.error, 'invalid_run_filter');
+  }
+});
+
+test('run pages flag a live record whose final status was lost', async t => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-list-unconfirmed-'));
+  let finish;
+  const gate = new Promise(resolve => { finish = resolve; });
+  const controller = {
+    query: async ({ onProgress }) => {
+      await onProgress({ phase: 'before_failure' });
+      await gate;
+      throw new Error('query_failed');
+    },
+    getUrl: async () => 'https://chatgpt.com/c/run-unconfirmed'
+  };
+  const api = await startWaitKindsServer({ stateDir, controller });
+  t.after(async () => {
+    finish();
+    await closeAndRemove(api, stateDir);
+  });
+  const runId = await api.submit();
+  await settledRevision(api, runId, 'before_failure');
+  const list = async () => (await req({
+    port: api.port, token: 'secret', method: 'POST', pth: '/runs/list', body: { status: 'active' }
+  })).data;
+  assert.equal((await list()).runs[0].terminalStatusUnconfirmed, undefined);
+  refuseRunRecordWrites(t, stateDir, runId);
+  finish();
+  await waitFor(async () => (await list()).runs[0]?.terminalStatusUnconfirmed === true, { timeoutMs: 2_000 });
+  const page = await list();
+  assert.equal(page.activeCount, 1);
+  assert.equal(page.runs[0].id, runId);
+  assert.equal(page.runs[0].label, 'Run status unconfirmed');
+});
+
 test('http-api: runs list/get/archive expose durable query history', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-runs-list-'));
   const controller = {

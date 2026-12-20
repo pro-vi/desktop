@@ -51,6 +51,127 @@ test('run-store: Dot identity and delivery survive summary, restart, and interru
   assert.equal(restarted.get('submitted-dot-run').status, 'success');
 });
 
+test('run discovery filters all requests before limiting and omits prompts and diagnostics', async () => {
+  const store = createRunStore('/unused', { writeFile: async () => {} });
+  const phrase = 'Trail [A+3] 路线';
+  const prompt = 'Private prompt '.repeat(20) + phrase;
+  const common = { status: 'running', key: 'harbor', vendorId: 'gemini', kind: 'query' };
+  await store.create({
+    ...common, id: 'wanted', logicalRequest: { prompt }, promptPreview: 'Private preview',
+    materializedReplay: { prompt: prompt + ' packed marker' }, detail: 'Internal diagnostics',
+    imageDebug: { answerText: 'Private reply' }, promptDelivery: { checked: true, complete: false, firstMissingLine: 'Private line' }
+  });
+  await store.finalize('wanted', {
+    status: 'error', failure: { step: 'send', code: 'send_unconfirmed', submission: 'unknown' }
+  });
+  await store.create({ ...common, id: 'other-site', vendorId: 'chatgpt', logicalRequest: { prompt } });
+  await store.create({ ...common, id: 'other-key', key: 'harbor-extra', logicalRequest: { prompt } });
+  await store.create({ ...common, id: 'dispatch', kind: 'send', logicalRequest: { text: phrase } });
+  await store.create({ ...common, id: 'preview', promptPreview: phrase });
+  const later = Date.now() + 100;
+  for (let i = 0; i < 505; i++) {
+    await store.create({ ...common, id: 'recent-' + i, updatedAt: later + i, logicalRequest: { prompt: 'unrelated' } });
+  }
+  assert.ok(!store.list({ limit: 500 }).some(r => r.id === 'wanted'));
+  const filters = { key: 'harbor', vendorId: 'gemini', search: 'trail [a+3] 路线' };
+  const page = store.listPage({ ...filters, status: 'error', limit: 1 });
+  assert.equal(page.total, 1);
+  assert.equal(page.runs[0].id, 'wanted');
+  assert.deepEqual(page.runs[0].failure, { step: 'send', code: 'send_unconfirmed', submission: 'unknown' });
+  assert.equal(page.runs[0].promptDeliveryIncomplete, true);
+  assert.doesNotMatch(JSON.stringify(page), /Private|diagnostics|packed marker|logicalRequest|materializedReplay|imageDebug/);
+  assert.equal(store.listPage({ search: 'packed marker' }).total, 0);
+  assert.equal(store.listPage({ search: 'Private reply' }).total, 0);
+  const browse = store.listPage({ ...filters, view: 'preview', status: 'error' });
+  assert.equal(browse.runs[0].promptPreview, 'Private preview');
+  assert.doesNotMatch(JSON.stringify(browse), /Private prompt|packed marker|Internal diagnostics|Private reply/);
+  const all = store.listPage(filters);
+  assert.deepEqual(all.runs.map(r => r.id).sort(), ['dispatch', 'preview', 'wanted']);
+  assert.equal(all.activeCount, 2);
+  assert.equal(all.searchCoverage.previewOnly, 1);
+  assert.deepEqual(store.listPage({ ...filters, status: 'active' }).runs.map(r => r.id).sort(), ['dispatch', 'preview']);
+  assert.equal(store.listPage({ key: 'harbor', status: 'active', limit: 1 }).total, 508);
+});
+
+test('run discovery links only published answer turns and leaves Dot messages private', async () => {
+  const store = createRunStore('/unused', { writeFile: async () => {} });
+  const common = { kind: 'query', status: 'running', conversationUrl: 'https://chatgpt.com/c/test',
+    logicalRequest: { prompt: 'ΤΕΛΟΣ 🦉', profileScopeId: 'other-profile' } };
+  for (const [id, state, providerMessageId] of [
+    ['done', 'ready', 'answered'], ['waiting', 'pending', 'later'], ['failed', 'failed', 'unresolved'],
+    ['unknown', 'ready', null], ['invalid', 'ready', { text: 'internal' }]
+  ]) {
+    await store.create({ ...common, id });
+    await store.finalize(id, {
+      status: 'success', completionReceipt: completionReceipt(),
+      outputManifest: { transcript: { state, providerMessageId, snapshotPath: '/internal/path' } },
+      responseDebug: { version: 1, providerMessageId: 'internal' }
+    });
+  }
+  const recipient = { kind: 'dot', dotUrl: 'https://chatgpt.com/dots/private' };
+  await store.create({
+    id: 'dot', kind: 'send', status: 'running', recipient,
+    dotBinding: { dotUrl: recipient.dotUrl, conversationId: 'private', roomId: 'private-room', peerAeonId: 'private-peer', accountKey: 'private-account' },
+    dotSubmission: { state: 'unknown', requestId: 'private-request', userMessageId: null },
+    logicalRequest: { recipient, text: 'private text' }, promptPreview: 'private preview',
+    conversationUrl: recipient.dotUrl
+  });
+  const dot = store.listPage({ kind: 'send' }).runs[0];
+  assert.equal(dot.recipient.kind, 'dot');
+  assert.deepEqual(dot.dotSubmission, { state: 'unknown' });
+  assert.doesNotMatch(JSON.stringify(dot), /private/);
+  assert.doesNotMatch(JSON.stringify(store.listPage({ view: 'preview' })), /private/);
+  assert.equal(store.listPage({ search: 'private' }).total, 0);
+  const links = store.listPage({ search: 'τελοσ 🦉' });
+  assert.equal(links.total, 5);
+  assert.deepEqual(links.runs.filter(r => r.turnId).map(r => [r.id, r.turnId, r.profileScopeId]),
+    [['done', 'provider:answered', 'other-profile']]);
+  assert.doesNotMatch(JSON.stringify(links), /internal|private/);
+});
+
+test('run discovery reports the coverage of partial records and counts active matches beyond the page', async () => {
+  const store = createRunStore('/unused', { writeFile: async () => {} });
+  for (const status of ['queued', 'blocked', 'running']) {
+    await store.create({ id: status, status, updatedAt: 1, stopRequested: status === 'running' });
+  }
+  await store.create({ id: 'broken', status: 'running', promptPreview: 'Low tide' });
+  await store.finalize('broken', { status: 'stopped', failure: { code: 'unknown-cause', step: 'other', submission: 'submitted' } });
+  const page = store.listPage({ limit: 1 });
+  assert.equal(page.runs[0].status, 'stopped');
+  assert.equal(page.activeCount, 3);
+  assert.deepEqual(page.runs[0].failure, { code: 'unregistered_failure', step: null, submission: 'submitted' });
+  assert.equal(store.listPage({ status: 'failed' }).total, 1);
+  assert.equal(store.listPage({ status: 'running' }).runs[0].stopRequested, true);
+  assert.deepEqual(store.listPage({ search: 'missing' }).searchCoverage, { original: 0, previewOnly: 1, unavailable: 3 });
+  assert.equal(store.listPage({ search: 'tide' }).total, 1);
+  for (const search of ['', ' ', '\ud800', 'a'.repeat(385)]) {
+    assert.throws(() => store.listPage({ search }), /invalid_run_filter/);
+  }
+});
+
+test('run discovery pages tied timestamps without gaps and refuses a changed selection', async () => {
+  const store = createRunStore('/unused', { writeFile: async () => {} });
+  for (const id of ['left', 'center', 'right', 'old']) {
+    await store.create({ id, status: 'running', kind: 'query', key: 'k', startedAt: 10, updatedAt: 20, archivedAt: id === 'old' ? 21 : null });
+  }
+  const initial = store.listPage({ key: 'k', limit: 2 });
+  assert.equal(initial.total, 3);
+  assert.equal(initial.activeCount, 3);
+  const cursor = initial.nextCursor;
+  assert.ok(cursor);
+  const next = store.listPage({ key: 'k', limit: 1, cursor });
+  assert.equal(next.nextCursor, null);
+  assert.deepEqual([...initial.runs, ...next.runs].map(r => r.id).sort(), ['center', 'left', 'right']);
+  assert.throws(() => store.listPage({ key: 'k', cursor: 'unknown' }), /run_cursor_mismatch/);
+  assert.throws(() => store.listPage({ key: 'k', cursor: '1' + cursor.slice(1) }), /run_cursor_mismatch/);
+  for (const changed of [{ includeArchived: true }, { status: 'active' }, { key: 'different' }]) {
+    assert.throws(() => store.listPage({ key: 'k', cursor, ...changed }), /run_cursor_mismatch/);
+  }
+  await store.create({ id: 'new', status: 'running', key: 'k' });
+  assert.throws(() => store.listPage({ key: 'k', cursor }), /run_cursor_mismatch/);
+  assert.equal(store.listPage({ includeArchived: true }).total, 5);
+});
+
 test('run-store: create, patch, finalize, and archive lifecycle', async () => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-run-store-'));
   const store = createRunStore(stateDir);

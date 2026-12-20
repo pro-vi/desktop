@@ -9,7 +9,7 @@ import { z } from 'zod';
 import { locationFromConversationUrl } from './provider-location.mjs';
 import { detectProviderFromUrl, PROVIDER_DESCRIPTORS, SUPPORTED_PROVIDER_IDS } from './providers/descriptors.mjs';
 import { assertNoForbiddenSecrets, detectForbiddenSecret, sanitizeBrowserText } from './privacy-projection.mjs';
-import { DOT_OPERATION_SCHEMAS, parseDotOperationRequest, parseDotMessageBatch, parseDotDelivery, parseDotRunFields } from './chatgpt-recipient.mjs';
+import { DOT_OPERATION_SCHEMAS, DOT_SUBMISSION_STATES, parseDotOperationRequest, parseDotMessageBatch, parseDotDelivery, parseDotRunFields } from './chatgpt-recipient.mjs';
 import { waitForDotMessages } from './dot-message-waiter.mjs';
 import {
   CATALOG_LIST_CURSOR_PATTERN,
@@ -49,8 +49,8 @@ import { defaultStateDir } from './state.mjs';
 import { ensureDesktopRunning, normalizeDesktopStatus, requestJson } from './mcp-lib.mjs';
 import { waitForRun } from './run-waiter.mjs';
 import { hiddenWindowNote } from './provider-errors.mjs';
-import { isFailedRunStatus, transcriptAnswerId } from './run-lifecycle.mjs';
-import { runFailureLine } from './run-failure.mjs';
+import { LIVE_RUN_STATUSES, RUN_STATUSES, isFailedRunStatus, matchesRunFilters, transcriptAnswerId } from './run-lifecycle.mjs';
+import { RUN_STEPS, runFailureLine } from './run-failure.mjs';
 import { resolveMcpToolProfile } from './mcp-tool-profile.mjs';
 import { isSafeLibraryHttpErrorCode } from './library-http-errors.mjs';
 import { parseTranscriptQuery, transcriptSearchPattern, TRANSCRIPT_SEARCH_PREVIEW_CHARS } from './transcript-query.mjs';
@@ -1925,27 +1925,113 @@ registerTool(
   }
 );
 
+const runListIdentity = z.object({
+  id: z.string().min(1), status: z.enum(RUN_STATUSES), kind: z.string(),
+  vendorId: z.string().nullable(), key: z.string().nullable(),
+  updatedAt: z.number(), conversationUrl: z.string().nullable()
+});
+const briefRunSchema = runListIdentity.extend({
+  promptPreview: z.string().optional(),
+  profileScopeId: z.string().regex(PROFILE_SCOPE_ID_PATTERN).optional(),
+  turnId: z.string().refine(value => value.startsWith('provider:') && TRANSCRIPT_PROVIDER_MESSAGE_ID_PATTERN.test(value.slice('provider:'.length))).optional(),
+  phase: z.string().nullable().optional(), stopRequested: z.literal(true).optional(),
+  archivedAt: z.number().optional(), retryOf: z.string().optional(),
+  failure: z.object({
+    step: z.enum(RUN_STEPS).nullable(), code: z.string(), submission: z.enum(DOT_SUBMISSION_STATES)
+  }).strict().optional(),
+  recipient: z.object({ kind: z.literal('dot') }).strict().optional(),
+  dotSubmission: z.object({ state: z.enum(DOT_SUBMISSION_STATES) }).strict().optional(),
+  promptDeliveryIncomplete: z.literal(true).optional(),
+  terminalStatusUnconfirmed: z.literal(true).optional(), label: z.literal('Run status unconfirmed').optional()
+}).strict();
+const runCount = z.number().int().nonnegative();
+const runPageSchema = z.object({
+  ok: z.literal(true), total: runCount, activeCount: runCount,
+  unreadableCount: runCount.optional(),
+  nextCursor: z.string().regex(/^[1-9]\d*\.[\w-]{43}$/).nullable(),
+  searchCoverage: z.object({ original: runCount, previewOnly: runCount, unavailable: runCount }).strict().optional(),
+  runs: z.array(briefRunSchema)
+}).strict();
+const detailedRunPageSchema = runPageSchema.extend({ runs: z.array(runListIdentity.passthrough()) });
+
+// Older apps ignore filters and send the entire summary array. In particular
+// an empty first page from one must never be read as "nothing was sent".
+function checkRunPage(data, options) {
+  const detail = options.view === 'summary';
+  const schema = detail ? detailedRunPageSchema : runPageSchema;
+  const invalid = () => { throw new Error('run_list_response_invalid'); };
+  if (!schema.safeParse(data).success) invalid();
+  const offset = options.cursor ? Number(options.cursor.split('.')[0]) : 0;
+  const end = Math.min(data.total, offset + options.limit);
+  if (data.runs.length !== end - offset || (options.cursor && offset >= data.total)) invalid();
+  if (end < data.total ? !data.nextCursor?.startsWith(end + '.') : data.nextCursor !== null) invalid();
+  if (!!options.search !== !!data.searchCoverage) invalid();
+  const otherActive = data.activeCount - data.runs.filter(r => LIVE_RUN_STATUSES.includes(r.status)).length;
+  if (otherActive < 0 || otherActive > data.total - data.runs.length) invalid();
+  if (options.status === 'active' && data.activeCount !== data.total) invalid();
+  for (const run of data.runs) {
+    if (!matchesRunFilters(run, options) || (options.search && run.recipient?.kind === 'dot')) invalid();
+    if (detail) {
+      if ('logicalRequest' in run || 'materializedReplay' in run) invalid();
+      continue;
+    }
+    if (run.promptPreview !== undefined && options.view !== 'preview') invalid();
+    if (!!run.recipient !== !!run.dotSubmission || (run.recipient && (run.conversationUrl || run.promptPreview))) invalid();
+    if (run.turnId && (run.status !== 'success' || !run.conversationUrl)) invalid();
+  }
+  assertNoForbiddenSecrets(data, { field: 'runList' });
+}
+
+function runListLine(run) {
+  const field = value => /^[\w.:/-]+$/.test(value) ? value : JSON.stringify(value);
+  return [
+    'runId=' + field(run.id), run.status, field(run.kind), run.vendorId && field(run.vendorId),
+    run.key && 'key=' + field(run.key), 'updatedAt=' + run.updatedAt,
+    run.terminalStatusUnconfirmed && 'terminalStatusUnconfirmed', run.stopRequested && 'stopRequested',
+    run.phase && 'phase=' + field(run.phase), run.promptDeliveryIncomplete && 'prompt_delivery_incomplete',
+    isFailedRunStatus(run.status) && runFailureLine(run.failure),
+    run.recipient && 'recipient=dot submission=' + run.dotSubmission.state,
+    run.retryOf && 'retryOf=' + field(run.retryOf), run.archivedAt && 'archivedAt=' + run.archivedAt,
+    run.conversationUrl && field(run.conversationUrl), run.profileScopeId && 'profileScopeId=' + run.profileScopeId,
+    run.turnId && 'turnId=' + run.turnId, run.promptPreview && JSON.stringify(run.promptPreview)
+  ].filter(Boolean).join(' ');
+}
+
 registerTool(
   'agentify_list_runs',
   {
-    description: 'List durable provider runs captured by Agentify Desktop.',
-    inputSchema: {
-      includeArchived: z.boolean().optional().describe('Include archived runs in the response.'),
-      limit: z.number().optional().describe('Maximum number of runs to return.')
-    }
+    description: 'Find runs across saved history, newest update first. Pass runId to agentify_get_run, or the URL as chatUrl with turnId and profileScopeId when present to agentify_query_transcript. Repeat filters with nextCursor for more. Active counts cover all matches.',
+    inputSchema: z.object({
+      key: z.string().min(1).optional(), vendorId: z.string().min(1).optional(),
+      kind: z.string().min(1).optional(), status: z.enum(['active', 'failed', ...RUN_STATUSES]).optional(),
+      search: z.string().min(1).max(TRANSCRIPT_SEARCH_PREVIEW_CHARS).optional().describe('Literal, case-insensitive prompt text. Excludes Dot, packed files and replies. Older runs may only have a preview.'),
+      includeArchived: z.boolean().optional(), cursor: z.string().min(1).optional(),
+      limit: z.number().int().min(1).max(500).optional().describe('Default 20, or 100 with detail.'),
+      includePreview: z.boolean().optional().describe('Show saved prompt previews for browsing.'),
+      detail: z.boolean().optional().describe('Include the full summary array with previews and diagnostics.')
+    }).strict()
   },
-  async ({ includeArchived, limit }) => {
+  async ({ detail, includePreview, limit = detail ? 100 : 20, ...filters }) => {
     const conn = await getConn();
-    const data = await requestJson({
-      ...conn,
-      method: 'POST',
-      path: '/runs/list',
-      body: { includeArchived: !!includeArchived, limit: limit || 100 }
+    const body = { ...filters, limit, view: detail ? 'summary' : includePreview ? 'preview' : 'brief' };
+    const data = await requestJson({ ...conn, method: 'POST', path: '/runs/list', body }).catch(error => {
+      const code = error?.data?.body?.error;
+      if (code === 'run_cursor_mismatch') throw new Error('run_cursor_mismatch. Restart the list without cursor.');
+      if (code === 'invalid_run_filter') throw new Error(code);
+      throw new Error('run_list_unavailable');
     });
-    return {
-      content: [{ type: 'text', text: JSON.stringify(data.runs || [], null, 2) }],
-      structuredContent: data
-    };
+    checkRunPage(data, body);
+    const coverage = data.searchCoverage;
+    const header = [
+      'total=' + data.total, 'active=' + data.activeCount, 'shown=' + data.runs.length,
+      data.unreadableCount && 'unreadable=' + data.unreadableCount,
+      coverage && `searched=${coverage.original} previewOnly=${coverage.previewOnly} unavailable=${coverage.unavailable}`,
+      data.nextCursor && 'nextCursor=' + data.nextCursor
+    ].filter(Boolean).join(' ');
+    const content = detail
+      ? [{ type: 'text', text: JSON.stringify(data.runs, null, 2) }, { type: 'text', text: header }]
+      : [{ type: 'text', text: [header, ...data.runs.map(runListLine)].join('\n') }];
+    return { content, structuredContent: data };
   }
 );
 

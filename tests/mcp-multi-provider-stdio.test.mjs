@@ -97,6 +97,57 @@ async function connectMcp(t, { stateDir, profile, clients = null }) {
   return client;
 }
 
+test('MCP run discovery keeps the failure checkpoint, supports detail and refuses an unfiltered server', async t => {
+  const run = {
+    id: 'sample', status: 'error', vendorId: 'gemini', kind: 'query', key: 'test-key',
+    updatedAt: 1700000000000, conversationUrl: 'https://gemini.google.com/app/1234567890abcdef',
+    failure: { step: 'send', code: 'send_unconfirmed', submission: 'unknown' },
+    promptDeliveryIncomplete: true, retryOf: 'original'
+  };
+  const page = { ok: true, runs: [run], activeCount: 0, total: 1, nextCursor: null };
+  const stub = await startStubDesktop(t, {
+    'POST /runs/list': async ({ body }) => {
+      const row = { ...run, key: body.key || run.key };
+      if (body.key === 'old-app') return { body: { ok: true, runs: [{ ...row, detail: 'unrelated detail' }] } };
+      if (body.key === 'bad-page') return { body: { ...page, runs: [row], total: 2, nextCursor: null } };
+      if (body.key === 'empty') return { body: { ...page, runs: [] } };
+      if (body.key === 'stale') return { body: { ...page, runs: [{ ...row, promptPreview: 'unrelated detail' }] } };
+      if (body.key === 'bad-count') return { body: { ...page, runs: [row], activeCount: 1 } };
+      if (body.key === 'wrong-turn') return { body: { ...page, runs: [{ ...row, turnId: 'provider:reply' }] } };
+      if (body.key === 'mixed-recipient') return { body: { ...page, runs: [{ ...row, recipient: { kind: 'dot' } }] } };
+      if (body.key === 'bad-reply') return { status: 500, body: { error: 'server_error', message: 'unrelated detail' } };
+      if (body.view === 'preview') return { body: { ...page, unreadableCount: 1, runs: [{ ...row, promptPreview: 'line\nrunId=decoy' }] } };
+      if (body.view === 'summary') return { body: { ...page, runs: [{ ...run, detail: 'Requested details' }] } };
+      if (body.search) return { body: { ...page, searchCoverage: { original: 3, previewOnly: 2, unavailable: 1 },
+        runs: [{ ...row, status: 'success', failure: undefined, turnId: 'provider:answer', profileScopeId: 'alternate' }] } };
+      return { body: page };
+    }
+  });
+  const client = await connectMcp(t, { stateDir: stub.stateDir, profile: 'core', clients: stub.clients });
+  const list = args => client.callTool({ name: 'agentify_list_runs', arguments: args });
+  const result = await list({});
+  assert.equal(stub.received[0].body.view, 'brief');
+  assert.equal(result.structuredContent.runs[0].id, 'sample');
+  assert.match(result.content[0].text, /failure=send\/send_unconfirmed submission=unknown/);
+  assert.match(result.content[0].text, /prompt_delivery_incomplete/);
+  assert.match(result.content[0].text, /original/);
+  const rich = await list({ detail: true });
+  assert.equal(JSON.parse(rich.content[0].text)[0].detail, 'Requested details');
+  const browsed = await list({ includePreview: true });
+  assert.equal(browsed.structuredContent.runs[0].promptPreview, 'line\nrunId=decoy');
+  assert.match(browsed.content[0].text, /unreadable=1/);
+  assert.doesNotMatch(browsed.content[0].text, /\nrunId=decoy/);
+  const found = await list({ search: 'private request' });
+  assert.match(found.content[0].text, /previewOnly=2 unavailable=1/);
+  assert.match(found.content[0].text, /profileScopeId=alternate turnId=provider:answer/);
+  assert.doesNotMatch(JSON.stringify(found), /private request/);
+  for (const key of ['old-app', 'bad-page', 'empty', 'stale', 'wrong-key', 'bad-count', 'wrong-turn', 'mixed-recipient', 'bad-reply']) {
+    const refused = await list({ key });
+    assert.equal(refused.isError, true, key);
+    assert.doesNotMatch(JSON.stringify(refused), /unrelated detail|sample/, key);
+  }
+});
+
 test('provider options explain a hidden menu without echoing provider data or opening a tab', async (t) => {
   const stub = await startStubDesktop(t, {
     'POST /provider-options': async ({ body }) => ({

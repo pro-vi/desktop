@@ -102,6 +102,8 @@ function mapErrorToHttp(error) {
   if (msg === 'missing_url') return { code: 400, body: { error: 'missing_url' } };
   if (msg === 'missing_prompt') return { code: 400, body: { error: 'missing_prompt' } };
   if (msg === 'invalid_run_id') return { code: 400, body: { error: 'invalid_run_id' } };
+  if (msg === 'invalid_run_filter') return { code: 400, body: { error: msg } };
+  if (msg === 'run_cursor_mismatch') return { code: 409, body: { error: msg } };
   if (msg === 'run_id_conflict') return { code: 409, body: { error: 'run_id_conflict' } };
   if (msg === 'missing_attachment_path') return { code: 400, body: { error: 'missing_attachment_path', data: safeData } };
   if (msg === 'missing_context_path') return { code: 400, body: { error: 'missing_context_path', data: safeData } };
