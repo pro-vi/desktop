@@ -25,7 +25,7 @@ import {
   normalizeObservationCaptureSource
 } from './transcript-sync.mjs';
 import {
-  matchesTurnRef,
+  findTurnIndex,
   parseTranscriptQuery,
   prepareTranscriptQuery
 } from './transcript-query.mjs';
@@ -436,6 +436,7 @@ export function createTranscriptQueryService({
           actualDocumentUrl
         });
         if (!cached.stored) {
+          if (cached.reason === 'snapshot_too_large') throw serviceError('library_blob_size_limit');
           throw serviceError(
             cached.reason === 'source_forgotten' ? 'transcript_source_forgotten'
               : cached.reason === 'navigation_changed' ? 'conversation_navigation_changed'
@@ -627,6 +628,7 @@ export function createTranscriptQueryService({
         }
       }
 
+      let captureMode = needsComplete ? 'full' : 'tail';
       if (freshnessVerified || parsedQuery.cursor) {
         const cached = tailCache.get(identityKey, {
           currentGeneration: genState.mutationGeneration,
@@ -640,20 +642,15 @@ export function createTranscriptQueryService({
         }
         if (!source && parsedQuery.cursor) throw serviceError('transcript_cursor_mismatch');
         if (!needsComplete && cached && !cached.snapshot) {
-          if (parsedQuery.mode === 'turn') {
-            const hasTurn = cached.turns.some((t) => matchesTurnRef(t, parsedQuery.turnId));
-            if (hasTurn) {
-              return await queryFromTailEntry({ identity, entry: cached, query: parsedQuery, source });
-            }
-            // Requested string turnId wasn't in the cached tail; escalate to full capture below.
-          } else {
+          if (parsedQuery.mode !== 'turn' || findTurnIndex(cached.turns, parsedQuery.turnId, { isPartial: true }) >= 0) {
             return await queryFromTailEntry({ identity, entry: cached, query: parsedQuery, source });
           }
+          // Reading the same tail again cannot disambiguate an older turn.
+          captureMode = 'full';
         }
       }
 
       // Run live bounded tail or full capture depending on query requirements.
-      const captureMode = needsComplete ? 'full' : 'tail';
       let captured = await executeGuardedCapture({
         mode: captureMode,
         identity,
@@ -667,14 +664,16 @@ export function createTranscriptQueryService({
 
       // If a string turnId lookup ran a tail capture first and the turn sits earlier, escalate to full.
       if (
+        captureMode === 'tail' &&
         captured.kind === 'tail' &&
         parsedQuery.mode === 'turn' &&
         typeof parsedQuery.turnId === 'string' &&
-        !captured.entry.turns.some((t) => matchesTurnRef(t, parsedQuery.turnId))
+        findTurnIndex(captured.entry.turns, parsedQuery.turnId, { isPartial: true }) < 0
       ) {
         const freshGen = await store.getGenerationState(identityKey);
+        captureMode = 'full';
         captured = await executeGuardedCapture({
-          mode: 'full',
+          mode: captureMode,
           identity,
           identityKey,
           location,
@@ -694,7 +693,7 @@ export function createTranscriptQueryService({
           source: captured.source
         });
       }
-      if (needsComplete) {
+      if (captureMode === 'full') {
         throw serviceError('transcript_capture_incomplete');
       }
       return await queryFromTailEntry({

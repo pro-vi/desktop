@@ -313,28 +313,17 @@ export function parseTranscriptQuery(input = {}) {
   });
 }
 
-export function matchesTurnRef(turn, turnRef) {
-  if (!turn) return false;
+export function findTurnIndex(turns, turnRef, { isPartial }) {
   if (typeof turnRef === 'number') {
-    return turn.ordinal === turnRef;
+    if (isPartial) throw queryError('transcript_ordinal_requires_complete', { turnId: turnRef });
+    return turns.findIndex(t => t.ordinal === turnRef);
   }
-  const str = String(turnRef);
-  return (
-    turn.turnId === str ||
-    (turn.identity?.kind === 'provider' && turn.identity.providerMessageId === str)
-  );
-}
-
-function findTurnIndex(turns, turnRef, { isPartial }) {
-  if (typeof turnRef === 'number' && isPartial) {
-    throw queryError('transcript_ordinal_requires_complete', { turnId: turnRef });
-  }
-  // A provider ID can itself be another message's canonical turn ID.
-  if (typeof turnRef === 'string') {
-    const exact = turns.findIndex(t => t.turnId === turnRef);
-    if (exact >= 0) return exact;
-  }
-  return turns.findIndex((t) => matchesTurnRef(t, turnRef));
+  const exact = turns.findIndex(t => t.turnId === turnRef);
+  if (exact >= 0) return exact;
+  // A raw provider ID can equal a canonical turn ID outside this window.
+  // Only a complete history can rule out the exact match in that case.
+  if (isPartial && /^(provider|snapshot-local):/.test(turnRef)) return -1;
+  return turns.findIndex(t => t.identity?.kind === 'provider' && t.identity.providerMessageId === turnRef);
 }
 
 function attachLocalDownload(descriptor, localLookup) {
@@ -371,19 +360,27 @@ function passageStart(text, matchStart, width, literalLength) {
   return start > 0 && text.codePointAt(start - 1) > 0xffff ? start + 1 : start;
 }
 
-// A pass belongs to the original text, never to a turn ID. The cache does
-// not keep the turn alive, and changing its text requires a fresh check.
-const checkedText = new WeakMap();
+// Neither the privacy check nor a passage boundary survives a text change.
+const checkedTurns = new WeakMap();
 function checkMessageText(turn) {
-  if (checkedText.get(turn) === turn.text) return;
+  const previous = checkedTurns.get(turn);
+  if (previous && previous.text === turn.text) return previous;
   assertNoForbiddenSecrets(turn.text, { field: 'turn.text' });
-  checkedText.set(turn, turn.text);
+  const checked = { text: turn.text };
+  checkedTurns.set(turn, checked);
+  return checked;
 }
 
-// Keep one page, its anchor and one lookahead. Scan each message from the
-// left even when paging backward so adjacent hits group the same way.
-function searchPassages(turns, { search, previewChars, direction, cursor, limit }) {
-  const pattern = new RegExp(search.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&'), 'giu');
+export function transcriptSearchPattern(search) {
+  return new RegExp(search.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&'), 'giu');
+}
+
+// Keep one page, its anchor and one lookahead. Group from the left in
+// both directions so that the same matches share a passage.
+function searchPassages(turns, query) {
+  const { search, previewChars, direction, cursor, limit } = query;
+  const pattern = transcriptSearchPattern(search);
+  const filterHash = computeFilterHash(query);
   const backward = direction === 'backward';
   let i = backward ? turns.length - 1 : 0;
   if (cursor) {
@@ -396,21 +393,24 @@ function searchPassages(turns, { search, previewChars, direction, cursor, limit 
     const turn = turns[i];
     // Older snapshots can contain a URL whose identifying prefix would
     // disappear from an excerpt. Check before matching, including on misses.
-    checkMessageText(turn);
+    const checked = checkMessageText(turn);
     const anchor = page.length ? undefined : cursor?.matchStart;
     const remaining = capacity - page.length;
     // Forward pages stop once full. For a backward page, keep only the
     // last matching offsets in a ring the size of the remaining page.
     const offsets = [];
     let count = 0;
-    // Forward continuation starts at a verified literal in this snapshot.
-    // A reverse page must group earlier matches from the start of the turn.
-    pattern.lastIndex = backward ? 0 : (anchor ?? 0);
+    // A literal inside an earlier excerpt is not a passage boundary.
+    // Resume directly only from a boundary we actually computed.
+    const verified = anchor !== undefined && checked.filterHash === filterHash && checked.offsets.includes(anchor);
+    pattern.lastIndex = !backward && verified ? anchor : 0;
     let match;
     while ((match = pattern.exec(turn.text))) {
-      offsets[count % remaining] = match.index;
-      count++;
-      if (backward ? match.index === anchor : count === remaining) break;
+      if (backward || anchor === undefined || match.index >= anchor) {
+        offsets[count % remaining] = match.index;
+        count++;
+        if (backward ? match.index === anchor : count === remaining) break;
+      }
       const start = passageStart(turn.text, match.index, previewChars, search.length);
       const end = endOffset(turn.text, start + previewChars);
       // Even overlapping matches need a new passage if they cross the
@@ -420,6 +420,10 @@ function searchPassages(turns, { search, previewChars, direction, cursor, limit 
     }
     const offsetAt = j => offsets[backward ? (count - 1 - j) % remaining : j];
     if (anchor !== undefined && offsetAt(0) !== anchor) throw queryError('transcript_cursor_mismatch');
+    if (!backward && offsets.length > 1) {
+      checked.filterHash = filterHash;
+      checked.offsets = offsets;
+    }
     for (let j = 0; j < offsets.length; j++) {
       const matchStart = offsetAt(j);
       page.push({ ...turn, matchStart, textStart: passageStart(turn.text, matchStart, previewChars, search.length) });
@@ -672,14 +676,6 @@ function selectQueryTurns({
   }
 
   // Paginated listing / tail
-  const scoped = query.roles ? turns.filter((t) => query.roles.includes(t.role)) : turns;
-  if (query.cursor && query.cursor.filterHash !== computeFilterHash(query)) {
-    throw queryError('transcript_cursor_mismatch', { reason: 'filter_mismatch' });
-  }
-  const filtered = query.search ? searchPassages(scoped, query) : scoped;
-  let startIdx = 0;
-  let endIdx = filtered.length;
-
   if (query.cursor) {
     const c = query.cursor;
     if (c.schemaVersion === 2 && c.identityKey !== identityKey) {
@@ -694,6 +690,18 @@ function selectQueryTurns({
         throw queryError('transcript_cursor_mismatch', { reason: 'live_window_expired' });
       }
     }
+    if (c.filterHash !== computeFilterHash(query)) {
+      throw queryError('transcript_cursor_mismatch', { reason: 'filter_mismatch' });
+    }
+  }
+
+  const scoped = query.roles ? turns.filter((t) => query.roles.includes(t.role)) : turns;
+  const filtered = query.search ? searchPassages(scoped, query) : scoped;
+  let startIdx = 0;
+  let endIdx = filtered.length;
+
+  if (query.cursor) {
+    const c = query.cursor;
     const anchorPos = filtered.findIndex((t) => t.turnId === c.anchorTurnId && t.matchStart === c.matchStart);
     if (anchorPos < 0) {
       throw queryError('transcript_cursor_mismatch', { reason: 'anchor_not_found' });
@@ -720,6 +728,7 @@ function selectQueryTurns({
     endIdx = Math.min(filtered.length, query.limit);
   }
 
+  if (query.search && query.cursor && startIdx === endIdx) throw queryError('transcript_cursor_mismatch');
   return {
     selectedRaw: filtered.slice(startIdx, endIdx),
     hasEarlier: isPartial ? Boolean(hasEarlierInSource) : false,

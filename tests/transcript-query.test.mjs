@@ -132,6 +132,60 @@ test('transcript query supports roles outline with previewChars and anchor befor
   assert.throws(() => parseTranscriptQuery({ snapshot: 'a'.repeat(64), refresh: 'tail' }), /transcript_query_conflict/);
 });
 
+test('a partial tail cannot establish which message owns a canonical turn ID', async () => {
+  const chatUrl = 'https://chatgpt.com/c/11111111-2222-4333-8444-555555555555';
+  const rawTurns = [
+    { role: 'assistant', providerMessageId: 'real', text: 'key is true' },
+    { role: 'user', providerMessageId: 'provider:real', text: 'other message' }
+  ];
+  for (const warm of [false, true]) {
+    let now = 0;
+    let full = 0;
+    let tail = 0;
+    const service = createTranscriptQueryService({
+      tailCache: createTailCaptureCache({ clock: () => now, ttlMs: 10 }),
+      store: {
+        findSource: async () => null,
+        getGenerationState: async () => ({ sourceLifetimeId: 'life', mutationState: 'idle', mutationGeneration: 0 })
+      },
+      blobs: { getSnapshot: assert.fail, putSnapshot: assert.fail },
+      capturePort: {
+        captureFull: async () => {
+          full++;
+          return { rawTurns, conversationUrl: chatUrl, status: 'complete' };
+        },
+        captureTail: async () => {
+          tail++;
+          return { rawTurns: rawTurns.slice(-1), conversationUrl: chatUrl, status: 'partial', hasEarlier: true };
+        }
+      }
+    });
+    const [hit] = (await service.query({ chatUrl, search: 'true' })).turns;
+    now += 10;
+    if (warm) await service.query({ chatUrl, tail: 1 });
+    const [opened] = (await service.query({ chatUrl, turnId: hit.turnId, textStart: hit.matchStart })).turns;
+    assert.equal(opened.role, 'assistant');
+    assert.equal(opened.text, 'true');
+    assert.equal(tail, 1);
+    assert.equal(full, 2);
+  }
+});
+
+test('only a passage boundary with a following page can anchor a search cursor', () => {
+  const input = makeConversation(1);
+  const turns = [{ ...input.turns[0], text: 'hit..........hit hit..........hit' }];
+  const read = options => queryTranscript({
+    ...input, turns, query: { search: 'hit', previewChars: 16, limit: 1, ...options }
+  });
+  const forward = read({}).nextCursor;
+  const backward = read({ tail: 1 }).nextCursor;
+  assert.equal(read({ cursor: forward }).turns[0].matchStart, 17);
+  assert.equal(read({ cursor: backward }).turns[0].matchStart, 17);
+  for (const [cursor, matchStart] of [[forward, 13], [forward, 30], [backward, 0]]) {
+    assert.throws(() => read({ cursor: { ...cursor, matchStart } }), /transcript_cursor_mismatch/);
+  }
+});
+
 test('a search result reopens by exact turn ID even when a different message uses it as a provider ID', () => {
   const { identity, snapshotHash } = makeConversation(1);
   const raw = [

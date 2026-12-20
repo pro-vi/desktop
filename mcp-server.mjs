@@ -53,7 +53,7 @@ import { isFailedRunStatus, transcriptAnswerId } from './run-lifecycle.mjs';
 import { runFailureLine } from './run-failure.mjs';
 import { resolveMcpToolProfile } from './mcp-tool-profile.mjs';
 import { isSafeLibraryHttpErrorCode } from './library-http-errors.mjs';
-import { TRANSCRIPT_SEARCH_PREVIEW_CHARS } from './transcript-query.mjs';
+import { parseTranscriptQuery, transcriptSearchPattern, TRANSCRIPT_SEARCH_PREVIEW_CHARS } from './transcript-query.mjs';
 import { CONTEXT_LIMIT_CAPS } from './context-packer.mjs';
 
 const server = new McpServer({ name: 'agentify-desktop', version: '0.1.0' });
@@ -1349,6 +1349,35 @@ const transcriptQueryCursorSchema = z.discriminatedUnion('kind', [
   }).strict()
 ]);
 
+function validSearchPage(data, request) {
+  if (data.coverage !== 'complete' || typeof data.hasEarlier !== 'boolean' || typeof data.hasLater !== 'boolean') {
+    return false;
+  }
+  const { turns, nextCursor, prevCursor, hasEarlier, hasLater } = data;
+  const { search, roles, direction, order, limit } = parseTranscriptQuery(request);
+  if (!turns.length) {
+    return !request.cursor && !hasEarlier && !hasLater && !data.truncatedByBytes && nextCursor == null && prevCursor == null;
+  }
+  const backward = direction === 'backward';
+  if (turns.length > limit || (backward ? hasEarlier : hasLater) !== (nextCursor != null)) return false;
+  for (const cursor of [nextCursor, prevCursor]) {
+    if (cursor == null) continue;
+    if (!transcriptQueryCursorSchema.safeParse(cursor).success || cursor.kind !== 'snapshot' || cursor.order !== order) return false;
+    if (cursor === nextCursor ? cursor.direction !== direction : cursor.direction === direction) return false;
+    const fromEnd = (cursor.direction === 'forward') === (order === 'chronological');
+    const edge = turns.at(fromEnd ? -1 : 0);
+    if (cursor.anchorTurnId !== edge?.turnId || cursor.matchStart !== edge?.matchStart) return false;
+  }
+  const pattern = transcriptSearchPattern(search);
+  return turns.every(t => {
+    if (!t?.turnId || !t.role || (roles && !roles.includes(t.role)) || typeof t.text !== 'string') return false;
+    if (!Number.isSafeInteger(t.textStart) || !Number.isSafeInteger(t.matchStart) || t.textStart < 0) return false;
+    const at = t.matchStart - t.textStart;
+    pattern.lastIndex = at;
+    return pattern.exec(t.text)?.index === at;
+  });
+}
+
 registerTool(
   'agentify_query_transcript',
   {
@@ -1390,13 +1419,7 @@ registerTool(
     });
     assertNoForbiddenSecrets(data, { field: 'mcp.queryTranscript' });
     const turns = data?.turns;
-    if (!Array.isArray(turns) || (request.search && (
-      data.coverage !== 'complete' || typeof data.hasEarlier !== 'boolean' || typeof data.hasLater !== 'boolean' ||
-      (!turns.length && (data.hasEarlier || data.hasLater || data.truncatedByBytes)) ||
-      turns.some(t => !t?.turnId || !t.role || typeof t.text !== 'string' ||
-        !Number.isSafeInteger(t.textStart) || !Number.isSafeInteger(t.matchStart) ||
-        t.textStart < 0 || t.matchStart < t.textStart || t.matchStart + request.search.length > t.textStart + t.text.length)
-    ))) {
+    if (!Array.isArray(turns) || (request.search && !validSearchPage(data, request))) {
       throw transcriptMcpError('transcript_mcp_response_invalid');
     }
     const count = request.search ? 'passages' : 'turns';

@@ -121,6 +121,32 @@ test('provider options explain a hidden menu without echoing provider data or op
   assert.deepEqual(stub.received.map((call) => call.path), ['/provider-options', '/provider-options']);
 });
 
+test('search verifies the literal and the presence of the next page in each direction', async (t) => {
+  const hit = { turnId: 'provider:a', text: 'size 10', textStart: 0, matchStart: 0, role: 'assistant' };
+  const only = { coverage: 'complete', turns: [hit], hasEarlier: false, hasLater: false, nextCursor: null, prevCursor: null };
+  const pages = [
+    only,
+    { ...only, hasLater: true },
+    { ...only, hasEarlier: true, nextCursor: {} },
+    { ...only, turns: [], nextCursor: {} },
+    { ...only, turns: [{ ...hit, matchStart: 2 }] }
+  ];
+  const stub = await startStubDesktop(t, {
+    'POST /transcripts/query': async () => ({ body: pages.shift() })
+  });
+  const client = await connectMcp(t, { stateDir: stub.stateDir, profile: 'core', clients: stub.clients });
+  const results = [];
+  for (const direction of ['forward', 'forward', 'backward', 'forward', 'forward']) {
+    const r = await client.callTool({
+      name: 'agentify_query_transcript',
+      arguments: { chatUrl: 'https://chatgpt.com/c/11111111-2222-4333-8444-555555555555', search: 'SIZE', direction }
+    });
+    results.push(r.isError ? r.content[0].text : 'ok');
+  }
+  assert.equal(pages.length, 0);
+  assert.deepEqual(results, ['ok', ...Array(4).fill('transcript_mcp_response_invalid')]);
+});
+
 test('transcript search distinguishes a genuine miss from incomplete or malformed HTTP successes', async (t) => {
   const empty = { coverage: 'complete', turns: [], hasEarlier: false, hasLater: false, nextCursor: null, prevCursor: null };
   const bad = [
