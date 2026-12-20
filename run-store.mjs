@@ -18,6 +18,7 @@ import { countRunFailures, parseRunFailure, restartRunFailure, strongerSubmissio
 import {
   LIVE_RUN_STATUSES,
   RUN_STATUSES,
+  answerWarnings,
   assertRunLifecycle,
   isFailedRunStatus,
   isTerminalRunStatus,
@@ -25,7 +26,7 @@ import {
   normalizeRunKind,
   normalizeRunStatus,
   phaseForRunStatus,
-  transcriptAnswerId,
+  trimPreview,
   validateCompletionReceipt,
   validateCompletionVerification
 } from './run-lifecycle.mjs';
@@ -330,6 +331,14 @@ export function summarizeRun(run, { includeResearchMeta = false } = {}) {
   return record;
 }
 
+// Older retries could build their preview from packed replay text, which
+// includes local file paths. Only the original request can attest that preview.
+function requestPreview(run) {
+  if (run.recipient?.kind === 'dot') return null;
+  if (!run.retryOf) return run.promptPreview;
+  return typeof run.logicalRequest?.prompt === 'string' ? trimPreview(run.logicalRequest.prompt) || null : null;
+}
+
 // Project straight from the normalized record. Listing candidates should
 // never copy replay inputs, provider diagnostics or output manifests.
 function briefRun(run, view) {
@@ -345,20 +354,22 @@ function briefRun(run, view) {
     const { step, code, submission } = run.failure;
     row.failure = { step, code, submission };
   }
-  if (run.promptDelivery?.checked === true && run.promptDelivery.complete === false) row.promptDeliveryIncomplete = true;
+  Object.assign(row, answerWarnings(run));
   if (run.recipient?.kind === 'dot') {
     row.conversationUrl = null;
     row.recipient = { kind: 'dot' };
     row.dotSubmission = { state: run.dotSubmission.state };
     return row;
   }
-  if (view === 'preview' && run.promptPreview) row.promptPreview = run.promptPreview.toWellFormed();
+  const preview = view === 'preview' && requestPreview(run);
+  if (preview) row.promptPreview = preview.toWellFormed();
   if (conversationUrl) {
     const scope = run.logicalRequest?.profileScopeId;
     if (typeof scope === 'string' && PROFILE_SCOPE_ID_PATTERN.test(scope)) row.profileScopeId = scope;
-    // Only a published transcript attests that the answer is in the saved chat.
-    if (status === 'success' && run.outputManifest?.transcript?.state === 'ready' && (scope == null || row.profileScopeId)) {
-      const answerId = transcriptAnswerId(run);
+    // A last page poll can identify a draft. Use only the ID saved at publication.
+    const transcript = run.outputManifest?.transcript;
+    if (status === 'success' && transcript?.state === 'ready' && (scope == null || row.profileScopeId)) {
+      const answerId = transcript.providerMessageId;
       if (typeof answerId === 'string' && TRANSCRIPT_PROVIDER_MESSAGE_ID_PATTERN.test(answerId)) row.turnId = 'provider:' + answerId;
     }
   }
@@ -426,10 +437,7 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
       try {
         const raw = JSON.parse(await fs.readFile(path.join(runsDir(stateDir), name), 'utf8'));
         const record = normalizeLoadedRun(raw);
-        if (!record.id) {
-          unreadableCount++;
-          continue;
-        }
+        assertRunId(record.id);
         assertRunLifecycle(record, { requireCompletionReceipt: true });
         records.set(record.id, record);
       } catch {
@@ -607,15 +615,14 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
         if (run.recipient?.kind === 'dot') continue;
         const original = run.kind === 'send' ? run.logicalRequest?.text : run.logicalRequest?.prompt;
         const hasOriginal = typeof original === 'string' && original.length > 0;
-        const text = hasOriginal ? original : run.promptPreview;
+        const text = hasOriginal ? original : requestPreview(run);
         if (!text) {
           searchCoverage.unavailable++;
           continue;
         }
         if (hasOriginal) searchCoverage.original++;
         else searchCoverage.previewOnly++;
-        pattern.lastIndex = 0;
-        if (!pattern.test(text)) continue;
+        if (text.search(pattern) === -1) continue;
       }
       matches.push(run);
       if (LIVE_RUN_STATUSES.includes(run.status)) activeCount++;
@@ -638,7 +645,12 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
     }
     if (unreadableCount) result.unreadableCount = unreadableCount;
     if (pattern) result.searchCoverage = searchCoverage;
-    result.runs = matches.slice(offset, end).map(r => view === 'summary' ? summarizeRun(r) : briefRun(r, view));
+    result.runs = matches.slice(offset, end).map(run => {
+      if (view !== 'summary') return briefRun(run, view);
+      const summary = summarizeRun(run);
+      summary.promptPreview = requestPreview(run);
+      return summary;
+    });
     assertNoForbiddenSecrets(result, { field: 'runList' });
     return result;
   }

@@ -10,7 +10,8 @@ import {
 } from '../run-failure.mjs';
 import { hiddenWindowNote, PROVIDER_ERRORS } from '../provider-errors.mjs';
 import { redactForbiddenSecrets, sanitizeErrorPayload } from '../privacy-projection.mjs';
-import { trimOrNull, trimPreview } from './request-fields.mjs';
+import { answerWarnings, trimPreview } from '../run-lifecycle.mjs';
+import { trimOrNull } from './request-fields.mjs';
 
 // Turns a run's result or error into the outcome its record and tab show.
 
@@ -417,13 +418,13 @@ const errorOutcome = (error, op, failure) => {
 // Delivery and mode checks report on a saved answer, never fail
 // it; the label is the one line every read path shows, so it carries each
 // notice. A downgrade reaches a success only through a later mode recheck.
-export const successLabel = ({ promptDelivery, modeVerification, degradedFrom = null, captureNotes = null }) => {
+export const successLabel = (answer) => {
+  const warnings = answerWarnings(answer);
   const notices = [];
-  if (promptDelivery?.checked === true && promptDelivery.complete === false) notices.push('prompt incomplete');
-  if (modeVerification === 'unverified') notices.push('mode unverified');
-  if (degradedFrom) notices.push('mode downgraded');
-  // A non-ChatGPT provider capture that could not read every citation saved fewer sources.
-  if (captureNotes?.sourcesComplete === false) notices.push('sources incomplete');
+  if (warnings.promptDeliveryIncomplete) notices.push('prompt incomplete');
+  if (warnings.modeUnverified) notices.push('mode unverified');
+  if (warnings.modeDowngraded) notices.push('mode downgraded');
+  if (warnings.sourcesIncomplete) notices.push('sources incomplete');
   return `Response received${notices.length ? ` (${notices.join('; ')})` : ''}`;
 };
 

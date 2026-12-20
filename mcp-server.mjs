@@ -1925,6 +1925,10 @@ registerTool(
   }
 );
 
+const answerWarningsSchema = {
+  promptDeliveryIncomplete: z.literal(true).optional(), modeUnverified: z.literal(true).optional(),
+  modeDowngraded: z.literal(true).optional(), sourcesIncomplete: z.literal(true).optional()
+};
 const runListIdentity = z.object({
   id: z.string().min(1), status: z.enum(RUN_STATUSES), kind: z.string(),
   vendorId: z.string().nullable(), key: z.string().nullable(),
@@ -1941,7 +1945,7 @@ const briefRunSchema = runListIdentity.extend({
   }).strict().optional(),
   recipient: z.object({ kind: z.literal('dot') }).strict().optional(),
   dotSubmission: z.object({ state: z.enum(DOT_SUBMISSION_STATES) }).strict().optional(),
-  promptDeliveryIncomplete: z.literal(true).optional(),
+  ...answerWarningsSchema,
   terminalStatusUnconfirmed: z.literal(true).optional(), label: z.literal('Run status unconfirmed').optional()
 }).strict();
 const runCount = z.number().int().nonnegative();
@@ -1960,15 +1964,23 @@ function checkRunPage(data, options) {
   const detail = options.view === 'summary';
   const schema = detail ? detailedRunPageSchema : runPageSchema;
   const invalid = () => { throw new Error('run_list_response_invalid'); };
+  if (data?.ok && Array.isArray(data.runs) && data.total === undefined) {
+    throw new Error('Desktop did not apply run filters. Check Control Center before resending. Wait for active runs to finish before restarting Desktop and reconnecting MCP.');
+  }
   if (!schema.safeParse(data).success) invalid();
   const offset = options.cursor ? Number(options.cursor.split('.')[0]) : 0;
   const end = Math.min(data.total, offset + options.limit);
   if (data.runs.length !== end - offset || (options.cursor && offset >= data.total)) invalid();
   if (end < data.total ? !data.nextCursor?.startsWith(end + '.') : data.nextCursor !== null) invalid();
   if (!!options.search !== !!data.searchCoverage) invalid();
+  if (data.searchCoverage && data.searchCoverage.original + data.searchCoverage.previewOnly < data.total) invalid();
+  if (new Set(data.runs.map(run => run.id)).size !== data.runs.length) invalid();
   const otherActive = data.activeCount - data.runs.filter(r => LIVE_RUN_STATUSES.includes(r.status)).length;
   if (otherActive < 0 || otherActive > data.total - data.runs.length) invalid();
-  if (options.status === 'active' && data.activeCount !== data.total) invalid();
+  if (options.status) {
+    const active = options.status === 'active' || LIVE_RUN_STATUSES.includes(options.status);
+    if (data.activeCount !== (active ? data.total : 0)) invalid();
+  }
   for (const run of data.runs) {
     if (!matchesRunFilters(run, options) || (options.search && run.recipient?.kind === 'dot')) invalid();
     if (detail) {
@@ -1982,13 +1994,20 @@ function checkRunPage(data, options) {
   assertNoForbiddenSecrets(data, { field: 'runList' });
 }
 
+function answerWarningText(run) {
+  return [
+    run.promptDeliveryIncomplete && 'prompt_delivery_incomplete', run.modeUnverified && 'mode_unverified',
+    run.modeDowngraded && 'mode_downgraded', run.sourcesIncomplete && 'sources_incomplete'
+  ].filter(Boolean).join(' ');
+}
+
 function runListLine(run) {
   const field = value => /^[\w.:/-]+$/.test(value) ? value : JSON.stringify(value);
   return [
     'runId=' + field(run.id), run.status, field(run.kind), run.vendorId && field(run.vendorId),
     run.key && 'key=' + field(run.key), 'updatedAt=' + run.updatedAt,
     run.terminalStatusUnconfirmed && 'terminalStatusUnconfirmed', run.stopRequested && 'stopRequested',
-    run.phase && 'phase=' + field(run.phase), run.promptDeliveryIncomplete && 'prompt_delivery_incomplete',
+    run.phase && 'phase=' + field(run.phase), answerWarningText(run),
     isFailedRunStatus(run.status) && runFailureLine(run.failure),
     run.recipient && 'recipient=dot submission=' + run.dotSubmission.state,
     run.retryOf && 'retryOf=' + field(run.retryOf), run.archivedAt && 'archivedAt=' + run.archivedAt,
@@ -2000,7 +2019,11 @@ function runListLine(run) {
 registerTool(
   'agentify_list_runs',
   {
-    description: 'Find runs across saved history, newest update first. Pass runId to agentify_get_run, or the URL as chatUrl with turnId and profileScopeId when present to agentify_query_transcript. Repeat filters with nextCursor for more. Active counts cover all matches.',
+    description: [
+      'Find runs across saved history, newest update first. Repeat filters with cursor=nextCursor. Active counts cover all matches. Use detail for diagnostics.',
+      enabledTools.has('agentify_get_run') && 'For the saved answer use agentify_get_run with runId and includeOutputText.',
+      enabledTools.has('agentify_query_transcript') && 'For chat context pass the URL as chatUrl and any profileScopeId to agentify_query_transcript.'
+    ].filter(Boolean).join(' '),
     inputSchema: z.object({
       key: z.string().min(1).optional(), vendorId: z.string().min(1).optional(),
       kind: z.string().min(1).optional(), status: z.enum(['active', 'failed', ...RUN_STATUSES]).optional(),

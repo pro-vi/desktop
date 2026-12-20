@@ -7,7 +7,8 @@ import { assertWithin } from '../orchestrator/security.mjs';
 import { atomicWriteFile, atomicWriteJson } from '../fs-utils.mjs';
 import { normalizeToolUse, toolUseCounts } from '../provider-core.mjs';
 import { PROVIDER_DESCRIPTORS } from '../providers/descriptors.mjs';
-import { positiveIntOr, trimOrNull, trimPreview } from './request-fields.mjs';
+import { trimPreview } from '../run-lifecycle.mjs';
+import { positiveIntOr, trimOrNull } from './request-fields.mjs';
 import { assertNoModeDowngrade, modeFieldsFromUsage, queryUsageForResult } from './answer-mode.mjs';
 
 // Saves a run's answer files, images, artifacts and completion receipt.

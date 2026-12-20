@@ -125,12 +125,6 @@ export function normalizeQueryModelIntent(body, { isChatGpt = true } = {}) {
   return raw;
 }
 
-export const trimPreview = (value, max = 140) => {
-  const text = String(value || '').replace(/\s+/g, ' ').trim();
-  if (!text) return '';
-  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
-};
-
 export const requestSourceForBody = (body) => {
   const raw = String(body?.source || '').trim().toLowerCase();
   if (raw === 'mcp' || raw === 'cli') return 'mcp';

@@ -8,6 +8,7 @@ import { CONTEXT_LIMIT_CAPS, prepareQueryContext } from '../context-packer.mjs';
 import { identityFromOwnedLocation } from '../conversation-identity.mjs';
 import { locationFromConversationUrl } from '../provider-location.mjs';
 import { getProviderDescriptor } from '../providers/descriptors.mjs';
+import { trimPreview } from '../run-lifecycle.mjs';
 import {
   legacySubmissionFromStage,
   savedRunSubmission,
@@ -19,8 +20,7 @@ import {
   positiveIntOr,
   resolveOptionalProfileScope,
   retryModeIntentOverride,
-  trimOrNull,
-  trimPreview
+  trimOrNull
 } from './request-fields.mjs';
 import { extractConversationUrl, isCanonicalConversationUrl } from './conversation-locations.mjs';
 import {
@@ -833,7 +833,7 @@ export function createQueryRun({
       kind: nextKind,
       tabId: null,
       startedAt: Date.now(),
-      promptPreview: original.promptPreview || trimPreview(replay.prompt),
+      promptPreview: trimPreview(original.logicalRequest?.prompt) || null,
       source,
       phase: 'resolving_tab',
       stopRequested: false,

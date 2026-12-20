@@ -47,6 +47,27 @@ export function matchesRunFilters(run, { includeArchived, key, vendorId, status,
   return !status || status === run.status;
 }
 
+export function trimPreview(value, max = 140) {
+  const text = String(value || '').replace(/\s+/g, ' ').trim();
+  if (!text) return '';
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+// A successful capture can still carry qualifications about the answer.
+// Keep the same notices on the outcome label, run list and answer excerpt.
+export function answerWarnings({
+  promptDelivery, degradedFrom, outputManifest,
+  modeVerification = outputManifest?.modeVerification,
+  captureNotes = outputManifest?.captureNotes
+}) {
+  const warnings = {};
+  if (promptDelivery?.checked === true && promptDelivery.complete === false) warnings.promptDeliveryIncomplete = true;
+  if (modeVerification === 'unverified') warnings.modeUnverified = true;
+  if (degradedFrom) warnings.modeDowngraded = true;
+  if (captureNotes?.sourcesComplete === false) warnings.sourcesIncomplete = true;
+  return warnings;
+}
+
 export function normalizeRunStatus(value, { fallback = 'queued' } = {}) {
   const status = String(value || '').trim().toLowerCase();
   if (RUN_STATUSES.includes(status)) return status;

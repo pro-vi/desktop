@@ -6,6 +6,7 @@ import {
 } from '../../chatgpt-mode-intent.mjs';
 import { parsePickerRequest } from '../../picker-contract.mjs';
 import { ensureRunArtifactsDir } from '../../artifact-store.mjs';
+import { trimPreview } from '../../run-lifecycle.mjs';
 import {
   hasScopedTabSelector,
   normalizeQueryModelIntent,
@@ -14,8 +15,7 @@ import {
   positiveIntOr,
   requestSourceForBody,
   resolveOptionalProfileScope,
-  trimOrNull,
-  trimPreview
+  trimOrNull
 } from '../request-fields.mjs';
 import { assertNoForbiddenSecrets } from '../../privacy-projection.mjs';
 import { derivedChatKey, parseEntryTarget } from '../../provider-location.mjs';

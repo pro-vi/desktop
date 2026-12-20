@@ -113,6 +113,9 @@ test('MCP run discovery keeps the failure checkpoint, supports detail and refuse
       if (body.key === 'empty') return { body: { ...page, runs: [] } };
       if (body.key === 'stale') return { body: { ...page, runs: [{ ...row, promptPreview: 'unrelated detail' }] } };
       if (body.key === 'bad-count') return { body: { ...page, runs: [row], activeCount: 1 } };
+      if (body.key === 'duplicate') return { body: { ...page, total: 2, runs: [row, row] } };
+      if (body.key === 'impossible') return { body: { ...page, total: 2, activeCount: 1, nextCursor: '1.' + 'a'.repeat(43), runs: [row] } };
+      if (body.key === 'not-searched') return { body: { ...page, runs: [row], searchCoverage: { original: 0, previewOnly: 0, unavailable: 1 } } };
       if (body.key === 'wrong-turn') return { body: { ...page, runs: [{ ...row, turnId: 'provider:reply' }] } };
       if (body.key === 'mixed-recipient') return { body: { ...page, runs: [{ ...row, recipient: { kind: 'dot' } }] } };
       if (body.key === 'bad-reply') return { status: 500, body: { error: 'server_error', message: 'unrelated detail' } };
@@ -141,11 +144,20 @@ test('MCP run discovery keeps the failure checkpoint, supports detail and refuse
   assert.match(found.content[0].text, /previewOnly=2 unavailable=1/);
   assert.match(found.content[0].text, /profileScopeId=alternate turnId=provider:answer/);
   assert.doesNotMatch(JSON.stringify(found), /private request/);
-  for (const key of ['old-app', 'bad-page', 'empty', 'stale', 'wrong-key', 'bad-count', 'wrong-turn', 'mixed-recipient', 'bad-reply']) {
+  for (const key of ['old-app', 'bad-page', 'empty', 'stale', 'wrong-key', 'bad-count', 'wrong-turn', 'mixed-recipient', 'bad-reply', 'duplicate']) {
     const refused = await list({ key });
     assert.equal(refused.isError, true, key);
     assert.doesNotMatch(JSON.stringify(refused), /unrelated detail|sample/, key);
+    if (key === 'old-app') assert.match(refused.content[0].text, /Control Center/);
   }
+  for (const status of ['failed', 'error']) {
+    assert.equal((await list({ key: 'impossible', status, limit: 1 })).isError, true);
+  }
+  assert.equal((await list({ key: 'not-searched', search: 'test' })).isError, true);
+  const ops = await connectMcp(t, { ...stub, profile: 'operations' });
+  const desc = (await ops.listTools()).tools.find(r => r.name === 'agentify_list_runs').description;
+  assert.doesNotMatch(desc, /agentify_query_transcript|agentify_get_run/);
+  assert.match(desc, /detail/);
 });
 
 test('provider options explain a hidden menu without echoing provider data or opening a tab', async (t) => {

@@ -172,6 +172,56 @@ test('run discovery pages tied timestamps without gaps and refuses a changed sel
   assert.equal(store.listPage({ includeArchived: true }).total, 5);
 });
 
+test('run discovery omits replay-derived previews and draft identifiers from older records', async () => {
+  const store = createRunStore('/unused', { writeFile: async () => {} });
+  const packed = 'Packed file path: local-only.md';
+  for (const [id, prompt] of [['missing', null], ['authored', 'Short original']]) {
+    await store.create({
+      id, status: 'running', kind: 'query', retryOf: 'first', conversationUrl: 'https://chatgpt.com/c/123',
+      logicalRequest: { prompt }, materializedReplay: { prompt: packed }, promptPreview: packed,
+      responseDebug: { version: 1, providerMessageId: 'draft' }
+    });
+    await store.finalize(id, {
+      status: 'success', completionReceipt: completionReceipt(),
+      degradedFrom: { modeIntent: 'extended-pro' },
+      outputManifest: { transcript: { state: 'ready' }, captureNotes: { sourcesComplete: false } }
+    });
+  }
+  const preview = store.listPage({ view: 'preview' });
+  assert.doesNotMatch(JSON.stringify(preview), /local-only|draft/);
+  assert.doesNotMatch(JSON.stringify(store.listPage({ view: 'summary' })), /local-only/);
+  assert.equal(preview.runs.find(r => r.id === 'authored').promptPreview, 'Short original');
+  assert.equal(preview.runs.find(r => r.id === 'missing').promptPreview, undefined);
+  assert.ok(preview.runs.every(r => !r.turnId && r.modeDowngraded && r.sourcesIncomplete));
+  const absent = store.listPage({ search: 'local-only' });
+  assert.equal(absent.total, 0);
+  assert.deepEqual(absent.searchCoverage, { original: 1, previewOnly: 0, unavailable: 1 });
+});
+
+test('run discovery rechecks revised records between pages and isolates returned data', async () => {
+  const store = createRunStore('/unused', { writeFile: async () => {} });
+  const filter = { search: 'same phrase', limit: 1 };
+  for (const id of ['a', 'b', 'c']) {
+    await store.create({ id, status: 'running', updatedAt: id.charCodeAt(0), logicalRequest: { prompt: 'same phrase' } });
+  }
+  const first = store.listPage(filter);
+  first.searchCoverage.original = 0;
+  first.runs[0].status = 'success';
+  const next = store.listPage({ ...filter, cursor: first.nextCursor });
+  assert.equal(next.runs[0].id, 'b');
+  assert.equal(next.searchCoverage.original, 3);
+  assert.equal(store.listPage(filter).runs[0].status, 'running');
+  await store.patch('a', { phase: 'waiting' });
+  assert.throws(() => store.listPage({ ...filter, cursor: first.nextCursor }), /run_cursor_mismatch/);
+  const moved = store.listPage(filter);
+  assert.equal(moved.runs[0].id, 'a');
+  await store.finalize('a', { status: 'success', completionReceipt: completionReceipt() });
+  assert.equal(store.listPage(filter).activeCount, 2);
+  await store.archive('a');
+  assert.throws(() => store.listPage({ ...filter, cursor: moved.nextCursor }), /run_cursor_mismatch/);
+  assert.equal(store.listPage(filter).total, 2);
+});
+
 test('run-store: create, patch, finalize, and archive lifecycle', async () => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-run-store-'));
   const store = createRunStore(stateDir);
