@@ -20,6 +20,7 @@ export function createRunTranscripts({ transcriptSync, transcriptQuery = null, o
     conversationUrl,
     profileScopeId = null,
     providerMessageId = null,
+    providerMessageIdFromPoll = false,
     operationId = null
   } = {}) {
     if (
@@ -38,7 +39,10 @@ export function createRunTranscripts({ transcriptSync, transcriptQuery = null, o
     // Publication can fail without changing which answer the provider sent.
     // Keep the ID (including an explicit null) for a later mode recheck.
     const attach = async (transcript) => {
-      await runStore.attachTranscript(runId, { ...transcript, providerMessageId }).catch(() => {});
+      await runStore.attachTranscript(runId, {
+        ...transcript, providerMessageId,
+        ...(providerMessageIdFromPoll && providerMessageId ? { providerMessageIdFromPoll: true } : {})
+      }).catch(() => {});
     };
     const work = async () => {
       let sourceId = liveSourceId || null;
@@ -119,7 +123,8 @@ export function createRunTranscripts({ transcriptSync, transcriptQuery = null, o
         key: run.key,
         conversationUrl: run.conversationUrl,
         profileScopeId: run.logicalRequest?.profileScopeId || null,
-        providerMessageId: transcriptAnswerId(run)
+        providerMessageId: transcriptAnswerId(run),
+        providerMessageIdFromPoll: !Object.hasOwn(run.outputManifest.transcript, 'providerMessageId')
       });
     }
   }

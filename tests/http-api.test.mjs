@@ -3277,6 +3277,42 @@ test('http-api: a failed mode selection keeps its record and a retry can name an
   assert.deepEqual(queries[2], { prompt: 'a long reply, sent once', modeIntent: null });
 });
 
+test('verified research answers preserve the UTF-8 signature and reject malformed bytes', async t => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-report-bytes-'));
+  const artifacts = path.join(stateDir, 'artifacts');
+  await fs.mkdir(artifacts);
+  const store = createRunStore(stateDir);
+  for (const [id, bytes] of [
+    ['valid', Buffer.from('\ufeffReport.\n')],
+    ['invalid', Buffer.from([65, 255, 66])],
+    ['withheld', Buffer.from('https://oaiusercontent.com/file-fixture')]
+  ]) {
+    const responsePath = path.join(artifacts, id + '.md');
+    await fs.writeFile(responsePath, bytes);
+    await store.create({ id, kind: 'research', status: 'running' });
+    await store.finalize(id, {
+      status: 'success',
+      completionReceipt: {
+        version: 1, kind: 'research-report', responsePath,
+        responseSha256: crypto.createHash('sha256').update(bytes).digest('hex'), capturedAt: Date.now()
+      }
+    });
+  }
+  const server = await startHttpApi({
+    port: 0, token: 'secret', stateDir, serverId: 'research-bytes',
+    providerTabOperations: createProviderTabOperationLeases(), tabs: { listTabs: () => [] },
+    defaultTabId: 't0', getStatus: async () => ({ ok: true })
+  });
+  t.after(() => closeServerAndRemoveState(server, stateDir));
+  const read = async runId => (await req({
+    port: server.address().port, token: 'secret', method: 'POST', pth: '/runs/get',
+    body: { runId, view: 'answer' }
+  })).data;
+  assert.equal((await read('valid')).outputText, '\ufeffReport.\n');
+  assert.equal((await read('withheld')).error, 'privacy_projection_forbidden');
+  assert.deepEqual(await read('invalid'), { error: 'run_answer_unavailable' });
+});
+
 test('verified answer reads use the saved reply, respect Unicode and never return a changed file', async t => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-run-answer-'));
   const artifacts = path.join(stateDir, 'artifacts');

@@ -5,7 +5,6 @@ import { createHash } from 'node:crypto';
 import { atomicWriteFile } from './fs-utils.mjs';
 import { PROFILE_SCOPE_ID_PATTERN } from './conversation-identity.mjs';
 import { assertNoForbiddenSecrets } from './privacy-projection.mjs';
-import { TRANSCRIPT_PROVIDER_MESSAGE_ID_PATTERN } from './transcript-contract.mjs';
 import { TRANSCRIPT_SEARCH_PREVIEW_CHARS, transcriptSearchPattern } from './transcript-query.mjs';
 import {
   DOT_SUBMISSION_STATES,
@@ -26,6 +25,7 @@ import {
   normalizeRunKind,
   normalizeRunStatus,
   phaseForRunStatus,
+  publishedAnswerId,
   trimPreview,
   validateCompletionReceipt,
   validateCompletionVerification
@@ -331,12 +331,20 @@ export function summarizeRun(run, { includeResearchMeta = false } = {}) {
   return record;
 }
 
+function requestText(run) {
+  if (run.recipient?.kind === 'dot') return null;
+  const text = run.kind === 'send' ? run.logicalRequest?.text : run.logicalRequest?.prompt;
+  return typeof text === 'string' && text.length ? text : null;
+}
+
 // Older retries could build their preview from packed replay text, which
-// includes local file paths. Only the original request can attest that preview.
+// includes local file paths. Rebuild those and any split character from
+// the authored request.
 function requestPreview(run) {
   if (run.recipient?.kind === 'dot') return null;
-  if (!run.retryOf) return run.promptPreview;
-  return typeof run.logicalRequest?.prompt === 'string' ? trimPreview(run.logicalRequest.prompt) || null : null;
+  if (!run.retryOf && (!run.promptPreview || run.promptPreview.isWellFormed())) return run.promptPreview;
+  const text = requestText(run);
+  return text?.isWellFormed() ? trimPreview(text) || null : null;
 }
 
 // Project straight from the normalized record. Listing candidates should
@@ -362,16 +370,12 @@ function briefRun(run, view) {
     return row;
   }
   const preview = view === 'preview' && requestPreview(run);
-  if (preview) row.promptPreview = preview.toWellFormed();
+  if (preview) row.promptPreview = preview;
   if (conversationUrl) {
     const scope = run.logicalRequest?.profileScopeId;
     if (typeof scope === 'string' && PROFILE_SCOPE_ID_PATTERN.test(scope)) row.profileScopeId = scope;
-    // A last page poll can identify a draft. Use only the ID saved at publication.
-    const transcript = run.outputManifest?.transcript;
-    if (status === 'success' && transcript?.state === 'ready' && (scope == null || row.profileScopeId)) {
-      const answerId = transcript.providerMessageId;
-      if (typeof answerId === 'string' && TRANSCRIPT_PROVIDER_MESSAGE_ID_PATTERN.test(answerId)) row.turnId = 'provider:' + answerId;
-    }
+    const answerId = publishedAnswerId(run);
+    if (status === 'success' && answerId && (scope == null || row.profileScopeId)) row.turnId = 'provider:' + answerId;
   }
   return row;
 }
@@ -612,14 +616,13 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
         // Search only authored requests. Packed context can mention the
         // phrase in an attached file, and Dot messages are private.
         if (run.recipient?.kind === 'dot') continue;
-        const original = run.kind === 'send' ? run.logicalRequest?.text : run.logicalRequest?.prompt;
-        const hasOriginal = typeof original === 'string' && original.length > 0;
-        const text = hasOriginal ? original : requestPreview(run);
+        const original = requestText(run);
+        const text = original ?? requestPreview(run);
         if (!text) {
           searchCoverage.unavailable++;
           continue;
         }
-        if (hasOriginal) searchCoverage.original++;
+        if (original) searchCoverage.original++;
         else searchCoverage.previewOnly++;
         if (text.search(pattern) === -1) continue;
       }

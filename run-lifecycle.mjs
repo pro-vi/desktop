@@ -1,3 +1,6 @@
+import { TRANSCRIPT_PROVIDER_MESSAGE_ID_PATTERN } from './transcript-contract.mjs';
+import { endOffset } from './transcript-query.mjs';
+
 export const LIVE_RUN_STATUSES = Object.freeze(['queued', 'running', 'blocked']);
 export const TERMINAL_RUN_STATUSES = Object.freeze(['success', 'error', 'stopped', 'interrupted', 'unverified']);
 export const RUN_STATUSES = Object.freeze([...LIVE_RUN_STATUSES, ...TERMINAL_RUN_STATUSES]);
@@ -29,6 +32,14 @@ export function transcriptAnswerId(run) {
     : null;
 }
 
+// A page poll can identify a draft still present alongside the final reply.
+export function publishedAnswerId(run) {
+  const transcript = run.outputManifest?.transcript;
+  if (transcript?.state !== 'ready' || transcript.providerMessageIdFromPoll) return null;
+  const id = transcript.providerMessageId;
+  return typeof id === 'string' && TRANSCRIPT_PROVIDER_MESSAGE_ID_PATTERN.test(id) ? id : null;
+}
+
 export function isTerminalRunStatus(status) {
   return TERMINAL_RUN_STATUSES.includes(String(status || '').trim().toLowerCase());
 }
@@ -50,7 +61,7 @@ export function matchesRunFilters(run, { includeArchived, key, vendorId, status,
 export function trimPreview(value, max = 140) {
   const text = String(value || '').replace(/\s+/g, ' ').trim();
   if (!text) return '';
-  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+  return text.length > max ? `${text.slice(0, endOffset(text, max - 1))}…` : text;
 }
 
 // A successful capture can still carry qualifications about the answer.

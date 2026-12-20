@@ -94,7 +94,12 @@ export function createSavedRuns({
       throw new Error('run_answer_unavailable');
     }
     if (createHash('sha256').update(bytes).digest('hex') !== receipt.responseSha256) throw new Error('run_answer_changed');
-    const text = bytes.toString('utf8');
+    let text;
+    try {
+      text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+    } catch {
+      throw new Error('run_answer_unavailable');
+    }
     assertNoForbiddenSecrets(text, { field: 'run.answer' });
     if (textStart > text.length || text.codePointAt(textStart - 1) > 0xffff) throw new Error('invalid_answer_range');
     const end = endOffset(text, textStart + maxOutputChars);

@@ -105,6 +105,7 @@ test('MCP reads one verified slice of an answer and rejects incompatible or mism
       const data = { ok: true, answerVerified: true, run, textStart: 20, outputText: 'Answer', outputChars: 26, outputTruncated: false };
       if (id === 'older') return { body: { ok: true, run: { ...run, detail: 'unrequested' } } };
       if (id === 'changed') return { status: 409, body: { error: 'run_answer_changed', message: 'unrequested' } };
+      if (id === 'private') return { status: 500, body: { error: 'privacy_projection_forbidden', message: 'unrequested' } };
       if (id === 'wrong') run.id = 'different';
       if (id === 'offset') data.textStart = 19;
       if (id === 'incomplete') data.outputChars++;
@@ -123,6 +124,9 @@ test('MCP reads one verified slice of an answer and rejects incompatible or mism
   assert.match(r.content[0].text, /mode_unverified/);
   assert.match(r.content[0].text, /sources_incomplete/);
   assert.match(r.content[0].text, /\nAnswer$/);
+  const withheld = await answer('private');
+  assert.equal(withheld.isError, true);
+  assert.equal(withheld.content[0].text, 'privacy_projection_forbidden');
   for (const id of ['older', 'wrong', 'offset', 'incomplete', 'extra', 'changed']) {
     const refused = await answer(id);
     assert.equal(refused.isError, true, id);
@@ -787,6 +791,10 @@ test('MCP run results never present an older draft poll as a published turn', as
     assert.match(r.content[0].text, /transcript=\/fixture\/chat.json/);
     assert.doesNotMatch(r.content[0].text, /turn=|draft/);
   }
+  Object.assign(run.outputManifest.transcript, { providerMessageId: 'draft', providerMessageIdFromPoll: true });
+  const recovered = await client.callTool({ name: 'agentify_get_run', arguments: { runId: run.id } });
+  assert.match(recovered.content[0].text, /transcript=\/fixture\/chat.json/);
+  assert.doesNotMatch(recovered.content[0].text, /turn=|draft/);
 });
 
 test('MCP get and wait point to the verified answer even when the last page read named a different turn', async (t) => {

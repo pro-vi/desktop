@@ -267,6 +267,50 @@ test('run-store: create, patch, finalize, and archive lifecycle', async () => {
   assert.equal('materializedReplay' in listed[0], false);
 });
 
+test('restart recovery identifies a poll without advertising it as a final answer', async t => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-recovered-reply-'));
+  t.after(async () => fs.rm(stateDir, { recursive: true, force: true }));
+  const store = createRunStore(stateDir);
+  for (const id of ['known', 'poll-only']) {
+    await store.create({ id, key: 'work', kind: 'query', status: 'running' });
+    await store.finalize(id, {
+      status: 'success', completionReceipt: completionReceipt(), conversationUrl: 'https://chatgpt.com/c/test',
+      outputManifest: { transcript: { state: 'pending', ...(id === 'known' ? { providerMessageId: 'final' } : {}) } },
+      responseDebug: { version: 1, providerMessageId: 'draft' }
+    });
+  }
+  const restarted = createRunStore(stateDir);
+  await restarted.load();
+  const service = createRunTranscripts({
+    runStore: restarted,
+    transcriptSync: {
+      resolveSource: async () => ({ status: 'resolved', source: { id: 'source' } }),
+      sync: async () => ({ outcome: { kind: 'complete', snapshot: {} } }),
+      inspectSnapshot: async () => ({ turnIds: ['draft', 'final'], snapshotPath: '/fixture/chat.json' })
+    }
+  });
+  await service.reconcilePendingTranscripts();
+  await restarted.load();
+  const rows = restarted.listPage().runs;
+  assert.equal(rows.find(r => r.id === 'known').turnId, 'provider:final');
+  assert.equal(rows.find(r => r.id === 'poll-only').turnId, undefined);
+  const saved = restarted.get('poll-only').outputManifest.transcript;
+  assert.equal(saved.snapshotPath, '/fixture/chat.json');
+  assert.equal(saved.providerMessageIdFromPoll, true);
+});
+
+test('run previews keep the last complete character before the ellipsis', async () => {
+  const store = createRunStore('/unused', { writeFile: async () => {} });
+  const prefix = 'x'.repeat(138);
+  const logicalRequest = { prompt: prefix + '🦉on the trail' };
+  await store.create({ id: 'retry', status: 'running', kind: 'query', retryOf: 'first', logicalRequest });
+  await store.create({ id: 'saved', status: 'running', kind: 'send',
+    logicalRequest: { text: logicalRequest.prompt }, promptPreview: logicalRequest.prompt.slice(0, 139) + '…' });
+  for (const view of ['preview', 'summary']) {
+    assert.deepEqual(store.listPage({ view }).runs.map(r => r.promptPreview), [prefix + '…', prefix + '…']);
+  }
+});
+
 test('transcript recovery checks the saved answer even beyond the recent-run list', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-pending-answers-'));
   t.after(() => fs.rm(stateDir, { recursive: true, force: true }));

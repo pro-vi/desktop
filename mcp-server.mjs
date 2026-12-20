@@ -49,7 +49,7 @@ import { defaultStateDir } from './state.mjs';
 import { ensureDesktopRunning, normalizeDesktopStatus, requestJson } from './mcp-lib.mjs';
 import { waitForRun } from './run-waiter.mjs';
 import { hiddenWindowNote } from './provider-errors.mjs';
-import { LIVE_RUN_STATUSES, RUN_STATUSES, isFailedRunStatus, matchesRunFilters } from './run-lifecycle.mjs';
+import { LIVE_RUN_STATUSES, RUN_STATUSES, isFailedRunStatus, matchesRunFilters, publishedAnswerId } from './run-lifecycle.mjs';
 import { RUN_STEPS, runFailureLine } from './run-failure.mjs';
 import { resolveMcpToolProfile } from './mcp-tool-profile.mjs';
 import { isSafeLibraryHttpErrorCode } from './library-http-errors.mjs';
@@ -170,8 +170,8 @@ function runStatusText(run = {}, data = {}) {
   const transcriptBlock = run?.outputManifest?.transcript;
   if (transcriptBlock?.state === 'ready' && transcriptBlock.snapshotPath) {
     lines.push(`transcript=${transcriptBlock.snapshotPath}`);
-    const answerId = transcriptBlock.providerMessageId;
-    if (typeof answerId === 'string' && TRANSCRIPT_PROVIDER_MESSAGE_ID_PATTERN.test(answerId)) lines.push('turn=' + answerId);
+    const answerId = publishedAnswerId(run);
+    if (answerId) lines.push('turn=' + answerId);
   }
   const outputPath = runOutputPath(run, data);
   if (outputPath) lines.push(`outputPath=${outputPath}`);
@@ -2040,7 +2040,7 @@ registerTool(
     const data = await requestJson({ ...conn, method: 'POST', path: '/runs/list', body }).catch(error => {
       const code = error?.data?.body?.error;
       if (code === 'run_cursor_mismatch') throw new Error('run_cursor_mismatch. Restart the list without cursor.');
-      if (code === 'invalid_run_filter') throw new Error(code);
+      if (code === 'invalid_run_filter' || code === 'privacy_projection_forbidden') throw new Error(code);
       throw new Error('run_list_unavailable');
     });
     checkRunPage(data, body);
@@ -2073,7 +2073,7 @@ async function getVerifiedAnswer(conn, runId, textStart = 0, maxOutputChars = TR
     body: { runId, view: 'answer', compact: true, textStart, maxOutputChars }
   }).catch(error => {
     const code = error?.data?.body?.error;
-    if (['invalid_answer_range', 'run_not_found', 'run_status_unconfirmed', 'run_answer_unavailable', 'run_answer_changed'].includes(code)) {
+    if (['invalid_answer_range', 'run_not_found', 'run_status_unconfirmed', 'run_answer_unavailable', 'run_answer_changed', 'privacy_projection_forbidden'].includes(code)) {
       throw new Error(code);
     }
     throw new Error('run_answer_unavailable');
