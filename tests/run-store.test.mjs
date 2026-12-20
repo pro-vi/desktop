@@ -124,6 +124,7 @@ test('run discovery links only published answer turns and leaves Dot messages pr
   assert.equal(store.listPage({ search: 'private' }).total, 0);
   const links = store.listPage({ search: 'τελοσ 🦉' });
   assert.equal(links.total, 5);
+  assert.deepEqual(links.searchCoverage, { original: 5, previewOnly: 0, unavailable: 0 });
   assert.deepEqual(links.runs.filter(r => r.turnId).map(r => [r.id, r.turnId, r.profileScopeId]),
     [['done', 'provider:answered', 'other-profile']]);
   assert.doesNotMatch(JSON.stringify(links), /internal|private/);
