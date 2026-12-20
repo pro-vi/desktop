@@ -1,10 +1,13 @@
 import fs from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { assertSameDotBinding, parseDotRunFields } from '../chatgpt-recipient.mjs';
 import { artifactsRoot, assertArtifactFileReady } from '../artifact-store.mjs';
 import { assertWithin } from '../orchestrator/security.mjs';
 import { runRecordPath } from '../run-store.mjs';
-import { transcriptAnswerId } from '../run-lifecycle.mjs';
+import { answerWarnings, transcriptAnswerId } from '../run-lifecycle.mjs';
+import { assertNoForbiddenSecrets } from '../privacy-projection.mjs';
+import { endOffset, TRANSCRIPT_SEARCH_PREVIEW_CHARS } from '../transcript-query.mjs';
 import { atomicWriteFile } from '../fs-utils.mjs';
 import { positiveIntOr } from './request-fields.mjs';
 import { successLabel } from './run-outcomes.mjs';
@@ -73,8 +76,37 @@ export function createSavedRuns({
     }
   };
 
+  // The current conversation can have a different answer. Verify the bytes
+  // that completed this run before returning even a prefix of them.
+  const readVerifiedAnswer = async (run, { textStart = 0, maxOutputChars = TRANSCRIPT_SEARCH_PREVIEW_CHARS }) => {
+    const receipt = run.completionReceipt;
+    if (run.status !== 'success' || !['query', 'research'].includes(run.kind) || !receipt || run.recipient?.kind === 'dot') {
+      throw new Error('run_answer_unavailable');
+    }
+    if (!Number.isSafeInteger(textStart) || textStart < 0 ||
+      !Number.isSafeInteger(maxOutputChars) || maxOutputChars < 2 || maxOutputChars > 1_000_000) {
+      throw new Error('invalid_answer_range');
+    }
+    let bytes;
+    try {
+      bytes = await fs.readFile(await artifactFileInsideRoot(receipt.responsePath));
+    } catch {
+      throw new Error('run_answer_unavailable');
+    }
+    if (createHash('sha256').update(bytes).digest('hex') !== receipt.responseSha256) throw new Error('run_answer_changed');
+    const text = bytes.toString('utf8');
+    assertNoForbiddenSecrets(text, { field: 'run.answer' });
+    if (textStart > text.length || text.codePointAt(textStart - 1) > 0xffff) throw new Error('invalid_answer_range');
+    const end = endOffset(text, textStart + maxOutputChars);
+    return {
+      ok: true, answerVerified: true, run: { id: run.id, kind: run.kind, status: run.status, ...answerWarnings(run) },
+      textStart, outputText: text.slice(textStart, end), outputChars: text.length, outputTruncated: end < text.length
+    };
+  };
+
   const getRunPayload = async (body = {}) => {
     const fullRun = getRunRecordOrThrow(body.runId);
+    if (body.view === 'answer') return await readVerifiedAnswer(fullRun, body);
     const run = compactRunViewRequested(body)
       ? getRunSummaryOrThrow(body.runId)
       : fullRun;

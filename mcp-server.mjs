@@ -49,7 +49,7 @@ import { defaultStateDir } from './state.mjs';
 import { ensureDesktopRunning, normalizeDesktopStatus, requestJson } from './mcp-lib.mjs';
 import { waitForRun } from './run-waiter.mjs';
 import { hiddenWindowNote } from './provider-errors.mjs';
-import { LIVE_RUN_STATUSES, RUN_STATUSES, isFailedRunStatus, matchesRunFilters, transcriptAnswerId } from './run-lifecycle.mjs';
+import { LIVE_RUN_STATUSES, RUN_STATUSES, isFailedRunStatus, matchesRunFilters } from './run-lifecycle.mjs';
 import { RUN_STEPS, runFailureLine } from './run-failure.mjs';
 import { resolveMcpToolProfile } from './mcp-tool-profile.mjs';
 import { isSafeLibraryHttpErrorCode } from './library-http-errors.mjs';
@@ -170,8 +170,8 @@ function runStatusText(run = {}, data = {}) {
   const transcriptBlock = run?.outputManifest?.transcript;
   if (transcriptBlock?.state === 'ready' && transcriptBlock.snapshotPath) {
     lines.push(`transcript=${transcriptBlock.snapshotPath}`);
-    const answerId = transcriptAnswerId(run);
-    if (answerId && TRANSCRIPT_PROVIDER_MESSAGE_ID_PATTERN.test(answerId)) lines.push('turn=' + answerId);
+    const answerId = transcriptBlock.providerMessageId;
+    if (typeof answerId === 'string' && TRANSCRIPT_PROVIDER_MESSAGE_ID_PATTERN.test(answerId)) lines.push('turn=' + answerId);
   }
   const outputPath = runOutputPath(run, data);
   if (outputPath) lines.push(`outputPath=${outputPath}`);
@@ -2021,7 +2021,7 @@ registerTool(
   {
     description: [
       'Find runs across saved history, newest update first. Repeat filters with cursor=nextCursor. Active counts cover all matches. Use detail for diagnostics.',
-      enabledTools.has('agentify_get_run') && 'For the saved answer use agentify_get_run with runId and includeOutputText.',
+      enabledTools.has('agentify_get_run') && 'For a saved answer use agentify_get_run with runId and answerOnly=true.',
       enabledTools.has('agentify_query_transcript') && 'For chat context pass the URL as chatUrl and any profileScopeId to agentify_query_transcript.'
     ].filter(Boolean).join(' '),
     inputSchema: z.object({
@@ -2058,19 +2058,57 @@ registerTool(
   }
 );
 
+const verifiedAnswerSchema = z.object({
+  ok: z.literal(true), answerVerified: z.literal(true),
+  run: z.object({
+    id: z.string(), kind: z.enum(['query', 'research']), status: z.literal('success'), ...answerWarningsSchema
+  }).strict(),
+  textStart: z.number().int().nonnegative(), outputText: z.string(), outputChars: z.number().int().positive(),
+  outputTruncated: z.boolean()
+}).strict();
+
+async function getVerifiedAnswer(conn, runId, textStart = 0, maxOutputChars = TRANSCRIPT_SEARCH_PREVIEW_CHARS) {
+  const data = await requestJson({
+    ...conn, method: 'POST', path: '/runs/get',
+    body: { runId, view: 'answer', compact: true, textStart, maxOutputChars }
+  }).catch(error => {
+    const code = error?.data?.body?.error;
+    if (['invalid_answer_range', 'run_not_found', 'run_status_unconfirmed', 'run_answer_unavailable', 'run_answer_changed'].includes(code)) {
+      throw new Error(code);
+    }
+    throw new Error('run_answer_unavailable');
+  });
+  if (!verifiedAnswerSchema.safeParse(data).success) throw new Error('run_answer_response_invalid');
+  const end = textStart + data.outputText.length;
+  if (data.run.id !== runId || data.textStart !== textStart || !data.outputText.isWellFormed() ||
+    data.outputText.length > maxOutputChars || end > data.outputChars ||
+    data.outputTruncated !== (end < data.outputChars) || (data.outputTruncated && !data.outputText)) {
+    throw new Error('run_answer_response_invalid');
+  }
+  assertNoForbiddenSecrets(data, { field: 'run.answer' });
+  const header = [`verified=${textStart}..${end}/${data.outputChars}`, answerWarningText(data.run)].filter(Boolean).join(' ');
+  return { content: [{ type: 'text', text: header + '\n' + data.outputText }], structuredContent: data };
+}
+
 registerTool(
   'agentify_get_run',
   {
     description: 'Fetch one non-blocking durable-run snapshot with answer-artifact and JSON-transcript paths for selective local reading. Do not poll this to await completion; call agentify_wait_run instead. Set full=true only for replay/debug.',
     inputSchema: {
       runId: z.string().describe('Durable run id.'),
+      answerOnly: z.boolean().optional().describe('Read verified saved markdown from a successful query or research run. Defaults to 384 characters.'),
+      textStart: z.number().int().nonnegative().optional().describe('With answerOnly, continue at the returned end offset while below outputChars.'),
       full: z.boolean().optional().describe('Return the full durable replay/debug record. Defaults to false for low-token polling.'),
       includeOutputText: z.boolean().optional().describe('Include saved response markdown from outputManifest.responsePath, capped by maxOutputChars.'),
-      maxOutputChars: z.number().optional().describe('Maximum output markdown characters to return when includeOutputText is true. Defaults to 200000.')
+      maxOutputChars: z.number().optional().describe('UTF-16 units for answerOnly (2–1000000) or includeOutputText (default 200000).')
     }
   },
-  async ({ runId, full, includeOutputText, maxOutputChars }) => {
+  async ({ runId, full, includeOutputText, maxOutputChars, answerOnly, textStart }) => {
+    if ((answerOnly && (full || includeOutputText === false)) || (!answerOnly && textStart !== undefined)) {
+      throw new Error('invalid_answer_range');
+    }
     const conn = await getConn();
+    if (answerOnly) return await getVerifiedAnswer(conn, runId, textStart, maxOutputChars);
     const data = await requestJson({
       ...conn,
       method: 'POST',

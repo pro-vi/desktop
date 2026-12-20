@@ -345,7 +345,7 @@ function attachLocalDownload(descriptor, localLookup) {
   });
 }
 
-function endOffset(text, limit) {
+export function endOffset(text, limit) {
   // A preview length is a JavaScript string offset. Keep surrogate pairs intact.
   const end = Math.min(text.length, limit);
   return end > 0 && text.codePointAt(end - 1) > 0xffff ? end - 1 : end;

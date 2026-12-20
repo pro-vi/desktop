@@ -3277,6 +3277,77 @@ test('http-api: a failed mode selection keeps its record and a retry can name an
   assert.deepEqual(queries[2], { prompt: 'a long reply, sent once', modeIntent: null });
 });
 
+test('verified answer reads use the saved reply, respect Unicode and never return a changed file', async t => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-run-answer-'));
+  const artifacts = path.join(stateDir, 'artifacts');
+  await fs.mkdir(artifacts);
+  const responsePath = path.join(artifacts, 'response.md');
+  const text = 'A🦉B until tomorrow.\n';
+  await fs.writeFile(responsePath, text);
+  const store = createRunStore(stateDir);
+  const receipt = {
+    version: 1, kind: 'assistant-response', responsePath,
+    responseSha256: crypto.createHash('sha256').update(text).digest('hex'), capturedAt: Date.now()
+  };
+  for (const id of ['reply', 'overview', 'no-answer', 'outside']) {
+    const research = id === 'overview';
+    await store.create({ id, kind: research ? 'research' : 'query', status: 'running',
+      logicalRequest: { prompt: 'Internal request' }, promptPreview: 'Internal request' });
+    if (id === 'no-answer') {
+      await store.finalize(id, { status: 'error', failure: { step: 'send', code: 'send_unconfirmed', submission: 'unknown' } });
+      continue;
+    }
+    const outside = path.join(stateDir, 'private.md');
+    if (id === 'outside') await fs.writeFile(outside, text);
+    await store.finalize(id, {
+      status: 'success', completionReceipt: {
+        ...receipt, kind: research ? 'research-report' : 'assistant-response',
+        responsePath: id === 'outside' ? outside : responsePath
+      },
+      outputManifest: { responsePath, modeVerification: 'unverified', captureNotes: { sourcesComplete: false } },
+      promptDelivery: { checked: true, complete: false, firstMissingLine: 'Internal line' },
+      responseDebug: { version: 1, providerMessageId: 'draft' }
+    });
+  }
+  const server = await startHttpApi({
+    port: 0, token: 'secret', stateDir, serverId: 'verified-answer',
+    providerTabOperations: createProviderTabOperationLeases(), tabs: { listTabs: () => [] },
+    defaultTabId: 't0', getStatus: async () => ({ ok: true })
+  });
+  t.after(() => closeServerAndRemoveState(server, stateDir));
+  const get = (args = {}) => req({
+    port: server.address().port, token: 'secret', method: 'POST', pth: '/runs/get',
+    body: { runId: 'reply', view: 'answer', ...args }
+  });
+  const first = (await get({ maxOutputChars: 2 })).data;
+  assert.equal(first.outputText, 'A');
+  assert.equal(first.answerVerified, true);
+  assert.equal(first.outputTruncated, true);
+  assert.equal(first.run.promptDeliveryIncomplete, true);
+  assert.equal(first.run.modeUnverified, true);
+  assert.equal(first.run.sourcesIncomplete, true);
+  assert.doesNotMatch(JSON.stringify(first), /Internal|draft|responsePath|outputManifest|promptPreview|logicalRequest/);
+  const rest = (await get({ textStart: first.outputText.length })).data;
+  assert.equal(first.outputText + rest.outputText, text);
+  assert.equal(rest.outputChars, text.length);
+  assert.equal(rest.outputTruncated, false);
+  assert.equal((await get({ runId: 'overview' })).data.outputText, text);
+  for (const args of [{ textStart: 2 }, { textStart: -1 }, { textStart: text.length + 1 }, { maxOutputChars: 0 }]) {
+    assert.equal((await get(args)).res.status, 400);
+  }
+  for (const runId of ['outside', 'no-answer']) {
+    const unavailable = await get({ runId });
+    assert.equal(unavailable.res.status, 409);
+    assert.equal(unavailable.data.error, 'run_answer_unavailable');
+    assert.doesNotMatch(JSON.stringify(unavailable.data), /tomorrow|private\.md/);
+  }
+  await fs.writeFile(responsePath, text.replace('tomorrow', 'Thursday'));
+  const changed = await get({ maxOutputChars: 2 });
+  assert.equal(changed.res.status, 409);
+  assert.equal(changed.data.error, 'run_answer_changed');
+  assert.equal(changed.data.outputText, undefined);
+});
+
 test('run pages filter at the server and leave ordinary HTTP and Control Center listings intact', async t => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-list-runs-'));
   const directory = path.join(stateDir, 'runs');

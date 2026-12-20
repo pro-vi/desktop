@@ -97,6 +97,41 @@ async function connectMcp(t, { stateDir, profile, clients = null }) {
   return client;
 }
 
+test('MCP reads one verified slice of an answer and rejects incompatible or mismatched replies', async t => {
+  const stub = await startStubDesktop(t, {
+    'POST /runs/get': async ({ body }) => {
+      const id = body.runId;
+      const run = { id, status: 'success', kind: 'query', promptDeliveryIncomplete: true, modeUnverified: true, sourcesIncomplete: true };
+      const data = { ok: true, answerVerified: true, run, textStart: 20, outputText: 'Answer', outputChars: 26, outputTruncated: false };
+      if (id === 'older') return { body: { ok: true, run: { ...run, detail: 'unrequested' } } };
+      if (id === 'changed') return { status: 409, body: { error: 'run_answer_changed', message: 'unrequested' } };
+      if (id === 'wrong') run.id = 'different';
+      if (id === 'offset') data.textStart = 19;
+      if (id === 'incomplete') data.outputChars++;
+      if (id === 'extra') run.responseDebug = { description: 'unrequested' };
+      return { body: data };
+    }
+  });
+  const client = await connectMcp(t, { ...stub, profile: 'core' });
+  const answer = (runId, extra) => client.callTool({ name: 'agentify_get_run', arguments: { runId, answerOnly: true, textStart: 20, maxOutputChars: 6, ...extra } });
+  const r = await answer('target');
+  assert.equal(stub.received[0].body.view, 'answer');
+  assert.equal(stub.received[0].body.textStart, 20);
+  assert.equal(r.structuredContent.outputText, 'Answer');
+  assert.match(r.content[0].text, /20\.\.26\/26/);
+  assert.match(r.content[0].text, /prompt_delivery_incomplete/);
+  assert.match(r.content[0].text, /mode_unverified/);
+  assert.match(r.content[0].text, /sources_incomplete/);
+  assert.match(r.content[0].text, /\nAnswer$/);
+  for (const id of ['older', 'wrong', 'offset', 'incomplete', 'extra', 'changed']) {
+    const refused = await answer(id);
+    assert.equal(refused.isError, true, id);
+    assert.doesNotMatch(JSON.stringify(refused), /unrequested|different|Answer/);
+  }
+  assert.equal((await answer('target', { full: true })).isError, true);
+  assert.equal((await answer('target', { answerOnly: false })).isError, true);
+});
+
 test('MCP run discovery keeps the failure checkpoint, supports detail and refuses an unfiltered server', async t => {
   const run = {
     id: 'sample', status: 'error', vendorId: 'gemini', kind: 'query', key: 'test-key',
@@ -732,6 +767,26 @@ test('mcp stdio library profile tracks, lists, syncs, and pages Gemini, Kimi, an
   tamperGetConversationUrl = false;
   assert.equal(badGet.isError, true);
   assert.match(JSON.stringify(badGet), /transcript_mcp_response_invalid/);
+});
+
+test('MCP run results never present an older draft poll as a published turn', async t => {
+  const run = {
+    id: 'older', kind: 'query', status: 'success', phase: 'completed', revision: 3,
+    completionReceipt: {
+      version: 1, kind: 'assistant-response', responsePath: '/fixture/reply.md',
+      responseSha256: 'b'.repeat(64), capturedAt: 1_700_000_000_000
+    },
+    responseDebug: { version: 1, providerMessageId: 'draft' },
+    outputManifest: { transcript: { state: 'ready', snapshotPath: '/fixture/chat.json' } }
+  };
+  const get = async () => ({ body: { ok: true, run } });
+  const desktop = await startStubDesktop(t, { 'POST /runs/get': get, 'POST /runs/wait': get });
+  const client = await connectMcp(t, { ...desktop, profile: 'core' });
+  for (const name of ['agentify_get_run', 'agentify_wait_run']) {
+    const r = await client.callTool({ name, arguments: { runId: run.id, includeOutputText: false } });
+    assert.match(r.content[0].text, /transcript=\/fixture\/chat.json/);
+    assert.doesNotMatch(r.content[0].text, /turn=|draft/);
+  }
 });
 
 test('MCP get and wait point to the verified answer even when the last page read named a different turn', async (t) => {
