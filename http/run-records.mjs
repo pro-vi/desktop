@@ -206,8 +206,14 @@ export function createRunRecords({
     return runsSnapshot({ includeArchived, limit });
   };
 
-  const listRunPage = async (options) => {
+  const listRunPage = async (options, verifiedAnswerText, signal) => {
     await runsReady;
+    if (options.answerSearch !== undefined) {
+      return runStore.listAnswerPage(options, run => {
+        if (unconfirmedRunTerminals.has(run.id)) throw new Error('run_status_unconfirmed');
+        return verifiedAnswerText(run);
+      }, signal);
+    }
     const page = runStore.listPage(options);
     return { ...page, runs: page.runs.map(withTerminalWarning) };
   };

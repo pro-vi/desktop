@@ -3384,6 +3384,82 @@ test('verified answer reads use the saved reply, respect Unicode and never retur
   assert.equal(changed.data.outputText, undefined);
 });
 
+test('answer search checks saved bytes, counts gaps and pages matching conversations only', async t => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-answer-search-'));
+  await fs.mkdir(path.join(stateDir, 'artifacts'));
+  await fs.mkdir(path.join(stateDir, 'runs'));
+  const phrase = '[Pier.3] 🦉';
+  const text = '🌄'.repeat(300) + phrase + ' at noon\n' + 'a'.repeat(500) + phrase;
+  const paths = new Map();
+  const rows = [
+    ['first', text], ['prompt-only', 'other text'], ['research', text.toUpperCase()],
+    ['missing', text], ['changed', text], ['invalid', Buffer.from([255])],
+    ['private', text + ' https://oaiusercontent.com/file-fixture'], ['old', text],
+    ['outside', text], ['archived', text], ['wrong-key', text]
+  ];
+  for (const [i, [id, bytes]] of rows.entries()) {
+    const responsePath = path.join(stateDir, id === 'outside' ? '' : 'artifacts', id + '.md');
+    paths.set(id, responsePath);
+    if (id !== 'missing') await fs.writeFile(responsePath, id === 'changed' ? 'edited ' + text : bytes);
+    const research = id === 'research';
+    await fs.writeFile(path.join(stateDir, 'runs', id + '.json'), JSON.stringify({
+      id, status: 'success', kind: research ? 'research' : 'query', key: id === 'wrong-key' ? 'bay-2' : 'bay',
+      vendorId: 'chatgpt', updatedAt: 500 - i, finishedAt: 500 - i, startedAt: 1, archivedAt: id === 'archived' ? 700 : null,
+      logicalRequest: { prompt: id === 'prompt-only' ? phrase : 'Request about ' + id },
+      promptPreview: id === 'prompt-only' ? phrase : 'Request about ' + id,
+      materializedReplay: { prompt: 'Private packed material' }, outputManifest: { modeVerification: 'unverified' },
+      completionReceipt: id === 'old' ? null : {
+        version: 1, kind: research ? 'research-report' : 'assistant-response', responsePath, capturedAt: 500 - i,
+        responseSha256: crypto.createHash('sha256').update(bytes).digest('hex')
+      }
+    }));
+  }
+  const server = await startHttpApi({
+    port: 0, token: 'secret', stateDir, serverId: 'answer-search',
+    providerTabOperations: createProviderTabOperationLeases(), tabs: { listTabs: () => [] },
+    defaultTabId: 't0', getStatus: async () => ({ ok: true })
+  });
+  t.after(() => closeServerAndRemoveState(server, stateDir));
+  const list = (extra = {}) => req({
+    port: server.address().port, token: 'secret', method: 'POST', pth: '/runs/list',
+    body: { key: 'bay', answerSearch: phrase.toLowerCase(), limit: 1, ...extra }
+  });
+  const first = (await list()).data;
+  assert.equal(first.total, 2);
+  assert.deepEqual(first.answerCoverage, { verified: 3, unavailable: 6 });
+  assert.equal(first.runs[0].id, 'first');
+  assert.equal(first.runs[0].modeUnverified, true);
+  const hit = first.runs[0].answerMatch;
+  assert.equal(hit.matchStart, 600);
+  assert.equal(hit.outputChars, text.length);
+  assert.ok(hit.text.length <= 384 && hit.text.includes(phrase) && hit.text.isWellFormed());
+  assert.equal(hit.text, text.slice(hit.textStart, hit.textStart + hit.text.length));
+  assert.doesNotMatch(JSON.stringify(first), /Private|Request|responsePath|edited|oaiusercontent/);
+  const cursor = first.nextCursor;
+  assert.ok(cursor);
+  const second = (await list({ cursor })).data;
+  assert.deepEqual(second.runs.map(r => r.id), ['research']);
+  assert.ok(second.runs[0].answerMatch.text.includes(phrase.toUpperCase()));
+  assert.equal(second.nextCursor, null);
+  assert.equal((await list({ cursor, answerSearch: 'noon' })).data.error, 'run_cursor_mismatch');
+  const both = (await list({ search: 'about research', view: 'preview' })).data;
+  assert.deepEqual(both.runs.map(r => r.id), ['research']);
+  assert.deepEqual(both.answerCoverage, { verified: 1, unavailable: 0 });
+  assert.equal(both.runs[0].promptPreview, 'Request about research');
+  assert.equal((await list({ includeArchived: true })).data.total, 3);
+  assert.equal((await list({ kind: 'research' })).data.total, 1);
+  assert.equal((await list({ answerSearch: 'not present' })).data.total, 0);
+  for (const answerSearch of [null, [], '', '  ', 'x'.repeat(385), '\udfff']) {
+    assert.equal((await list({ answerSearch })).data.error, 'invalid_run_filter');
+  }
+  const again = (await list()).data;
+  await fs.writeFile(paths.get('research'), 'edited ' + text);
+  assert.equal((await list({ cursor: again.nextCursor })).data.error, 'run_cursor_mismatch');
+  const updated = (await list()).data;
+  assert.equal(updated.total, 1);
+  assert.deepEqual(updated.answerCoverage, { verified: 2, unavailable: 7 });
+});
+
 test('run pages filter at the server and leave ordinary HTTP and Control Center listings intact', async t => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-list-runs-'));
   const directory = path.join(stateDir, 'runs');

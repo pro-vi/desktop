@@ -78,14 +78,10 @@ export function createSavedRuns({
 
   // The current conversation can have a different answer. Verify the bytes
   // that completed this run before returning even a prefix of them.
-  const readVerifiedAnswer = async (run, { textStart = 0, maxOutputChars = TRANSCRIPT_SEARCH_PREVIEW_CHARS }) => {
+  const verifiedAnswerText = async (run) => {
     const receipt = run.completionReceipt;
     if (run.status !== 'success' || !['query', 'research'].includes(run.kind) || !receipt || run.recipient?.kind === 'dot') {
       throw new Error('run_answer_unavailable');
-    }
-    if (!Number.isSafeInteger(textStart) || textStart < 0 ||
-      !Number.isSafeInteger(maxOutputChars) || maxOutputChars < 2 || maxOutputChars > 1_000_000) {
-      throw new Error('invalid_answer_range');
     }
     let bytes;
     try {
@@ -101,6 +97,15 @@ export function createSavedRuns({
       throw new Error('run_answer_unavailable');
     }
     assertNoForbiddenSecrets(text, { field: 'run.answer' });
+    return text;
+  };
+
+  const readVerifiedAnswer = async (run, { textStart = 0, maxOutputChars = TRANSCRIPT_SEARCH_PREVIEW_CHARS }) => {
+    if (!Number.isSafeInteger(textStart) || textStart < 0 ||
+      !Number.isSafeInteger(maxOutputChars) || maxOutputChars < 2 || maxOutputChars > 1_000_000) {
+      throw new Error('invalid_answer_range');
+    }
+    const text = await verifiedAnswerText(run);
     if (textStart > text.length || text.codePointAt(textStart - 1) > 0xffff) throw new Error('invalid_answer_range');
     const end = endOffset(text, textStart + maxOutputChars);
     return {
@@ -207,5 +212,5 @@ export function createSavedRuns({
     return value;
   };
 
-  return { getRunPayload, openRunAction, recheckRunModeAction };
+  return { getRunPayload, verifiedAnswerText, openRunAction, recheckRunModeAction };
 }

@@ -1929,10 +1929,15 @@ const answerWarningsSchema = {
   promptDeliveryIncomplete: z.literal(true).optional(), modeUnverified: z.literal(true).optional(),
   modeDowngraded: z.literal(true).optional(), sourcesIncomplete: z.literal(true).optional()
 };
+const runCount = z.number().int().nonnegative();
 const runListIdentity = z.object({
   id: z.string().min(1), status: z.enum(RUN_STATUSES), kind: z.string(),
   vendorId: z.string().nullable(), key: z.string().nullable(),
-  updatedAt: z.number(), conversationUrl: z.string().nullable()
+  updatedAt: z.number(), conversationUrl: z.string().nullable(),
+  answerMatch: z.object({
+    textStart: runCount, matchStart: runCount, outputChars: runCount,
+    text: z.string().min(1).max(TRANSCRIPT_SEARCH_PREVIEW_CHARS)
+  }).strict().optional()
 });
 const briefRunSchema = runListIdentity.extend({
   promptPreview: z.string().optional(),
@@ -1948,12 +1953,12 @@ const briefRunSchema = runListIdentity.extend({
   ...answerWarningsSchema,
   terminalStatusUnconfirmed: z.literal(true).optional(), label: z.literal('Run status unconfirmed').optional()
 }).strict();
-const runCount = z.number().int().nonnegative();
 const runPageSchema = z.object({
   ok: z.literal(true), total: runCount, activeCount: runCount,
   unreadableCount: runCount.optional(),
   nextCursor: z.string().regex(/^[1-9]\d*\.[\w-]{43}$/).nullable(),
   searchCoverage: z.object({ original: runCount, previewOnly: runCount, unavailable: runCount }).strict().optional(),
+  answerCoverage: z.object({ verified: runCount, unavailable: runCount }).strict().optional(),
   runs: z.array(briefRunSchema)
 }).strict();
 const detailedRunPageSchema = runPageSchema.extend({ runs: z.array(runListIdentity.passthrough()) });
@@ -1974,6 +1979,9 @@ function checkRunPage(data, options) {
   if (end < data.total ? !data.nextCursor?.startsWith(end + '.') : data.nextCursor !== null) invalid();
   if (!!options.search !== !!data.searchCoverage) invalid();
   if (data.searchCoverage && data.searchCoverage.original + data.searchCoverage.previewOnly < data.total) invalid();
+  if (!!options.answerSearch !== !!data.answerCoverage) invalid();
+  if (data.answerCoverage && (data.activeCount || data.answerCoverage.verified < data.total)) invalid();
+  const pattern = options.answerSearch && transcriptSearchPattern(options.answerSearch);
   if (new Set(data.runs.map(run => run.id)).size !== data.runs.length) invalid();
   const otherActive = data.activeCount - data.runs.filter(r => LIVE_RUN_STATUSES.includes(r.status)).length;
   if (otherActive < 0 || otherActive > data.total - data.runs.length) invalid();
@@ -1983,6 +1991,11 @@ function checkRunPage(data, options) {
   }
   for (const run of data.runs) {
     if (!matchesRunFilters(run, options) || (options.search && run.recipient?.kind === 'dot')) invalid();
+    const hit = run.answerMatch;
+    if (!!pattern !== !!hit) invalid();
+    if (hit && (run.status !== 'success' || !['query', 'research'].includes(run.kind) || run.recipient?.kind === 'dot' ||
+      run.terminalStatusUnconfirmed || !hit.text.isWellFormed() || hit.textStart + hit.text.length > hit.outputChars ||
+      hit.matchStart < hit.textStart || hit.text.search(pattern) !== hit.matchStart - hit.textStart)) invalid();
     if (detail) {
       if ('logicalRequest' in run || 'materializedReplay' in run) invalid();
       continue;
@@ -2003,6 +2016,7 @@ function answerWarningText(run) {
 
 function runListLine(run) {
   const field = value => /^[\w.:/-]+$/.test(value) ? value : JSON.stringify(value);
+  const hit = run.answerMatch;
   return [
     'runId=' + field(run.id), run.status, field(run.kind), run.vendorId && field(run.vendorId),
     run.key && 'key=' + field(run.key), 'updatedAt=' + run.updatedAt,
@@ -2012,7 +2026,8 @@ function runListLine(run) {
     run.recipient && 'recipient=dot submission=' + run.dotSubmission.state,
     run.retryOf && 'retryOf=' + field(run.retryOf), run.archivedAt && 'archivedAt=' + run.archivedAt,
     run.conversationUrl && field(run.conversationUrl), run.profileScopeId && 'profileScopeId=' + run.profileScopeId,
-    run.turnId && 'turnId=' + run.turnId, run.promptPreview && JSON.stringify(run.promptPreview)
+    run.turnId && 'turnId=' + run.turnId, run.promptPreview && JSON.stringify(run.promptPreview),
+    hit && `answer=${hit.textStart}..${hit.textStart + hit.text.length}/${hit.outputChars} ${JSON.stringify(hit.text)}`
   ].filter(Boolean).join(' ');
 }
 
@@ -2028,16 +2043,17 @@ registerTool(
       key: z.string().min(1).optional(), vendorId: z.string().min(1).optional(),
       kind: z.string().min(1).optional(), status: z.enum(['active', 'failed', ...RUN_STATUSES]).optional(),
       search: z.string().min(1).max(TRANSCRIPT_SEARCH_PREVIEW_CHARS).optional().describe('Case-insensitive literal in prompts or older previews. Excludes Dot, packed files and replies.'),
+      answerSearch: z.string().min(1).max(TRANSCRIPT_SEARCH_PREVIEW_CHARS).optional().describe('Case-insensitive literal in verified saved replies. First excerpt per run. Can combine with prompt search.'),
       includeArchived: z.boolean().optional(), cursor: z.string().min(1).optional(),
       limit: z.number().int().min(1).max(500).optional().describe('Default 20, 100 with detail.'),
       includePreview: z.boolean().optional().describe('Show prompt previews.'),
       detail: z.boolean().optional()
     }).strict()
   },
-  async ({ detail, includePreview, limit = detail ? 100 : 20, ...filters }) => {
+  async ({ detail, includePreview, limit = detail ? 100 : 20, ...filters }, extra) => {
     const conn = await getConn();
     const body = { ...filters, limit, view: detail ? 'summary' : includePreview ? 'preview' : 'brief' };
-    const data = await requestJson({ ...conn, method: 'POST', path: '/runs/list', body }).catch(error => {
+    const data = await requestJson({ ...conn, method: 'POST', path: '/runs/list', body, signal: extra?.signal }).catch(error => {
       const code = error?.data?.body?.error;
       if (code === 'run_cursor_mismatch') throw new Error('run_cursor_mismatch. Restart the list without cursor.');
       if (code === 'invalid_run_filter' || code === 'privacy_projection_forbidden') throw new Error(code);
@@ -2045,10 +2061,12 @@ registerTool(
     });
     checkRunPage(data, body);
     const coverage = data.searchCoverage;
+    const answers = data.answerCoverage;
     const header = [
       'total=' + data.total, 'active=' + data.activeCount, 'shown=' + data.runs.length,
       data.unreadableCount && 'unreadable=' + data.unreadableCount,
       coverage && `searched=${coverage.original} previewOnly=${coverage.previewOnly} unavailable=${coverage.unavailable}`,
+      answers && `verifiedAnswers=${answers.verified} unavailableAnswers=${answers.unavailable}`,
       data.nextCursor && 'nextCursor=' + data.nextCursor
     ].filter(Boolean).join(' ');
     const content = detail

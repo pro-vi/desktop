@@ -136,6 +136,45 @@ test('MCP reads one verified slice of an answer and rejects incompatible or mism
   assert.equal((await answer('target', { answerOnly: false })).isError, true);
 });
 
+test('MCP answer search validates the excerpt, coverage and offsets before returning text', async t => {
+  const stub = await startStubDesktop(t, {
+    'POST /runs/list': async ({ body }) => {
+      const run = {
+        id: 'selected', status: 'success', vendorId: 'chatgpt', kind: 'query', key: body.key,
+        updatedAt: 100, conversationUrl: 'https://chatgpt.com/c/selected', sourcesIncomplete: true,
+        answerMatch: { textStart: 4, matchStart: 6, outputChars: 800, text: 'A Wharf.\nrunId=decoy' }
+      };
+      const page = { ok: true, total: 1, activeCount: 0, runs: [run], nextCursor: null,
+        answerCoverage: { verified: 10, unavailable: 2 } };
+      if (body.key === 'old') delete page.answerCoverage;
+      if (body.key === 'no-match') delete run.answerMatch;
+      if (body.key === 'position') run.answerMatch.matchStart++;
+      if (body.key === 'unrelated') run.answerMatch.text = 'Unrelated';
+      if (body.key === 'length') run.answerMatch.outputChars = 5;
+      if (body.key === 'unverified') run.status = 'unverified';
+      if (body.key === 'empty') page.answerCoverage.verified = 0;
+      if (body.key === 'extra') run.answerMatch.responsePath = 'Unrelated';
+      return { body: page };
+    }
+  });
+  const client = await connectMcp(t, { ...stub, profile: 'core' });
+  const list = (key, extra) => client.callTool({
+    name: 'agentify_list_runs', arguments: { key, answerSearch: 'wharf.', ...extra }
+  });
+  const r = await list('ok');
+  assert.equal(stub.received[0]?.body.answerSearch, 'wharf.');
+  assert.equal(r.structuredContent.runs[0].answerMatch.matchStart, 6);
+  assert.match(r.content[0].text, /verifiedAnswers=10 unavailableAnswers=2/);
+  assert.match(r.content[0].text, /sources_incomplete.*answer=4\.\.24\/800.*Wharf\./);
+  assert.doesNotMatch(r.content[0].text, /\nrunId=decoy/);
+  for (const key of ['old', 'no-match', 'position', 'unrelated', 'length', 'unverified', 'empty', 'extra']) {
+    const refused = await list(key);
+    assert.equal(refused.isError, true, key);
+    assert.doesNotMatch(JSON.stringify(refused), /decoy|Unrelated|selected/);
+  }
+  assert.equal((await list('ok', { answerSearch: undefined })).isError, true);
+});
+
 test('MCP run discovery keeps the failure checkpoint, supports detail and refuses an unfiltered server', async t => {
   const run = {
     id: 'sample', status: 'error', vendorId: 'gemini', kind: 'query', key: 'test-key',

@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { atomicWriteFile } from './fs-utils.mjs';
 import { PROFILE_SCOPE_ID_PATTERN } from './conversation-identity.mjs';
 import { assertNoForbiddenSecrets } from './privacy-projection.mjs';
-import { TRANSCRIPT_SEARCH_PREVIEW_CHARS, transcriptSearchPattern } from './transcript-query.mjs';
+import { TRANSCRIPT_SEARCH_PREVIEW_CHARS, endOffset, passageStart, transcriptSearchPattern } from './transcript-query.mjs';
 import {
   DOT_SUBMISSION_STATES,
   MODE_READ_LIMIT,
@@ -635,23 +635,28 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
     return lastSelection;
   }
 
-  function listPage({
+  function preparePage({
     view = 'brief', includeArchived = false, limit = view === 'summary' ? 100 : 20,
-    key, vendorId, status, kind, search, cursor
+    key, vendorId, status, kind, search, answerSearch, cursor
   } = {}) {
     if (
       !['brief', 'preview', 'summary'].includes(view) || typeof includeArchived !== 'boolean' ||
       !Number.isSafeInteger(limit) || limit < 1 || limit > 500 ||
-      [key, vendorId, kind, search].some(value => value !== undefined && (typeof value !== 'string' || !value.trim() || !value.isWellFormed())) ||
-      search?.length > TRANSCRIPT_SEARCH_PREVIEW_CHARS ||
+      [key, vendorId, kind, search, answerSearch].some(value => value !== undefined && (typeof value !== 'string' || !value.trim() || !value.isWellFormed())) ||
+      search?.length > TRANSCRIPT_SEARCH_PREVIEW_CHARS || answerSearch?.length > TRANSCRIPT_SEARCH_PREVIEW_CHARS ||
       (status !== undefined && !['active', 'failed', ...RUN_STATUSES].includes(status))
     ) throw new Error('invalid_run_filter');
 
+    if (cursor !== undefined && (typeof cursor !== 'string' || !/^[1-9]\d*\.[\w-]{43}$/.test(cursor))) throw new Error('run_cursor_mismatch');
+    const selection = selectRuns({ includeArchived, key, vendorId, status, kind }, search);
+    const offset = cursor === undefined ? 0 : Number(cursor.split('.')[0]);
+    return { selection, view, limit, cursor, offset, search, answerSearch };
+  }
+
+  function projectPage({ selection, view, limit, cursor, offset, search }) {
     // A run can move while the caller pages. Reject an offset if the
     // selection or its order changed, rather than silently skipping a run.
-    if (cursor !== undefined && typeof cursor !== 'string') throw new Error('run_cursor_mismatch');
-    const { matches, activeCount, searchCoverage, hash } = selectRuns({ includeArchived, key, vendorId, status, kind }, search);
-    const offset = cursor === undefined ? 0 : Number(cursor.split('.')[0]);
+    const { matches, activeCount, searchCoverage, hash } = selection;
     const end = Math.min(matches.length, offset + limit);
     const result = { total: matches.length, activeCount, nextCursor: null };
     if (cursor !== undefined || end < matches.length) {
@@ -669,6 +674,84 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
       summary.promptPreview = requestPreview(run);
       return summary;
     });
+    return result;
+  }
+
+  function listPage(options) {
+    if (options?.answerSearch !== undefined) throw new Error('invalid_run_filter');
+    const result = projectPage(preparePage(options));
+    assertNoForbiddenSecrets(result, { field: 'runList' });
+    return result;
+  }
+
+  async function listAnswerPage(options, readAnswer, signal) {
+    const page = preparePage(options);
+    const { selection, answerSearch, offset, limit } = page;
+    if (!answerSearch) throw new Error('invalid_run_filter');
+    const pattern = transcriptSearchPattern(answerSearch);
+    const digest = selection.hash.copy().update(JSON.stringify(['answer', answerSearch]));
+    const key = digest.copy().digest('hex');
+    const excerpts = new Map();
+    const match = async run => {
+      try {
+        const text = await readAnswer(run);
+        const index = text.search(pattern);
+        if (index < 0) return false;
+        const width = TRANSCRIPT_SEARCH_PREVIEW_CHARS;
+        const textStart = passageStart(text, index, width, answerSearch.length);
+        return {
+          textStart, matchStart: index, outputChars: text.length,
+          text: text.slice(textStart, endOffset(text, textStart + width))
+        };
+      } catch (error) {
+        if (error.code === 'privacy_projection_forbidden' ||
+          ['run_answer_unavailable', 'run_answer_changed', 'run_status_unconfirmed'].includes(error.message)) return null;
+        throw error;
+      }
+    };
+    // Bound concurrent open files and full answer buffers, even for a
+    // search that visits every saved run.
+    const scan = async (runs, visit) => {
+      const batchSize = 4;
+      for (let i = 0; i < runs.length; i += batchSize) {
+        signal?.throwIfAborted();
+        const batch = runs.slice(i, i + batchSize);
+        const hits = await Promise.all(batch.map(match));
+        for (const [j, hit] of hits.entries()) visit(batch[j], hit);
+      }
+      signal?.throwIfAborted();
+    };
+    // A cursor continues the first page's scan. Keep only record references
+    // and coverage, never answer text. Recheck every file we return and
+    // always start a fresh scan without a cursor, even for the same phrase.
+    let answers = page.cursor && selection.answers?.key === key ? selection.answers : null;
+    if (!answers) {
+      const candidates = selection.matches.filter(run => run.recipient?.kind !== 'dot' &&
+        ['query', 'research'].includes(run.kind) && ['success', 'unverified'].includes(run.status));
+      const matches = [];
+      const coverage = { verified: 0, unavailable: 0 };
+      await scan(candidates, (run, hit) => {
+        if (hit === null) coverage.unavailable++;
+        else coverage.verified++;
+        if (!hit) return;
+        if (matches.length >= offset && matches.length < offset + limit) excerpts.set(run.id, hit);
+        matches.push(run);
+      });
+      const hash = digest.update(JSON.stringify(matches.map(r => [r.id, r.completionReceipt.responseSha256])));
+      answers = { key, matches, hash, activeCount: 0, coverage, searchCoverage: selection.searchCoverage };
+      selection.answers = answers;
+    }
+    const result = projectPage({ ...page, selection: answers });
+    if (!excerpts.size && result.runs.length) {
+      await scan(answers.matches.slice(offset, offset + limit), (run, hit) => {
+        if (!hit) throw new Error('run_cursor_mismatch');
+        excerpts.set(run.id, hit);
+      });
+    }
+    // A record could have been archived while the files were being read.
+    if (result.runs.some((r, i) => records.get(r.id) !== answers.matches[offset + i])) throw new Error('run_cursor_mismatch');
+    result.answerCoverage = { ...answers.coverage };
+    for (const row of result.runs) row.answerMatch = excerpts.get(row.id);
     assertNoForbiddenSecrets(result, { field: 'runList' });
     return result;
   }
@@ -727,6 +810,7 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
     getSummary,
     list,
     listPage,
+    listAnswerPage,
     pendingTranscriptRuns,
     countFailures,
     subscribe(listener) {

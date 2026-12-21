@@ -150,6 +150,41 @@ test('run discovery reports the coverage of partial records and counts active ma
   }
 });
 
+test('answer search rechecks returned files without rescanning each page, and honors cancellation and archive', async () => {
+  const store = createRunStore('/unused', { writeFile: async () => {} });
+  for (let n = 0; n < 43; n++) {
+    const id = 'item-' + n;
+    await store.create({ id, status: 'running', kind: 'query' });
+    await store.finalize(id, { status: 'success', completionReceipt: completionReceipt() });
+  }
+  const opts = { answerSearch: 'reading', limit: 6 };
+  const calls = [];
+  const read = async r => {
+    calls.push(r.id);
+    return 'reading ' + r.id;
+  };
+  const first = await store.listAnswerPage(opts, read);
+  assert.equal(calls.length, 43);
+  const next = await store.listAnswerPage({ ...opts, cursor: first.nextCursor }, read);
+  assert.deepEqual(calls.slice(43), next.runs.map(r => r.id));
+  assert.throws(() => store.listPage(opts), /invalid_run_filter/);
+  const cancel = new AbortController();
+  const start = calls.length;
+  await assert.rejects(store.listAnswerPage(opts, r => {
+    cancel.abort();
+    return read(r);
+  }, cancel.signal), { name: 'AbortError' });
+  assert.ok(calls.length - start < 43);
+  const target = first.runs[0].id;
+  await assert.rejects(store.listAnswerPage(opts, async r => {
+    if (r.id === target) await store.archive(target);
+    return read(r);
+  }), /run_cursor_mismatch/);
+  const fresh = await store.listAnswerPage(opts, read);
+  assert.equal(fresh.total, 42);
+  assert.ok(!fresh.runs.some(r => r.id === target));
+});
+
 test('run discovery pages tied timestamps without gaps and refuses a changed selection', async () => {
   const store = createRunStore('/unused', { writeFile: async () => {} });
   for (const id of ['left', 'center', 'right', 'old']) {

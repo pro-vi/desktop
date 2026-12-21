@@ -4,13 +4,13 @@ import { parseBody, sendJson } from '../router.mjs';
 
 export function createRunRoutes({
   awaitRunTranscriptTerminal, runsReady, archiveRunRecord, getRunPayload, waitForRunTransition,
-  listRunsAction, listRunPage, openRunAction, recheckRunModeAction, retryRunAction
+  listRunsAction, listRunPage, verifiedAnswerText, openRunAction, recheckRunModeAction, retryRunAction
 }) {
   const listRuns = async ({ req, res, url }) => {
     const body = req.method === 'POST' ? await parseBody(req) : {};
     const includeArchived = body.includeArchived === true || String(url.searchParams.get('includeArchived') || '').trim().toLowerCase() === 'true';
     const options = {};
-    for (const field of ['view', 'key', 'vendorId', 'kind', 'status', 'search', 'cursor']) {
+    for (const field of ['view', 'key', 'vendorId', 'kind', 'status', 'search', 'answerSearch', 'cursor']) {
       if (Object.hasOwn(body, field)) options[field] = body[field];
       else if (url.searchParams.has(field)) options[field] = url.searchParams.get(field);
     }
@@ -21,7 +21,10 @@ export function createRunRoutes({
       }
       if (Object.hasOwn(body, 'limit')) options.limit = body.limit;
       else if (url.searchParams.has('limit')) options.limit = Number(url.searchParams.get('limit'));
-      const page = await listRunPage({ ...options, includeArchived });
+      const cancel = new AbortController();
+      res.once('close', () => cancel.abort());
+      const page = await listRunPage({ ...options, includeArchived }, verifiedAnswerText, cancel.signal);
+      if (res.destroyed) return;
       return sendJson(res, 200, { ok: true, ...page });
     }
     const limit = positiveIntOr(body.limit || url.searchParams.get('limit'), 100, 500);

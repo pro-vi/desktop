@@ -355,7 +355,7 @@ function prefix(text, end) {
   return text.slice(0, endOffset(text, end));
 }
 
-function passageStart(text, matchStart, width, literalLength) {
+export function passageStart(text, matchStart, width, literalLength) {
   const start = Math.max(0, matchStart - Math.floor((width - literalLength) / 2));
   return start > 0 && text.codePointAt(start - 1) > 0xffff ? start + 1 : start;
 }
