@@ -176,17 +176,19 @@ npm run orchestrator -- --key external-chat --chat-url https://chatgpt.com/share
 
 #### Reply by run ID with selected files
 
-Once you have identified the intended conversation, use its run ID as the only destination. This appends at the end of the chat, including any turns added since that run. Only the new prompt, context and uploads go out. A retry replays an earlier submission and can duplicate it.
+For a new message in a confirmed chat, put the text and run ID together inside `prompt`. This appends at the end of the chat, including any turns added since that run. Only the new prompt, context and uploads go out. A retry replays an earlier submission and can duplicate it.
 
 ```js
 agentify_query({
-  replyToRunId: runId,
-  prompt: "Does the revised retry logic fit the stated limits?",
-  contextSelections: [
-    { path: "src/client.ts", diff: "head" },
-    { path: "docs/limits.md", section: "Retry policy" },
-    { path: "tests/retry.ts", startLine: 40, endLine: 58 }
-  ],
+  prompt: {
+    text: "Does the revised retry logic fit the stated limits?",
+    replyToRunId: runId,
+    contextSelections: [
+      { path: "src/client.ts", diff: "head" },
+      { path: "docs/limits.md", section: "Retry policy" },
+      { path: "tests/retry.ts", startLine: 40, endLine: 58 }
+    ]
+  },
   attachments: ["timings.csv"],
   fireAndForget: true
 })
@@ -194,7 +196,7 @@ agentify_query({
 
 Pass the **new** ID to `agentify_wait_run({ runId: newRunId })`. Omit `key`, `tabId`, `model`, `chatUrl`, `projectUrl` and `liveSourceId` when using `replyToRunId`. Picker controls such as `modelIntent` remain available. The parent must be a successful, unarchived query or research run with a verified answer and an owned chat URL matching its receipt. A stale binding, different account slot, or redirect to another chat stops the operation. Check `failure.submission` before retrying a failed send.
 
-`contextSelections` works with ordinary queries and research too. Repeat a path for multiple excerpts. Each entry names one required selection.
+Use plain `prompt: "…"` for ordinary requests. To send excerpts to a new chat or start research with them, pass `prompt: { text, contextSelections }`. To follow up without excerpts, pass `prompt: { text, replyToRunId }`. Repeat a path for multiple excerpts. Each entry names one required selection.
 
 | Field | Included text |
 | --- | --- |
@@ -204,7 +206,9 @@ Pass the **new** ID to `agentify_wait_run({ runId: newRunId })`. Omit `key`, `ta
 
 Missing, ambiguous, empty or over-budget selections stop the request before a tab opens. Excerpts are inline text. Use `attachments` for full uploads, and avoid also including an excerpted file through a folder, bundle or upload. A reply by run ID or a request with selections records upload hashes. A retry reuses saved excerpts and refuses changed uploads. When the browser cannot inject verified bytes, it cannot fall back to reopening the upload by pathname.
 
-For MCP, prefer absolute paths. Relative paths resolve from the MCP server’s working directory. Reconnect existing MCP clients after updating. For direct HTTP calls, send absolute paths and use `POST /query/compose` or `POST /research/compose` with these new fields. Older servers reject these routes and could ignore unfamiliar fields on ordinary routes. Run-ID replies use the query route only.
+For MCP, relative paths resolve from the MCP server’s working directory. Reconnect existing MCP clients after updating. Keep `replyToRunId` and `contextSelections` inside `prompt` so an older MCP server rejects the request. The MCP server at `8aa6898` silently dropped unfamiliar top-level fields and could send the string prompt to a different chat.
+
+For direct HTTP calls, use `POST /query/compose` or `POST /research/compose` with **absolute paths**, a **string** `prompt` and the selectors as separate top-level fields. Run-ID replies use the query route only. Older Desktop versions reject these dedicated routes.
 
 ### First artifact workflow
 This is the fastest way to prove the image/file pipeline is useful.

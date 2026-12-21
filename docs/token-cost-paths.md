@@ -227,12 +227,12 @@ a larger `maxOutputChars` when reading a whole answer.
 ### Search saved replies and continue a conversation
 
 Use `agentify_list_runs({answerSearch})` when only the answer is familiar.
-Use `agentify_query({replyToRunId, prompt})` when the run is known. Choose
-`contextSelections` to inline only the lines, Markdown sections or Git patches
+Use `agentify_query({prompt: {text, replyToRunId}})` when the run is known. Choose
+`prompt.contextSelections` to inline only the lines, Markdown sections or Git patches
 the receiving model needs. A run ID refers to a conversation. A new prompt
 goes at its end.
 
-These comparisons used revisions `8aa6898` and `3887c17`, Node 24.14.0,
+These comparisons used revisions `8aa6898` and `0e57925`, Node 24.14.0,
 the core MCP tools over stdio, local HTTP and generated data. Counts use
 `o200k_base` from tiktoken 0.14.0 on JSON arguments and response text.
 Bytes include both result views. File paths and generated IDs can change
@@ -242,8 +242,8 @@ file contents and billing.
 | Task | Calls before → after | Caller tokens before → after | Bytes before → after |
 | --- | ---: | ---: | ---: |
 | 11 answer lookups without a URL | 642 → 11 | 1,152,030 → 2,376 | 9,749,651 → 16,951 |
-| 10 replies starting with a run ID | 20 → 10 | 2,574 → 1,041 | 73,037 → 27,325 |
-| 9 file questions with a separate upload | 9 → 9 | 1,053 → 1,137 | 25,852 → 25,607 |
+| 10 replies starting with a run ID | 20 → 10 | 2,584 → 1,062 | 73,040 → 27,415 |
+| 9 file questions with a separate upload | 9 → 9 | 1,071 → 1,182 | 25,853 → 25,688 |
 
 The first comparison searched 137 successful results, including a miss.
 The reference used one compact listing per lookup, then opened complete
@@ -255,18 +255,18 @@ search directly. The large reduction applies to callers reading tool text
 during discovery.
 
 For replies, the reference fetched the URL from the run’s structured
-metadata first. A caller that already knew the URL used 1,120 tokens.
-A caller using a known key used 810. A run ID also checks the saved bytes
+metadata first. A caller that already knew the URL used 1,110 tokens.
+A caller using a known key used 800. A run ID also checks the saved bytes
 and destination. It can cost more time than a known URL.
 
-**Provider prompt size** fell from 17,698 tokens to 1,105 on the nine file
+**Provider prompt size** fell from 17,707 tokens to 1,105 on the nine file
 questions. Three used line ranges, three headings and three unstaged diffs.
 Both versions delivered the requested facts. One additional range beyond
 the old prefix reached the provider fixture only with selection. These
 timings include a local fixture for the recipient. Selection added local
-work, with a median of 512 ms for the nine calls versus 279 ms before.
+work, with a median of 810 ms for the nine calls (494–1,308 ms) versus 335 ms before (291–922 ms).
 
-The 16 core tool definitions took 6,152 tokens, down from 6,254. On the
+The 16 core tool definitions took 6,229 tokens, down from 6,254. On the
 first page of an answer search, verification reads each candidate file.
 Narrow by key, vendor or request when possible. Two interleaved searches
 can reuse their match lists. Returning to a page rechecks the files on
