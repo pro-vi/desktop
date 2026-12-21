@@ -1,5 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { parseContextSelections, readContextSelection, selectionError } from './context-selections.mjs';
+import { endOffset } from './transcript-query.mjs';
 
 const IGNORE_DIRS = new Set([
   '.git',
@@ -209,7 +211,8 @@ function chunkText(text, maxChunkChars, maxChunksPerFile) {
   const chunks = [];
   let offset = 0;
   while (offset < text.length && chunks.length < maxChunksPerFile) {
-    const next = text.slice(offset, offset + maxChunkChars);
+    const next = text.slice(offset, endOffset(text, offset + maxChunkChars));
+    if (!next.length) break;
     chunks.push(next);
     offset += maxChunkChars;
   }
@@ -256,6 +259,7 @@ export async function prepareQueryContext({
   promptPrefix = '',
   attachments = [],
   contextPaths = [],
+  contextSelections,
   cwd = process.cwd(),
   maxContextChars = 110_000,
   maxFiles = 80,
@@ -272,8 +276,10 @@ export async function prepareQueryContext({
     ? attachments.map((p) => normalizeAbsoluteInputPath(p, { cwd })).filter(Boolean)
     : [];
   const inputs = Array.isArray(contextPaths) ? contextPaths.map((p) => String(p || '').trim()).filter(Boolean) : [];
+  const selections = contextSelections === undefined ? [] :
+    parseContextSelections(contextSelections, Math.min(CONTEXT_LIMIT_CAPS.maxContextInlineFiles, maxInlineFiles, maxFiles));
   await assertExistingFileList(explicitAttachments, { errorName: 'missing_attachment_path', cwd });
-  if (!inputs.length && !basePrefix) {
+  if (!inputs.length && !selections.length && !basePrefix) {
     const context = {
       roots: [],
       filesScanned: 0,
@@ -304,7 +310,7 @@ export async function prepareQueryContext({
     roots.push({ input: item, path: abs });
     try {
       await fs.lstat(abs);
-      await walkPath(abs, files, { maxFiles });
+      await walkPath(abs, files, { maxFiles: maxFiles - selections.length });
     } catch (error) {
       if (error && error.code === 'ENOENT') {
         const err = new Error('missing_context_path');
@@ -320,6 +326,21 @@ export async function prepareQueryContext({
     return a.absPath.localeCompare(b.absPath);
   });
 
+  // An explicit selection is required. Pack it first, and refuse any
+  // whole-file input that would also disclose the unselected parts.
+  if (selections.length) {
+    const whole = new Set([...explicitAttachments.map(p => path.resolve(p)), ...files.map(f => f.absPath)]);
+    for (const p of await Promise.all([...whole].map(p => fs.realpath(p)))) whole.add(p);
+    const selected = [];
+    for (const [index, item] of selections.entries()) {
+      if (whole.has(item.path) || (whole.size && whole.has(await fs.realpath(item.path).catch(() => item.path)))) {
+        throw selectionError('also_included_whole', index);
+      }
+      selected.push({ absPath: item.path, selection: item, index });
+    }
+    files.unshift(...selected);
+  }
+
   const inlineBlocks = [];
   const attachedFiles = explicitAttachments.map((p) => ({ path: p, reason: 'explicit' }));
   const attachedSet = new Set(explicitAttachments);
@@ -330,8 +351,8 @@ export async function prepareQueryContext({
   for (const file of files) {
     const rel = roots.length ? path.relative(path.dirname(roots[0].path), file.absPath) : path.basename(file.absPath);
     // Packed names use '/' on Windows too; elsewhere this changes nothing.
-    const named = (rel && !rel.startsWith('..') ? rel : path.basename(file.absPath)).split(path.sep).join('/');
-    if (looksBinaryByName(file.absPath)) {
+    let named = (rel && !rel.startsWith('..') ? rel : path.basename(file.absPath)).split(path.sep).join('/');
+    if (!file.selection && looksBinaryByName(file.absPath)) {
       if (attachedFiles.length < maxAttachmentFiles && file.size <= maxBinaryAttachmentBytes && !attachedSet.has(file.absPath)) {
         attachedFiles.push({ path: file.absPath, reason: 'context-binary', size: file.size });
         attachedSet.add(file.absPath);
@@ -341,17 +362,28 @@ export async function prepareQueryContext({
       continue;
     }
 
-    let sample = null;
-    try {
-      sample = await readSample(file.absPath, Math.min(file.size || maxFileChars, maxFileChars));
-    } catch (error) {
-      if (isMissingPathError(error)) {
-        omitted.push({ path: named, reason: 'vanished' });
-        continue;
+    let sample;
+    let selected;
+    if (file.selection) {
+      selected = await readContextSelection(file.selection, {
+        maxChars: Math.min(maxFileChars, maxContextChars - usedChars),
+        maxSourceBytes: 4 * CONTEXT_LIMIT_CAPS.maxContextChars,
+        index: file.index
+      });
+      named = path.basename(file.absPath) + ' (' + selected.label + ')';
+      file.size = selected.fileBytes;
+    } else {
+      try {
+        sample = await readSample(file.absPath, Math.min(file.size || maxFileChars, maxFileChars));
+      } catch (error) {
+        if (isMissingPathError(error)) {
+          omitted.push({ path: named, reason: 'vanished' });
+          continue;
+        }
+        throw error;
       }
-      throw error;
     }
-    if (!sampleLooksText(sample)) {
+    if (!selected && !sampleLooksText(sample)) {
       if (attachedFiles.length < maxAttachmentFiles && file.size <= maxBinaryAttachmentBytes && !attachedSet.has(file.absPath)) {
         attachedFiles.push({ path: file.absPath, reason: 'context-binary-sampled', size: file.size });
         attachedSet.add(file.absPath);
@@ -366,24 +398,27 @@ export async function prepareQueryContext({
       continue;
     }
 
-    const text = sample.toString('utf8').replace(/\u0000/g, '');
+    const text = selected?.text ?? sample.toString('utf8').replace(/\u0000/g, '');
     const chunked = chunkText(text, maxChunkChars, maxChunksPerFile);
     const { chunks } = chunked;
     // The sample itself stops at maxFileChars, so a file can be cut before
     // chunking ever sees the rest of it.
-    const truncated = chunked.truncated || sample.length < file.size;
-    const lang = codeFenceLang(file.absPath);
+    const truncated = chunked.truncated || (!selected && sample.length < file.size);
+    const lang = file.selection?.diff ? 'diff' : codeFenceLang(file.absPath);
     const acceptedChunks = [];
     let inlinedChars = 0;
     for (let i = 0; i < chunks.length; i++) {
       const header = `### File: ${named}${chunks.length > 1 ? ` (chunk ${i + 1}/${chunks.length}${truncated && i === chunks.length - 1 ? '+' : ''})` : truncated ? ' (truncated)' : ''}\n`;
-      const block = `${header}\`\`\`${lang}\n${chunks[i]}\n\`\`\`\n`;
+      const fence = selected ? (chunks[i].match(/`{3,}/g) || []).reduce((s, part) =>
+        part.length >= s.length ? part + '`' : s, '```') : '```';
+      const block = `${header}${fence}${lang}\n${chunks[i]}\n${fence}\n`;
       if (usedChars + block.length > maxContextChars) break;
       inlineBlocks.push(block);
       acceptedChunks.push(i + 1);
       usedChars += block.length;
       inlinedChars += chunks[i].length;
     }
+    if (selected && inlinedChars !== text.length) throw selectionError('over_budget', file.index);
     if (acceptedChunks.length) {
       inlineFiles.push({
         path: named,
@@ -413,7 +448,7 @@ export async function prepareQueryContext({
 
   const parts = [];
   if (basePrefix) parts.push(basePrefix);
-  if (inputs.length) {
+  if (inputs.length || selections.length) {
     parts.push(`## Packed Context Summary\n${summaryLines.map((line) => `- ${line}`).join('\n')}`);
     if (inlineBlocks.length) parts.push(`## Packed File Contents\n${inlineBlocks.join('\n')}`.trim());
   }

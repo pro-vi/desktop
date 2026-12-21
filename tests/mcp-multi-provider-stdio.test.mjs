@@ -97,6 +97,36 @@ async function connectMcp(t, { stateDir, profile, clients = null }) {
   return client;
 }
 
+test('MCP sends selected context only over routes that understand required selections', async t => {
+  const ok = async () => ({ body: { ok: true, runId: 'record', result: { text: 'Done' } } });
+  const stub = await startStubDesktop(t, {
+    'POST /query/compose': async args => args.body.key === 'old'
+      ? { status: 404, body: { error: 'not_found' } } : ok(),
+    'POST /research/compose': ok
+  });
+  const client = await connectMcp(t, { ...stub, profile: 'core' });
+  const selections = [
+    { path: 'a.md', section: 'Refinement' }, { path: 'a.md', startLine: 3, endLine: 4 },
+    { path: 'b.txt', diff: 'staged' }
+  ];
+  const send = (name, extra) => client.callTool({ name, arguments: { prompt: 'Read', contextSelections: selections, ...extra } });
+  for (const tool of ['agentify_query', 'agentify_research']) {
+    const answer = await send(tool);
+    assert.equal(answer.isError || false, false, tool);
+    const got = stub.received.at(-1);
+    assert.equal(got.path, '/' + tool.slice(9) + '/compose');
+    assert.deepEqual(got.body.contextSelections, selections.map(s => ({ ...s, path: path.resolve(s.path) })));
+  }
+  for (const invalid of [[], [{ path: 'a.md', startLine: 0 }], [{ path: 'a.md', section: 'Read', diff: 'head' }]]) {
+    assert.equal((await send('agentify_query', { contextSelections: invalid })).isError, true);
+  }
+  const refused = await send('agentify_query', { key: 'old' });
+  assert.equal(refused.isError, true);
+  assert.match(refused.content[0].text, /restart/i);
+  assert.equal(stub.received.length, 3);
+  assert.ok(stub.received.every(r => r.path.endsWith('/compose')));
+});
+
 test('MCP reads one verified slice of an answer and rejects incompatible or mismatched replies', async t => {
   const stub = await startStubDesktop(t, {
     'POST /runs/get': async ({ body }) => {

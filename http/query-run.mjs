@@ -192,6 +192,7 @@ export const logicalQueryRequest = ({
     promptPrefix: String(promptPrefix || ''),
     attachments: Array.isArray(attachments) ? attachments.map(String) : [],
     contextPaths: Array.isArray(contextPaths) ? contextPaths.map(String) : [],
+    ...(body?.contextSelections ? { contextSelections: body.contextSelections } : {}),
     bundleName: String(bundleName || '').trim() || null,
     timeoutMs: Number(timeoutMs) || null,
     source: String(source || 'http'),
@@ -233,6 +234,7 @@ export const logicalResearchRequest = ({
   prompt: String(prompt || ''),
   attachments: Array.isArray(attachments) ? attachments.map(String) : [],
   contextPaths: Array.isArray(contextPaths) ? contextPaths.map(String) : [],
+  ...(body?.contextSelections ? { contextSelections: body.contextSelections } : {}),
   bundleName: String(bundleName || '').trim() || null,
   timeoutMs: Number(timeoutMs) || null,
   source: String(source || 'http'),
@@ -255,7 +257,7 @@ export const materializedReplay = ({ packed, timeoutMs, kind = 'query' }) => ({
 
 export const researchTimeoutMs = (value, fallback = 45 * 60_000) => positiveIntOr(value, fallback, 90 * 60_000);
 
-export async function packRunContext({
+export async function prepareRunContext({
   stateDir,
   body,
   prompt,
@@ -263,13 +265,7 @@ export async function packRunContext({
   attachments = [],
   contextPaths = [],
   bundleName = null,
-  vendorId = 'chatgpt',
-  timeoutMs,
-  kind = 'query',
-  opId,
-  tabId,
-  patchActiveQuery,
-  patchRunRecord
+  vendorId = 'chatgpt'
 }) {
   const bundle = bundleName ? await getBundle(stateDir, bundleName) : null;
   if (bundleName && !bundle) {
@@ -277,7 +273,6 @@ export async function packRunContext({
     err.data = { name: bundleName };
     throw err;
   }
-  patchActiveQuery(tabId, { phase: 'preparing_context', blocked: false, blockedKind: null });
   const vendorBudget = contextBudgetForVendor(vendorId || 'chatgpt');
   const merged = mergeQueryInputs({ bundle, promptPrefix, attachments, contextPaths });
   const { budget: effectiveBudget, clampedLimits } = effectiveContextBudget(body, vendorBudget);
@@ -286,6 +281,7 @@ export async function packRunContext({
     promptPrefix: merged.promptPrefix,
     attachments: merged.attachments,
     contextPaths: merged.contextPaths,
+    contextSelections: body.contextSelections,
     maxContextChars: effectiveBudget.maxContextChars,
     maxFiles: effectiveBudget.maxFiles,
     maxFileChars: effectiveBudget.maxFileChars,
@@ -295,6 +291,13 @@ export async function packRunContext({
     maxAttachmentFiles: effectiveBudget.maxAttachmentFiles
   });
   packed.context.summary.clampedLimits = clampedLimits;
+  return { packed, effectiveBudget, bundle };
+}
+
+export async function packRunContext(options) {
+  const { prepared, timeoutMs, kind = 'query', opId, tabId, patchActiveQuery, patchRunRecord } = options;
+  patchActiveQuery(tabId, { phase: 'preparing_context', blocked: false, blockedKind: null });
+  const { packed, effectiveBudget, bundle } = prepared ?? await prepareRunContext(options);
   await patchRunRecord(opId, {
     materializedReplay: materializedReplay({ packed, timeoutMs, kind }),
     packedContextSummary: packed.context?.summary || null,

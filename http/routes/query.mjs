@@ -6,6 +6,7 @@ import {
 } from '../../chatgpt-mode-intent.mjs';
 import { parsePickerRequest } from '../../picker-contract.mjs';
 import { ensureRunArtifactsDir } from '../../artifact-store.mjs';
+import { selectionError } from '../../context-selections.mjs';
 import { trimPreview } from '../../run-lifecycle.mjs';
 import {
   hasScopedTabSelector,
@@ -39,6 +40,7 @@ import {
   logicalQueryRequest,
   logicalResearchRequest,
   packRunContext,
+  prepareRunContext,
   researchTimeoutMs,
   withSubmissionMutationTracking
 } from '../query-run.mjs';
@@ -54,7 +56,7 @@ export function createQueryRoutes({
   reserveOperationScopes, releaseOperationScopes, assertTabNotBusy, patchActiveQuery, setLastOutcome,
   clearActiveQuery, assertProviderSendAllowed, withProviderSlot, stopActiveQuery, hasPersistedKeyMeta
 }) {
-  return {
+  const routes = {
     'POST /provider-options': async ({ req, res, url, governor }) => {
       const body = await parseBody(req);
       const timeoutMs = positiveIntOr(body?.timeoutMs, 30_000, 120_000);
@@ -109,6 +111,7 @@ export function createQueryRoutes({
       await projectsReady;
       await runsReady;
       const body = await parseBody(req, { maxBytes: 5_000_000 });
+      if (url.pathname === '/research/compose' && body?.contextSelections === undefined) throw selectionError('missing_selection');
       await assertChatTarget(body, url);
       if (parseChatGptRecipient(body?.recipient).kind !== 'chat') throw new Error('recipient_conflict');
       const timeoutMs = researchTimeoutMs(body.timeoutMs, 45 * 60_000);
@@ -157,6 +160,9 @@ export function createQueryRoutes({
       reserveOperationScopes({ heldScopes, scopes: initialScopes, operation: op });
       let detachedResearchStarted = false;
       try {
+        const prepared = body.contextSelections === undefined ? null : await prepareRunContext({
+          stateDir, body, prompt, attachments, contextPaths, bundleName
+        });
         const researchPersistPatch = chatGptTabMetaPatch({
           projectUrl: trimOrNull(body.projectUrl),
           modeIntent: trimOrNull(body.modeIntent) ? modeIntent : null
@@ -244,6 +250,7 @@ export function createQueryRoutes({
           setActiveQuery(tabId, activeOp);
 
           const { packed } = await packRunContext({
+            prepared,
             stateDir,
             body,
             prompt,
@@ -323,6 +330,7 @@ export function createQueryRoutes({
       await projectsReady;
       await runsReady;
       let body = await parseBody(req, { maxBytes: 5_000_000 });
+      if (url.pathname === '/query/compose' && body?.contextSelections === undefined) throw selectionError('missing_selection');
       const recipient = parseChatGptRecipient(body?.recipient);
       if (recipient.kind !== 'chat') throw new Error('recipient_conflict');
       const timeoutMs = positiveIntOr(body.timeoutMs, 10 * 60_000, 30 * 60_000);
@@ -462,6 +470,11 @@ export function createQueryRoutes({
       let runCreated = false;
       let detachedQueryStarted = false;
       try {
+        // Required selections must be complete before opening a provider tab.
+        // Keep those exact bytes through queueing and replay.
+        const prepared = body.contextSelections === undefined ? null : await prepareRunContext({
+          stateDir, body, prompt, promptPrefix, attachments, contextPaths, bundleName, vendorId: effectiveVendorId
+        });
         const resolutionBody = {
           ...body,
           ...(requestedKey ? { key: requestedKey } : {}),
@@ -471,6 +484,7 @@ export function createQueryRoutes({
         assertTabNotBusy(tabId);
         reserveOperationScopes({ heldScopes, scopes: scopesForListedTab(tabId), operation: op, tabId });
         const tabMeta = getTabMeta(tabs, tabId);
+        if (prepared && normalizeVendorToken(tabMeta?.vendorId) !== effectiveVendorId) throw new Error('conversation_scope_mismatch');
         if ((tabMeta?.recipient?.kind || 'chat') !== recipient.kind) throw new Error('recipient_conflict');
         if (hasLiveSourceId) assertLiveContinuationTab(liveContinuationSource, tabMeta);
         const tabPatch = !isChatGpt ? {} : chatGptTabMetaPatch({ projectUrl, modeIntent });
@@ -540,6 +554,7 @@ export function createQueryRoutes({
         runCreated = true;
         try {
           const { packed, effectiveBudget, bundle } = await packRunContext({
+            prepared,
             stateDir,
             body,
             prompt,
@@ -896,4 +911,9 @@ export function createQueryRoutes({
       return sendJson(res, 200, outcome);
     }
   };
+  // A server that predates selections would silently send an incomplete
+  // prompt on the ordinary routes. These endpoints instead return 404 there.
+  routes['POST /query/compose'] = routes['POST /query'];
+  routes['POST /research/compose'] = routes['POST /research'];
+  return routes;
 }

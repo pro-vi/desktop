@@ -7818,6 +7818,48 @@ test('http-api: an explicit tab cannot bypass ownership of the same logical key'
   providerTabOperations.release('key:left', 'manual-sync');
 });
 
+test('selected context is required before dispatch and only the chosen lines enter the saved replay', async t => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-query-lines-'));
+  const file = path.join(stateDir, 'source.md');
+  await fs.writeFile(file, 'unrelated\nselected text\nnot selected\n');
+  const requests = [];
+  const api = await startWaitKindsServer({ stateDir, controller: {
+    query: async ({ prompt, attachments }) => {
+      requests.push({ prompt, attachments });
+      return { text: 'Done', meta: { completionEvidence: { source: 'assistant-node', observedAt: 1 } } };
+    }
+  } });
+  t.after(() => closeServerAndRemoveState(api.server, stateDir));
+  const selections = [{ path: file, startLine: 2, endLine: 2 }];
+  const send = (extra, pth = '/query/compose') => req({
+    port: api.port, token: 'secret', method: 'POST', pth,
+    body: { prompt: 'Review', key: 'wait-kinds', contextSelections: selections, ...extra }
+  });
+  for (const extra of [
+    { contextSelections: [{ path: file, startLine: 5 }] }, { contextSelections: [{ path: 'relative.md', section: 'A' }] },
+    { contextSelections: [] }, { contextSelections: null }, { maxContextChars: 8 }, { attachments: [file] }
+  ]) {
+    const rejected = await send(extra);
+    assert.equal(rejected.res.status, 400);
+    assert.equal(rejected.data.error, 'invalid_context_selection');
+    assert.ok(rejected.data.data.reason);
+    assert.doesNotMatch(JSON.stringify(rejected.data), /source\.md|unrelated|selected text/);
+  }
+  assert.equal((await send({ contextSelections: [{ path: file, section: 'no such heading' }] }, '/research/compose')).res.status, 400);
+  assert.equal(requests.length, 0);
+  assert.equal((await api.server.listRuns()).length, 0);
+  const ok = await send({});
+  assert.equal(ok.res.status, 200);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(requests[0].attachments, []);
+  assert.match(requests[0].prompt, /selected text/);
+  assert.doesNotMatch(requests[0].prompt, /unrelated|not selected/);
+  const run = await api.runOf(ok.data.runId);
+  assert.deepEqual(run.logicalRequest.contextSelections, selections);
+  assert.equal(run.materializedReplay.prompt, requests[0].prompt);
+  assert.equal(run.packedContextSummary.inlineFileCount, 1);
+});
+
 test('http-api: query packs context paths before forwarding to controller', async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-context-'));
   await fs.writeFile(path.join(dir, 'repo.txt'), 'hello from repo\n', 'utf8');

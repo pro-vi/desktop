@@ -24,6 +24,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.26.0",
+    "commonmark": "^0.31.2",
     "zod": "^3.22.3"
   },
   "devDependencies": {

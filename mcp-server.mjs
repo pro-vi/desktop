@@ -55,6 +55,7 @@ import { resolveMcpToolProfile } from './mcp-tool-profile.mjs';
 import { isSafeLibraryHttpErrorCode } from './library-http-errors.mjs';
 import { parseTranscriptQuery, transcriptSearchPattern, TRANSCRIPT_SEARCH_PREVIEW_CHARS } from './transcript-query.mjs';
 import { CONTEXT_LIMIT_CAPS } from './context-packer.mjs';
+import { contextSelectionSchema } from './context-selections.mjs';
 
 const server = new McpServer({ name: 'agentify-desktop', version: '0.1.0' });
 const stateDir = defaultStateDir();
@@ -89,6 +90,26 @@ function resolveLocalPaths(items) {
     .map((item) => String(item || '').trim())
     .filter(Boolean)
     .map((item) => (path.isAbsolute(item) ? item : path.resolve(process.cwd(), item)));
+}
+
+const contextSelectionsSchema = z.array(contextSelectionSchema).min(1).max(CONTEXT_LIMIT_CAPS.maxContextInlineFiles)
+  .optional().describe('Required excerpts. Give each path one selector: 1-based startLine and optional inclusive endLine, exact Markdown section heading, or Git diff (head includes staged and unstaged changes).');
+
+function resolveSelections(items) {
+  return items?.map(item => ({ ...item, path: path.resolve(item.path) }));
+}
+
+function rethrowComposeError(error) {
+  const body = error?.data?.body;
+  if (error?.data?.status === 404 && body?.error === 'not_found') {
+    throw new Error('Desktop lacks this query route. Check active runs before restarting Desktop and reconnecting MCP.');
+  }
+  if (body?.error === 'invalid_context_selection') {
+    const { reason, index } = body.data || {};
+    const field = Number.isSafeInteger(index) ? 'contextSelections[' + index + ']' : 'contextSelections';
+    throw new Error(`invalid_context_selection ${field} ${/^[a-z_0-9]+$/.test(reason || '') ? reason : ''}`);
+  }
+  throw error;
 }
 
 function asyncQueryStructuredContent(data = {}) {
@@ -1034,7 +1055,7 @@ registerTool(
   {
     description:
       'Send a prompt to the local Agentify Desktop session and return the assistant response, with answer-artifact and JSON-transcript paths for selective local reading. The response text is the returned text block; structuredContent is metadata only. To continue a Transcript Library source, pass its returned liveSourceId, sourceKey as key, and conversationUrl as chatUrl. For long work, set fireAndForget=true, then pass the returned runId to agentify_wait_run; use agentify_get_run only for a non-blocking status snapshot.',
-    inputSchema: {
+    inputSchema: z.object({
       model: z.string().optional().describe('Target vendor hint for tab selection (e.g., "chatgpt" or "claude"); does not switch the provider UI model picker.'),
       tabId: z.string().optional().describe('Tab/session id to use (for parallel jobs).'),
       key: z.string().optional().describe('Stable tab key (e.g., project name); creates a tab if missing.'),
@@ -1052,6 +1073,7 @@ registerTool(
       promptPrefix: z.string().optional().describe('Optional reusable instruction block prepended before packed context and prompt.'),
       attachments: z.array(z.string()).optional().describe('Local file paths to upload before sending the prompt.'),
       contextPaths: z.array(z.string()).optional().describe('Local files/folders to pack into the prompt and/or attach automatically.'),
+      contextSelections: contextSelectionsSchema,
       maxContextChars: z.number().optional().describe(`Maximum packed inline context characters to add before the prompt. Capped at ${CONTEXT_LIMIT_CAPS.maxContextChars}.`),
       maxContextFiles: z.number().optional().describe(`Maximum number of files to scan from contextPaths. Capped at ${CONTEXT_LIMIT_CAPS.maxContextFiles}.`),
       maxContextFileChars: z.number().optional().describe(`Maximum characters inlined per text file. Capped at ${CONTEXT_LIMIT_CAPS.maxContextFileChars}. Without maxContextChunksPerFile, enough chunks are used to reach this size.`),
@@ -1061,7 +1083,7 @@ registerTool(
       maxContextAttachments: z.number().optional().describe(`Maximum binary/image files auto-attached from contextPaths. Capped at ${CONTEXT_LIMIT_CAPS.maxContextAttachments}.`),
       timeoutMs: z.number().optional().describe('Soft response-observation deadline. Agentify continues listening after this deadline; it does not prove provider failure.'),
       fireAndForget: z.boolean().optional().describe('Return a runId immediately. Next call agentify_wait_run to await proven completion, or agentify_get_run for a non-blocking snapshot.')
-    }
+    }).strict()
   },
   async ({
     model,
@@ -1080,6 +1102,7 @@ registerTool(
     promptPrefix,
     attachments,
     contextPaths,
+    contextSelections,
     maxContextChars,
     maxContextFiles,
     maxContextFileChars,
@@ -1105,7 +1128,7 @@ registerTool(
     const data = await requestJson({
       ...conn,
       method: 'POST',
-      path: '/query',
+      path: contextSelections ? '/query/compose' : '/query',
       body: {
         source: 'mcp',
         runId,
@@ -1125,6 +1148,7 @@ registerTool(
         promptPrefix,
         attachments: resolvedAttachments,
         contextPaths: resolvedContextPaths,
+        contextSelections: resolveSelections(contextSelections),
         maxContextChars: maxContextChars || undefined,
         maxContextFiles: maxContextFiles || undefined,
         maxContextFileChars: maxContextFileChars || undefined,
@@ -1135,7 +1159,7 @@ registerTool(
         timeoutMs: timeoutMs || 10 * 60_000,
         fireAndForget: fireAndForget || undefined
       }
-    }).catch((error) => rethrowQueryTransport(error, { tool: 'agentify_query', runId })).catch(rethrowRunError);
+    }).catch((error) => rethrowQueryTransport(error, { tool: 'agentify_query', runId })).catch(rethrowRunError).catch(rethrowComposeError);
     if (data.async) {
       const structuredContent = asyncQueryStructuredContent(data);
       const content = [{ type: 'text', text: `Query submitted. runId=${structuredContent.runId || ''}. Next: call agentify_wait_run with this runId for proven completion. Use agentify_get_run only for a non-blocking snapshot.` }];
@@ -1189,7 +1213,7 @@ registerTool(
   {
     description:
       'Start ChatGPT Deep Research asynchronously and return a durable runId. Next call agentify_wait_run with that runId for receipt-backed completion; agentify_get_run is snapshot-only.',
-    inputSchema: {
+    inputSchema: z.object({
       tabId: z.string().optional().describe('Tab/session id to use. Must point to a ChatGPT tab if provided.'),
       key: z.string().optional().describe('Stable tab key (e.g., project name); creates a ChatGPT tab if missing.'),
       projectUrl: z.string().optional().describe('ChatGPT Project URL (e.g., https://chatgpt.com/g/g-p-{id}/project). Routes conversations into the project.'),
@@ -1197,17 +1221,18 @@ registerTool(
       prompt: z.string().describe('Full prompt to send to ChatGPT Deep Research.'),
       attachments: z.array(z.string()).optional().describe('Local file paths to upload before sending the prompt.'),
       contextPaths: z.array(z.string()).optional().describe('Local files/folders to pack into the prompt and/or attach automatically.'),
+      contextSelections: contextSelectionsSchema,
       timeoutMs: z.number().optional().describe('Soft observation deadline; research continues under service supervision after it elapses.')
-    }
+    }).strict()
   },
-  async ({ tabId, key, projectUrl, bundleName, prompt, attachments, contextPaths, timeoutMs }) => {
+  async ({ tabId, key, projectUrl, bundleName, prompt, attachments, contextPaths, contextSelections, timeoutMs }) => {
     const resolvedAttachments = resolveLocalPaths(attachments || []);
     const resolvedContextPaths = resolveLocalPaths(contextPaths || []);
     const conn = await getConn();
     const data = await requestJson({
       ...conn,
       method: 'POST',
-      path: '/research',
+      path: contextSelections ? '/research/compose' : '/research',
       body: {
         source: 'mcp',
         tabId,
@@ -1217,9 +1242,10 @@ registerTool(
         prompt,
         attachments: resolvedAttachments,
         contextPaths: resolvedContextPaths,
+        contextSelections: resolveSelections(contextSelections),
         timeoutMs: timeoutMs || undefined
       }
-    });
+    }).catch(rethrowComposeError);
     return {
       content: [{ type: 'text', text: `Research submitted. runId=${data.runId || ''}. Next: call agentify_wait_run with this runId for receipt-backed completion.` }],
       structuredContent: data

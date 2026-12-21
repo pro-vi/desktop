@@ -3,8 +3,113 @@ import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
 
 import { prepareQueryContext } from '../context-packer.mjs';
+
+test('selected lines reach past the ordinary file prefix and Markdown sections stop at their next sibling', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-slices-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const code = path.join(dir, 'source.ts');
+  const notes = path.join(dir, 'notes.md');
+  await fs.writeFile(code, 'unrelated\n'.repeat(9000) + 'const day = "水🦉";\r\nreturn day;\r\nprivate end');
+  await fs.writeFile(notes, [
+    'Before', '======', 'private start', '~~~', '## Records', '~~~', '> ## Records', '## **Records**',
+    'names', '### Nested', 'with value', '```js', '# still code', '```', 'End', '---', 'private end'
+  ].join('\r\n'));
+  const image = path.join(dir, 'map.png');
+  await fs.writeFile(image, Buffer.from([0, 0, 0]));
+  const result = await prepareQueryContext({
+    prompt: 'Check this.', promptPrefix: 'Review', attachments: [image],
+    contextSelections: [{ path: code, startLine: 9001, endLine: 9002 }, { path: notes, section: 'Records' }]
+  });
+  assert.match(result.prompt, /source\.ts.*9001.*9002/);
+  assert.match(result.prompt, /const day = "水🦉";\r?\nreturn day;/);
+  assert.match(result.prompt, /## \*\*Records\*\*[\s\S]+### Nested[\s\S]+# still code/);
+  assert.doesNotMatch(result.prompt, /private|unrelated|^> ##|^End$|agentify-slices-/m);
+  assert.ok(result.prompt.startsWith('Review') && result.prompt.endsWith('Check this.'));
+  assert.deepEqual(result.attachments, [image]);
+  assert.equal(result.context.summary.filesScanned, 2);
+  assert.equal(result.context.summary.inlineFileCount, 2);
+  assert.equal(result.context.summary.truncatedCount, 0);
+  assert.doesNotMatch(JSON.stringify(result.context), /const day|still code/);
+  const full = await prepareQueryContext({ prompt: 'Compare', contextSelections: [{ path: notes, section: 'End' }] });
+  assert.match(full.prompt, /private end/);
+  assert.doesNotMatch(full.prompt, /private start/);
+});
+
+test('selections reject missing, ambiguous, unsafe and over-budget input without falling back to a whole file', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-required-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'source.md');
+  const link = path.join(dir, 'link.md');
+  await fs.writeFile(file, '# Title\nfirst\n# Title\nsecond\n');
+  await fs.symlink(file, link);
+  for (const [suffix, bytes] of [
+    ['binary', Buffer.from([65, 0, 66])], ['bad-utf8', Buffer.from([65, 255, 66])],
+    ['private', 'https://oaiusercontent.com/file-fixture'], ['.env', 'fixture']
+  ]) await fs.writeFile(path.join(dir, suffix), bytes);
+  const line = { path: file, startLine: 2, endLine: 2 };
+  const pack = (selection, extra = {}) => prepareQueryContext({ prompt: 'Check', contextSelections: [selection], ...extra });
+  for (const invalid of [
+    { path: file }, { ...line, endLine: 1 }, { ...line, startLine: 1.5 }, { ...line, startLine: 0 },
+    { ...line, section: 'Title' }, { ...line, typo: 1 }, { path: file, section: 'Title' },
+    { path: file, section: 'Missing' }, { ...line, endLine: 5 }, { ...line, path: link }, { ...line, path: dir },
+    ...['binary', 'bad-utf8', 'private', '.env', 'absent'].map(s => ({ path: path.join(dir, s), startLine: 1, endLine: 1 }))
+  ]) await assert.rejects(pack(invalid), /context_selection/);
+  for (const extra of [
+    { maxContextChars: 4 }, { maxFileChars: 3 }, { maxChunkChars: 2, maxChunksPerFile: 2 },
+    { maxFiles: 1, contextSelections: [line, { ...line, startLine: 4, endLine: 4 }] },
+    { attachments: [file] }, { contextPaths: [dir] }, { contextPaths: [file] }
+  ]) await assert.rejects(pack(line, extra), /context_selection/);
+  assert.match((await pack(line)).prompt, /first/);
+});
+
+test('Git selections are literal single-file patches and distinguish index, working tree and HEAD', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-git-selection-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, { cwd: dir, stdio: 'pipe' });
+  git('init', '-q');
+  const name = 'src/-test[1].txt';
+  const file = path.join(dir, name);
+  const decoy = path.join(dir, 'src/-test1.txt');
+  await fs.mkdir(path.dirname(file));
+  await fs.writeFile(file, 'original\n');
+  await fs.writeFile(decoy, 'original\n');
+  git('add', '--', 'src');
+  // Make HEAD without using a configured commit identity or running hooks.
+  const tree = git('write-tree').toString().trim();
+  const stamp = 'Fixture <> 1600000000 +0000';
+  const commit = execFileSync('git', ['hash-object', '-t', 'commit', '-w', '--stdin'], {
+    cwd: dir, input: `tree ${tree}\nauthor ${stamp}\ncommitter ${stamp}\n\nfixture\n`
+  }).toString().trim();
+  git('update-ref', 'HEAD', commit);
+  const select = (diff, selected = file, options = {}) => prepareQueryContext({
+    prompt: 'Review', contextSelections: [{ path: selected, diff }], ...options
+  });
+  await assert.rejects(select('unstaged'), /context_selection/);
+  await fs.writeFile(file, 'in index\n');
+  await fs.writeFile(decoy, 'unrelated\n');
+  git('add', '--', 'src');
+  await fs.writeFile(file, 'in work tree\n');
+  await fs.writeFile(decoy, 'private\n');
+  git('config', 'diff.external', 'exit 15');
+  for (const [diff, removed, added] of [
+    ['staged', 'original', 'in index'], ['unstaged', 'in index', 'in work tree'], ['head', 'original', 'in work tree']
+  ]) {
+    const { prompt, attachments } = await select(diff);
+    assert.ok(prompt.includes('-' + removed + '\n+' + added), diff);
+    assert.doesNotMatch(prompt, /unrelated|private/);
+    assert.deepEqual(attachments, []);
+  }
+  await assert.rejects(select('staged', dir), /context_selection/);
+  await assert.rejects(select('staged', file, { maxFileChars: 8 }), /context_selection/);
+  await assert.rejects(select('unstaged', path.join(dir, 'src', '*')), /context_selection/);
+  await fs.writeFile(file, Buffer.from([0, 1]));
+  await assert.rejects(select('unstaged'), /context_selection/);
+  await fs.unlink(file);
+  assert.match((await select('unstaged')).prompt, /-in index/);
+});
 
 test('context-packer: packs text files and auto-attaches binary files', async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-context-'));
