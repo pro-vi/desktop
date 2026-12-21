@@ -402,12 +402,14 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
   const records = new Map();
   let unreadableCount = 0;
   let lastSelection = null;
+  const answerPages = new Map();
   const writeQueues = new Map();
   const listeners = new Set();
 
   function remember(record) {
     records.set(record.id, record);
     lastSelection = null;
+    answerPages.clear();
   }
 
   function enqueueRunOp(runId, fn) {
@@ -435,6 +437,7 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
   async function load() {
     records.clear();
     lastSelection = null;
+    answerPages.clear();
     unreadableCount = 0;
     let names = [];
     try {
@@ -701,7 +704,8 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
         const textStart = passageStart(text, index, width, answerSearch.length);
         return {
           textStart, matchStart: index, outputChars: text.length,
-          text: text.slice(textStart, endOffset(text, textStart + width))
+          // A string slice can keep the entire decoded answer alive.
+          text: Buffer.from(text.slice(textStart, endOffset(text, textStart + width))).toString('utf8')
         };
       } catch (error) {
         if (error.code === 'privacy_projection_forbidden' ||
@@ -724,7 +728,7 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
     // A cursor continues the first page's scan. Keep only record references
     // and coverage, never answer text. Recheck every file we return and
     // always start a fresh scan without a cursor, even for the same phrase.
-    let answers = page.cursor && selection.answers?.key === key ? selection.answers : null;
+    let answers = page.cursor && answerPages.get(key);
     if (!answers) {
       const candidates = selection.matches.filter(run => run.recipient?.kind !== 'dot' &&
         ['query', 'research'].includes(run.kind) && ['success', 'unverified'].includes(run.status));
@@ -738,8 +742,7 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
         matches.push(run);
       });
       const hash = digest.update(JSON.stringify(matches.map(r => [r.id, r.completionReceipt.responseSha256])));
-      answers = { key, matches, hash, activeCount: 0, coverage, searchCoverage: selection.searchCoverage };
-      selection.answers = answers;
+      answers = { matches, hash, activeCount: 0, coverage, searchCoverage: selection.searchCoverage };
     }
     const result = projectPage({ ...page, selection: answers });
     if (!excerpts.size && result.runs.length) {
@@ -753,6 +756,14 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
     result.answerCoverage = { ...answers.coverage };
     for (const row of result.runs) row.answerMatch = excerpts.get(row.id);
     assertNoForbiddenSecrets(result, { field: 'runList' });
+    // Two clients can page different answers without evicting each other.
+    // Each entry holds at most one reference per record. A cache miss only
+    // requires another verified scan, never a different cursor format.
+    answerPages.delete(key);
+    if (result.nextCursor && answers.matches.every(r => records.get(r.id) === r)) {
+      answerPages.set(key, answers);
+      if (answerPages.size > 2) answerPages.delete(answerPages.keys().next().value);
+    }
     return result;
   }
 

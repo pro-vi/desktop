@@ -133,7 +133,12 @@ async function readSample(filePath, maxBytes) {
   }
 }
 
+function fileId(stat) {
+  return stat.dev + ':' + stat.ino;
+}
+
 async function assertExistingFileList(paths, { errorName, cwd = process.cwd() } = {}) {
+  const ids = new Set();
   for (const item of Array.isArray(paths) ? paths : []) {
     const abs = normalizeAbsoluteInputPath(item, { cwd });
     if (!abs) continue;
@@ -144,6 +149,7 @@ async function assertExistingFileList(paths, { errorName, cwd = process.cwd() } 
         err.data = { path: abs, input: item };
         throw err;
       }
+      ids.add(fileId(st));
     } catch (error) {
       if (String(error?.message || '') === String(errorName || '')) throw error;
       if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) {
@@ -154,6 +160,7 @@ async function assertExistingFileList(paths, { errorName, cwd = process.cwd() } 
       throw error;
     }
   }
+  return ids;
 }
 
 function sampleLooksText(buf) {
@@ -192,7 +199,7 @@ async function walkPath(absPath, out, { maxFiles }) {
     }
     return;
   }
-  if (st.isFile()) out.push({ absPath, size: st.size });
+  if (st.isFile()) out.push({ absPath, size: st.size, id: fileId(st) });
 }
 
 // Hard ceiling for each caller-supplied context limit, keyed by request field.
@@ -214,7 +221,7 @@ function chunkText(text, maxChunkChars, maxChunksPerFile) {
     const next = text.slice(offset, endOffset(text, offset + maxChunkChars));
     if (!next.length) break;
     chunks.push(next);
-    offset += maxChunkChars;
+    offset += next.length;
   }
   return { chunks, truncated: offset < text.length };
 }
@@ -278,7 +285,7 @@ export async function prepareQueryContext({
   const inputs = Array.isArray(contextPaths) ? contextPaths.map((p) => String(p || '').trim()).filter(Boolean) : [];
   const selections = contextSelections === undefined ? [] :
     parseContextSelections(contextSelections, Math.min(CONTEXT_LIMIT_CAPS.maxContextInlineFiles, maxInlineFiles, maxFiles));
-  await assertExistingFileList(explicitAttachments, { errorName: 'missing_attachment_path', cwd });
+  const wholeFileIds = await assertExistingFileList(explicitAttachments, { errorName: 'missing_attachment_path', cwd });
   if (!inputs.length && !selections.length && !basePrefix) {
     const context = {
       roots: [],
@@ -329,14 +336,15 @@ export async function prepareQueryContext({
   // An explicit selection is required. Pack it first, and refuse any
   // whole-file input that would also disclose the unselected parts.
   if (selections.length) {
-    const whole = new Set([...explicitAttachments.map(p => path.resolve(p)), ...files.map(f => f.absPath)]);
-    for (const p of await Promise.all([...whole].map(p => fs.realpath(p)))) whole.add(p);
+    for (const file of files) wholeFileIds.add(file.id);
+    const documents = new Map();
     const selected = [];
     for (const [index, item] of selections.entries()) {
-      if (whole.has(item.path) || (whole.size && whole.has(await fs.realpath(item.path).catch(() => item.path)))) {
-        throw selectionError('also_included_whole', index);
+      if (item.section) {
+        if (!documents.has(item.path)) documents.set(item.path, { titles: new Set() });
+        documents.get(item.path).titles.add(item.section);
       }
-      selected.push({ absPath: item.path, selection: item, index });
+      selected.push({ absPath: item.path, selection: item, index, sections: documents.get(item.path) });
     }
     files.unshift(...selected);
   }
@@ -368,10 +376,11 @@ export async function prepareQueryContext({
       selected = await readContextSelection(file.selection, {
         maxChars: Math.min(maxFileChars, maxContextChars - usedChars),
         maxSourceBytes: 4 * CONTEXT_LIMIT_CAPS.maxContextChars,
-        index: file.index
+        index: file.index, sections: file.sections
       });
+      if (selected.stat && wholeFileIds.has(fileId(selected.stat))) throw selectionError('also_included_whole', file.index);
       named = path.basename(file.absPath) + ' (' + selected.label + ')';
-      file.size = selected.fileBytes;
+      file.size = selected.stat?.size ?? 0;
     } else {
       try {
         sample = await readSample(file.absPath, Math.min(file.size || maxFileChars, maxFileChars));

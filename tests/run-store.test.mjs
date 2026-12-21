@@ -165,8 +165,12 @@ test('answer search rechecks returned files without rescanning each page, and ho
   };
   const first = await store.listAnswerPage(opts, read);
   assert.equal(calls.length, 43);
+  const other = await store.listAnswerPage({ answerSearch: 'item', limit: 2 }, read);
+  assert.equal(other.total, 43);
+  store.listPage({ status: 'active' });
+  const beforeNext = calls.length;
   const next = await store.listAnswerPage({ ...opts, cursor: first.nextCursor }, read);
-  assert.deepEqual(calls.slice(43), next.runs.map(r => r.id));
+  assert.deepEqual(calls.slice(beforeNext), next.runs.map(r => r.id));
   assert.throws(() => store.listPage(opts), /invalid_run_filter/);
   const cancel = new AbortController();
   const start = calls.length;

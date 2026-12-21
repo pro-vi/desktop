@@ -7,6 +7,99 @@ import { execFileSync } from 'node:child_process';
 
 import { prepareQueryContext } from '../context-packer.mjs';
 
+test('whole-file inputs cannot include another name for a selected file', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-same-file-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'source.md');
+  const alias = path.join(dir, 'other.md');
+  const folder = path.join(dir, '.git');
+  const link = path.join(dir, 'linked');
+  await fs.writeFile(file, 'included\nnot requested\n');
+  await fs.link(file, alias);
+  await fs.mkdir(folder);
+  await fs.writeFile(path.join(folder, 'config'), 'private');
+  await fs.symlink(folder, link, 'dir');
+  const pack = (p, extra) => prepareQueryContext({
+    prompt: 'Check', contextSelections: [{ path: p, startLine: 1 }], ...extra
+  });
+  assert.match((await pack(file)).prompt, /included/);
+  for (const extra of [{ contextPaths: [alias] }, { attachments: [alias] }]) {
+    await assert.rejects(pack(file, extra), e => e.data.reason === 'also_included_whole');
+  }
+  await assert.rejects(pack(path.join(link, 'config')), e => e.data.reason === 'private_path');
+});
+
+test('a split before a supplementary character keeps both halves in the next chunk', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-chunk-unicode-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'symbols.txt');
+  await fs.writeFile(file, 'abc🦉fg');
+  for (const args of [{ contextPaths: [file] }, { contextSelections: [{ path: file, startLine: 1 }] }]) {
+    const packed = await prepareQueryContext({ prompt: 'Read', maxChunkChars: 4, ...args });
+    assert.equal(packed.context.inlineFiles[0].inlinedChars, 7);
+    assert.equal(packed.context.inlineFiles[0].truncated, false);
+    assert.ok(packed.prompt.isWellFormed());
+    assert.match(packed.prompt, /🦉fg/);
+  }
+});
+
+test('a Setext section does not start at the link definitions above it', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-setext-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'notes.md');
+  await fs.writeFile(file, '# Other\n[link]: /omitted\nPublic\n===\nselected\n# After\nalso private\n');
+  const { prompt } = await prepareQueryContext({ prompt: 'Read', contextSelections: [{ path: file, section: 'Public' }] });
+  assert.match(prompt, /Public\n===\nselected/);
+  assert.doesNotMatch(prompt, /Other|omitted|private|After/);
+});
+
+test('Git selections cannot run named filters, including names that look like attribute states', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-git-filters-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, { cwd: dir, stdio: 'pipe' });
+  git('init', '-q');
+  const file = path.join(dir, 'sample.txt');
+  await fs.writeFile(file, 'first\n');
+  git('add', '--', 'sample.txt');
+  await fs.writeFile(file, 'second line\n');
+  const select = () => prepareQueryContext({ prompt: 'Read', contextSelections: [{ path: file, diff: 'unstaged' }] });
+  assert.match((await select()).prompt, /\+second line/);
+  for (const filter of ['normal', 'unset', 'unspecified']) {
+    git('config', 'filter.' + filter + '.clean', 'echo ran >> filter-ran && cat');
+    await fs.writeFile(path.join(dir, '.gitattributes'), 'sample.txt filter=' + filter + '\n');
+    await assert.rejects(select(), e => e.data.reason === 'git_filter');
+    await assert.rejects(fs.stat(path.join(dir, 'filter-ran')), { code: 'ENOENT' });
+  }
+});
+
+test('different selections from one Markdown file read its contents once per query', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-headings-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'notes.md');
+  await fs.writeFile(file, '# First\ninitial\n# Second\nnext\n# Third\nunrelated');
+  const open = fs.open;
+  let reads = 0;
+  t.mock.method(fs, 'open', async (p, ...args) => {
+    const handle = await open(p, ...args);
+    if (p === file) {
+      const read = handle.readFile.bind(handle);
+      handle.readFile = (...params) => { reads++; return read(...params); };
+    }
+    return handle;
+  });
+  const pack = () => prepareQueryContext({
+    prompt: 'Review',
+    contextSelections: ['Second', 'First'].map(section => ({ path: file, section }))
+  });
+  const first = await pack();
+  assert.match(first.prompt, /# Second\nnext[\s\S]*# First\ninitial/);
+  assert.doesNotMatch(first.prompt, /unrelated/);
+  assert.equal(reads, 1);
+  await fs.writeFile(file, '# First\nrevised\n# Second\nnext');
+  assert.match((await pack()).prompt, /revised/);
+  assert.equal(reads, 2);
+});
+
 test('selected lines reach past the ordinary file prefix and Markdown sections stop at their next sibling', async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-slices-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
@@ -77,7 +170,7 @@ test('Git selections are literal single-file patches and distinguish index, work
   await fs.writeFile(file, 'original\n');
   await fs.writeFile(decoy, 'original\n');
   git('add', '--', 'src');
-  // Make HEAD without using a configured commit identity or running hooks.
+  // Build the fixture commit without using the configured identity.
   const tree = git('write-tree').toString().trim();
   const stamp = 'Fixture <> 1600000000 +0000';
   const commit = execFileSync('git', ['hash-object', '-t', 'commit', '-w', '--stdin'], {
@@ -108,6 +201,9 @@ test('Git selections are literal single-file patches and distinguish index, work
   await fs.writeFile(file, Buffer.from([0, 1]));
   await assert.rejects(select('unstaged'), /context_selection/);
   await fs.unlink(file);
+  assert.match((await select('unstaged')).prompt, /-in index/);
+  await fs.unlink(decoy);
+  await fs.rmdir(path.dirname(file));
   assert.match((await select('unstaged')).prompt, /-in index/);
 });
 
