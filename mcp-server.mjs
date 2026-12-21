@@ -93,7 +93,7 @@ function resolveLocalPaths(items) {
 }
 
 const contextSelectionsSchema = z.array(contextSelectionSchema).min(1).max(CONTEXT_LIMIT_CAPS.maxContextInlineFiles)
-  .optional().describe('Repeat a path for separate excerpts. Each entry needs 1-based startLine with optional inclusive endLine, an exact Markdown section heading, or Git diff (head includes staged and unstaged changes).');
+  .optional().describe('Required excerpts. Repeat paths as needed. Use startLine and optional endLine (1-based inclusive), an exact Markdown section heading, or a Git diff. Choose "head" for staged and unstaged changes together.');
 
 function resolveSelections(items) {
   return items?.map(item => ({ ...item, path: path.resolve(item.path) }));
@@ -1060,36 +1060,35 @@ registerTool(
   'agentify_query',
   {
     description:
-      'Send a prompt to the local Agentify Desktop session and return the assistant response, with answer-artifact and JSON-transcript paths for selective local reading. The response text is the returned text block; structuredContent is metadata only. To continue a Transcript Library source, pass its returned liveSourceId, sourceKey as key, and conversationUrl as chatUrl. For long work, set fireAndForget=true, then pass the returned runId to agentify_wait_run; use agentify_get_run only for a non-blocking status snapshot.',
+      'Send a new prompt. Returns text and structured metadata with a JSON-transcript path when ready. For long work use fireAndForget then agentify_wait_run. See agentify_provider_options for live model controls.',
     inputSchema: z.object({
-      model: z.string().optional().describe('Target vendor hint for tab selection (e.g., "chatgpt" or "claude"); does not switch the provider UI model picker.'),
-      tabId: z.string().optional().describe('Tab/session id to use (for parallel jobs).'),
-      key: z.string().optional().describe('Stable tab key (e.g., project name); creates a tab if missing.'),
-      chatUrl: z.string().optional().describe('ChatGPT, Gemini, or Kimi conversation URL to continue (shared-chat /share/... URLs are ChatGPT-only). Mutually exclusive with projectUrl; suppresses saved/default project routing.'),
-      replyToRunId: z.string().min(1).optional().describe('Append to a verified run’s conversation. Omit key, model, tabId, URLs and liveSourceId. Sends only the new request.'),
-      liveSourceId: z.string().regex(LIBRARY_LOCAL_ID_PATTERN).optional()
-        .describe('Tracked Transcript Library source id returned with sourceKey and conversationUrl; enables fail-closed live continuation validation.'),
-      projectUrl: z.string().optional().describe('ChatGPT Project URL (e.g., https://chatgpt.com/g/g-p-{id}/project). Routes conversations into the project.'),
-      modeIntent: z.string().optional().describe('Legacy reasoning/mode alias (ChatGPT: extended-pro, thinking, instant, none; Gemini: fast, thinking, pro, deeper, code; Kimi: instant, k2.8-preview, k3, k3.1-pro). Prefer explicit modelIntent/effort/surface/fast discovered via agentify_provider_options for exact control.'),
-      modelIntent: z.string().optional().describe('Explicit provider UI model label for this query (discovered live via agentify_provider_options across ChatGPT, Gemini, and Kimi). Fails closed before sending if unavailable or unconfirmed.'),
-      effort: z.union([z.string(), z.number().int().min(0).max(20)]).optional().describe('Explicit thinking/power effort level or zero-based slider index (e.g. 0 for Instant, "High", "Light", "Pro", "Medium", "Low" on Gemini, or "Standard" on Kimi). Fails closed if ambiguous or incompatible with the chosen model.'),
-      surface: z.enum(['chat', 'work']).optional().describe('ChatGPT workspace surface pin ("chat" or "work"). Fails closed if incompatible with the selected model or Deep Research.'),
-      fast: z.boolean().optional().describe('Explicit ChatGPT Fast checkbox toggle (true or false). Passing fast=true fails closed on models/providers without a Fast control; fast=false is allowed as a no-op with unverified/no_fast_control provenance.'),
-      bundleName: z.string().optional().describe('Named context bundle to merge into this query before sending.'),
-      prompt: z.string().describe('Prompt to send to the selected provider (ChatGPT, Gemini, or Kimi).'),
-      promptPrefix: z.string().optional().describe('Optional reusable instruction block prepended before packed context and prompt.'),
-      attachments: z.array(z.string()).optional().describe('Local file paths to upload before sending the prompt.'),
-      contextPaths: z.array(z.string()).optional().describe('Local files/folders to pack into the prompt and/or attach automatically.'),
+      model: z.string().optional().describe('Vendor hint for tab selection. Use modelIntent for the picker.'),
+      tabId: z.string().optional(),
+      key: z.string().optional().describe('Stable tab key. Created if absent.'),
+      chatUrl: z.string().optional().describe('Continue a ChatGPT, Gemini or Kimi chat. ChatGPT also accepts share links. Overrides defaults. Omit projectUrl.'),
+      replyToRunId: z.string().min(1).optional().describe('Append new input at the end of a verified run’s chat. Omit key, model, tabId, URLs and liveSourceId.'),
+      liveSourceId: z.string().regex(LIBRARY_LOCAL_ID_PATTERN).optional().describe('Verify a tracked source. Also pass sourceKey as key and conversationUrl as chatUrl.'),
+      projectUrl: z.string().optional().describe('ChatGPT project URL.'),
+      modeIntent: z.string().optional().describe('ChatGPT modes include extended-pro, thinking, instant, none. Gemini has fast, thinking, pro, deeper, code. Kimi has instant, k2.8-preview, k3, k3.1-pro.'),
+      modelIntent: z.string().optional().describe('Exact UI model label. Refused if unconfirmed.'),
+      effort: z.union([z.string(), z.number().int().min(0).max(20)]).optional().describe('Effort label or zero-based slider index. Must fit model.'),
+      surface: z.enum(['chat', 'work']).optional().describe('ChatGPT only.'),
+      fast: z.boolean().optional().describe('ChatGPT Fast. True requires support. False without a control is unverified.'),
+      bundleName: z.string().optional().describe('Saved context bundle.'),
+      prompt: z.string(),
+      promptPrefix: z.string().optional().describe('Before context and prompt.'),
+      attachments: z.array(z.string()).optional().describe('Local files to upload.'),
+      contextPaths: z.array(z.string()).optional().describe('Pack files or folders. May include binary uploads.'),
       contextSelections: contextSelectionsSchema,
-      maxContextChars: z.number().optional().describe(`Maximum packed inline context characters to add before the prompt. Capped at ${CONTEXT_LIMIT_CAPS.maxContextChars}.`),
-      maxContextFiles: z.number().optional().describe(`Maximum number of files to scan from contextPaths. Capped at ${CONTEXT_LIMIT_CAPS.maxContextFiles}.`),
-      maxContextFileChars: z.number().optional().describe(`Maximum characters inlined per text file. Capped at ${CONTEXT_LIMIT_CAPS.maxContextFileChars}. Without maxContextChunksPerFile, enough chunks are used to reach this size.`),
-      maxContextChunkChars: z.number().optional().describe(`Maximum characters per inline chunk when a text file is split. Capped at ${CONTEXT_LIMIT_CAPS.maxContextChunkChars}.`),
-      maxContextChunksPerFile: z.number().optional().describe(`Maximum number of chunks to inline for any single file. Capped at ${CONTEXT_LIMIT_CAPS.maxContextChunksPerFile}.`),
-      maxContextInlineFiles: z.number().optional().describe(`Maximum number of text files to inline into the prompt. Capped at ${CONTEXT_LIMIT_CAPS.maxContextInlineFiles}.`),
-      maxContextAttachments: z.number().optional().describe(`Maximum binary/image files auto-attached from contextPaths. Capped at ${CONTEXT_LIMIT_CAPS.maxContextAttachments}.`),
-      timeoutMs: z.number().optional().describe('Soft response-observation deadline. Agentify continues listening after this deadline; it does not prove provider failure.'),
-      fireAndForget: z.boolean().optional().describe('Return a runId immediately. Next call agentify_wait_run to await proven completion, or agentify_get_run for a non-blocking snapshot.')
+      maxContextChars: z.number().optional().describe(`Inline budget, cap ${CONTEXT_LIMIT_CAPS.maxContextChars}.`),
+      maxContextFiles: z.number().optional().describe(`Scan limit, cap ${CONTEXT_LIMIT_CAPS.maxContextFiles}.`),
+      maxContextFileChars: z.number().optional().describe(`Per file, cap ${CONTEXT_LIMIT_CAPS.maxContextFileChars}. Raises default chunk count to fit.`),
+      maxContextChunkChars: z.number().optional().describe(`Cap ${CONTEXT_LIMIT_CAPS.maxContextChunkChars}.`),
+      maxContextChunksPerFile: z.number().optional().describe(`Cap ${CONTEXT_LIMIT_CAPS.maxContextChunksPerFile}.`),
+      maxContextInlineFiles: z.number().optional().describe(`Cap ${CONTEXT_LIMIT_CAPS.maxContextInlineFiles}.`),
+      maxContextAttachments: z.number().optional().describe(`Auto-uploads, cap ${CONTEXT_LIMIT_CAPS.maxContextAttachments}.`),
+      timeoutMs: z.number().optional().describe('Soft deadline. Work can continue.'),
+      fireAndForget: z.boolean().optional().describe('Return runId immediately.')
     }).strict()
   },
   async ({
@@ -1224,17 +1223,17 @@ registerTool(
   'agentify_research',
   {
     description:
-      'Start ChatGPT Deep Research asynchronously and return a durable runId. Next call agentify_wait_run with that runId for receipt-backed completion; agentify_get_run is snapshot-only.',
+      'Start ChatGPT Deep Research. Pass runId to agentify_wait_run for verified completion.',
     inputSchema: z.object({
-      tabId: z.string().optional().describe('Tab/session id to use. Must point to a ChatGPT tab if provided.'),
-      key: z.string().optional().describe('Stable tab key (e.g., project name); creates a ChatGPT tab if missing.'),
-      projectUrl: z.string().optional().describe('ChatGPT Project URL (e.g., https://chatgpt.com/g/g-p-{id}/project). Routes conversations into the project.'),
-      bundleName: z.string().optional().describe('Named context bundle to merge into this research request before sending.'),
-      prompt: z.string().describe('Full prompt to send to ChatGPT Deep Research.'),
-      attachments: z.array(z.string()).optional().describe('Local file paths to upload before sending the prompt.'),
-      contextPaths: z.array(z.string()).optional().describe('Local files/folders to pack into the prompt and/or attach automatically.'),
+      tabId: z.string().optional().describe('ChatGPT tab.'),
+      key: z.string().optional().describe('Stable ChatGPT tab key.'),
+      projectUrl: z.string().optional().describe('ChatGPT project URL.'),
+      bundleName: z.string().optional().describe('Saved context bundle.'),
+      prompt: z.string(),
+      attachments: z.array(z.string()).optional().describe('Local files to upload.'),
+      contextPaths: z.array(z.string()).optional().describe('Pack files or folders. May include binary uploads.'),
       contextSelections: contextSelectionsSchema,
-      timeoutMs: z.number().optional().describe('Soft observation deadline; research continues under service supervision after it elapses.')
+      timeoutMs: z.number().optional().describe('Soft deadline. Work can continue.')
     }).strict()
   },
   async ({ tabId, key, projectUrl, bundleName, prompt, attachments, contextPaths, contextSelections, timeoutMs }) => {
@@ -2075,6 +2074,7 @@ registerTool(
     description: [
       'Newest runs first. Counts cover all matches. Repeat filters with cursor=nextCursor. Use detail for full summaries.',
       enabledTools.has('agentify_get_run') && 'Read the saved answer with agentify_get_run({runId,answerOnly:true}).',
+      enabledTools.has('agentify_query') && 'Send a follow-up with agentify_query({replyToRunId:runId,prompt}).',
       enabledTools.has('agentify_query_transcript') && 'Read chat context with agentify_query_transcript({chatUrl,profileScopeId}).'
     ].filter(Boolean).join(' '),
     inputSchema: z.object({
