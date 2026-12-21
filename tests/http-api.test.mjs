@@ -1556,9 +1556,10 @@ test('run replies refuse unverified destinations, stale files, competing selecto
   await store.create({ id: 'failed', kind: 'query', status: 'running', key: 'wait-kinds', vendorId: 'chatgpt', conversationUrl: chatUrl });
   await store.finalize('failed', { status: 'error', failure: { step: 'send', code: 'send_unconfirmed', submission: 'unknown' } });
   const sent = [];
+  const navigations = [];
   let served = chatUrl;
   const api = await startWaitKindsServer({ stateDir, controller: {
-    prepareChatEntry: async () => {},
+    prepareChatEntry: async ({ chatUrl }) => { navigations.push(chatUrl); },
     getUrl: async () => served,
     query: async args => {
       sent.push(args);
@@ -1580,8 +1581,10 @@ test('run replies refuse unverified destinations, stale files, competing selecto
   assert.equal((await reply({}, '/query/compose?tabId=conflict')).data.error, 'selector_conflict');
   assert.equal((await reply({}, '/research')).data.error, 'selector_conflict');
   await fs.writeFile(responsePath, 'Edited');
+  assert.equal((await reply({ replyToRunId: 'archived' })).data.error, 'run_reply_unavailable');
   assert.equal((await reply({})).data.error, 'run_answer_changed');
   assert.equal(sent.length, 0);
+  assert.deepEqual(navigations, []);
   await fs.writeFile(responsePath, text);
   served = 'https://chatgpt.com/c/other';
   assert.equal((await reply({})).data.error, 'run_location_mismatch');
@@ -1594,6 +1597,7 @@ test('run replies refuse unverified destinations, stale files, competing selecto
   assert.equal(stored.conversationUrl, chatUrl);
   assert.equal(sent.length, 1);
   assert.equal(sent[0].expectedConversationUrl, chatUrl);
+  assert.deepEqual(navigations, [chatUrl, chatUrl]);
 });
 
 test('http-api: receipt-backed continuation and retry invoke the same post-query sync without downgrading success', async (t) => {
