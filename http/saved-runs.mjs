@@ -130,9 +130,8 @@ export function createSavedRuns({
     return payload;
   };
 
-  // A key can be reused for another chat. The run and its receipt must
-  // agree on a provider, account slot and owned conversation before we
-  // consult that key, including when a queued reply or retry starts.
+  // A reused key must still point to the verified conversation. Check
+  // again when a queued reply or retry starts.
   const replyTarget = async runId => {
     if (typeof runId !== 'string' || !runId || runId.trim() !== runId) throw new Error('invalid_run_id');
     const parent = getRunRecordOrThrow(runId);
@@ -149,20 +148,26 @@ export function createSavedRuns({
     } catch {
       throw new Error('run_reply_unavailable');
     }
-    const key = parent.key || derivedChatKey(chatUrl);
-    const saved = getPersistedKeyMeta(key);
     const expected = scopedConversationKeyFromUrl(chatUrl);
-    if (!expected || scopedConversationKeyFromUrl(parent.conversationUrl) !== expected ||
-        saved?.recipient?.kind === 'dot' ||
+    if (!expected || scopedConversationKeyFromUrl(parent.conversationUrl) !== expected) {
+      throw new Error('run_location_mismatch');
+    }
+    await verifiedAnswerText(parent);
+    if (runStore.getSummary(runId)?.archivedAt) throw new Error('run_reply_unavailable');
+    const transcript = parent.outputManifest?.transcript;
+    const liveSourceId = request?.liveSourceId ?? transcript?.liveSourceId;
+    // Automatic tracking can reuse the same conversation under another
+    // key. A live source must pass the ordinary binding check on that key.
+    const sourceKey = transcript?.liveSourceId && transcript.sourceKey;
+    const key = sourceKey || parent.key || derivedChatKey(chatUrl);
+    if ((request && Object.hasOwn(request, 'liveSourceId') &&
+        (!request.liveSourceId || request.key !== key || key !== parent.key)) ||
+        (transcript?.liveSourceId && transcript.liveSourceId !== liveSourceId)) throw new Error('conversation-not-live-bound');
+    const saved = getPersistedKeyMeta(key);
+    if (saved?.recipient?.kind === 'dot' || (saved?.vendorId && saved.vendorId !== parent.vendorId) ||
         (saved?.conversationUrl && scopedConversationKeyFromUrl(saved.conversationUrl) !== expected)) {
       throw new Error('run_location_mismatch');
     }
-    const transcript = parent.outputManifest?.transcript;
-    const liveSourceId = request?.liveSourceId ?? transcript?.liveSourceId;
-    if ((request && Object.hasOwn(request, 'liveSourceId') && (!request.liveSourceId || request.key !== key)) ||
-        (transcript?.liveSourceId && (transcript.liveSourceId !== liveSourceId ||
-          (transcript.sourceKey && transcript.sourceKey !== key)))) throw new Error('conversation-not-live-bound');
-    await verifiedAnswerText(parent);
     return { key, chatUrl, profileScopeId: identity.profileScopeId, ...(liveSourceId ? { liveSourceId } : {}) };
   };
 

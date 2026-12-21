@@ -1289,6 +1289,201 @@ async function startContinuationHttp(t, {
   };
 }
 
+test('two concurrent queries cannot claim one run ID on different tabs', async t => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-claim-id-'));
+  const file = path.join(stateDir, 'plan.md');
+  await fs.writeFile(file, 'first row\nsecond row\n');
+  let release;
+  let reached;
+  const held = new Promise(resolve => { release = resolve; });
+  const entered = new Promise(resolve => { reached = resolve; });
+  const calls = [];
+  const tabs = {
+    listTabs: () => ['first', 'second'].map(key => ({ id: key, key, vendorId: 'chatgpt' })),
+    ensureTab: async ({ key }) => {
+      if (key === 'first') { reached(); await held; }
+      return key;
+    },
+    getControllerById: key => ({
+      query: async ({ prompt }) => {
+        calls.push({ key, prompt });
+        return { text: 'Received', meta: { completionEvidence: { source: 'assistant-node', observedAt: 1 } } };
+      }
+    })
+  };
+  const server = await startHttpApi({
+    providerTabOperations: createProviderTabOperationLeases(), stateDir, tabs, port: 0, token: 'secret',
+    defaultTabId: 'first', serverId: 'claim-id', getStatus: async () => ({ ok: true }),
+    getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0 })
+  });
+  t.after(async () => { release(); await closeServerAndRemoveState(server, stateDir); });
+  const port = server.address().port;
+  const runId = crypto.randomUUID();
+  const submit = (key, startLine) => req({
+    port, token: 'secret', method: 'POST', pth: '/query/compose',
+    body: { key, runId, prompt: key, contextSelections: [{ path: file, startLine }] }
+  });
+  const first = submit('first', 1);
+  await entered;
+  const second = await submit('second', 2);
+  release();
+  const accepted = await first;
+  assert.equal(accepted.res.status, 200);
+  assert.equal(second.res.status, 409);
+  assert.equal(second.data.error, 'run_id_conflict');
+  assert.deepEqual(calls.map(c => c.key), ['first']);
+  const saved = await readFinishedRun(t, port, runId);
+  assert.equal(saved.logicalRequest.prompt, 'first');
+  assert.equal(saved.materializedReplay.prompt, calls[0].prompt);
+  assert.match(calls[0].prompt, /first row/);
+  assert.doesNotMatch(calls[0].prompt, /second row/);
+});
+
+test('a rejected reply cannot change where the next message on the key goes', async t => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-redirect-progress-'));
+  const original = 'https://chatgpt.com/c/original';
+  const redirect = 'https://chatgpt.com/c/redirect';
+  const urls = [];
+  const api = await startWaitKindsServer({ stateDir, controller: {
+    prepareChatEntry: async ({ chatUrl }) => { urls.push(chatUrl); },
+    getUrl: async () => original,
+    query: async ({ prompt, onProgress }) => {
+      if (prompt === 'Move') {
+        await onProgress({ phase: 'waiting_for_response', conversationUrl: redirect });
+        throw new Error('conversation_scope_mismatch');
+      }
+      return { text: 'Done', meta: { conversationUrl: original, completionEvidence: { source: 'assistant-node', observedAt: 1 } } };
+    }
+  } });
+  t.after(() => closeServerAndRemoveState(api.server, stateDir));
+  const post = async (pth, body) => req({ port: api.port, token: 'secret', method: 'POST', pth, body });
+  const first = await post('/query', { prompt: 'First', key: 'wait-kinds', chatUrl: original });
+  assert.equal(first.res.status, 200);
+  const replyToRunId = first.data.runId;
+  const rejected = await post('/query/compose', { prompt: 'Move', replyToRunId });
+  assert.equal(rejected.res.status, 409);
+  assert.equal(rejected.data.error, 'conversation_scope_mismatch');
+  const next = await post('/query/compose', { prompt: 'Next', replyToRunId });
+  assert.equal(next.res.status, 200);
+  assert.deepEqual(urls, [original, original, original]);
+});
+
+test('a queued reply checks the parent again before touching its tab', async t => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-queued-reply-'));
+  const target = 'https://chatgpt.com/c/reply-destination';
+  let release;
+  const busy = new Promise(resolve => { release = resolve; });
+  const touched = [];
+  const tabs = {
+    listTabs: () => ['first', 'busy'].map(key => ({ id: key, key, vendorId: 'chatgpt' })),
+    ensureTab: async ({ key }) => key,
+    getControllerById: key => ({
+      getUrl: async () => key === 'first' ? target : 'https://chatgpt.com/c/another',
+      prepareChatEntry: async () => touched.push('prepare'),
+      query: async ({ prompt }) => {
+        if (key === 'busy') await busy;
+        else touched.push(prompt);
+        return { text: 'Done', meta: { completionEvidence: { source: 'assistant-node', observedAt: 1 } } };
+      }
+    })
+  };
+  const server = await startHttpApi({
+    providerTabOperations: createProviderTabOperationLeases(), stateDir, port: 0, token: 'secret',
+    tabs, defaultTabId: 'first', serverId: 'queued-reply', getStatus: async () => ({ ok: true }),
+    getSettings: async () => ({ maxInflightQueries: 1, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0 })
+  });
+  t.after(async () => {
+    release();
+    await closeServerAndRemoveState(server, stateDir);
+  });
+  const port = server.address().port;
+  const post = async (pth, body) => (await req({ port, token: 'secret', method: 'POST', pth, body })).data;
+  const parent = await post('/query', { key: 'first', prompt: 'Initial question' });
+  assert.ok(parent.runId);
+  const holder = await post('/query', { key: 'busy', prompt: 'Hold slot', fireAndForget: true });
+  await waitFor(() => server.getRuntimeState().inflightQueries === 1);
+  const child = await post('/query/compose', { replyToRunId: parent.runId, prompt: 'Queued question', fireAndForget: true });
+  assert.ok(child.runId);
+  await waitFor(() => server.getRuntimeState().providerSlots.queued.some(r => r.runId === child.runId));
+  const archived = await post('/runs/archive', { runId: parent.runId });
+  assert.ok(archived.archivedAt);
+  release();
+  assert.equal((await readFinishedRun(t, port, holder.runId)).status, 'success');
+  const failed = await readFinishedRun(t, port, child.runId);
+  assert.equal(failed.status, 'error');
+  assert.equal(failed.failure.code, 'run_reply_unavailable');
+  assert.equal(failed.failure.submission, 'not-submitted');
+  assert.deepEqual(touched, ['Initial question']);
+});
+
+test('a reply retry can acquire a transcript published after the first attempt', async t => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-publishing-'));
+  const target = 'https://chatgpt.com/c/source-chat';
+  const location = locationFromConversationUrl(target);
+  const source = {
+    id: 'published-source', enabled: true, key: 'existing', identity: identityFromOwnedLocation('profile-main', location),
+    target: { kind: 'owned-conversation', location }
+  };
+  await fs.mkdir(path.join(stateDir, 'artifacts'));
+  const responsePath = path.join(stateDir, 'artifacts', 'original.md');
+  await fs.writeFile(responsePath, 'answer');
+  const store = createRunStore(stateDir);
+  for (const key of ['existing', 'another']) {
+    await store.create({ id: key, key, kind: 'query', status: 'running', vendorId: 'chatgpt' });
+    await store.finalize(key, {
+      status: 'success', conversationUrl: target,
+      outputManifest: { transcript: { state: 'pending', providerMessageId: 'assistant' } },
+      completionReceipt: { version: 1, kind: 'assistant-response', conversationUrl: target, responsePath,
+        responseSha256: crypto.createHash('sha256').update('answer').digest('hex'), capturedAt: Date.now() }
+    });
+  }
+  let publish;
+  const delay = new Promise(resolve => { publish = resolve; });
+  let served = 'https://chatgpt.com/c/different';
+  const delivered = [];
+  const server = await startHttpApi({
+    providerTabOperations: createProviderTabOperationLeases(), stateDir, port: 0, token: 'secret',
+    tabs: {
+      listTabs: () => [{ key: source.key, id: 'tab', vendorId: 'chatgpt' }],
+      ensureTab: async ({ key }) => { assert.equal(key, source.key); return 'tab'; },
+      getControllerById: () => ({
+        getUrl: async () => served, prepareChatEntry: async () => {},
+        query: async ({ prompt }) => {
+          delivered.push(prompt);
+          return { text: 'Done', meta: { providerMessageId: 'assistant', conversationUrl: served,
+            completionEvidence: { source: 'assistant-node', observedAt: 1 } } };
+        }
+      })
+    },
+    defaultTabId: 'tab', serverId: 'reply-source', getStatus: async () => ({ ok: true }),
+    getSettings: async () => ({ maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0 }),
+    transcriptSync: {
+      list: async () => [source], resolveSource: async () => ({ status: 'resolved', source }),
+      sync: async () => { await delay; return { source, outcome: { kind: 'complete', snapshot: {} } }; },
+      inspectSnapshot: async () => ({ turnIds: ['assistant'] })
+    }
+  });
+  t.after(async () => { publish(); await closeServerAndRemoveState(server, stateDir); });
+  const port = server.address().port;
+  const post = (pth, body) => req({ port, token: 'secret', method: 'POST', pth, body });
+  const failed = await post('/query/compose', { replyToRunId: 'existing', prompt: 'Same source' });
+  assert.equal(failed.data.failure.submission, 'not-submitted');
+  publish();
+  await waitFor(async () => (await server.getRun({ runId: 'another' })).outputManifest.transcript.state === 'ready');
+  served = target;
+  const retry = await post('/runs/retry', { runId: failed.data.runId });
+  assert.equal(retry.res.status, 200);
+  const alias = await post('/query/compose', { replyToRunId: 'another', prompt: 'Other key' });
+  assert.equal(alias.res.status, 200);
+  const saved = await readFinishedRun(t, port, alias.data.runId);
+  assert.equal(saved.logicalRequest.liveSourceId, source.id);
+  assert.equal(saved.key, source.key);
+  source.enabled = false;
+  const disabled = await post('/runs/retry', { runId: failed.data.runId });
+  assert.equal(disabled.data.error, 'conversation-not-live-bound');
+  assert.deepEqual(delivered, ['Same source', 'Other key']);
+});
+
 test('run replies preserve the live binding and refuse a redirected or disabled chat', async t => {
   const { port, source, events, setObservedUrl } = await startContinuationHttp(t);
   const send = (body, pth = '/query/compose') => req({ port, token: 'secret', method: 'POST', pth, body });
@@ -7915,8 +8110,8 @@ test('selected context is required before dispatch and only the chosen lines ent
   await fs.writeFile(file, 'unrelated\nselected text\nnot selected\n');
   const requests = [];
   const api = await startWaitKindsServer({ stateDir, controller: {
-    query: async ({ prompt, attachments }) => {
-      requests.push({ prompt, attachments });
+    query: async ({ prompt, attachments, expectedAttachmentHashes }) => {
+      requests.push({ prompt, attachments, expectedAttachmentHashes });
       return { text: 'Done', meta: { completionEvidence: { source: 'assistant-node', observedAt: 1 } } };
     }
   } });
@@ -7937,18 +8132,28 @@ test('selected context is required before dispatch and only the chosen lines ent
     assert.doesNotMatch(JSON.stringify(rejected.data), /source\.md|unrelated|selected text/);
   }
   assert.equal((await send({ contextSelections: [{ path: file, section: 'no such heading' }] }, '/research/compose')).res.status, 400);
+  for (const pth of ['/query/compose', '/research/compose']) {
+    assert.equal((await send({ prompt: 'p'.repeat(200_000) }, pth)).data.error, 'prompt_too_large');
+  }
   assert.equal(requests.length, 0);
   assert.equal((await api.server.listRuns()).length, 0);
-  const ok = await send({});
+  const receiptFile = path.join(stateDir, 'receipt.txt');
+  await fs.writeFile(receiptFile, 'approved attachment');
+  const ok = await send({ attachments: [receiptFile] });
   assert.equal(ok.res.status, 200);
   assert.equal(requests.length, 1);
-  assert.deepEqual(requests[0].attachments, []);
+  assert.deepEqual(requests[0].attachments, [receiptFile]);
+  const hashes = [crypto.createHash('sha256').update('approved attachment').digest('hex')];
+  assert.deepEqual(requests[0].expectedAttachmentHashes, hashes);
   assert.match(requests[0].prompt, /selected text/);
   assert.doesNotMatch(requests[0].prompt, /unrelated|not selected/);
   const run = await api.runOf(ok.data.runId);
   assert.deepEqual(run.logicalRequest.contextSelections, selections);
   assert.equal(run.materializedReplay.prompt, requests[0].prompt);
+  assert.deepEqual(run.materializedReplay.attachmentHashes, hashes);
   assert.equal(run.packedContextSummary.inlineFileCount, 1);
+  assert.equal((await send({})).res.status, 200);
+  assert.deepEqual(requests[1].attachments, []);
 });
 
 test('http-api: query packs context paths before forwarding to controller', async (t) => {

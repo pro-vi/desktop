@@ -765,6 +765,9 @@ export class ProviderCore {
         await this.emitProgress(patch);
       };
       const result = await execute(ctx);
+      // A page can leave the conversation and return while the adapter
+      // reads the answer. A final URL by itself cannot detect that.
+      if (options.expectedConversationUrl) await ctx.assertPageScope(await this.getUrl());
       if (!mutationStarted && submission.stage !== 'not_submitted') {
         const url = result.meta?.conversationUrl || result.conversationUrl ||
           (kind === 'send' && !this.isQuarantined() && await this.getUrl().catch(() => null));
@@ -1120,6 +1123,7 @@ export class ProviderCore {
 
         // 7. Capture answer + prompt delivery + post-answer per-axis picker verification
         submission.step = 'capture';
+        if (options.expectedConversationUrl) await ctx.assertPageScope();
         let captured;
         if (typeof this.adapter.capture.captureAnswer === 'function') {
           captured = await this.adapter.capture.captureAnswer(ctx, {
@@ -1135,6 +1139,7 @@ export class ProviderCore {
         const conversationUrl = Object.hasOwn(captured?.meta || {}, 'conversationUrl')
           ? captured.meta.conversationUrl
           : await this.getUrl().catch(() => submission.documentUrl);
+        if (options.expectedConversationUrl) await ctx.assertPageScope(conversationUrl);
         const lastUserText = !research && typeof this.adapter.composer.readLastUserText === 'function'
           ? await this.adapter.composer.readLastUserText(ctx).catch(() => null)
           : null;
@@ -1256,12 +1261,16 @@ export class ProviderCore {
       const bytes = await fs.readFile(filePath).catch((error) => {
         throw namedError('attachment_unreadable', { file: path.basename(filePath), code: error?.code || null });
       });
+      const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+      if (ctx.options.expectedAttachmentHashes && ctx.options.expectedAttachmentHashes[prepared.length] !== sha256) {
+        throw namedError('attachment_changed');
+      }
       prepared.push({
         name: path.basename(filePath),
         mime: MIME_BY_EXTENSION[path.extname(filePath).toLowerCase()] || 'application/octet-stream',
         data: bytes.toString('base64'),
         bytes: bytes.length,
-        sha256: crypto.createHash('sha256').update(bytes).digest('hex')
+        sha256
       });
     }
     const expected = prepared.map(({ name, bytes, sha256 }) => ({ name, bytes, sha256 }));
@@ -1414,7 +1423,8 @@ export class ProviderCore {
         if (ctx.inputScope) getProviderDescriptor(this.adapter.id).location.assertPageScope(current, ctx.inputScope);
       },
       evalScript: (fn, args = {}) => this.evalScript(fn, args),
-      clickRect: (rect, beforeInput) => this.clickRect(rect, beforeInput),
+      clickRect: (rect, beforeInput) => this.clickRect(rect,
+        beforeInput ?? (options?.expectedConversationUrl ? ctx.assertPageScope : null)),
       emitProgress: (patch) => this.emitProgress(patch),
       throwIfStopRequested: () => {
         this.throwIfStopRequested();

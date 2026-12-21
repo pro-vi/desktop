@@ -108,6 +108,7 @@ export const RUN_FAILURE_CODES = Object.freeze({
   image_tool_not_confirmed: code('mode', 'Image tool not on'),
   // send: attaching files, typing, the send gesture and its acknowledgement
   attachment_unreadable: code('send', 'Attachment unreadable'),
+  attachment_changed: code('send', 'Attachment changed after preparation'),
   attachment_too_large: code('send', 'Attachment too large'),
   attachment_input_missing: code('send', 'Attachment not sent'),
   attachment_input_unavailable: code('send', 'Attachment input unavailable'),

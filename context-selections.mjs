@@ -25,7 +25,7 @@ export function selectionError(reason, index) {
   return error;
 }
 
-function assertPublicPath(file, index) {
+export function assertPublicPath(file, index) {
   if (file.split(path.sep).some(part => /^\.env(?:\.|$)|^\.git$/i.test(part))) {
     throw selectionError('private_path', index);
   }
@@ -180,7 +180,7 @@ export async function readContextSelection(item, { maxChars, maxSourceBytes, ind
     } else if (section && sections.excerpts) {
       text = sections.excerpts.get(section);
     } else {
-      const file = await fs.open(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      const file = await fs.open(path.resolve(cwd, relative), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
       try {
         const opened = await file.stat();
         if (opened.dev !== stat.dev || opened.ino !== stat.ino) throw selectionError('file_changed');

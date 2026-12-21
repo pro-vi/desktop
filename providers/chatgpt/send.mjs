@@ -256,19 +256,37 @@ export async function openComposerAction(
   return last;
 }
 
-async function typeHuman(page, run, text) {
+// Recheck inside the same renderer task that edits, uploads or submits.
+// The tab can navigate between the host check and evaluation.
+async function replyLocationCheck(page, run) {
+  if (!run.assertReplyLocation) return '';
+  const current = await page.getUrl();
+  await run.assertReplyLocation(current);
+  const url = new URL(current);
+  return `if (location.origin + location.pathname !== ${JSON.stringify(url.origin + url.pathname)}) return { ok: false, error: 'conversation_scope_mismatch' };`;
+}
+
+async function typeHuman(page, run, text, insertBreak = false) {
   const str = String(text);
   // For large prompts (>500 chars), bulk-insert lines to avoid spending
   // minutes typing character-by-character. Split on newlines and use
   // Shift+Enter between lines to prevent triggering send.
-  if (str.length > 500) {
-    const lines = str.split('\n');
+  if (str.length > 500 || insertBreak) {
+    const lines = str.split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
       run.throwIfStopRequested();
       if (lines[i].length > 0) {
         await page.insertText(lines[i]);
       }
       if (i < lines.length - 1) {
+        if (insertBreak) {
+          const result = await page.eval(`(() => {${await replyLocationCheck(page, run)}
+            ${buildFindChatGptPromptScript(page.selectors.promptTextarea, { defineVisible: true })}
+            return { ok: document.activeElement === findChatGptPrompt() && document.execCommand('insertLineBreak', false) };
+          })()`);
+          if (!result?.ok) throw new Error(result?.error || 'prompt_staging_failed');
+          continue;
+        }
         // Shift+Return is meant to add a line, but a page can send on it.
         await run.recordDispatchPossible();
         run.throwIfStopRequested();
@@ -298,7 +316,7 @@ async function focusPromptImpl(
   { phase = null, clickPrompt = true, expectedPrompt = null, replacePrompt = null } = {}
 ) {
   if (phase) await run.progress({ phase });
-  const focusScript = `(() => {
+  const focusScript = `(() => {${await replyLocationCheck(page, run)}
       ${buildFindChatGptPromptScript(page.selectors.promptTextarea, { defineVisible: true })}
       const el = findChatGptPrompt();
       if (!el) return { ok:false, error:'missing_prompt_textarea' };
@@ -307,6 +325,7 @@ async function focusPromptImpl(
         return { ok:false, error:'prompt_focus_failed' };
       }
       let replaced = false;
+      let insertBreak = false;
       const replacement = ${JSON.stringify(replacePrompt)};
       if (replacement !== null && el.isContentEditable) {
         let fiber = null;
@@ -314,6 +333,9 @@ async function focusPromptImpl(
           const key = Object.keys(node).find((key) => key.startsWith('__reactFiber$'));
           if (key) fiber = node[key];
         }
+        // In a plain editable with no app editor, a Shift+Return key
+        // event can leave the caret on the same line.
+        insertBreak = !fiber && replacement.includes('\\n') && !!document.queryCommandSupported?.('insertLineBreak');
         for (; fiber; fiber = fiber.return) {
           const composer = fiber.memoizedProps?.composerController;
           if (composer?.view?.dom !== el || typeof composer.updateLiteralText !== 'function') continue;
@@ -370,7 +392,7 @@ async function focusPromptImpl(
       const y = Math.max(0, r.y);
       const right = Math.min(window.innerWidth, r.x + r.width);
       const bottom = Math.min(window.innerHeight, r.y + r.height);
-      return { ok:true, replaced, rect: { x, y, w: Math.max(0, right - x), h: Math.max(0, bottom - y) } };
+      return { ok:true, replaced, insertBreak, rect: { x, y, w: Math.max(0, right - x), h: Math.max(0, bottom - y) } };
     })()`;
   let ok = await page.eval(focusScript);
   if (!ok?.ok) {
@@ -382,7 +404,7 @@ async function focusPromptImpl(
   if (clickPrompt && ok?.rect?.w > 0 && ok?.rect?.h > 0) {
     const cx = Math.floor(ok.rect.x + ok.rect.w / 2);
     const cy = Math.floor(ok.rect.y + ok.rect.h / 2);
-    await page.clickAt(cx, cy, null, { throwIfStopRequested: () => run.throwIfStopRequested() });
+    await page.clickAt(cx, cy, run.assertReplyLocation, { throwIfStopRequested: () => run.throwIfStopRequested() });
     // Re-resolve after pointer input so typing reaches the current editor.
     ok = await page.eval(focusScript);
     if (!ok?.ok) {
@@ -409,11 +431,14 @@ export async function typePrompt(page, run, prompt, { clickPrompt = true } = {})
   if (!replacement.replaced) {
     const isMac = process.platform === 'darwin';
     await sleep(jitter(25, 80));
+    if (run.assertReplyLocation) await run.assertReplyLocation();
     await page.sendKey('A', { modifiers: [isMac ? 'meta' : 'control'] });
     await sleep(jitter(15, 50));
+    if (run.assertReplyLocation) await run.assertReplyLocation();
     await page.sendKey('Backspace');
     await sleep(jitter(25, 80));
-    await typeHuman(page, run, prompt);
+    if (run.assertReplyLocation) await run.assertReplyLocation();
+    await typeHuman(page, run, prompt, replacement.insertBreak);
   }
   await focusPrompt(page, run, { clickPrompt: false, expectedPrompt: prompt });
 }
@@ -797,7 +822,7 @@ async function clickSendImpl(page, run, { submitReadyTimeoutMs = 180_000, assert
     // before it.
     await run.recordDispatchPossible();
     run.throwIfStopRequested();
-    const submitted = await page.eval(`(() => {
+    const submitted = await page.eval(`(() => {${await replyLocationCheck(page, run)}
         ${buildFindChatGptPromptScript(page.selectors.promptTextarea, { defineVisible: true })}
         const disabled = (n) => !!n.disabled || String(n.getAttribute('aria-disabled') || '').toLowerCase() === 'true';
         const prompt = findChatGptPrompt();
@@ -818,6 +843,7 @@ async function clickSendImpl(page, run, { submitReadyTimeoutMs = 180_000, assert
         form.requestSubmit(submitBtn);
         return true;
       })()`);
+    if (submitted?.error === 'conversation_scope_mismatch') throw new Error('conversation_scope_mismatch');
     if (submitted?.error === 'chat_surface_activation_failed') throw chatSurfaceActivationError(submitted.chatSurface);
     lastSendDebug = {
       ...lastSendDebug,
@@ -881,7 +907,7 @@ async function clickSendImpl(page, run, { submitReadyTimeoutMs = 180_000, assert
     run.throwIfStopRequested();
     await run.recordDispatchPossible();
     run.throwIfStopRequested();
-    const submitAttempt = await page.eval(`(() => {
+    const submitAttempt = await page.eval(`(() => {${await replyLocationCheck(page, run)}
         ${buildFindChatGptPromptScript(page.selectors.promptTextarea, { defineVisible: true })}
         const disabled = (n) => !!n.disabled || String(n.getAttribute('aria-disabled') || '').toLowerCase() === 'true';
         const prompt = findChatGptPrompt() || document.activeElement;
@@ -905,6 +931,7 @@ async function clickSendImpl(page, run, { submitReadyTimeoutMs = 180_000, assert
         }
         return false;
       })()`);
+    if (submitAttempt?.error === 'conversation_scope_mismatch') throw new Error('conversation_scope_mismatch');
     if (submitAttempt?.error === 'chat_surface_activation_failed') throw chatSurfaceActivationError(submitAttempt.chatSurface);
     lastSendDebug = {
       ...lastSendDebug,
@@ -1025,6 +1052,9 @@ async function attachFilesImpl(page, run, files, diagnostics) {
     const mimeMap = { '.md': 'text/markdown', '.txt': 'text/plain', '.json': 'application/json', '.csv': 'text/csv', '.pdf': 'application/pdf', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.svg': 'image/svg+xml' };
     const mime = mimeMap[ext] || 'application/octet-stream';
     diagnostics.inputs[index] = { name, bytes: buf.length, sha256: crypto.createHash('sha256').update(buf).digest('hex') };
+    if (run.expectedAttachmentHashes && run.expectedAttachmentHashes[index] !== diagnostics.inputs[index].sha256) {
+      throw new Error('attachment_changed');
+    }
     return { name, mime, data: buf.toString('base64') };
   }));
 
@@ -1048,14 +1078,7 @@ async function attachFilesImpl(page, run, files, diagnostics) {
   // React's synthetic event system accepts, unlike CDP setFileInputFiles which
   // creates filesystem-backed Files that ChatGPT's handlers reject.
   diagnostics.stage = 'inject_files';
-  let locationCheck = '';
-  if (run.assertReplyLocation) {
-    const current = await page.getUrl();
-    await run.assertReplyLocation(current);
-    const url = new URL(current);
-    locationCheck = `if (location.origin + location.pathname !== ${JSON.stringify(url.origin + url.pathname)}) return { moved: true };`;
-  }
-  const injected = await page.eval(`(async () => {${locationCheck}
+  const injected = await page.eval(`(async () => {${await replyLocationCheck(page, run)}
       const fileData = ${JSON.stringify(fileData)};
       const dt = new DataTransfer();
       for (const { name, mime, data } of fileData) {
@@ -1094,7 +1117,7 @@ async function attachFilesImpl(page, run, files, diagnostics) {
         totalInputCount: inputs.length
       };
     })()`, { captureExceptions: true });
-  if (injected?.moved) throw new Error('conversation_scope_mismatch');
+  if (injected?.error === 'conversation_scope_mismatch') throw new Error('conversation_scope_mismatch');
   await run.progress({
     attachmentDebug: {
       stage: 'inject_files',
@@ -1109,6 +1132,8 @@ async function attachFilesImpl(page, run, files, diagnostics) {
 
   // Fallback to CDP setFileInputFiles if Blob injection didn't find an input
   if (!injected?.ok) {
+    // CDP would reopen the path after the bytes were checked.
+    if (run.expectedAttachmentHashes) throw new Error('attachment_input_unavailable');
     const sawFileInput =
       attachOpen?.action === 'file_input_ready' ||
       Number(injected?.localInputCount || 0) > 0 ||

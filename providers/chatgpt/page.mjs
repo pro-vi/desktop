@@ -359,6 +359,7 @@ export function chatGptStepRun(ctx) {
     set preSendStopToken(value) { ctx.submission.preSendStopToken = value; },
     throwIfStopRequested: ctx.throwIfStopRequested,
     assertReplyLocation: ctx.options?.expectedConversationUrl ? ctx.assertPageScope : null,
+    expectedAttachmentHashes: ctx.options?.expectedAttachmentHashes,
     progress: ctx.emitProgress,
     recordDispatchPossible: ctx.submission?.recordDispatchPossible,
     recordSubmissionObserved: ctx.submission?.recordSubmissionObserved

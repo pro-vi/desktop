@@ -1,6 +1,7 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { parseContextSelections, readContextSelection, selectionError } from './context-selections.mjs';
+import { assertPublicPath, parseContextSelections, readContextSelection, selectionError } from './context-selections.mjs';
 import { endOffset } from './transcript-query.mjs';
 
 const IGNORE_DIRS = new Set([
@@ -122,9 +123,10 @@ function contextPriorityScore(filePath) {
   return score;
 }
 
-async function readSample(filePath, maxBytes) {
+async function readSample(filePath, maxBytes, selectedIds) {
   const fh = await fs.open(filePath, 'r');
   try {
+    if (selectedIds.size && selectedIds.has(fileId(await fh.stat()))) throw selectionError('also_included_whole');
     const buf = Buffer.alloc(Math.max(1, maxBytes));
     const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
     return buf.subarray(0, bytesRead);
@@ -135,6 +137,33 @@ async function readSample(filePath, maxBytes) {
 
 function fileId(stat) {
   return stat.dev + ':' + stat.ino;
+}
+
+// Uploads can wait behind another run. Bind the approved bytes to the
+// replay, so the browser can reject a replacement without uploading it.
+async function attachmentHashes(paths, selectedIds) {
+  const hashes = [];
+  for (const file of paths) {
+    try {
+      const resolved = await fs.realpath(file);
+      assertPublicPath(resolved);
+      const handle = await fs.open(resolved, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+      try {
+        const stat = await handle.stat();
+        if (!stat.isFile()) throw new Error('attachment_unreadable');
+        if (selectedIds.has(fileId(stat))) throw selectionError('also_included_whole');
+        const hash = createHash('sha256');
+        for await (const bytes of handle.createReadStream({ autoClose: false })) hash.update(bytes);
+        hashes.push(hash.digest('hex'));
+      } finally {
+        await handle.close();
+      }
+    } catch (error) {
+      if (error.message === 'invalid_context_selection') throw error;
+      throw new Error('attachment_unreadable');
+    }
+  }
+  return hashes;
 }
 
 async function assertExistingFileList(paths, { errorName, cwd = process.cwd() } = {}) {
@@ -267,6 +296,7 @@ export async function prepareQueryContext({
   attachments = [],
   contextPaths = [],
   contextSelections,
+  pinAttachments = false,
   cwd = process.cwd(),
   maxContextChars = 110_000,
   maxFiles = 80,
@@ -286,6 +316,12 @@ export async function prepareQueryContext({
   const selections = contextSelections === undefined ? [] :
     parseContextSelections(contextSelections, Math.min(CONTEXT_LIMIT_CAPS.maxContextInlineFiles, maxInlineFiles, maxFiles));
   const wholeFileIds = await assertExistingFileList(explicitAttachments, { errorName: 'missing_attachment_path', cwd });
+  const selectedIds = new Set();
+  const uploads = async paths => ({
+    attachments: paths,
+    ...((pinAttachments || selections.length) && paths.length
+      ? { attachmentHashes: await attachmentHashes(paths, selectedIds) } : {})
+  });
   if (!inputs.length && !selections.length && !basePrefix) {
     const context = {
       roots: [],
@@ -305,7 +341,7 @@ export async function prepareQueryContext({
     });
     return {
       prompt: basePrompt,
-      attachments: explicitAttachments,
+      ...await uploads(explicitAttachments),
       context
     };
   }
@@ -379,11 +415,12 @@ export async function prepareQueryContext({
         index: file.index, sections: file.sections
       });
       if (selected.stat && wholeFileIds.has(fileId(selected.stat))) throw selectionError('also_included_whole', file.index);
+      if (selected.stat) selectedIds.add(fileId(selected.stat));
       named = path.basename(file.absPath) + ' (' + selected.label + ')';
       file.size = selected.stat?.size ?? 0;
     } else {
       try {
-        sample = await readSample(file.absPath, Math.min(file.size || maxFileChars, maxFileChars));
+        sample = await readSample(file.absPath, Math.min(file.size || maxFileChars, maxFileChars), selectedIds);
       } catch (error) {
         if (isMissingPathError(error)) {
           omitted.push({ path: named, reason: 'vanished' });
@@ -482,7 +519,7 @@ export async function prepareQueryContext({
 
   return {
     prompt: parts.filter(Boolean).join('\n\n').trim(),
-    attachments: Array.from(new Set(attachedFiles.map((item) => path.resolve(item.path)))),
+    ...await uploads(Array.from(new Set(attachedFiles.map((item) => path.resolve(item.path))))),
     context
   };
 }

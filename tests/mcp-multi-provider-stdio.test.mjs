@@ -126,6 +126,8 @@ test('MCP replies use a run ID as the sole destination, including in detached mo
 test('MCP sends selected context only over routes that understand required selections', async t => {
   const ok = async () => ({ body: { ok: true, runId: 'record', result: { text: 'Done' } } });
   const stub = await startStubDesktop(t, {
+    'POST /query': ok,
+    'POST /research': ok,
     'POST /query/compose': async args => args.body.key === 'old'
       ? { status: 404, body: { error: 'not_found' } } : ok(),
     'POST /research/compose': ok
@@ -151,6 +153,12 @@ test('MCP sends selected context only over routes that understand required selec
   assert.match(refused.content[0].text, /restart/i);
   assert.equal(stub.received.length, 3);
   assert.ok(stub.received.every(r => r.path.endsWith('/compose')));
+  assert.doesNotMatch(refused.content[0].text, /lost its connection/);
+  for (const tool of ['agentify_query', 'agentify_research']) {
+    const answer = await client.callTool({ name: tool, arguments: { prompt: 'Plain prompt' } });
+    assert.equal(answer.isError || false, false);
+    assert.equal(stub.received.at(-1).path, '/' + tool.slice(9));
+  }
 });
 
 test('MCP reads one verified slice of an answer and rejects incompatible or mismatched replies', async t => {

@@ -161,9 +161,8 @@ export function createQueryRoutes({
       reserveOperationScopes({ heldScopes, scopes: initialScopes, operation: op });
       let detachedResearchStarted = false;
       try {
-        const prepared = body.contextSelections === undefined ? null : await prepareRunContext({
-          stateDir, body, prompt, attachments, contextPaths, bundleName
-        });
+        const inputs = { body, prompt, attachments, contextPaths, bundleName, timeoutMs };
+        const prepared = body.contextSelections === undefined ? null : await prepareRunContext({ stateDir, ...inputs });
         const researchPersistPatch = chatGptTabMetaPatch({
           projectUrl: trimOrNull(body.projectUrl),
           modeIntent: trimOrNull(body.modeIntent) ? modeIntent : null
@@ -185,12 +184,7 @@ export function createQueryRoutes({
           promptPreview: op.promptPreview,
           startedAt: op.startedAt,
           logicalRequest: logicalResearchRequest({
-            body,
-            prompt,
-            attachments,
-            contextPaths,
-            bundleName,
-            timeoutMs,
+            ...inputs,
             source,
             projectUrl,
             modeIntent
@@ -253,14 +247,8 @@ export function createQueryRoutes({
           const { packed } = await packRunContext({
             prepared,
             stateDir,
-            body,
-            prompt,
-            promptPrefix: '',
-            attachments,
-            contextPaths,
-            bundleName,
+            ...inputs,
             vendorId: 'chatgpt',
-            timeoutMs,
             kind: 'research',
             opId: op.id,
             tabId,
@@ -287,6 +275,7 @@ export function createQueryRoutes({
               controller,
               prompt: packed.prompt,
               attachments: packed.attachments,
+              attachmentHashes: packed.attachmentHashes,
               timeoutMs,
               outDir: outputDir,
               existingConversationUrl: savedConversationUrl || null,
@@ -474,15 +463,24 @@ export function createQueryRoutes({
         scope
       };
       const heldScopes = new Set();
-      reserveOperationScopes({ heldScopes, scopes: initialScopes, operation: op });
+      // A second key can submit the same ID before the first tab opens
+      // and its record becomes visible to runStore.get.
+      const idScope = requestedRunId && 'run:' + requestedRunId;
+      try {
+        reserveOperationScopes({ heldScopes, scopes: idScope ? [idScope, ...initialScopes] : initialScopes, operation: op });
+      } catch (error) {
+        if (idScope && error.data?.scope === idScope) throw new Error('run_id_conflict');
+        throw error;
+      }
       let tabId = null;
       let runCreated = false;
       let detachedQueryStarted = false;
       try {
         // Required selections must be complete before opening a provider tab.
         // Keep those exact bytes through queueing and replay.
-        const prepared = body.contextSelections === undefined ? null : await prepareRunContext({
-          stateDir, body, prompt, promptPrefix, attachments, contextPaths, bundleName, vendorId: effectiveVendorId
+        const inputs = { body, prompt, promptPrefix, attachments, contextPaths, bundleName, timeoutMs };
+        const prepared = body.contextSelections === undefined && !body.replyToRunId ? null : await prepareRunContext({
+          stateDir, ...inputs, vendorId: effectiveVendorId
         });
         const resolutionBody = {
           ...body,
@@ -521,7 +519,7 @@ export function createQueryRoutes({
           modeIntent: modeIntent || null,
           modelIntent: modelIntent || null,
           conversationUrl: savedConversationUrl || null,
-          persistKeyLocation: persistKeyLocationForRun
+          persistKeyLocation: persistKeyLocationForRun && !body.replyToRunId
         };
         // Set active query before the durable disk write so /status reflects
         // in-flight queries without waiting for run-record persistence.
@@ -545,13 +543,7 @@ export function createQueryRoutes({
           promptPreview: op.promptPreview,
           startedAt: op.startedAt,
           logicalRequest: logicalQueryRequest({
-            body,
-            prompt,
-            promptPrefix,
-            attachments,
-            contextPaths,
-            bundleName,
-            timeoutMs,
+            ...inputs,
             source,
             fireAndForget,
             chatUrl: entryTarget?.chatUrl || null,
@@ -568,14 +560,8 @@ export function createQueryRoutes({
           const { packed, effectiveBudget, bundle } = await packRunContext({
             prepared,
             stateDir,
-            body,
-            prompt,
-            promptPrefix,
-            attachments,
-            contextPaths,
-            bundleName,
+            ...inputs,
             vendorId: tabMeta?.vendorId || 'chatgpt',
-            timeoutMs,
             kind: 'query',
             opId: op.id,
             tabId,
@@ -592,6 +578,7 @@ export function createQueryRoutes({
             isChatGpt,
             prompt: packed.prompt,
             attachments: packed.attachments,
+            attachmentHashes: packed.attachmentHashes,
             timeoutMs,
             imageGeneration,
             maxImages: body.maxImages,

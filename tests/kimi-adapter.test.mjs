@@ -787,6 +787,68 @@ test('a refused draft\'s files are removed inside the composer\'s attachment are
   assert.deepEqual(meta.draftAttachmentsRemoved, ['doc_01_passport PDF 152.7 KB', 'probe-notes DOCX 933 Bytes']);
 });
 
+test('a run reply cannot remove an attachment from a different Kimi chat', async () => {
+  const { state, page, ask } = makeKimi({ history: [user('first'), answer('reply')], chips: ['draft.txt'] });
+  const move = page.moveMouse;
+  page.moveMouse = async (x, y) => {
+    await move(x, y);
+    if (page.moves.length === 2) page.url = CHAT_COM;
+  };
+  await assert.rejects(ask({ chatUrl: CHAT_AI, expectedConversationUrl: CHAT_AI }), { code: 'conversation_scope_mismatch' });
+  assert.equal(page.url, CHAT_COM);
+  assert.deepEqual(state.chips, ['draft.txt']);
+  assert.equal(state.sent, 0);
+});
+
+test('a run reply rejects a Kimi answer captured after switching to another chat and back', async () => {
+  const { state, page, ask } = makeKimi({ history: [user('first'), answer('reply')] });
+  let stable = true;
+  let observe;
+  page.beginNavigationGuard = async check => {
+    observe = url => { if (!check(url)) stable = false; };
+    return { isStable: () => stable, dispose: async () => {} };
+  };
+  const evaluate = page.evaluate;
+  page.evaluate = async js => {
+    if (!js.includes('function captureAnswer(')) return evaluate(js);
+    const target = state.turns;
+    page.url = CHAT_COM;
+    observe(page.url);
+    state.turns = [user('other'), answer('different')];
+    try {
+      return await evaluate(js);
+    } finally {
+      state.turns = target;
+      page.url = CHAT_AI;
+      observe(page.url);
+    }
+  };
+  await assert.rejects(ask({ chatUrl: CHAT_AI, expectedConversationUrl: CHAT_AI }), { code: 'conversation_scope_mismatch' });
+  assert.equal(stable, false);
+  assert.equal(page.url, CHAT_AI);
+  assert.equal(state.sent, 1);
+});
+
+test('a changed attachment cannot go out with a queued Kimi reply', async t => {
+  const { createHash } = await import('node:crypto');
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'kimi-upload-'));
+  t.after(() => fs.rm(folder, { recursive: true, force: true }));
+  const file = path.join(folder, 'item.md');
+  const approved = 'approved bytes';
+  await fs.writeFile(file, 'different bytes');
+  const { state, ask } = makeKimi({ history: [user('first'), answer('previous')] });
+  const args = {
+    chatUrl: CHAT_AI, expectedConversationUrl: CHAT_AI,
+    attachments: [file], expectedAttachmentHashes: [createHash('sha256').update(approved).digest('hex')]
+  };
+  await assert.rejects(ask(args), /attachment_changed/);
+  nothingSent(state);
+  assert.deepEqual(state.chips, []);
+  await fs.writeFile(file, approved);
+  await ask(args);
+  assert.equal(state.sent, 1);
+});
+
 test('a draft file that cannot be removed, or that comes back while typing, stops the send', async () => {
   const stuck = makeKimi({ chips: ['old-draft PDF 1 KB'] });
   // A pointer that never rests on the chip leaves its delete control inert.

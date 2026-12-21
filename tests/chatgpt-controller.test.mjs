@@ -6670,6 +6670,57 @@ for (const [name, options] of [
   });
 }
 
+test('a reply rechecks the page inside the editor transaction before replacing a draft', async () => {
+  const { typePrompt } = await import('../providers/chatgpt/send.mjs');
+  for (const moved of [false, true]) {
+    const target = new URL('https://chatgpt.com/c/target');
+    const other = new URL('https://chatgpt.com/c/other');
+    const page = composerInputPage({ nativeComposer: true });
+    const evaluate = page.evaluate;
+    page.getUrl = async () => target.href;
+    page.evaluate = js => {
+      // The browser changes routes after the host check but before the script runs.
+      const current = moved && js.includes('const replacement = "Answer"') ? other : target;
+      return evaluate('const location = ' + JSON.stringify({ origin: current.origin, pathname: current.pathname }) + ';\n' + js);
+    };
+    const { chatPage } = composerInputController(page);
+    const action = typePrompt(chatPage, {
+      throwIfStopRequested() {}, progress() {}, assertReplyLocation: url => { if (url) assert.equal(url, target.href); }
+    }, 'Answer');
+    if (moved) {
+      await assert.rejects(action, /conversation_scope_mismatch/);
+      assert.equal(page.nativeReplacements.length, 0);
+      assert.equal(page.draft, 'Old draft from another request');
+    } else {
+      await action;
+      assert.deepEqual(page.nativeReplacements, ['Answer']);
+    }
+  }
+});
+
+test('ChatGPT checks the attachment bytes before opening the upload picker', async t => {
+  const { attachFiles } = await import('../providers/chatgpt/send.mjs');
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-pinned-upload-'));
+  t.after(() => fs.rm(folder, { recursive: true, force: true }));
+  const file = path.join(folder, 'attachment.txt');
+  const original = 'original attachment';
+  await fs.writeFile(file, original);
+  const hashes = [crypto.createHash('sha256').update(original).digest('hex')];
+  let attempts = 0;
+  const page = {
+    selectors: {}, runCompatibilityCapability: (_capability, run) => run(),
+    eval: async () => { attempts++; throw new Error('fixture_picker_reached'); }
+  };
+  const attach = () => attachFiles(page, {
+    expectedAttachmentHashes: hashes, progress: async () => {}, throwIfStopRequested() {}
+  }, [file]);
+  await assert.rejects(attach(), /fixture_picker_reached/);
+  assert.equal(attempts, 1);
+  await fs.writeFile(file, 'different contents!');
+  await assert.rejects(attach(), /attachment_changed/);
+  assert.equal(attempts, 1);
+});
+
 test('chatgpt-controller: prompt replacement clicks inside the viewport and refocuses the current editor', async () => {
   const page = composerInputPage({ remountOnClick: true });
   await assert.rejects(composerInputController(page).send({ text: 'The intended request' }), /reached_send_boundary/);

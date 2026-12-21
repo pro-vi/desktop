@@ -93,10 +93,16 @@ function resolveLocalPaths(items) {
 }
 
 const contextSelectionsSchema = z.array(contextSelectionSchema).min(1).max(CONTEXT_LIMIT_CAPS.maxContextInlineFiles)
-  .optional().describe('Required excerpts. Give each path one selector: 1-based startLine and optional inclusive endLine, exact Markdown section heading, or Git diff (head includes staged and unstaged changes).');
+  .optional().describe('Repeat a path for separate excerpts. Each entry needs 1-based startLine with optional inclusive endLine, an exact Markdown section heading, or Git diff (head includes staged and unstaged changes).');
 
 function resolveSelections(items) {
   return items?.map(item => ({ ...item, path: path.resolve(item.path) }));
+}
+
+function requestPrompt(request) {
+  const { body, path } = request;
+  if (!body.contextSelections && !body.replyToRunId) return requestJson(request);
+  return requestJson({ ...request, path: path + '/compose' });
 }
 
 function rethrowComposeError(error) {
@@ -1129,10 +1135,10 @@ registerTool(
     }
     const conn = await getConn();
     const runId = crypto.randomUUID();
-    const data = await requestJson({
+    const data = await requestPrompt({
       ...conn,
       method: 'POST',
-      path: contextSelections || replyToRunId ? '/query/compose' : '/query',
+      path: '/query',
       body: {
         source: 'mcp',
         runId,
@@ -1164,7 +1170,8 @@ registerTool(
         timeoutMs: timeoutMs || 10 * 60_000,
         fireAndForget: fireAndForget || undefined
       }
-    }).catch((error) => rethrowQueryTransport(error, { tool: 'agentify_query', runId })).catch(rethrowRunError).catch(rethrowComposeError);
+    }).catch((error) => rethrowQueryTransport(error, { tool: 'agentify_query', runId }))
+      .catch(rethrowRunError).catch(rethrowComposeError);
     if (data.async) {
       const structuredContent = asyncQueryStructuredContent(data);
       const content = [{ type: 'text', text: `Query submitted. runId=${structuredContent.runId || ''}. Next: call agentify_wait_run with this runId for proven completion. Use agentify_get_run only for a non-blocking snapshot.` }];
@@ -1234,10 +1241,10 @@ registerTool(
     const resolvedAttachments = resolveLocalPaths(attachments || []);
     const resolvedContextPaths = resolveLocalPaths(contextPaths || []);
     const conn = await getConn();
-    const data = await requestJson({
+    const data = await requestPrompt({
       ...conn,
       method: 'POST',
-      path: contextSelections ? '/research/compose' : '/research',
+      path: '/research',
       body: {
         source: 'mcp',
         tabId,

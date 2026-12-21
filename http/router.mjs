@@ -81,6 +81,7 @@ function mapErrorToHttp(error) {
     'picker_confirmation_failed',
     'conversation_scope_mismatch',
     'conversation_changed',
+    'attachment_changed',
     'retry_not_safe_to_resend',
     'retry_submission_uncertain'
   ].includes(msg)) {

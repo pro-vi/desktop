@@ -232,7 +232,7 @@ export function createKimiAdapter({ profile = kimiProfile } = {}) {
     const send = requireSend(await readSend(ctx));
     ctx.throwIfStopRequested();
     ctx.assertAttemptActive();
-    await ctx.clickRect(send.rect, ctx.options?.expectedConversationUrl ? ctx.assertPageScope : undefined);
+    await ctx.clickRect(send.rect);
     // Only the new user turn or a stop control proves the send: a composer can
     // empty for a moment and refill when Kimi refuses.
     const state = await waitUntil(ctx, () => pollTurnState(ctx, baseline), (value) => value.submissionObserved || value.refusalNotice, ctx.timings.sendAckMs);
