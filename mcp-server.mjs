@@ -93,7 +93,19 @@ function resolveLocalPaths(items) {
 }
 
 const contextSelectionsSchema = z.array(contextSelectionSchema).min(1).max(CONTEXT_LIMIT_CAPS.maxContextInlineFiles)
-  .optional().describe('Required excerpts. Repeat paths as needed. Use startLine and optional endLine (1-based inclusive), an exact Markdown section heading, or a Git diff. Choose "head" for staged and unstaged changes together.');
+  .describe('Repeat paths for multiple excerpts. Use 1-based inclusive lines, an exact Markdown heading, or Git diff. "head" includes staged and unstaged changes.');
+
+// Earlier MCP servers discard unknown arguments but require a string
+// prompt. Keep the text inside the required operation so such a server
+// cannot send it to a default chat or without the requested excerpts.
+const queryPrompt = z.union([z.string(), z.object({
+  text: z.string().min(1),
+  replyToRunId: z.string().min(1).optional().describe('Append to the verified chat. Omit key, model, tabId, URLs and liveSourceId.'),
+  contextSelections: contextSelectionsSchema.optional()
+}).strict().refine(p => p.replyToRunId || p.contextSelections)]);
+const researchPrompt = z.union([z.string(), z.object({
+  text: z.string().min(1), contextSelections: contextSelectionsSchema
+}).strict()]);
 
 function resolveSelections(items) {
   return items?.map(item => ({ ...item, path: path.resolve(item.path) }));
@@ -1066,7 +1078,6 @@ registerTool(
       tabId: z.string().optional(),
       key: z.string().optional().describe('Stable tab key. Created if absent.'),
       chatUrl: z.string().optional().describe('Continue a ChatGPT, Gemini or Kimi chat. ChatGPT also accepts share links. Overrides defaults. Omit projectUrl.'),
-      replyToRunId: z.string().min(1).optional().describe('Append new input at the end of a verified run’s chat. Omit key, model, tabId, URLs and liveSourceId.'),
       liveSourceId: z.string().regex(LIBRARY_LOCAL_ID_PATTERN).optional().describe('Verify a tracked source. Also pass sourceKey as key and conversationUrl as chatUrl.'),
       projectUrl: z.string().optional().describe('ChatGPT project URL.'),
       modeIntent: z.string().optional().describe('ChatGPT modes include extended-pro, thinking, instant, none. Gemini has fast, thinking, pro, deeper, code. Kimi has instant, k2.8-preview, k3, k3.1-pro.'),
@@ -1075,11 +1086,10 @@ registerTool(
       surface: z.enum(['chat', 'work']).optional().describe('ChatGPT only.'),
       fast: z.boolean().optional().describe('ChatGPT Fast. True requires support. False without a control is unverified.'),
       bundleName: z.string().optional().describe('Saved context bundle.'),
-      prompt: z.string(),
+      prompt: queryPrompt,
       promptPrefix: z.string().optional().describe('Before context and prompt.'),
       attachments: z.array(z.string()).optional().describe('Local files to upload.'),
       contextPaths: z.array(z.string()).optional().describe('Pack files or folders. May include binary uploads.'),
-      contextSelections: contextSelectionsSchema,
       maxContextChars: z.number().optional().describe(`Inline budget, cap ${CONTEXT_LIMIT_CAPS.maxContextChars}.`),
       maxContextFiles: z.number().optional().describe(`Scan limit, cap ${CONTEXT_LIMIT_CAPS.maxContextFiles}.`),
       maxContextFileChars: z.number().optional().describe(`Per file, cap ${CONTEXT_LIMIT_CAPS.maxContextFileChars}. Raises default chunk count to fit.`),
@@ -1096,7 +1106,6 @@ registerTool(
     tabId,
     key,
     chatUrl,
-    replyToRunId,
     liveSourceId,
     projectUrl,
     modeIntent,
@@ -1105,11 +1114,10 @@ registerTool(
     surface,
     fast,
     bundleName,
-    prompt,
+    prompt: input,
     promptPrefix,
     attachments,
     contextPaths,
-    contextSelections,
     maxContextChars,
     maxContextFiles,
     maxContextFileChars,
@@ -1120,6 +1128,7 @@ registerTool(
     timeoutMs,
     fireAndForget
   }) => {
+    const { text: prompt, replyToRunId, contextSelections } = typeof input === 'string' ? { text: input } : input;
     const resolvedAttachments = resolveLocalPaths(attachments || []);
     const resolvedContextPaths = resolveLocalPaths(contextPaths || []);
     if (replyToRunId !== undefined && (replyToRunId !== replyToRunId.trim() ||
@@ -1229,14 +1238,14 @@ registerTool(
       key: z.string().optional().describe('Stable ChatGPT tab key.'),
       projectUrl: z.string().optional().describe('ChatGPT project URL.'),
       bundleName: z.string().optional().describe('Saved context bundle.'),
-      prompt: z.string(),
+      prompt: researchPrompt,
       attachments: z.array(z.string()).optional().describe('Local files to upload.'),
       contextPaths: z.array(z.string()).optional().describe('Pack files or folders. May include binary uploads.'),
-      contextSelections: contextSelectionsSchema,
       timeoutMs: z.number().optional().describe('Soft deadline. Work can continue.')
     }).strict()
   },
-  async ({ tabId, key, projectUrl, bundleName, prompt, attachments, contextPaths, contextSelections, timeoutMs }) => {
+  async ({ tabId, key, projectUrl, bundleName, prompt: input, attachments, contextPaths, timeoutMs }) => {
+    const { text: prompt, contextSelections } = typeof input === 'string' ? { text: input } : input;
     const resolvedAttachments = resolveLocalPaths(attachments || []);
     const resolvedContextPaths = resolveLocalPaths(contextPaths || []);
     const conn = await getConn();
@@ -2074,7 +2083,7 @@ registerTool(
     description: [
       'Newest runs first. Counts cover all matches. Repeat filters with cursor=nextCursor. Use detail for full summaries.',
       enabledTools.has('agentify_get_run') && 'Read the saved answer with agentify_get_run({runId,answerOnly:true}).',
-      enabledTools.has('agentify_query') && 'Send a follow-up with agentify_query({replyToRunId:runId,prompt}).',
+      enabledTools.has('agentify_query') && 'Follow up with agentify_query({prompt:{text,replyToRunId:runId}}).',
       enabledTools.has('agentify_query_transcript') && 'Read chat context with agentify_query_transcript({chatUrl,profileScopeId}).'
     ].filter(Boolean).join(' '),
     inputSchema: z.object({

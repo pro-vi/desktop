@@ -8159,6 +8159,7 @@ test('selected context is required before dispatch and only the chosen lines ent
   assert.equal((await send({ contextSelections: [{ path: file, section: 'no such heading' }] }, '/research/compose')).res.status, 400);
   for (const pth of ['/query/compose', '/research/compose']) {
     assert.equal((await send({ prompt: 'p'.repeat(200_000) }, pth)).data.error, 'prompt_too_large');
+    assert.equal((await send({ prompt: { text: 'Nested', replyToRunId: 'wrong' } }, pth)).res.status, 400);
   }
   assert.equal(requests.length, 0);
   assert.equal((await api.server.listRuns()).length, 0);

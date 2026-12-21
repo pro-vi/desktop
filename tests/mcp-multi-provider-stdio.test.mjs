@@ -102,14 +102,15 @@ test('MCP replies use a run ID as the sole destination, including in detached mo
     'POST /query/compose': async ({ body }) => ({ body: { ok: true, async: true, runId: body.runId } })
   });
   const client = await connectMcp(t, { ...stub, profile: 'core' });
-  const reply = extra => client.callTool({
+  const reply = ({ replyToRunId = 'saved', ...extra }) => client.callTool({
     name: 'agentify_query', arguments: {
-      prompt: 'Follow up', fireAndForget: true, replyToRunId: 'saved', modeIntent: 'thinking', ...extra
+      prompt: { text: 'Follow up', replyToRunId }, fireAndForget: true, modeIntent: 'thinking', ...extra
     }
   });
   const sent = await reply({ attachments: ['receipt.pdf'] });
   assert.equal(sent.isError || false, false);
   const { body } = stub.received[0];
+  assert.equal(body.prompt, 'Follow up');
   assert.equal(body.replyToRunId, 'saved');
   assert.equal(body.runId, sent.structuredContent.runId);
   assert.notEqual(body.runId, body.replyToRunId);
@@ -120,6 +121,14 @@ test('MCP replies use a run ID as the sole destination, including in detached mo
     assert.equal((await reply({ [key]: 'other' })).isError, true, key);
   }
   assert.equal((await reply({ replyToRunId: ' ' })).isError, true);
+  for (const args of [
+    { prompt: 'Follow up', replyToRunId: 'saved' },
+    { prompt: { text: 'Follow up', replyToRun: 'saved' } },
+    { prompt: { text: 'Follow up' } },
+    { prompt: { text: 'Follow up', replyToRunId: 'saved' }, contextSelections: [] }
+  ]) {
+    assert.equal((await client.callTool({ name: 'agentify_query', arguments: args })).isError, true);
+  }
   assert.equal(stub.received.length, 1);
 });
 
@@ -137,12 +146,14 @@ test('MCP sends selected context only over routes that understand required selec
     { path: 'a.md', section: 'Refinement' }, { path: 'a.md', startLine: 3, endLine: 4 },
     { path: 'b.txt', diff: 'staged' }
   ];
-  const send = (name, extra) => client.callTool({ name, arguments: { prompt: 'Read', contextSelections: selections, ...extra } });
+  const send = (name, { contextSelections = selections, ...extra } = {}) =>
+    client.callTool({ name, arguments: { prompt: { text: 'Read', contextSelections }, ...extra } });
   for (const tool of ['agentify_query', 'agentify_research']) {
     const answer = await send(tool);
     assert.equal(answer.isError || false, false, tool);
     const got = stub.received.at(-1);
     assert.equal(got.path, '/' + tool.slice(9) + '/compose');
+    assert.equal(got.body.prompt, 'Read');
     assert.deepEqual(got.body.contextSelections, selections.map(s => ({ ...s, path: path.resolve(s.path) })));
   }
   for (const invalid of [[], [{ path: 'a.md', startLine: 0 }], [{ path: 'a.md', section: 'Read', diff: 'head' }]]) {
@@ -155,6 +166,8 @@ test('MCP sends selected context only over routes that understand required selec
   assert.ok(stub.received.every(r => r.path.endsWith('/compose')));
   assert.doesNotMatch(refused.content[0].text, /lost its connection/);
   for (const tool of ['agentify_query', 'agentify_research']) {
+    const flat = await client.callTool({ name: tool, arguments: { prompt: 'Read', contextSelections: selections } });
+    assert.equal(flat.isError, true);
     const answer = await client.callTool({ name: tool, arguments: { prompt: 'Plain prompt' } });
     assert.equal(answer.isError || false, false);
     assert.equal(stub.received.at(-1).path, '/' + tool.slice(9));

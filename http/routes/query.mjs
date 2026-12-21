@@ -46,6 +46,13 @@ import {
 } from '../query-run.mjs';
 import { parseBody, sendJson } from '../router.mjs';
 
+function requestPrompt(body) {
+  const prompt = body?.prompt;
+  if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('missing_prompt');
+  if (prompt.length > 200_000) throw new Error('prompt_too_large');
+  return prompt;
+}
+
 export function createQueryRoutes({
   stateDir, tabs, defaultTabId, vendors, getSettings, transcriptQuery = null, runStore, projectsReady, persistKeyMeta,
   getPersistedKeyMeta, assertChatTarget, assertLiveContinuationTabInventory, requireLiveContinuationBinding, replyTarget,
@@ -116,9 +123,7 @@ export function createQueryRoutes({
       await assertChatTarget(body, url);
       if (parseChatGptRecipient(body?.recipient).kind !== 'chat') throw new Error('recipient_conflict');
       const timeoutMs = researchTimeoutMs(body.timeoutMs, 45 * 60_000);
-      const prompt = String(body.prompt || '');
-      if (!prompt.trim()) throw new Error('missing_prompt');
-      if (prompt.length > 200_000) throw new Error('prompt_too_large');
+      const prompt = requestPrompt(body);
       const source = requestSourceForBody(body);
       const attachments = Array.isArray(body.attachments) ? body.attachments.map(String) : [];
       const contextPaths = Array.isArray(body.contextPaths) ? body.contextPaths.map(String) : [];
@@ -332,9 +337,7 @@ export function createQueryRoutes({
       const recipient = parseChatGptRecipient(body?.recipient);
       if (recipient.kind !== 'chat') throw new Error('recipient_conflict');
       const timeoutMs = positiveIntOr(body.timeoutMs, 10 * 60_000, 30 * 60_000);
-      const prompt = String(body.prompt || '');
-      if (!prompt.trim()) throw new Error('missing_prompt');
-      if (prompt.length > 200_000) throw new Error('prompt_too_large');
+      const prompt = requestPrompt(body);
       const source = requestSourceForBody(body);
       const attachments = Array.isArray(body.attachments) ? body.attachments.map(String) : [];
       const contextPaths = Array.isArray(body.contextPaths) ? body.contextPaths.map(String) : [];
