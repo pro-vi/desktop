@@ -1279,7 +1279,7 @@ export class ProviderCore {
       : null;
     const selectors = this.adapter.selectors || {};
     const inject = async (batch) => {
-      const current = ctx.inputScope ? await this.getUrl() : null;
+      const current = ctx.inputScope || ctx.options.expectedConversationUrl ? await this.getUrl() : null;
       await ctx.assertPageScope(current);
       const url = current ? new URL(current) : null;
       const result = await this.evalScript(injectFiles, {

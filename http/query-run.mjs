@@ -441,6 +441,7 @@ export function createQueryRun({
     effectiveKey = null,
     persistKeyLocationForRun = true,
     replyToRunId = null,
+    selectedContext = false,
     hasLiveContinuation = false,
     liveSourceId = null,
     liveContinuationKey = null,
@@ -450,6 +451,7 @@ export function createQueryRun({
     mapLocationMismatchToLiveError = false
   }) => {
     const targetDocumentUrl = entryTarget?.chatUrl || liveContinuationUrl || savedConversationUrl || null;
+    const guardConversation = !!replyToRunId || (selectedContext && isCanonicalConversationUrl(targetDocumentUrl));
     const effectiveScopeId = liveContinuationSource?.identity?.profileScopeId || profileScopeId || null;
     const execution = await runExclusive(controller, async () => {
       const nonChatTargetChatUrl = !isChatGpt ? (entryTarget?.chatUrl || savedConversationUrl || null) : null;
@@ -461,7 +463,7 @@ export function createQueryRun({
           throw new Error('run_location_mismatch');
         }
       }
-      const prepareLocation = isChatGpt || hasLiveContinuation || replyToRunId;
+      const prepareLocation = isChatGpt || hasLiveContinuation || guardConversation;
       if (prepareLocation && entryTarget && (isChatGpt || typeof controller.prepareChatEntry === 'function')) {
         patchActiveQuery(tabId, {
           phase: entryTarget.kind === 'shared-snapshot' ? 'opening_shared_chat' : 'resuming_conversation'
@@ -487,7 +489,7 @@ export function createQueryRun({
           key: liveContinuationKey || effectiveKey,
           conversationUrl: liveContinuationUrl
         });
-        if (replyToRunId && preSendSource.identity.profileScopeId !== effectiveScopeId) throw liveContinuationError();
+        if (guardConversation && preSendSource.identity.profileScopeId !== effectiveScopeId) throw liveContinuationError();
         if (!liveContinuationSource) {
           assertLiveContinuationTabInventory(preSendSource);
           assertLiveContinuationTab(preSendSource, getTabMeta(tabs, tabId));
@@ -497,7 +499,7 @@ export function createQueryRun({
           ? await controller.getUrl().catch(() => null)
           : null;
         assertLiveContinuationServedRoute(preSendSource, liveContinuationUrl, servedUrl);
-      } else if (replyToRunId) {
+      } else if (guardConversation) {
         const servedUrl = await controller.getUrl?.().catch(() => null);
         if (!servedUrl || scopedConversationKeyFromUrl(servedUrl) !== scopedConversationKeyFromUrl(targetDocumentUrl)) {
           throw new Error('run_location_mismatch');
@@ -526,7 +528,7 @@ export function createQueryRun({
         ...(attachmentHashes ? { expectedAttachmentHashes: attachmentHashes } : {}),
         timeoutMs,
         onProgress: (patch) => {
-          if (replyToRunId && patch?.conversationUrl) {
+          if (guardConversation && patch?.conversationUrl) {
             const { conversationUrl, ...progress } = patch;
             return patchActiveQuery(tabId, progress);
           }
@@ -537,7 +539,7 @@ export function createQueryRun({
         ...(await providerImageArgs({ runId: op.id, tabMeta, imageGeneration, maxImages })),
         ...(!isChatGpt && nonChatTargetChatUrl ? { chatUrl: nonChatTargetChatUrl } : {}),
         ...(effectiveScopeId ? { expectedProfileScopeId: effectiveScopeId } : {}),
-        ...(replyToRunId ? { expectedConversationUrl: targetDocumentUrl } : {}),
+        ...(guardConversation ? { expectedConversationUrl: targetDocumentUrl } : {}),
         modeIntent,
         modelIntent,
         ...(pickerIntent ? {
@@ -550,7 +552,7 @@ export function createQueryRun({
       }));
       noteProviderReturned(op);
       const answerUrl = queryResult?.meta?.conversationUrl;
-      if (replyToRunId) {
+      if (guardConversation) {
         const actual = await controller.getUrl?.().catch(() => null);
         const expected = scopedConversationKeyFromUrl(targetDocumentUrl);
         if (scopedConversationKeyFromUrl(actual) !== expected ||
@@ -975,7 +977,7 @@ export function createQueryRun({
         modeIntent: retryModeIntent,
         modelIntent: originalModelIntent,
         conversationUrl: retryConversationUrl,
-        persistKeyLocation: persistKeyLocationForRun && !replyToRunId,
+        persistKeyLocation: persistKeyLocationForRun && !replyToRunId && !original.logicalRequest?.contextSelections,
         ...(nextKind === 'research'
           ? { researchMeta: defaultResearchMeta({ tabId, outputDir }) }
           : {})
@@ -1023,6 +1025,7 @@ export function createQueryRun({
           effectiveKey,
           persistKeyLocationForRun,
           replyToRunId,
+          selectedContext: !!original.logicalRequest?.contextSelections,
           hasLiveContinuation,
           liveSourceId,
           liveContinuationKey,

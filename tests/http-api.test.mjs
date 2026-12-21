@@ -1339,6 +1339,27 @@ test('two concurrent queries cannot claim one run ID on different tabs', async t
   assert.doesNotMatch(calls[0].prompt, /second row/);
 });
 
+test('a redirected chat URL cannot receive selected file contents', async t => {
+  const { port, events, setObservedUrl } = await startContinuationHttp(t);
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-excerpt-url-'));
+  t.after(() => fs.rm(folder, { recursive: true, force: true }));
+  const file = path.join(folder, 'short.txt');
+  await fs.writeFile(file, 'Row one\nRow two');
+  const body = {
+    key: 'thread-key', chatUrl: 'https://chatgpt.com/c/thread-123', prompt: 'Follow up',
+    contextSelections: [{ path: file, startLine: 2 }]
+  };
+  const post = () => req({ port, token: 'secret', method: 'POST', pth: '/query/compose', body });
+  setObservedUrl('https://chatgpt.com/c/unrelated');
+  const failed = await post();
+  assert.equal(failed.res.status, 409);
+  assert.equal(failed.data.failure.submission, 'not-submitted');
+  assert.equal(events.filter(([kind]) => kind === 'query').length, 0);
+  setObservedUrl(body.chatUrl);
+  assert.equal((await post()).res.status, 200);
+  assert.equal(events.filter(([kind]) => kind === 'query').length, 1);
+});
+
 test('a rejected reply cannot change where the next message on the key goes', async t => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-redirect-progress-'));
   const original = 'https://chatgpt.com/c/original';

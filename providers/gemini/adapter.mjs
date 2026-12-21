@@ -129,6 +129,7 @@ export function createGeminiAdapter({ profile: givenProfile } = {}) {
     attemptOf(ctx).chatUrl = conversationUrl;
     await ctx.emitProgress({ phase: conversationUrl ? 'resuming_conversation' : 'opening_fresh_chat' });
     const currentUrl = await ctx.page.getUrl().catch(() => '');
+    if (ctx.options?.expectedConversationUrl && conversationUrl && conversationUrl === currentUrl) return;
     await ctx.core.navigate(conversationUrl || geminiLocation.freshChatUrl(currentUrl, ctx.options?.expectedProfileScopeId));
   }
 

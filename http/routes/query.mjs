@@ -519,7 +519,7 @@ export function createQueryRoutes({
           modeIntent: modeIntent || null,
           modelIntent: modelIntent || null,
           conversationUrl: savedConversationUrl || null,
-          persistKeyLocation: persistKeyLocationForRun && !body.replyToRunId
+          persistKeyLocation: persistKeyLocationForRun && !prepared
         };
         // Set active query before the durable disk write so /status reflects
         // in-flight queries without waiting for run-record persistence.
@@ -591,6 +591,7 @@ export function createQueryRoutes({
             effectiveKey,
             persistKeyLocationForRun,
             replyToRunId: body.replyToRunId,
+            selectedContext: !!body.contextSelections,
             hasLiveContinuation: hasLiveSourceId,
             liveSourceId,
             liveContinuationKey: effectiveKey,

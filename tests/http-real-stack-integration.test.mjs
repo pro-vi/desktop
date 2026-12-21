@@ -387,6 +387,48 @@ function buildKimiMockPage({ initialUrl = 'https://www.kimi.com/', chatUrl = 'ht
   return { page, state };
 }
 
+for (const vendorId of ['gemini', 'kimi']) {
+  test('a ' + vendorId + ' run reply uses the original page without a duplicate navigation', async t => {
+    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-reply-browser-'));
+    const { page } = vendorId === 'gemini' ? buildGeminiMockPage() : buildKimiMockPage();
+    const controller = await createProviderControllerFactory({ stateDir, timings: FAST_TIMINGS })({
+      tabId: 'tab', vendorId, page, vendorName: vendorId
+    });
+    const key = 'original';
+    const tabs = {
+      listTabs: () => [{ id: 'tab', key, vendorId }],
+      ensureTab: async () => 'tab',
+      getControllerById: () => controller
+    };
+    const server = await startHttpApi({
+      providerTabOperations: createProviderTabOperationLeases(), tabs, vendors: VENDORS,
+      defaultTabId: 'tab', port: 0, token: 'secret', stateDir, serverId: 'run-reply-browser',
+      getSettings: async () => ({ maxQueriesPerMinute: 120, minTabGapMs: 0, minGlobalGapMs: 0 }),
+      getStatus: async () => ({ ok: true })
+    });
+    t.after(() => closeServerAndRemoveState(server, stateDir));
+    const post = (pth, body) => httpJson({ port: server.address().port, pth, body });
+    const first = await post('/query', { key, vendorId, prompt: 'Initial message' });
+    assert.equal(first.status, 200, first.data.error);
+    const target = page.url;
+    const file = path.join(stateDir, 'excerpt.txt');
+    await fs.writeFile(file, 'left out\nselected line\nnot requested\n');
+    const start = page.navigations.length;
+    const next = await post('/query/compose', {
+      replyToRunId: first.data.runId, prompt: 'Follow up', contextSelections: [{ path: file, startLine: 2 }]
+    });
+    assert.equal(next.status, 200, next.data.error);
+    assert.equal(page.url, target);
+    assert.match(next.data.result.text, /selected line/);
+    assert.doesNotMatch(next.data.result.text, /left out|not requested|Initial message/);
+    const list = await post('/runs/list', { answerSearch: 'selected line' });
+    assert.equal(list.data.total, 1);
+    assert.equal(list.data.runs[0].id, next.data.runId);
+    assert.equal(list.data.runs[0].conversationUrl, target);
+    assert.ok(page.navigations.length - start <= 1, 'duplicate navigations: ' + (page.navigations.length - start));
+  });
+}
+
 test('http-real-stack-integration: real HTTP -> createProviderControllerFactory -> TabManager -> ProviderCore -> Gemini, Kimi, and ChatGPT adapters', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-real-stack-'));
 
