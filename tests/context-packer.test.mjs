@@ -73,7 +73,7 @@ test('Git selections cannot run named filters, including names that look like at
 });
 
 test('different selections from one Markdown file read its contents once per query', async t => {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-headings-'));
+  const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-headings-')));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'notes.md');
   await fs.writeFile(file, '# First\ninitial\n# Second\nnext\n# Third\nunrelated');
