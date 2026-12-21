@@ -48,7 +48,7 @@ import { parseBody, sendJson } from '../router.mjs';
 
 export function createQueryRoutes({
   stateDir, tabs, defaultTabId, vendors, getSettings, transcriptQuery = null, runStore, projectsReady, persistKeyMeta,
-  getPersistedKeyMeta, assertChatTarget, assertLiveContinuationTabInventory, requireLiveContinuationBinding,
+  getPersistedKeyMeta, assertChatTarget, assertLiveContinuationTabInventory, requireLiveContinuationBinding, replyTarget,
   publishRunTranscript, awaitRunTranscriptTerminal, persistKeyLocation, markRunStatusUnconfirmed, runsReady,
   createRunRecord, patchRunRecord, runSubmissionRecorder, runRecordForId, activeQueries, outcomeFromError, throwRunFailure,
   durableRunFinalizeFromOutcome, ensureRunLocation, assertResearchTab, executeAndFinalizeQueryRun,
@@ -111,6 +111,7 @@ export function createQueryRoutes({
       await projectsReady;
       await runsReady;
       const body = await parseBody(req, { maxBytes: 5_000_000 });
+      if (body?.replyToRunId !== undefined) throw new Error('selector_conflict');
       if (url.pathname === '/research/compose' && body?.contextSelections === undefined) throw selectionError('missing_selection');
       await assertChatTarget(body, url);
       if (parseChatGptRecipient(body?.recipient).kind !== 'chat') throw new Error('recipient_conflict');
@@ -330,7 +331,15 @@ export function createQueryRoutes({
       await projectsReady;
       await runsReady;
       let body = await parseBody(req, { maxBytes: 5_000_000 });
-      if (url.pathname === '/query/compose' && body?.contextSelections === undefined) throw selectionError('missing_selection');
+      if (body?.replyToRunId !== undefined) {
+        if (hasScopedTabSelector(body, url) || ['key', 'tabId', 'model', 'vendorId', 'chatUrl', 'projectUrl',
+          'liveSourceId', 'profileScopeId', 'imageGeneration'].some(field => Object.hasOwn(body, field))) {
+          throw new Error('selector_conflict');
+        }
+        body = { ...body, ...await replyTarget(body.replyToRunId) };
+      } else if (url.pathname === '/query/compose' && body?.contextSelections === undefined) {
+        throw selectionError('missing_selection');
+      }
       const recipient = parseChatGptRecipient(body?.recipient);
       if (recipient.kind !== 'chat') throw new Error('recipient_conflict');
       const timeoutMs = positiveIntOr(body.timeoutMs, 10 * 60_000, 30 * 60_000);
@@ -485,6 +494,9 @@ export function createQueryRoutes({
         reserveOperationScopes({ heldScopes, scopes: scopesForListedTab(tabId), operation: op, tabId });
         const tabMeta = getTabMeta(tabs, tabId);
         if (prepared && normalizeVendorToken(tabMeta?.vendorId) !== effectiveVendorId) throw new Error('conversation_scope_mismatch');
+        if (body.replyToRunId && (tabMeta?.key !== requestedKey || tabMeta.vendorId !== effectiveVendorId)) {
+          throw new Error('run_location_mismatch');
+        }
         if ((tabMeta?.recipient?.kind || 'chat') !== recipient.kind) throw new Error('recipient_conflict');
         if (hasLiveSourceId) assertLiveContinuationTab(liveContinuationSource, tabMeta);
         const tabPatch = !isChatGpt ? {} : chatGptTabMetaPatch({ projectUrl, modeIntent });
@@ -591,6 +603,7 @@ export function createQueryRoutes({
             effectiveProjectUrl,
             effectiveKey,
             persistKeyLocationForRun,
+            replyToRunId: body.replyToRunId,
             hasLiveContinuation: hasLiveSourceId,
             liveSourceId,
             liveContinuationKey: effectiveKey,

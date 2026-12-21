@@ -4,6 +4,9 @@ import path from 'node:path';
 import { assertSameDotBinding, parseDotRunFields } from '../chatgpt-recipient.mjs';
 import { artifactsRoot, assertArtifactFileReady } from '../artifact-store.mjs';
 import { assertWithin } from '../orchestrator/security.mjs';
+import { identityFromOwnedLocation } from '../conversation-identity.mjs';
+import { conversationUrlForLocation, derivedChatKey, locationFromConversationUrl } from '../provider-location.mjs';
+import { scopedConversationKeyFromUrl } from './conversation-locations.mjs';
 import { runRecordPath } from '../run-store.mjs';
 import { answerWarnings, transcriptAnswerId } from '../run-lifecycle.mjs';
 import { assertNoForbiddenSecrets } from '../privacy-projection.mjs';
@@ -35,7 +38,7 @@ const outputManifestForRun = (run) => {
 
 export function createSavedRuns({
   stateDir, onShow, runStore, emitRunsChanged, runsReady, getRunRecordOrThrow, getRunSummaryOrThrow,
-  withDotTarget, withRunLocation
+  withDotTarget, withRunLocation, getPersistedKeyMeta
 }) {
   // Resolves a saved artifact file and refuses one outside the artifacts root.
   const artifactFileInsideRoot = async (filePath) => {
@@ -127,6 +130,42 @@ export function createSavedRuns({
     return payload;
   };
 
+  // A key can be reused for another chat. The run and its receipt must
+  // agree on a provider, account slot and owned conversation before we
+  // consult that key, including when a queued reply or retry starts.
+  const replyTarget = async runId => {
+    if (typeof runId !== 'string' || !runId || runId.trim() !== runId) throw new Error('invalid_run_id');
+    const parent = getRunRecordOrThrow(runId);
+    if (parent.archivedAt || !parent.vendorId || !parent.completionReceipt?.conversationUrl) {
+      throw new Error('run_reply_unavailable');
+    }
+    const { logicalRequest: request, completionReceipt: receipt } = parent;
+    let chatUrl;
+    let identity;
+    try {
+      const location = locationFromConversationUrl(receipt.conversationUrl, { provider: parent.vendorId });
+      identity = identityFromOwnedLocation(request?.profileScopeId || 'profile-main', location);
+      chatUrl = conversationUrlForLocation(location);
+    } catch {
+      throw new Error('run_reply_unavailable');
+    }
+    const key = parent.key || derivedChatKey(chatUrl);
+    const saved = getPersistedKeyMeta(key);
+    const expected = scopedConversationKeyFromUrl(chatUrl);
+    if (!expected || scopedConversationKeyFromUrl(parent.conversationUrl) !== expected ||
+        saved?.recipient?.kind === 'dot' ||
+        (saved?.conversationUrl && scopedConversationKeyFromUrl(saved.conversationUrl) !== expected)) {
+      throw new Error('run_location_mismatch');
+    }
+    const transcript = parent.outputManifest?.transcript;
+    const liveSourceId = request?.liveSourceId ?? transcript?.liveSourceId;
+    if ((request && Object.hasOwn(request, 'liveSourceId') && (!request.liveSourceId || request.key !== key)) ||
+        (transcript?.liveSourceId && (transcript.liveSourceId !== liveSourceId ||
+          (transcript.sourceKey && transcript.sourceKey !== key)))) throw new Error('conversation-not-live-bound');
+    await verifiedAnswerText(parent);
+    return { key, chatUrl, profileScopeId: identity.profileScopeId, ...(liveSourceId ? { liveSourceId } : {}) };
+  };
+
   const openRunAction = async ({ runId, timeoutMs = 30_000, show = true } = {}) => {
     await runsReady;
     const run = getRunRecordOrThrow(runId);
@@ -212,5 +251,5 @@ export function createSavedRuns({
     return value;
   };
 
-  return { getRunPayload, verifiedAnswerText, openRunAction, recheckRunModeAction };
+  return { getRunPayload, verifiedAnswerText, replyTarget, openRunAction, recheckRunModeAction };
 }

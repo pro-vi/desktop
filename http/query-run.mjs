@@ -22,7 +22,7 @@ import {
   retryModeIntentOverride,
   trimOrNull
 } from './request-fields.mjs';
-import { extractConversationUrl, isCanonicalConversationUrl } from './conversation-locations.mjs';
+import { extractConversationUrl, isCanonicalConversationUrl, scopedConversationKeyFromUrl } from './conversation-locations.mjs';
 import {
   chatGptTabMetaPatch,
   finalizeCompatibilityTerminal,
@@ -197,6 +197,7 @@ export const logicalQueryRequest = ({
     timeoutMs: Number(timeoutMs) || null,
     source: String(source || 'http'),
     fireAndForget: !!fireAndForget,
+    ...(body?.replyToRunId ? { replyToRunId: body.replyToRunId } : {}),
     ...(Object.prototype.hasOwnProperty.call(body || {}, 'liveSourceId')
       ? { liveSourceId: String(body.liveSourceId || '').trim() }
       : {}),
@@ -409,7 +410,7 @@ export async function withSubmissionMutationTracking({
 
 export function createQueryRun({
   stateDir, tabs, transcriptSync, transcriptQuery = null, getPersistedKeyMeta, assertLiveContinuationTabInventory,
-  requireLiveContinuationBinding, publishRunTranscript, awaitRunTranscriptTerminal, persistKeyLocation,
+  requireLiveContinuationBinding, replyTarget, publishRunTranscript, awaitRunTranscriptTerminal, persistKeyLocation,
   markRunStatusUnconfirmed, runsReady, createRunRecord, patchRunRecord, runSubmissionRecorder, runRecordForId,
   activeQueries, outcomeFromError, throwRunFailure, durableRunFinalizeFromOutcome, resolveRunTab, ensureRunLocation,
   assertResearchTab, finalizeResearchOutputs, providerImageArgs, finalizeQueryOutputs, setActiveQuery,
@@ -417,6 +418,12 @@ export function createQueryRun({
   patchActiveQuery, setLastOutcome, clearActiveQuery, assertProviderSendAllowed, withProviderSlot,
   getRunRecordOrThrow, talkDotAction
 }) {
+  const checkReplyTarget = async (id, { key, chatUrl, profileScopeId, liveSourceId }) => {
+    const target = await replyTarget(id);
+    if (target.key !== key || target.chatUrl !== chatUrl || target.profileScopeId !== profileScopeId ||
+      (target.liveSourceId ?? null) !== liveSourceId) throw new Error('run_location_mismatch');
+  };
+
   const executeAndFinalizeQueryRun = async ({
     op,
     tabId,
@@ -436,6 +443,7 @@ export function createQueryRun({
     effectiveProjectUrl = null,
     effectiveKey = null,
     persistKeyLocationForRun = true,
+    replyToRunId = null,
     hasLiveContinuation = false,
     liveSourceId = null,
     liveContinuationKey = null,
@@ -448,6 +456,13 @@ export function createQueryRun({
     const effectiveScopeId = liveContinuationSource?.identity?.profileScopeId || profileScopeId || null;
     const execution = await runExclusive(controller, async () => {
       const nonChatTargetChatUrl = !isChatGpt ? (entryTarget?.chatUrl || savedConversationUrl || null) : null;
+      if (replyToRunId) {
+        await checkReplyTarget(replyToRunId, { key: effectiveKey, chatUrl: targetDocumentUrl, profileScopeId, liveSourceId });
+        const current = getTabMeta(tabs, tabId);
+        if (current?.key !== effectiveKey || current.vendorId !== tabMeta.vendorId || current.recipient?.kind === 'dot') {
+          throw new Error('run_location_mismatch');
+        }
+      }
       if (isChatGpt) {
         if (entryTarget) {
           patchActiveQuery(tabId, {
@@ -468,10 +483,10 @@ export function createQueryRun({
             throw error;
           });
         }
-      } else if (hasLiveContinuation && entryTarget && typeof controller.prepareChatEntry === 'function') {
+      } else if ((hasLiveContinuation || replyToRunId) && entryTarget && typeof controller.prepareChatEntry === 'function') {
         patchActiveQuery(tabId, { phase: 'resuming_conversation' });
         await controller.prepareChatEntry({ chatUrl: entryTarget.chatUrl, timeoutMs });
-      } else if (hasLiveContinuation && savedConversationUrl) {
+      } else if ((hasLiveContinuation || replyToRunId) && savedConversationUrl) {
         await ensureRunLocation({
           controller,
           tabId,
@@ -495,6 +510,11 @@ export function createQueryRun({
           ? await controller.getUrl().catch(() => null)
           : null;
         assertLiveContinuationServedRoute(preSendSource, liveContinuationUrl, servedUrl);
+      } else if (replyToRunId) {
+        const servedUrl = await controller.getUrl?.().catch(() => null);
+        if (!servedUrl || scopedConversationKeyFromUrl(servedUrl) !== scopedConversationKeyFromUrl(targetDocumentUrl)) {
+          throw new Error('run_location_mismatch');
+        }
       }
       // A stop sent while the page loaded reached no controller run; honor it here.
       assertProviderSendAllowed(op.id);
@@ -523,6 +543,7 @@ export function createQueryRun({
         ...(await providerImageArgs({ runId: op.id, tabMeta, imageGeneration, maxImages })),
         ...(!isChatGpt && nonChatTargetChatUrl ? { chatUrl: nonChatTargetChatUrl } : {}),
         ...(effectiveScopeId ? { expectedProfileScopeId: effectiveScopeId } : {}),
+        ...(replyToRunId ? { expectedConversationUrl: targetDocumentUrl } : {}),
         modeIntent,
         modelIntent,
         ...(pickerIntent ? {
@@ -545,6 +566,9 @@ export function createQueryRun({
     const activeQuery = activeQueries.get(tabId);
     if (isChatGpt) assertConfirmedModelIntent({ modelIntent, activeQuery });
     const conversationUrl = execution.conversationUrl;
+    if (replyToRunId && scopedConversationKeyFromUrl(conversationUrl) !== scopedConversationKeyFromUrl(targetDocumentUrl)) {
+      throw new Error('conversation_scope_mismatch');
+    }
     if (entryTarget?.kind === 'shared-snapshot' && !extractConversationUrl(conversationUrl)) {
       const error = new Error('shared_chat_materialization_failed');
       error.data = { sourceUrl: entryTarget.chatUrl, conversationUrl };
@@ -752,13 +776,20 @@ export function createQueryRun({
     const liveSourceId = trimOrNull(original?.logicalRequest?.liveSourceId);
     const liveContinuationKey = trimOrNull(original?.logicalRequest?.key);
     const liveContinuationUrl = trimOrNull(original?.logicalRequest?.chatUrl);
+    const replyToRunId = original.logicalRequest?.replyToRunId;
     const persistKeyLocationForRun = !imageGeneration;
     const originalProjectUrl = original.projectUrl || savedMeta?.projectUrl || null;
     let initialTabUrl = null;
     let retryProfileScopeId = resolveOptionalProfileScope(original.logicalRequest?.profileScopeId);
-    let retryConversationUrl = hasLiveContinuation
+    let retryConversationUrl = hasLiveContinuation || replyToRunId
       ? liveContinuationUrl
       : original.conversationUrl || (imageGeneration ? null : savedMeta?.conversationUrl || null);
+    if (replyToRunId !== undefined) {
+      if (original.kind !== 'query' || imageGeneration || liveContinuationKey !== original.key) throw new Error('run_not_retryable');
+      await checkReplyTarget(replyToRunId, {
+        key: original.key, chatUrl: liveContinuationUrl, profileScopeId: retryProfileScopeId, liveSourceId
+      });
+    }
     // A saved image response is useful for inspection. Replaying the prompt
     // starts a fresh Gemini chat and must stay in the original account.
     if (imageGeneration && original.vendorId === 'gemini') {
@@ -986,6 +1017,7 @@ export function createQueryRun({
           effectiveProjectUrl: isChatGpt ? originalProjectUrl : null,
           effectiveKey,
           persistKeyLocationForRun,
+          replyToRunId,
           hasLiveContinuation,
           liveSourceId,
           liveContinuationKey,

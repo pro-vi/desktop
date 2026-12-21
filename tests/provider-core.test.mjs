@@ -135,6 +135,60 @@ function makeStubAdapter(overrides = {}) {
   };
 }
 
+test('a reply stays in one conversation through picker, upload, typing and the last submission checkpoint', async () => {
+  const target = 'https://chatgpt.com/c/target';
+  const other = 'https://chatgpt.com/c/other';
+  for (const at of ['none', 'ready', 'picker', 'upload', 'stage', 'record', 'away-back']) {
+    const page = makeFakePage(target);
+    let observe;
+    let disposed = 0;
+    if (at === 'away-back' || at === 'none') {
+      page.beginNavigationGuard = async check => {
+        let stable = true;
+        observe = url => { if (!check(url)) stable = false; };
+        return { isStable: () => stable, dispose: async () => { disposed++; } };
+      };
+    }
+    const steps = [];
+    const move = async name => {
+      steps.push(name);
+      if (at === name) await page.navigate(other);
+      if (at === 'away-back' && name === 'picker') {
+        observe?.(other);
+        observe?.(target);
+      }
+    };
+    const adapter = makeStubAdapter({
+      entry: {
+        prepareEntry: async () => move('ready'),
+        detectPageState: async () => ({ url: await page.getUrl(), readyState: 'complete', composerVisible: true })
+      },
+      picker: { applySelection: async () => { await move('picker'); return { confirmed: true }; } },
+      composer: {
+        attachFiles: async () => { await move('upload'); return []; },
+        stagePrompt: async () => { await move('stage'); return {}; }
+      }
+    });
+    const core = new ProviderCore({ page, adapter });
+    const action = core.query({
+      expectedConversationUrl: target, modelIntent: 'Default', prompt: 'Hello monotonic core',
+      attachments: ['local.txt'], recordSubmission: async () => move('record')
+    });
+    if (at === 'none') {
+      await action;
+      assert.equal(adapter._state.sendClicked, true);
+      assert.ok(steps.includes('upload') && steps.includes('stage') && steps.includes('record'));
+    } else {
+      await assert.rejects(action, /conversation_scope_mismatch/, at);
+      assert.equal(adapter._state.sendClicked, false, at);
+      assert.equal(steps.includes('upload'), ['upload', 'stage', 'record'].includes(at), at);
+      assert.equal(steps.includes('stage'), ['stage', 'record'].includes(at), at);
+      assert.equal(steps.includes('record'), at === 'record', at);
+    }
+    assert.equal(disposed, observe ? 1 : 0);
+  }
+});
+
 test('monotonic 5-stage submission lifecycle progresses in order and records dispatch_possible before clickSend', async () => {
   const events = [];
   const adapter = makeStubAdapter({

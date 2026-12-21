@@ -1060,6 +1060,7 @@ registerTool(
       tabId: z.string().optional().describe('Tab/session id to use (for parallel jobs).'),
       key: z.string().optional().describe('Stable tab key (e.g., project name); creates a tab if missing.'),
       chatUrl: z.string().optional().describe('ChatGPT, Gemini, or Kimi conversation URL to continue (shared-chat /share/... URLs are ChatGPT-only). Mutually exclusive with projectUrl; suppresses saved/default project routing.'),
+      replyToRunId: z.string().min(1).optional().describe('Append to a verified run’s conversation. Omit key, model, tabId, URLs and liveSourceId. Sends only the new request.'),
       liveSourceId: z.string().regex(LIBRARY_LOCAL_ID_PATTERN).optional()
         .describe('Tracked Transcript Library source id returned with sourceKey and conversationUrl; enables fail-closed live continuation validation.'),
       projectUrl: z.string().optional().describe('ChatGPT Project URL (e.g., https://chatgpt.com/g/g-p-{id}/project). Routes conversations into the project.'),
@@ -1090,6 +1091,7 @@ registerTool(
     tabId,
     key,
     chatUrl,
+    replyToRunId,
     liveSourceId,
     projectUrl,
     modeIntent,
@@ -1115,7 +1117,9 @@ registerTool(
   }) => {
     const resolvedAttachments = resolveLocalPaths(attachments || []);
     const resolvedContextPaths = resolveLocalPaths(contextPaths || []);
-    let effectiveKey = key || (fireAndForget && !chatUrl ? `async-${Date.now().toString(36)}` : undefined);
+    if (replyToRunId !== undefined && (replyToRunId !== replyToRunId.trim() ||
+      [key, model, tabId, chatUrl, projectUrl, liveSourceId].some(value => value !== undefined))) throw new Error('selector_conflict');
+    let effectiveKey = key || (fireAndForget && !chatUrl && !replyToRunId ? `async-${Date.now().toString(36)}` : undefined);
     if (liveSourceId !== undefined) {
       try {
         effectiveKey = parseTranscriptSourceKey(key);
@@ -1128,7 +1132,7 @@ registerTool(
     const data = await requestJson({
       ...conn,
       method: 'POST',
-      path: contextSelections ? '/query/compose' : '/query',
+      path: contextSelections || replyToRunId ? '/query/compose' : '/query',
       body: {
         source: 'mcp',
         runId,
@@ -1136,6 +1140,7 @@ registerTool(
         tabId,
         key: effectiveKey,
         chatUrl,
+        replyToRunId,
         liveSourceId,
         projectUrl,
         modeIntent,

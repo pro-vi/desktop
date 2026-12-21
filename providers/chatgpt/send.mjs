@@ -1048,7 +1048,14 @@ async function attachFilesImpl(page, run, files, diagnostics) {
   // React's synthetic event system accepts, unlike CDP setFileInputFiles which
   // creates filesystem-backed Files that ChatGPT's handlers reject.
   diagnostics.stage = 'inject_files';
-  const injected = await page.eval(`(async () => {
+  let locationCheck = '';
+  if (run.assertReplyLocation) {
+    const current = await page.getUrl();
+    await run.assertReplyLocation(current);
+    const url = new URL(current);
+    locationCheck = `if (location.origin + location.pathname !== ${JSON.stringify(url.origin + url.pathname)}) return { moved: true };`;
+  }
+  const injected = await page.eval(`(async () => {${locationCheck}
       const fileData = ${JSON.stringify(fileData)};
       const dt = new DataTransfer();
       for (const { name, mime, data } of fileData) {
@@ -1087,6 +1094,7 @@ async function attachFilesImpl(page, run, files, diagnostics) {
         totalInputCount: inputs.length
       };
     })()`, { captureExceptions: true });
+  if (injected?.moved) throw new Error('conversation_scope_mismatch');
   await run.progress({
     attachmentDebug: {
       stage: 'inject_files',
@@ -1115,6 +1123,7 @@ async function attachFilesImpl(page, run, files, diagnostics) {
       throw err;
     }
     diagnostics.stage = 'cdp_file_input';
+    if (run.assertReplyLocation) await run.assertReplyLocation();
     await page.setFileInputFiles(absFiles);
     await run.progress({
       attachmentDebug: {

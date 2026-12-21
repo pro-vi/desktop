@@ -31,7 +31,8 @@ import {
 import { assertNoForbiddenSecrets } from './privacy-projection.mjs';
 import {
   assertLocationMatchesScope,
-  locationFromConversationUrl
+  locationFromConversationUrl,
+  sameConversationDocumentUrl
 } from './provider-location.mjs';
 import { TabMutex } from './provider-tab-operation-leases.mjs';
 import { getProviderDescriptor, isSupportedProviderId } from './providers/descriptors.mjs';
@@ -738,9 +739,11 @@ export class ProviderCore {
     submission.recordDispatchPossible = async (details = null) => {
       this.throwIfStopRequested();
       assertAttemptActive();
+      if (options.expectedConversationUrl) await ctx.assertPageScope();
       const first = submission.stage === 'not_submitted';
       const stage = await recordDispatch(details);
       if (first) await startMutation(details?.documentUrl || submission.documentUrl);
+      if (options.expectedConversationUrl) await ctx.assertPageScope();
       this.throwIfStopRequested();
       assertAttemptActive();
       return stage;
@@ -850,10 +853,11 @@ export class ProviderCore {
       const record = submission.recordSubmission;
       submission.recordSubmission = (state) => record(state, pageScope);
     }
-    if (pageScope && typeof this.page.beginNavigationGuard === 'function') {
+    const replyUrl = ctx.options.expectedConversationUrl;
+    if ((pageScope || replyUrl) && typeof this.page.beginNavigationGuard === 'function') {
       ctx.inputGuard = await this.page.beginNavigationGuard((url) => {
-        this.adapter.location.assertPageScope(url, pageScope);
-        return true;
+        if (pageScope) this.adapter.location.assertPageScope(url, pageScope);
+        return !replyUrl || !!url && sameConversationDocumentUrl(replyUrl, url);
       });
       await ctx.assertPageScope();
     }
@@ -905,9 +909,11 @@ export class ProviderCore {
     // 3. Attachments + pre-send baseline + prompt staging
     submission.step = 'send';
     const attachmentReport = attachments.length ? await this.#attachFiles(ctx, attachments) : [];
+    if (replyUrl) await ctx.assertPageScope();
     const baseline = await this.adapter.wait.readBaseline(ctx);
     submission.preSendBaseline = baseline?.submissionEvidence ?? baseline;
 
+    if (replyUrl) await ctx.assertPageScope();
     const typing = typeof this.adapter.composer.stagePrompt === 'function'
       ? await this.adapter.composer.stagePrompt(ctx, { prompt, baseline })
       : await this.stagePrompt(ctx, { prompt, baseline });
@@ -937,6 +943,7 @@ export class ProviderCore {
     }
     this.throwIfStopRequested();
     assertAttemptActive();
+    if (replyUrl) await ctx.assertPageScope();
 
     // Multi-gesture composers checkpoint each possible submission, including
     // scripts that check the surface and submit in one browser evaluation.
@@ -1229,6 +1236,7 @@ export class ProviderCore {
   async #attachFiles(ctx, files) {
     if (!Array.isArray(files) || !files.length) return [];
     await this.emitProgress({ phase: 'uploading_files' });
+    if (ctx.options.expectedConversationUrl) await ctx.assertPageScope();
     if (typeof this.adapter.composer.attachFiles === 'function') {
       return await this.adapter.composer.attachFiles(ctx, files);
     }
@@ -1398,14 +1406,22 @@ export class ProviderCore {
       isAttemptCurrent: (id) => Boolean(id && id === this.activeAttemptId && !this.isQuarantined()),
       assertPageScope: async (url) => {
         if (ctx.inputGuard && !ctx.inputGuard.isStable()) throw namedError('conversation_scope_mismatch');
-        if (ctx.inputScope && (url || !ctx.inputGuard)) {
-          getProviderDescriptor(this.adapter.id).location.assertPageScope(url ?? await this.getUrl(), ctx.inputScope);
-        }
+        if (!url && ctx.inputGuard) return;
+        const expected = options?.expectedConversationUrl;
+        if (!ctx.inputScope && !expected) return;
+        const current = url ?? await this.getUrl();
+        if (expected && (!current || !sameConversationDocumentUrl(expected, current))) throw namedError('conversation_scope_mismatch');
+        if (ctx.inputScope) getProviderDescriptor(this.adapter.id).location.assertPageScope(current, ctx.inputScope);
       },
       evalScript: (fn, args = {}) => this.evalScript(fn, args),
       clickRect: (rect, beforeInput) => this.clickRect(rect, beforeInput),
       emitProgress: (patch) => this.emitProgress(patch),
-      throwIfStopRequested: () => this.throwIfStopRequested(),
+      throwIfStopRequested: () => {
+        this.throwIfStopRequested();
+        if (options?.expectedConversationUrl && ctx.inputGuard && !ctx.inputGuard.isStable()) {
+          throw namedError('conversation_scope_mismatch');
+        }
+      },
       sleep
     };
     ctx.waitFor = (read, accept, options) => waitFor(ctx, read, accept, options);

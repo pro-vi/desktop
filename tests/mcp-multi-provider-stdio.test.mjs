@@ -97,6 +97,32 @@ async function connectMcp(t, { stateDir, profile, clients = null }) {
   return client;
 }
 
+test('MCP replies use a run ID as the sole destination, including in detached mode', async t => {
+  const stub = await startStubDesktop(t, {
+    'POST /query/compose': async ({ body }) => ({ body: { ok: true, async: true, runId: body.runId } })
+  });
+  const client = await connectMcp(t, { ...stub, profile: 'core' });
+  const reply = extra => client.callTool({
+    name: 'agentify_query', arguments: {
+      prompt: 'Follow up', fireAndForget: true, replyToRunId: 'saved', modeIntent: 'thinking', ...extra
+    }
+  });
+  const sent = await reply({ attachments: ['receipt.pdf'] });
+  assert.equal(sent.isError || false, false);
+  const { body } = stub.received[0];
+  assert.equal(body.replyToRunId, 'saved');
+  assert.equal(body.runId, sent.structuredContent.runId);
+  assert.notEqual(body.runId, body.replyToRunId);
+  assert.equal(body.key, undefined);
+  assert.equal(body.chatUrl, undefined);
+  assert.deepEqual(body.attachments, [path.resolve('receipt.pdf')]);
+  for (const key of ['model', 'key', 'tabId', 'chatUrl', 'projectUrl', 'liveSourceId', 'replyToRun']) {
+    assert.equal((await reply({ [key]: 'other' })).isError, true, key);
+  }
+  assert.equal((await reply({ replyToRunId: ' ' })).isError, true);
+  assert.equal(stub.received.length, 1);
+});
+
 test('MCP sends selected context only over routes that understand required selections', async t => {
   const ok = async () => ({ body: { ok: true, runId: 'record', result: { text: 'Done' } } });
   const stub = await startStubDesktop(t, {

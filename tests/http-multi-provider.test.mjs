@@ -202,6 +202,43 @@ function stubController(vendorId, overrides = {}) {
   };
 }
 
+test('run replies stay in the saved Gemini account slot and Kimi origin on retry', async t => {
+  const cases = [
+    ['gemini', 'gem-main', 'https://gemini.google.com/u/1/app/0123456789abcdef',
+      'https://gemini.google.com/app/0123456789abcdef', 'profile-main:acct-1'],
+    ['kimi', 'kimi-main', 'https://www.kimi.com/chat/d5119f544a4282b90a070001',
+      'https://www.kimi.ai/chat/d5119f544a4282b90a070001', 'profile-main:kimi-com']
+  ];
+  for (const [vendor, key, target, wrong, scope] of cases) {
+    let current = target;
+    const server = stubController(vendor, { getUrl: async () => current });
+    const { port } = await startMultiProviderServer(t, { controllersByVendor: { [vendor]: server } });
+    const query = (body, pth = '/query/compose') => httpJson({ port, pth, body });
+    const initial = await query({ key, chatUrl: target, prompt: 'Start' }, '/query');
+    assert.equal(initial.status, 200);
+    const reply = { replyToRunId: initial.data.runId, prompt: 'Follow up', effort: 0, fast: false };
+    current = wrong;
+    const failed = await query(reply);
+    assert.equal(failed.status, 409);
+    assert.equal(failed.data.failure.submission, 'not-submitted');
+    assert.equal(server.calls.query.length, 1);
+    current = target;
+    const retried = await query({ runId: failed.data.runId }, '/runs/retry');
+    assert.equal(retried.status, 200, vendor);
+    const done = await query(reply);
+    assert.equal(done.status, 200);
+    assert.equal(server.calls.query.length, 3);
+    for (const call of server.calls.query.slice(1)) {
+      assert.equal(call.chatUrl, target);
+      assert.equal(call.expectedConversationUrl, target);
+      assert.equal(call.expectedProfileScopeId, scope);
+      assert.equal(call.prompt, 'Follow up');
+      assert.equal(call.effort, 0);
+      assert.equal(call.fast, false);
+    }
+  }
+});
+
 test('http-multi-provider: /provider-options, multi-axis /query, /send, and /read-conversation route cleanly across ChatGPT, Gemini, and Kimi', async (t) => {
   const chatgpt = stubController('chatgpt', { url: 'https://chatgpt.com/c/11111111-2222-4333-8444-555555555555' });
   const gemini = stubController('gemini', { url: 'https://gemini.google.com/u/1/app/0123456789abcdef' });

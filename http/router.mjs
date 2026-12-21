@@ -105,7 +105,7 @@ function mapErrorToHttp(error) {
   if (msg === 'invalid_run_filter') return { code: 400, body: { error: msg } };
   if (msg === 'invalid_context_selection') return { code: 400, body: { error: msg, data: safeData } };
   if (msg === 'invalid_answer_range') return { code: 400, body: { error: msg } };
-  if (msg === 'run_answer_unavailable' || msg === 'run_answer_changed') return { code: 409, body: { error: msg } };
+  if (['run_answer_unavailable', 'run_answer_changed', 'run_reply_unavailable'].includes(msg)) return { code: 409, body: { error: msg } };
   if (msg === 'run_cursor_mismatch') return { code: 409, body: { error: msg } };
   if (msg === 'run_id_conflict') return { code: 409, body: { error: 'run_id_conflict' } };
   if (msg === 'missing_attachment_path') return { code: 400, body: { error: 'missing_attachment_path', data: safeData } };

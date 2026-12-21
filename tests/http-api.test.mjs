@@ -1289,6 +1289,97 @@ async function startContinuationHttp(t, {
   };
 }
 
+test('run replies preserve the live binding and refuse a redirected or disabled chat', async t => {
+  const { port, source, events, setObservedUrl } = await startContinuationHttp(t);
+  const send = (body, pth = '/query/compose') => req({ port, token: 'secret', method: 'POST', pth, body });
+  const first = await send({
+    prompt: 'First turn', liveSourceId: source.id, key: source.key, chatUrl: source.target.location.conversationUrl
+  }, '/query');
+  assert.equal(first.res.status, 200);
+  const reply = { replyToRunId: first.data.runId, prompt: 'Follow up' };
+  const next = await send(reply);
+  assert.equal(next.res.status, 200);
+  assert.notEqual(first.data.runId, next.data.runId);
+  const saved = (await send({ runId: next.data.runId }, '/runs/get')).data.run;
+  assert.equal(saved.logicalRequest.replyToRunId, first.data.runId);
+  assert.equal(saved.logicalRequest.liveSourceId, source.id);
+  assert.equal(saved.logicalRequest.key, source.key);
+  assert.equal(saved.logicalRequest.chatUrl, source.target.location.conversationUrl);
+  assert.equal(saved.materializedReplay.prompt, 'Follow up');
+  assert.equal(saved.retryOf, null);
+  setObservedUrl('https://chatgpt.com/c/other');
+  const moved = await send(reply);
+  assert.equal(moved.res.status, 409);
+  assert.equal(moved.data.failure.submission, 'not-submitted');
+  source.enabled = false;
+  setObservedUrl(source.target.location.conversationUrl);
+  const disabled = await send(reply);
+  assert.equal(disabled.data.error, 'conversation-not-live-bound');
+  assert.equal((await send({ runId: moved.data.runId }, '/runs/retry')).data.error, 'conversation-not-live-bound');
+  assert.equal(events.filter(([name]) => name === 'query').length, 2);
+});
+
+test('run replies refuse unverified destinations, stale files, competing selectors and archived runs', async t => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-parent-'));
+  const store = createRunStore(stateDir);
+  const chatUrl = 'https://chatgpt.com/c/original';
+  const text = 'Saved answer';
+  await fs.mkdir(path.join(stateDir, 'artifacts'));
+  const responsePath = path.join(stateDir, 'artifacts', 'result.md');
+  await fs.writeFile(responsePath, text);
+  for (const [id, url] of [['parent', chatUrl], ['archived', chatUrl], ['other', 'https://chatgpt.com/c/different'],
+    ['shared', 'https://chatgpt.com/share/original'], ['missing', null], ['wrong-provider', 'https://gemini.google.com/app/1234']]) {
+    await store.create({ id, kind: 'query', status: 'running', key: 'wait-kinds', vendorId: 'chatgpt' });
+    await store.finalize(id, {
+      status: 'success', conversationUrl: id === 'other' ? chatUrl : url,
+      completionReceipt: { version: 1, kind: 'assistant-response', conversationUrl: url,
+        responsePath, responseSha256: crypto.createHash('sha256').update(text).digest('hex'), capturedAt: Date.now() }
+    });
+  }
+  await store.archive('archived');
+  await store.create({ id: 'failed', kind: 'query', status: 'running', key: 'wait-kinds', vendorId: 'chatgpt', conversationUrl: chatUrl });
+  await store.finalize('failed', { status: 'error', failure: { step: 'send', code: 'send_unconfirmed', submission: 'unknown' } });
+  const sent = [];
+  let served = chatUrl;
+  const api = await startWaitKindsServer({ stateDir, controller: {
+    prepareChatEntry: async () => {},
+    getUrl: async () => served,
+    query: async args => {
+      sent.push(args);
+      return { text: 'Next answer', meta: { conversationUrl: served, completionEvidence: { source: 'assistant-node', observedAt: 1 } } };
+    }
+  } });
+  t.after(() => closeServerAndRemoveState(api.server, stateDir));
+  const reply = (extra, pth = '/query/compose') => req({
+    port: api.port, token: 'secret', method: 'POST', pth, body: { prompt: 'Next', replyToRunId: 'parent', ...extra }
+  });
+  for (const replyToRunId of ['archived', 'other', 'shared', 'missing', 'wrong-provider', 'failed', 'absent', null, '  ']) {
+    const refused = await reply({ replyToRunId });
+    assert.ok([400, 404, 409].includes(refused.res.status), String(replyToRunId));
+    assert.doesNotMatch(JSON.stringify(refused.data), /Saved answer|result\.md|original/);
+  }
+  for (const name of ['key', 'tabId', 'chatUrl', 'projectUrl', 'model', 'vendorId', 'profileScopeId', 'liveSourceId', 'imageGeneration']) {
+    assert.equal((await reply({ [name]: 'other' })).data.error, 'selector_conflict', name);
+  }
+  assert.equal((await reply({}, '/query/compose?tabId=conflict')).data.error, 'selector_conflict');
+  assert.equal((await reply({}, '/research')).data.error, 'selector_conflict');
+  await fs.writeFile(responsePath, 'Edited');
+  assert.equal((await reply({})).data.error, 'run_answer_changed');
+  assert.equal(sent.length, 0);
+  await fs.writeFile(responsePath, text);
+  served = 'https://chatgpt.com/c/other';
+  assert.equal((await reply({})).data.error, 'run_location_mismatch');
+  assert.equal(sent.length, 0);
+  served = chatUrl;
+  const ok = await reply({ fireAndForget: true });
+  assert.equal(ok.res.status, 202);
+  const stored = await readFinishedRun(t, api.port, ok.data.runId);
+  assert.equal(stored.status, 'success');
+  assert.equal(stored.conversationUrl, chatUrl);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].expectedConversationUrl, chatUrl);
+});
+
 test('http-api: receipt-backed continuation and retry invoke the same post-query sync without downgrading success', async (t) => {
   const assertLiveSequence = (events) => {
     const queryIndex = events.findIndex(([kind]) => kind === 'query');
