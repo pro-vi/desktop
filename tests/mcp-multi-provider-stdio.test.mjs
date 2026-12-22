@@ -591,18 +591,25 @@ test('compact waits reject unusable revisions and keep private errors out of the
 
 test('an answer-only deadline also cancels the connection check', { timeout: 10_000 }, async t => {
   const closed = Promise.withResolvers();
-  const stub = await startStubDesktop(t, {
-    'GET /status': async ({ res }) => new Promise(resolve => {
-      const timer = setTimeout(resolve, 2_000);
-      res.on('close', () => { clearTimeout(timer); closed.resolve(!res.writableEnded); resolve(); });
-    })
-  });
+  const handlers = {};
+  const stub = await startStubDesktop(t, handlers);
   const client = await connectMcp(t, { ...stub, profile: 'core' });
+  // The first health request can consume the deadline before a status
+  // request exists. Establish the connection before stalling that request.
+  const ready = await client.callTool({ name: 'agentify_status', arguments: { detail: true } });
+  assert.equal(ready.structuredContent?.ok, true);
+  let entered = false;
+  handlers['GET /status'] = ({ res }) => new Promise(resolve => {
+    entered = true;
+    const timer = setTimeout(resolve, 2_000);
+    res.on('close', () => { clearTimeout(timer); closed.resolve(!res.writableEnded); resolve(); });
+  });
   const result = await client.callTool({
     name: 'agentify_wait_run', arguments: { runId: 'connecting', answerOnly: true, timeoutMs: 500 }
   });
   assert.equal(result.isError, true);
   assert.equal(result.structuredContent?.waitTimedOut, true);
+  assert.equal(entered, true);
   assert.equal(await closed.promise, true);
   assert.deepEqual(stub.received, []);
 });
