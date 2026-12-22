@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs/promises';
@@ -360,6 +362,30 @@ test('an older desktop cannot add a page preview to an ordinary wait or its dead
       assert.equal(!!r.structuredContent.waitTimedOut, args.runId === 'timeout');
       assert.equal(r.structuredContent.outputText, args.runId === 'short' ? 'AB' : undefined);
       assert.doesNotMatch(JSON.stringify(r), /Unrelated page capture/);
+    });
+  }
+});
+
+test('the standalone waiter distinguishes malformed progress from an unsupported run', async t => {
+  const desktop = await startStubDesktop(t, {
+    'POST /runs/wait': async ({ body: { runId } }) => {
+      if (runId === 'send') return { status: 409, body: { error: 'run_wait_unsupported' } };
+      return { body: { ok: true, run: {
+        id: runId === 'wrong' ? 'another' : runId, kind: 'query', status: 'running'
+      } } };
+    }
+  });
+  const invoke = promisify(execFile);
+  for (const [id, code, reason] of [
+    ['send', 64, 'run_wait_unsupported'],
+    ['wrong', 2, 'invalid_run_wait_response'],
+    ['missing-revision', 2, 'invalid_run_wait_response']
+  ]) {
+    await t.test(id, async () => {
+      await assert.rejects(invoke(process.execPath, [path.join(repoDir, 'wait-run.mjs'), id], {
+        env: { ...process.env, AGENTIFY_DESKTOP_STATE_DIR: desktop.stateDir }, timeout: 5_000
+      }), { code, stdout: '', stderr: reason + '\n' });
+      assert.equal(desktop.received.filter(r => r.body.runId === id).length, 1);
     });
   }
 });
