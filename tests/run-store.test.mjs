@@ -150,6 +150,62 @@ test('run discovery reports the coverage of partial records and counts active ma
   }
 });
 
+test('flexible whitespace filters requests and verified answers without exposing packed content', async () => {
+  const store = createRunStore('/unused', { writeFile: async () => {} });
+  const outputs = ['🌙'.repeat(350) + 'Try \r\n  [a+]X', 'try [a+]x', 'try[a+]x'];
+  for (const id of ['0', '1', '2']) {
+    await store.create({
+      id, status: 'running', logicalRequest: { prompt: id === '1' ? 'Check this' : 'check\n\tthis' },
+      materializedReplay: { prompt: 'private\ncontents' }
+    });
+    await store.finalize(id, { status: 'success', completionReceipt: completionReceipt() });
+  }
+  const read = async r => outputs[r.id];
+  const search = 'Check this';
+  const answerSearch = 'try [A+]x';
+  assert.equal(store.listPage({ search }).total, 1);
+  assert.equal(store.listPage({ search, flexibleWhitespace: true }).total, 3);
+  assert.equal(store.listPage({ search: 'private contents', flexibleWhitespace: true }).total, 0);
+  assert.equal((await store.listAnswerPage({ answerSearch }, read)).total, 1);
+  const result = await store.listAnswerPage({ answerSearch, search, flexibleWhitespace: true }, read);
+  assert.equal(result.total, 2);
+  assert.equal(result.flexibleWhitespace, true);
+  const hit = result.runs.find(r => r.id === '0').answerMatch;
+  assert.equal(hit.matchStart, 700);
+  assert.equal(hit.matchEnd, outputs[0].length);
+  assert.equal(hit.text, outputs[0].slice(hit.textStart));
+  assert.ok(hit.text.isWellFormed() && hit.text.includes('Try \r\n  [a+]X'));
+  const wide = 'first' + '\t'.repeat(400) + 'last';
+  const page = await store.listAnswerPage({ answerSearch: 'first last', flexibleWhitespace: true }, async () => wide);
+  assert.equal(page.runs[0].answerMatch.matchTruncated, true);
+  assert.equal(page.runs[0].answerMatch.matchEnd, wide.length);
+  assert.equal(page.runs[0].answerMatch.text, wide.slice(0, 384));
+  for (const invalid of [{ flexibleWhitespace: true }, { search, flexibleWhitespace: 'true' }]) {
+    assert.throws(() => store.listPage(invalid), /invalid_run_filter/);
+  }
+});
+
+test('run search cursors do not cross spacing modes or leak cached matches between them', async () => {
+  const store = createRunStore('/unused', { writeFile: async () => {} });
+  for (const id of ['one', 'two', 'three']) {
+    await store.create({ id, status: 'running', logicalRequest: { prompt: 'hello world' } });
+    await store.finalize(id, { status: 'success', completionReceipt: completionReceipt() });
+  }
+  const read = async () => 'hello world';
+  for (const list of [
+    async q => store.listPage({ search: 'hello world', limit: 1, ...q }),
+    async q => store.listAnswerPage({ answerSearch: 'hello world', limit: 1, ...q }, read)
+  ]) {
+    const literal = await list({});
+    const loose = await list({ flexibleWhitespace: true });
+    assert.equal(loose.flexibleWhitespace, true);
+    assert.notEqual(loose.nextCursor, literal.nextCursor);
+    assert.equal((await list({ flexibleWhitespace: false, cursor: literal.nextCursor })).total, 3);
+    await assert.rejects(list({ cursor: loose.nextCursor }), /run_cursor_mismatch/);
+    await assert.rejects(list({ cursor: literal.nextCursor, flexibleWhitespace: true }), /run_cursor_mismatch/);
+  }
+});
+
 test('answer search rechecks returned files without rescanning each page, and honors cancellation and archive', async () => {
   const store = createRunStore('/unused', { writeFile: async () => {} });
   for (let n = 0; n < 43; n++) {

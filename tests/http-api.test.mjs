@@ -3875,6 +3875,13 @@ test('answer search checks saved bytes, counts gaps and pages matching conversat
   assert.deepEqual(both.runs.map(r => r.id), ['research']);
   assert.deepEqual(both.answerCoverage, { verified: 1, unavailable: 0 });
   assert.equal(both.runs[0].promptPreview, 'Request about research');
+  const flexible = { search: 'about\tresearch', answerSearch: '[Pier.3]\r\n🦉' };
+  assert.equal((await list(flexible)).data.total, 0);
+  const result = (await list({ ...flexible, flexibleWhitespace: true })).data;
+  assert.equal(result.flexibleWhitespace, true);
+  assert.deepEqual(result.runs.map(r => r.id), ['research']);
+  assert.equal(result.runs[0].answerMatch.matchEnd, 600 + phrase.length);
+  assert.deepEqual(result.answerCoverage, { verified: 1, unavailable: 0 });
   assert.equal((await list({ includeArchived: true })).data.total, 3);
   assert.equal((await list({ kind: 'research' })).data.total, 1);
   assert.equal((await list({ answerSearch: 'not present' })).data.total, 0);
@@ -3931,6 +3938,18 @@ test('run pages filter at the server and leave ordinary HTTP and Control Center 
   assert.equal(next.data.nextCursor, null);
   const archived = await list(null, '?view=brief&includeArchived=true&key=boats');
   assert.deepEqual(archived.data.runs.map(r => r.id), ['third', 'second', 'first']);
+  const url = '?key=boats&search=low%0Atide&flexibleWhitespace=';
+  assert.equal((await list(null, url + 'false')).data.total, 0);
+  const flexible = (await list(null, url + 'true')).data;
+  assert.equal(flexible.flexibleWhitespace, true);
+  assert.equal(flexible.total, 2);
+  for (const value of ['', 'TRUE', '1', 'true&flexibleWhitespace=false']) {
+    assert.equal((await list(null, url + value)).data.error, 'invalid_run_filter');
+  }
+  for (const body of [{ flexibleWhitespace: true }, { ...options, flexibleWhitespace: 'true' }]) {
+    assert.equal((await list(body)).data.error, 'invalid_run_filter');
+  }
+  assert.equal((await list({ flexibleWhitespace: true }, url + 'false')).data.error, 'invalid_run_filter');
   const mismatch = await list({ ...options, cursor: first.data.nextCursor, status: 'active' });
   assert.equal(mismatch.res.status, 409);
   assert.equal(mismatch.data.error, 'run_cursor_mismatch');

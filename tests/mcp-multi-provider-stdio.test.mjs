@@ -482,6 +482,82 @@ test('an answer-only deadline and cancellation cover the final read without touc
   assert.deepEqual(stub.received.map(r => r.path), ['/runs/wait', '/runs/get', '/runs/wait', '/runs/get']);
 });
 
+test('MCP flexible whitespace verifies original ranges and refuses unsupported or misleading searches', async t => {
+  let alter;
+  const stub = await startStubDesktop(t, {
+    'POST /runs/list': async ({ body }) => {
+      const run = {
+        id: 'selected', status: 'success', vendorId: 'chatgpt', kind: 'query', key: 'test',
+        updatedAt: 100, conversationUrl: null,
+        answerMatch: { textStart: 4, matchStart: 6, matchEnd: 19, outputChars: 800, text: 'A Wharf.\r\n  bay' }
+      };
+      const page = { ok: true, total: 1, activeCount: 0, runs: [run], nextCursor: null,
+        flexibleWhitespace: body.flexibleWhitespace, answerCoverage: { verified: 10, unavailable: 2 } };
+      alter(page, run.answerMatch);
+      return { body: page };
+    },
+    'POST /transcripts/query': async ({ body }) => {
+      const hit = {
+        conversation: { provider: 'chatgpt', profileScopeId: 'profile-main', providerConversationId: 'owned' },
+        snapshot: { kind: 'snapshot', algorithm: 'sha256', hash: 'a'.repeat(64), contentHash: 'b'.repeat(64), byteLength: 900 },
+        turnId: 'provider:one', role: 'assistant', textStart: 4, matchStart: 6, matchEnd: 19,
+        fullTextChars: 800, text: 'A Wharf.\r\n  bay'
+      };
+      const page = {
+        ...(body.scope ? { scope: 'saved', provider: 'chatgpt', profileScopeId: 'profile-main',
+          coverage: { checked: 1, missing: 0, unavailable: 0 }, total: 1 }
+          : { coverage: 'complete', hasEarlier: false, hasLater: false }),
+        flexibleWhitespace: body.flexibleWhitespace, nextCursor: null, truncatedByBytes: false, turns: [hit]
+      };
+      alter(page, hit);
+      return { body: page };
+    }
+  });
+  const client = await connectMcp(t, { ...stub, profile: 'core' });
+  const search = 'wharf. BAY';
+  const call = (name, args) => client.callTool({ name, arguments: { ...args, flexibleWhitespace: true } });
+  for (const [name, args, width] of [
+    ['agentify_list_runs', { answerSearch: search }, 384],
+    ['agentify_query_transcript', { search, chatUrl: 'https://chatgpt.com/c/owned', previewChars: 16 }, 16],
+    ['agentify_query_transcript', { search, scope: 'saved', previewChars: 16 }, 16]
+  ]) {
+    alter = () => {};
+    const ok = await call(name, args);
+    assert.equal(ok.structuredContent?.flexibleWhitespace, true);
+    assert.match(ok.content[0].text, /flexibleWhitespace=true/);
+    assert.match(ok.content[0].text, /matchStart=6 matchEnd=19/);
+    const empty = page => {
+      if (page.total !== undefined) page.total = 0;
+      (page.runs ?? page.turns).length = 0;
+    };
+    alter = empty;
+    assert.equal((await call(name, args)).structuredContent?.flexibleWhitespace, true);
+    const wide = (_, hit) => Object.assign(hit, {
+      textStart: 6, text: 'Wharf.'.padEnd(width), matchEnd: 500, matchTruncated: true
+    });
+    alter = wide;
+    assert.match((await call(name, args)).content[0].text, /matchEnd=500 matchTruncated=true/);
+    for (const change of [
+      page => { empty(page); delete page.flexibleWhitespace; },
+      (_, hit) => { hit.matchEnd--; },
+      (_, hit) => { delete hit.matchEnd; },
+      (_, hit) => { hit.matchTruncated = true; },
+      (_, hit) => { hit.text = 'A WharfX\r\n  bay'; },
+      (_, hit) => { wide(_, hit); hit.text = 'Wrong.'.padEnd(width); },
+      (_, hit) => { wide(_, hit); hit.matchEnd = 801; },
+      (_, hit) => { wide(_, hit); delete hit.matchTruncated; },
+      (_, hit) => { wide(_, hit); hit.text = 'Wharf.'; },
+      (_, hit) => { wide(_, hit); hit.matchEnd = 6 + width + 1; }
+    ]) {
+      alter = change;
+      const refused = await call(name, args);
+      assert.equal(refused.isError, true, String(change));
+      assert.doesNotMatch(JSON.stringify(refused), /Wharf|Wrong|selected|owned/);
+    }
+  }
+  assert.ok(stub.received.every(r => r.body.flexibleWhitespace === true));
+});
+
 test('MCP answer search validates the excerpt, coverage and offsets before returning text', async t => {
   const stub = await startStubDesktop(t, {
     'POST /runs/list': async ({ body }) => {

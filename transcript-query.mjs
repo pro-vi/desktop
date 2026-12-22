@@ -61,12 +61,13 @@ function normalizeRoles(roles) {
   return Object.freeze([...unique].sort());
 }
 
-export function computeFilterHash({ roles = null, direction = 'forward', order = 'chronological', search, previewChars } = {}) {
+export function computeFilterHash({ roles = null, direction = 'forward', order = 'chronological', search, previewChars, flexibleWhitespace } = {}) {
   return sha256(JSON.stringify({
     roles: roles ? [...roles].sort() : null,
     direction,
     order,
-    ...(search ? { search, previewChars } : {})
+    ...(search ? { search, previewChars } : {}),
+    ...(flexibleWhitespace ? { flexibleWhitespace: true } : {})
   }));
 }
 
@@ -154,6 +155,10 @@ export function parseTranscriptQuery(input = {}) {
   const hasCursor = input.cursor !== undefined && input.cursor !== null;
   const hasSnapshotPin = input.snapshot !== undefined && input.snapshot !== null;
   const hasSearch = input.search !== undefined;
+  if (input.flexibleWhitespace !== undefined &&
+    (typeof input.flexibleWhitespace !== 'boolean' || (input.flexibleWhitespace && !hasSearch))) {
+    throw queryError('transcript_query_invalid', { field: 'flexibleWhitespace' });
+  }
 
   if (input.textStart !== undefined && (!hasTurnId || input.includeReply)) {
     throw queryError('transcript_query_conflict', { fields: ['textStart', hasTurnId ? 'includeReply' : 'turnId'] });
@@ -192,7 +197,8 @@ export function parseTranscriptQuery(input = {}) {
     : parseIntInRange(input.previewChars, 'previewChars', { min: 16, max: 100_000 });
   if (hasSearch && (
     typeof input.search !== 'string' || !input.search.trim() || !input.search.isWellFormed() ||
-    input.search.length > Math.min(TRANSCRIPT_SEARCH_PREVIEW_CHARS, previewChars)
+    input.search.length > TRANSCRIPT_SEARCH_PREVIEW_CHARS ||
+    (input.flexibleWhitespace ? input.search.replace(/\s+/gu, ' ') : input.search).length > previewChars
   )) {
     throw queryError('transcript_query_invalid', { field: 'search' });
   }
@@ -299,6 +305,7 @@ export function parseTranscriptQuery(input = {}) {
   return markParsedQuery({
     mode: 'page',
     search: input.search,
+    ...(input.flexibleWhitespace ? { flexibleWhitespace: true } : {}),
     direction,
     tail,
     order,
@@ -355,27 +362,28 @@ function prefix(text, end) {
   return text.slice(0, endOffset(text, end));
 }
 
-export function passageStart(text, matchStart, width, literalLength) {
-  const start = Math.max(0, matchStart - Math.floor((width - literalLength) / 2));
+export function passageStart(text, matchStart, width, matchLength) {
+  if (matchLength >= width) return matchStart;
+  const start = Math.max(0, matchStart - Math.floor((width - matchLength) / 2));
   return start > 0 && text.codePointAt(start - 1) > 0xffff ? start + 1 : start;
 }
 
-function excerptStart(text, matchStart, width, literalLength, pattern) {
+function excerptStart(text, matchStart, width, matchLength, pattern) {
   if (text.length <= width || matchStart === 0) return 0;
-  const start = passageStart(text, matchStart, width, literalLength);
-  if (start + width >= text.length) return start;
+  const start = passageStart(text, matchStart, width, matchLength);
+  if (matchLength >= width || start + width >= text.length) return start;
 
   // Share context between the first and last hits already grouped into
   // this passage. Only inspect the selected excerpt, never the full suffix.
   const group = text.slice(matchStart, endOffset(text, start + width));
-  let last = 0;
+  let span = matchLength;
   pattern.lastIndex = 0;
   let match;
   while ((match = pattern.exec(group))) {
-    last = match.index;
-    pattern.lastIndex = last + (group.codePointAt(last) > 0xffff ? 2 : 1);
+    span = pattern.lastIndex;
+    pattern.lastIndex = match.index + (group.codePointAt(match.index) > 0xffff ? 2 : 1);
   }
-  return passageStart(text, matchStart, width, literalLength + last);
+  return passageStart(text, matchStart, width, span);
 }
 
 // Neither the privacy check nor a passage boundary survives a text change.
@@ -389,20 +397,36 @@ function checkMessageText(turn) {
   return checked;
 }
 
-export function transcriptSearchPattern(search) {
-  return new RegExp(search.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&'), 'giu');
+export function transcriptSearchPattern(search, flexibleWhitespace = false) {
+  const literal = search.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&');
+  if (!flexibleWhitespace) return new RegExp(literal, 'giu');
+  // A leading space starts at the beginning of a run. Retrying from
+  // every character of a long indent would scan it quadratically.
+  const start = /^\s/u.test(search) ? '(?<!\\s)' : '';
+  return new RegExp(start + literal.replace(/\s+/gu, '\\s+'), 'giu');
 }
 
-function* passageOffsets(text, pattern, { search, previewChars }, from = 0) {
+export function matchFields(matchStart, matchEnd, width, flexibleWhitespace) {
+  if (!flexibleWhitespace) return { matchStart };
+  return { matchStart, matchEnd, ...(matchEnd - matchStart > width ? { matchTruncated: true } : {}) };
+}
+
+function* passageOffsets(text, pattern, { search, previewChars, flexibleWhitespace }, from = 0) {
+  const variable = flexibleWhitespace && /\s/u.test(search);
+  let right = 0;
   pattern.lastIndex = from;
   let match;
   while ((match = pattern.exec(text))) {
-    yield match.index;
-    const start = passageStart(text, match.index, previewChars, search.length);
-    const end = endOffset(text, start + previewChars);
-    // Even overlapping matches need a new passage if they cross the
-    // right edge. Never restart inside a surrogate pair.
-    const next = end - search.length + 1;
+    const matchStart = match.index;
+    const matchEnd = pattern.lastIndex;
+    if (matchEnd > right) {
+      yield { matchStart, matchEnd };
+      const start = passageStart(text, matchStart, previewChars, matchEnd - matchStart);
+      right = endOffset(text, start + previewChars);
+    }
+    // Only fixed-width matches can skip straight to the first start
+    // that would cross the right edge. Keep overlapping matches.
+    const next = variable ? matchStart + 1 : right - search.length + 1;
     pattern.lastIndex = text.codePointAt(next - 1) > 0xffff ? next + 1 : next;
   }
 }
@@ -411,7 +435,7 @@ function* passageOffsets(text, pattern, { search, previewChars }, from = 0) {
 // every turn before publishing any part of a previously unknown chat.
 export function savedPassages(turns, query, skip, limit) {
   const { search, previewChars, roles } = query;
-  const pattern = transcriptSearchPattern(search);
+  const pattern = transcriptSearchPattern(search, query.flexibleWhitespace);
   const hits = [];
   let total = 0;
   for (const turn of turns) {
@@ -419,12 +443,13 @@ export function savedPassages(turns, query, skip, limit) {
     const { turnId, role, text } = turn;
     if (!text.isWellFormed()) throw queryError('library_blob_invalid_snapshot');
     if (roles && !roles.includes(role)) continue;
-    for (const matchStart of passageOffsets(text, pattern, query)) {
+    for (const { matchStart, matchEnd } of passageOffsets(text, pattern, query)) {
       if (total++ < skip || hits.length >= limit) continue;
-      const textStart = excerptStart(text, matchStart, previewChars, search.length, pattern);
+      const textStart = excerptStart(text, matchStart, previewChars, matchEnd - matchStart, pattern);
       const excerpt = text.slice(textStart, endOffset(text, textStart + previewChars));
       hits.push({
-        turnId, role, textStart, matchStart, fullTextChars: text.length,
+        turnId, role, textStart, fullTextChars: text.length,
+        ...matchFields(matchStart, matchEnd, previewChars, query.flexibleWhitespace),
         text: Buffer.from(excerpt).toString('utf8')
       });
     }
@@ -436,7 +461,7 @@ export function savedPassages(turns, query, skip, limit) {
 // both directions so that the same matches share a passage.
 function searchPassages(turns, query) {
   const { search, previewChars, direction, cursor, limit } = query;
-  const pattern = transcriptSearchPattern(search);
+  const pattern = transcriptSearchPattern(search, query.flexibleWhitespace);
   const filterHash = computeFilterHash(query);
   const backward = direction === 'backward';
   let i = backward ? turns.length - 1 : 0;
@@ -459,24 +484,24 @@ function searchPassages(turns, query) {
     let count = 0;
     // A literal inside an earlier excerpt is not a passage boundary.
     // Resume directly only from a boundary we actually computed.
-    const verified = anchor !== undefined && checked.filterHash === filterHash && checked.offsets.includes(anchor);
-    for (const index of passageOffsets(turn.text, pattern, query, !backward && verified ? anchor : 0)) {
-      if (backward || anchor === undefined || index >= anchor) {
-        offsets[count % remaining] = index;
+    const verified = anchor !== undefined && checked.filterHash === filterHash && checked.offsets.some(hit => hit.matchStart === anchor);
+    for (const hit of passageOffsets(turn.text, pattern, query, !backward && verified ? anchor : 0)) {
+      if (backward || anchor === undefined || hit.matchStart >= anchor) {
+        offsets[count % remaining] = hit;
         count++;
-        if (backward ? index === anchor : count === remaining) break;
+        if (backward ? hit.matchStart === anchor : count === remaining) break;
       }
     }
     const offsetAt = j => offsets[backward ? (count - 1 - j) % remaining : j];
-    if (anchor !== undefined && offsetAt(0) !== anchor) throw queryError('transcript_cursor_mismatch');
+    if (anchor !== undefined && offsetAt(0)?.matchStart !== anchor) throw queryError('transcript_cursor_mismatch');
     if (!backward && offsets.length > 1) {
       checked.filterHash = filterHash;
       checked.offsets = offsets;
     }
     for (let j = 0; j < offsets.length; j++) {
-      const matchStart = offsetAt(j);
-      const textStart = excerptStart(turn.text, matchStart, previewChars, search.length, pattern);
-      page.push({ ...turn, matchStart, textStart });
+      const { matchStart, matchEnd } = offsetAt(j);
+      const textStart = excerptStart(turn.text, matchStart, previewChars, matchEnd - matchStart, pattern);
+      page.push({ ...turn, textStart, ...matchFields(matchStart, matchEnd, previewChars, query.flexibleWhitespace) });
     }
   }
   return backward ? page.reverse() : page;
@@ -516,6 +541,8 @@ function projectTurnForResponse(turn, {
     text,
     ...(turn.textStart !== undefined || requestedStart !== undefined ? { textStart } : {}),
     ...(turn.matchStart !== undefined ? { matchStart: turn.matchStart } : {}),
+    ...(turn.matchEnd !== undefined ? { matchEnd: turn.matchEnd } : {}),
+    ...(turn.matchTruncated ? { matchTruncated: true } : {}),
     ...(text.length < fullText.length ? { textTruncated: true, fullTextChars: fullText.length } : {}),
     filesState,
     attachmentCount: rawAttachments.length,
@@ -844,6 +871,7 @@ export function prepareTranscriptQuery({
   function envelope(start, end, truncatedByBytes) {
     const result = {
       ...responseMetadata,
+      ...(query.flexibleWhitespace ? { flexibleWhitespace: true } : {}),
       identityKey,
       sourceKind,
       coverage,

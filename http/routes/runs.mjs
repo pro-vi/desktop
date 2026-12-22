@@ -14,6 +14,15 @@ export function createRunRoutes({
       if (Object.hasOwn(body, field)) options[field] = body[field];
       else if (url.searchParams.has(field)) options[field] = url.searchParams.get(field);
     }
+    if (url.searchParams.has('flexibleWhitespace')) {
+      const values = url.searchParams.getAll('flexibleWhitespace');
+      if (Object.hasOwn(body, 'flexibleWhitespace') || values.length !== 1 || !['true', 'false'].includes(values[0])) {
+        throw new Error('invalid_run_filter');
+      }
+      options.flexibleWhitespace = values[0] === 'true';
+    } else if (Object.hasOwn(body, 'flexibleWhitespace')) {
+      options.flexibleWhitespace = body.flexibleWhitespace;
+    }
     if (Object.keys(options).length) {
       if (Object.hasOwn(body, 'includeArchived') && typeof body.includeArchived !== 'boolean' ||
         url.searchParams.has('includeArchived') && !/^(true|false)$/i.test(url.searchParams.get('includeArchived'))) {

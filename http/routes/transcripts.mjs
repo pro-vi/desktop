@@ -41,6 +41,7 @@ const TRANSCRIPT_REQUEST_KEYS = Object.freeze({
     'order',
     'roles',
     'search',
+    'flexibleWhitespace',
     'cursor',
     'limit',
     'previewChars',

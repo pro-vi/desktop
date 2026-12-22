@@ -1399,8 +1399,46 @@ const transcriptQueryCursorSchema = z.discriminatedUnion('kind', [
 ]);
 
 const savedCount = z.number().int().nonnegative().safe();
+const flexibleWhitespaceOption = z.boolean().optional().describe('Treat runs of spaces, tabs or line breaks as one space. Keeps original offsets.');
+const matchRange = { matchEnd: savedCount.optional(), matchTruncated: z.literal(true).optional() };
+
+function matchPosition(hit) {
+  let position = 'matchStart=' + hit.matchStart;
+  if (hit.matchEnd !== undefined) position += ' matchEnd=' + hit.matchEnd;
+  if (hit.matchTruncated) position += ' matchTruncated=true';
+  return position;
+}
+
+function checkExcerpt(search, flexibleWhitespace, width, firstOnly = false) {
+  const pattern = transcriptSearchPattern(search, flexibleWhitespace);
+  return ({ text, textStart, matchStart, matchEnd, matchTruncated }, size) => {
+    if (!Number.isSafeInteger(size) || !Number.isSafeInteger(textStart) || !Number.isSafeInteger(matchStart) ||
+      textStart < 0 || matchStart < textStart || !text.isWellFormed() || text.length > width || textStart + text.length > size) return false;
+    const at = matchStart - textStart;
+    pattern.lastIndex = firstOnly ? 0 : at;
+    if (!flexibleWhitespace) {
+      return matchEnd === undefined && matchTruncated === undefined && pattern.exec(text)?.index === at;
+    }
+    if (!Number.isSafeInteger(matchEnd) || matchEnd <= matchStart || matchEnd > size) return false;
+    if (matchTruncated === undefined) {
+      return pattern.exec(text)?.index === at && textStart + pattern.lastIndex === matchEnd;
+    }
+    // A long indent can push the last word outside the returned text.
+    // Check the visible prefix and whether the missing suffix can fit.
+    if (matchTruncated !== true || at || matchEnd - matchStart <= width || text.length < width - 1) return false;
+    const needle = search.replace(/\s+/gu, ' ');
+    const seen = text.replace(/\s+/gu, ' ');
+    if (seen.length > needle.length || transcriptSearchPattern(seen).exec(needle)?.index !== 0) return false;
+    const suffix = needle.slice(seen.length);
+    const remaining = matchEnd - matchStart - text.length;
+    if (text.length < width && !(suffix.codePointAt(0) > 0xffff)) return false;
+    return remaining >= suffix.length && (remaining === suffix.length || seen.endsWith(' ') || suffix.includes(' '));
+  };
+}
+
 const savedSearchPage = z.object({
   scope: z.literal('saved'), provider: z.enum(SUPPORTED_PROVIDER_IDS),
+  flexibleWhitespace: z.literal(true).optional(),
   profileScopeId: z.string().regex(PROFILE_SCOPE_ID_PATTERN),
   coverage: z.object({ checked: savedCount, missing: savedCount, unavailable: savedCount }).strict(),
   total: savedCount, truncatedByBytes: z.boolean(), nextCursor: z.string().regex(SAVED_SEARCH_CURSOR).nullable(),
@@ -1410,7 +1448,7 @@ const savedSearchPage = z.object({
       ? TRANSCRIPT_PROVIDER_MESSAGE_ID_PATTERN.test(id.slice('provider:'.length))
       : /^snapshot-local:\d+:[a-f0-9]{64}$/.test(id)),
     role: z.enum(TRANSCRIPT_TURN_ROLES), text: z.string(), fullTextChars: savedCount.max(TRANSCRIPT_TURN_MAX_TEXT_CHARS),
-    matchStart: savedCount, textStart: savedCount
+    matchStart: savedCount, textStart: savedCount, ...matchRange
   }).strict())
 }).strict();
 
@@ -1423,6 +1461,7 @@ async function querySavedChats(request, signal) {
   const { coverage, total, turns, nextCursor, truncatedByBytes } = data;
   const end = offset + turns.length;
   if (data.provider !== provider || data.profileScopeId !== profileScopeId ||
+    data.flexibleWhitespace !== query.flexibleWhitespace ||
     Buffer.byteLength(JSON.stringify(data)) > query.maxResponseBytes ||
     end > total || (offset && !turns.length) || (total && !turns.length) ||
     (truncatedByBytes ? turns.length >= query.limit || end >= total : turns.length !== Math.min(query.limit, total - offset)) ||
@@ -1431,24 +1470,21 @@ async function querySavedChats(request, signal) {
   const lines = [
     `scope=saved provider=${provider} profileScopeId=${profileScopeId} checked=${coverage.checked} missing=${coverage.missing} unavailable=${coverage.unavailable} total=${total} shown=${turns.length}`
   ];
+  if (data.flexibleWhitespace) lines[0] += ' flexibleWhitespace=true';
   if (nextCursor) lines.push('nextCursor=' + nextCursor);
   const snapshots = new Map();
   const passages = new Set();
-  const pattern = transcriptSearchPattern(query.search);
+  const valid = checkExcerpt(query.search, query.flexibleWhitespace, query.previewChars);
   for (const t of turns) {
     const id = t.conversation.providerConversationId;
     const pin = JSON.stringify(t.snapshot);
     const key = JSON.stringify([id, t.turnId, t.matchStart]);
-    const at = t.matchStart - t.textStart;
-    pattern.lastIndex = at;
     if (t.conversation.provider !== provider || t.conversation.profileScopeId !== profileScopeId ||
       (snapshots.has(id) && snapshots.get(id) !== pin) || passages.has(key) ||
-      (query.roles && !query.roles.includes(t.role)) || !t.text.isWellFormed() ||
-      t.text.length > query.previewChars || t.textStart + t.text.length > t.fullTextChars ||
-      at < 0 || pattern.exec(t.text)?.index !== at) invalid();
+      (query.roles && !query.roles.includes(t.role)) || !valid(t, t.fullTextChars)) invalid();
     snapshots.set(id, pin);
     passages.add(key);
-    lines.push(`chat=${id} [${t.turnId}] (${t.role} matchStart=${t.matchStart} ${t.textStart}..${t.textStart + t.text.length}/${t.fullTextChars}) ${JSON.stringify(t.text)}`);
+    lines.push(`chat=${id} [${t.turnId}] (${t.role} ${matchPosition(t)} ${t.textStart}..${t.textStart + t.text.length}/${t.fullTextChars}) ${JSON.stringify(t.text)}`);
   }
   if (snapshots.size > coverage.checked) invalid();
   assertNoForbiddenSecrets(data, { field: 'mcp.savedSearch' });
@@ -1460,7 +1496,8 @@ function validSearchPage(data, request) {
     return false;
   }
   const { turns, nextCursor, prevCursor, hasEarlier, hasLater } = data;
-  const { search, roles, direction, order, limit } = parseTranscriptQuery(request);
+  const { search, roles, direction, order, limit, previewChars, flexibleWhitespace } = parseTranscriptQuery(request);
+  if (data.flexibleWhitespace !== flexibleWhitespace) return false;
   if (!turns.length) {
     return !request.cursor && !hasEarlier && !hasLater && !data.truncatedByBytes && nextCursor == null && prevCursor == null;
   }
@@ -1474,13 +1511,10 @@ function validSearchPage(data, request) {
     const edge = turns.at(fromEnd ? -1 : 0);
     if (cursor.anchorTurnId !== edge?.turnId || cursor.matchStart !== edge?.matchStart) return false;
   }
-  const pattern = transcriptSearchPattern(search);
+  const valid = checkExcerpt(search, flexibleWhitespace, previewChars);
   return turns.every(t => {
     if (!t?.turnId || !t.role || (roles && !roles.includes(t.role)) || typeof t.text !== 'string') return false;
-    if (!Number.isSafeInteger(t.textStart) || !Number.isSafeInteger(t.matchStart) || t.textStart < 0) return false;
-    const at = t.matchStart - t.textStart;
-    pattern.lastIndex = at;
-    return pattern.exec(t.text)?.index === at;
+    return valid(t, t.fullTextChars ?? t.text.length);
   });
 }
 
@@ -1511,9 +1545,10 @@ registerTool(
       order: z.enum(['chronological', 'reverse']).optional(),
       roles: z.array(z.enum(['user', 'assistant', 'system', 'tool'])).min(1).optional().describe('Filter roles across complete history.'),
       search: z.string().min(1).max(TRANSCRIPT_SEARCH_PREVIEW_CHARS).optional().describe(`Case-insensitive literal in complete history. Returns passages (default ${TRANSCRIPT_SEARCH_PREVIEW_CHARS} chars) with turnId. Omit turnId and anchorTurnId.`),
-      cursor: z.union([transcriptQueryCursorSchema, z.string().regex(SAVED_SEARCH_CURSOR)]).optional().describe('Pass nextCursor with the same search, roles and previewChars. Omit tail.'),
+      flexibleWhitespace: flexibleWhitespaceOption,
+      cursor: z.union([transcriptQueryCursorSchema, z.string().regex(SAVED_SEARCH_CURSOR)]).optional().describe('Repeat search options with nextCursor. Omit tail.'),
       limit: z.number().int().min(1).max(100).optional().describe('Page size in turns or passages (default 20, overridden by tail).'),
-      previewChars: z.number().int().min(16).max(50_000).optional().describe('Characters per preview. Must fit the search literal.'),
+      previewChars: z.number().int().min(16).max(50_000).optional().describe('Characters per preview. A long match sets matchTruncated.'),
       includeFiles: z.boolean().optional().describe('Include attachments and artifacts with fileKey (default off for search, on otherwise).'),
       maxResponseBytes: z.number().int().min(512).max(2 * 1024 * 1024).optional().describe('Default 200000. Increase for oversized passages.'),
       show: z.boolean().optional().describe('Foreground during live capture.'),
@@ -1522,7 +1557,9 @@ registerTool(
   },
   async (request, extra) => {
     if (request.scope === 'saved') return await querySavedChats(request, extra.signal);
-    if (request.provider !== undefined || typeof request.cursor === 'string') throw transcriptMcpError('transcript_query_invalid');
+    if (request.provider !== undefined || typeof request.cursor === 'string' || (request.flexibleWhitespace && !request.search)) {
+      throw transcriptMcpError('transcript_query_invalid');
+    }
     let data;
     try {
       data = await requestTranscriptJson({ method: 'POST', path: '/transcripts/query', body: request, signal: extra.signal });
@@ -1545,11 +1582,12 @@ registerTool(
     const count = request.search ? 'passages' : 'turns';
     const header = `coverage=${data?.coverage || 'unknown'} ${count}=${turns.length} hasEarlier=${!!data?.hasEarlier} hasLater=${!!data?.hasLater}${data?.truncatedByBytes ? ' truncatedByBytes=true' : ''}`;
     const lines = [header];
+    if (data.flexibleWhitespace) lines[0] += ' flexibleWhitespace=true';
     if (request.search && data.nextCursor) lines.push(`nextCursor=${JSON.stringify(data.nextCursor)}`);
     const rendered = turns.map((turn) => {
       const filesCount = (turn.attachmentCount ?? turn.attachments?.length ?? 0) + (turn.artifactCount ?? turn.artifacts?.length ?? 0);
       const fileTag = filesCount > 0 ? ` [files:${filesCount}]` : '';
-      const position = request.search ? ` matchStart=${turn.matchStart}` : '';
+      const position = request.search ? ' ' + matchPosition(turn) : '';
       const start = turn.textStart ?? 0;
       const clip = turn.textTruncated ? ` truncated ${start}..${start + turn.text.length}/${turn.fullTextChars}` : '';
       return `[${turn.turnId}] (${turn.role}${fileTag}${position}${clip}) ${turn.text || ''}`;
@@ -2045,7 +2083,7 @@ const runListIdentity = z.object({
   vendorId: z.string().nullable(), key: z.string().nullable(),
   updatedAt: z.number(), conversationUrl: z.string().nullable(),
   answerMatch: z.object({
-    textStart: runCount, matchStart: runCount, outputChars: runCount,
+    textStart: runCount, matchStart: runCount, outputChars: runCount, ...matchRange,
     text: z.string().min(1).max(TRANSCRIPT_SEARCH_PREVIEW_CHARS)
   }).strict().optional()
 });
@@ -2065,6 +2103,7 @@ const briefRunSchema = runListIdentity.extend({
 }).strict();
 const runPageSchema = z.object({
   ok: z.literal(true), total: runCount, activeCount: runCount,
+  flexibleWhitespace: z.literal(true).optional(),
   unreadableCount: runCount.optional(),
   nextCursor: z.string().regex(/^[1-9]\d*\.[\w-]{43}$/).nullable(),
   searchCoverage: z.object({ original: runCount, previewOnly: runCount, unavailable: runCount }).strict().optional(),
@@ -2083,6 +2122,7 @@ function checkRunPage(data, options) {
     throw new Error('Desktop did not apply run filters. Check Control Center before resending. Wait for active runs to finish before restarting Desktop and reconnecting MCP.');
   }
   if (!schema.safeParse(data).success) invalid();
+  if (data.flexibleWhitespace !== (options.flexibleWhitespace || undefined)) invalid();
   const offset = options.cursor ? Number(options.cursor.split('.')[0]) : 0;
   const end = Math.min(data.total, offset + options.limit);
   if (data.runs.length !== end - offset || (options.cursor && offset >= data.total)) invalid();
@@ -2091,7 +2131,7 @@ function checkRunPage(data, options) {
   if (data.searchCoverage && data.searchCoverage.original + data.searchCoverage.previewOnly < data.total) invalid();
   if (!!options.answerSearch !== !!data.answerCoverage) invalid();
   if (data.answerCoverage && (data.activeCount || data.answerCoverage.verified < data.total)) invalid();
-  const pattern = options.answerSearch && transcriptSearchPattern(options.answerSearch);
+  const valid = options.answerSearch && checkExcerpt(options.answerSearch, options.flexibleWhitespace, TRANSCRIPT_SEARCH_PREVIEW_CHARS, true);
   if (new Set(data.runs.map(run => run.id)).size !== data.runs.length) invalid();
   const otherActive = data.activeCount - data.runs.filter(r => LIVE_RUN_STATUSES.includes(r.status)).length;
   if (otherActive < 0 || otherActive > data.total - data.runs.length) invalid();
@@ -2102,10 +2142,9 @@ function checkRunPage(data, options) {
   for (const run of data.runs) {
     if (!matchesRunFilters(run, options) || (options.search && run.recipient?.kind === 'dot')) invalid();
     const hit = run.answerMatch;
-    if (!!pattern !== !!hit) invalid();
+    if (!!valid !== !!hit) invalid();
     if (hit && (run.status !== 'success' || !['query', 'research'].includes(run.kind) || run.recipient?.kind === 'dot' ||
-      run.terminalStatusUnconfirmed || !hit.text.isWellFormed() || hit.textStart + hit.text.length > hit.outputChars ||
-      hit.matchStart < hit.textStart || hit.text.search(pattern) !== hit.matchStart - hit.textStart)) invalid();
+      run.terminalStatusUnconfirmed || !valid(hit, hit.outputChars))) invalid();
     if (detail) {
       if ('logicalRequest' in run || 'materializedReplay' in run) invalid();
       continue;
@@ -2137,6 +2176,7 @@ function runListLine(run) {
     run.retryOf && 'retryOf=' + field(run.retryOf), run.archivedAt && 'archivedAt=' + run.archivedAt,
     run.conversationUrl && field(run.conversationUrl), run.profileScopeId && 'profileScopeId=' + run.profileScopeId,
     run.turnId && 'turnId=' + run.turnId, run.promptPreview && JSON.stringify(run.promptPreview),
+    hit?.matchEnd !== undefined && matchPosition(hit),
     hit && `answer=${hit.textStart}..${hit.textStart + hit.text.length}/${hit.outputChars} ${JSON.stringify(hit.text)}`
   ].filter(Boolean).join(' ');
 }
@@ -2155,6 +2195,7 @@ registerTool(
       kind: z.string().min(1).optional(), status: z.enum(['active', 'failed', ...RUN_STATUSES]).optional(),
       search: z.string().min(1).max(TRANSCRIPT_SEARCH_PREVIEW_CHARS).optional().describe('Case-insensitive literal in prompts or older previews. Excludes Dot, packed files and replies.'),
       answerSearch: z.string().min(1).max(TRANSCRIPT_SEARCH_PREVIEW_CHARS).optional().describe('Case-insensitive literal in verified saved replies. First excerpt per run. Can combine with prompt search.'),
+      flexibleWhitespace: flexibleWhitespaceOption,
       includeArchived: z.boolean().optional(), cursor: z.string().min(1).optional(),
       limit: z.number().int().min(1).max(500).optional().describe('Default 20, 100 with detail.'),
       includePreview: z.boolean().optional().describe('Show prompt previews.'),
@@ -2162,6 +2203,7 @@ registerTool(
     }).strict()
   },
   async ({ detail, includePreview, limit = detail ? 100 : 20, ...filters }, extra) => {
+    if (filters.flexibleWhitespace && !filters.search && !filters.answerSearch) throw new Error('invalid_run_filter');
     const conn = await getConn();
     const body = { ...filters, limit, view: detail ? 'summary' : includePreview ? 'preview' : 'brief' };
     const data = await requestJson({ ...conn, method: 'POST', path: '/runs/list', body, signal: extra?.signal }).catch(error => {
@@ -2176,6 +2218,7 @@ registerTool(
     const header = [
       'total=' + data.total, 'active=' + data.activeCount, 'shown=' + data.runs.length,
       data.unreadableCount && 'unreadable=' + data.unreadableCount,
+      data.flexibleWhitespace && 'flexibleWhitespace=true',
       coverage && `searched=${coverage.original} previewOnly=${coverage.previewOnly} unavailable=${coverage.unavailable}`,
       answers && `verifiedAnswers=${answers.verified} unavailableAnswers=${answers.unavailable}`,
       data.nextCursor && 'nextCursor=' + data.nextCursor

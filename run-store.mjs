@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { atomicWriteFile } from './fs-utils.mjs';
 import { PROFILE_SCOPE_ID_PATTERN } from './conversation-identity.mjs';
 import { assertNoForbiddenSecrets } from './privacy-projection.mjs';
-import { TRANSCRIPT_SEARCH_PREVIEW_CHARS, endOffset, passageStart, transcriptSearchPattern } from './transcript-query.mjs';
+import { TRANSCRIPT_SEARCH_PREVIEW_CHARS, endOffset, matchFields, passageStart, transcriptSearchPattern } from './transcript-query.mjs';
 import {
   DOT_SUBMISSION_STATES,
   MODE_READ_LIMIT,
@@ -609,7 +609,7 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
   function selectRuns(filters, search) {
     const filterHash = createHash('sha256').update(JSON.stringify([filters, search])).digest('hex');
     if (lastSelection?.filterHash === filterHash) return lastSelection;
-    const pattern = search && transcriptSearchPattern(search);
+    const pattern = search && transcriptSearchPattern(search, filters.flexibleWhitespace);
     const searchCoverage = { original: 0, previewOnly: 0, unavailable: 0 };
     const matches = [];
     let activeCount = 0;
@@ -640,23 +640,24 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
 
   function preparePage({
     view = 'brief', includeArchived = false, limit = view === 'summary' ? 100 : 20,
-    key, vendorId, status, kind, search, answerSearch, cursor
+    key, vendorId, status, kind, search, answerSearch, flexibleWhitespace = false, cursor
   } = {}) {
     if (
       !['brief', 'preview', 'summary'].includes(view) || typeof includeArchived !== 'boolean' ||
       !Number.isSafeInteger(limit) || limit < 1 || limit > 500 ||
+      typeof flexibleWhitespace !== 'boolean' || (flexibleWhitespace && !search && !answerSearch) ||
       [key, vendorId, kind, search, answerSearch].some(value => value !== undefined && (typeof value !== 'string' || !value.trim() || !value.isWellFormed())) ||
       search?.length > TRANSCRIPT_SEARCH_PREVIEW_CHARS || answerSearch?.length > TRANSCRIPT_SEARCH_PREVIEW_CHARS ||
       (status !== undefined && !['active', 'failed', ...RUN_STATUSES].includes(status))
     ) throw new Error('invalid_run_filter');
 
     if (cursor !== undefined && (typeof cursor !== 'string' || !/^[1-9]\d*\.[\w-]{43}$/.test(cursor))) throw new Error('run_cursor_mismatch');
-    const selection = selectRuns({ includeArchived, key, vendorId, status, kind }, search);
+    const selection = selectRuns({ includeArchived, key, vendorId, status, kind, ...(flexibleWhitespace ? { flexibleWhitespace } : {}) }, search);
     const offset = cursor === undefined ? 0 : Number(cursor.split('.')[0]);
-    return { selection, view, limit, cursor, offset, search, answerSearch };
+    return { selection, view, limit, cursor, offset, search, answerSearch, flexibleWhitespace };
   }
 
-  function projectPage({ selection, view, limit, cursor, offset, search }) {
+  function projectPage({ selection, view, limit, cursor, offset, search, flexibleWhitespace }) {
     // A run can move while the caller pages. Reject an offset if the
     // selection or its order changed, rather than silently skipping a run.
     const { matches, activeCount, searchCoverage, hash } = selection;
@@ -670,6 +671,7 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
       if (end < matches.length) result.nextCursor = position(end);
     }
     if (unreadableCount) result.unreadableCount = unreadableCount;
+    if (flexibleWhitespace) result.flexibleWhitespace = true;
     if (search) result.searchCoverage = { ...searchCoverage };
     result.runs = matches.slice(offset, end).map(run => {
       if (view !== 'summary') return briefRun(run, view);
@@ -691,19 +693,21 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
     const page = preparePage(options);
     const { selection, answerSearch, offset, limit } = page;
     if (!answerSearch) throw new Error('invalid_run_filter');
-    const pattern = transcriptSearchPattern(answerSearch);
+    const pattern = transcriptSearchPattern(answerSearch, page.flexibleWhitespace);
     const digest = selection.hash.copy().update(JSON.stringify(['answer', answerSearch]));
     const key = digest.copy().digest('hex');
     const excerpts = new Map();
     const match = async run => {
       try {
         const text = await readAnswer(run);
-        const index = text.search(pattern);
-        if (index < 0) return false;
+        pattern.lastIndex = 0;
+        const hit = pattern.exec(text);
+        if (!hit) return false;
         const width = TRANSCRIPT_SEARCH_PREVIEW_CHARS;
-        const textStart = passageStart(text, index, width, answerSearch.length);
+        const textStart = passageStart(text, hit.index, width, hit[0].length);
         return {
-          textStart, matchStart: index, outputChars: text.length,
+          textStart, outputChars: text.length,
+          ...matchFields(hit.index, pattern.lastIndex, width, page.flexibleWhitespace),
           // A string slice can keep the entire decoded answer alive.
           text: Buffer.from(text.slice(textStart, endOffset(text, textStart + width))).toString('utf8')
         };

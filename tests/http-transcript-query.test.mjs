@@ -225,6 +225,32 @@ async function createQueryHarness(t, {
   };
 }
 
+test('flexible whitespace reaches single and saved chat searches without extra capture', async t => {
+  const { query, calls } = await createQueryHarness(t);
+  for (const bad of [{ flexibleWhitespace: true }, { search: 'first', flexibleWhitespace: 'true' }]) {
+    assert.equal((await query(bad)).data.error, 'transcript_query_invalid');
+  }
+  assert.deepEqual(calls, { full: 0, tail: 0 });
+  const captured = await query({ refresh: 'full' });
+  for (const source of [{ refresh: 'never' }, { chatUrl: undefined, scope: 'saved' }]) {
+    const search = 'FIRST' + '\t\n'.repeat(9) + 'reply';
+    assert.deepEqual((await query({ ...source, search })).data.turns, []);
+    const opts = { ...source, search, previewChars: 16, flexibleWhitespace: true };
+    const { data, status } = await query(opts);
+    assert.equal(status, 200);
+    assert.equal(data.flexibleWhitespace, true);
+    assert.equal(data.turns.length, 1);
+    const [hit] = data.turns;
+    assert.equal(hit.text, 'First reply');
+    assert.equal(hit.matchEnd, hit.text.length);
+    assert.deepEqual(hit.snapshot ?? data.snapshot, captured.data.snapshot);
+    const miss = (await query({ ...opts, search: 'unmatched' })).data;
+    assert.equal(miss.flexibleWhitespace, true);
+    assert.deepEqual(miss.turns, []);
+  }
+  assert.deepEqual(calls, { full: 1, tail: 0 });
+});
+
 test('saved search discovers a chat without its URL and pages exact pinned passages offline', async t => {
   const h = await createQueryHarness(t);
   const capture = await h.query({ refresh: 'full' });

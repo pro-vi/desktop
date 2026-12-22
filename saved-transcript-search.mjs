@@ -5,7 +5,7 @@ import { assertNoForbiddenSecrets } from './privacy-projection.mjs';
 import { fitTranscriptPage, parseTranscriptQuery, savedPassages } from './transcript-query.mjs';
 
 const fields = new Set([
-  'scope', 'provider', 'profileScopeId', 'search', 'roles', 'previewChars', 'limit',
+  'scope', 'provider', 'profileScopeId', 'search', 'flexibleWhitespace', 'roles', 'previewChars', 'limit',
   'maxResponseBytes', 'cursor', 'refresh', 'includeFiles'
 ]);
 export const SAVED_SEARCH_CURSOR = /^[1-9]\d{0,15}\.[\w-]{43}$/;
@@ -73,7 +73,7 @@ export async function searchSavedTranscripts(request, { store, imported, blobs, 
   const { provider, profileScopeId, offset, query } = parseSavedSearch(request);
   const { sources, digest } = await savedSources(store, imported, provider, profileScopeId, signal);
   const scan = createHash('sha256').update(JSON.stringify([digest, provider, profileScopeId,
-    query.search, query.roles, query.previewChars]));
+    query.search, query.roles, query.previewChars, ...(query.flexibleWhitespace ? [true] : [])]));
   const key = scan.copy().digest('hex');
   const previous = request.cursor ? savedPages.get(key) : null;
   const counts = [];
@@ -136,6 +136,7 @@ export async function searchSavedTranscripts(request, { store, imported, blobs, 
   if (request.cursor && (offset >= total || request.cursor !== cursorAt(offset))) fail('transcript_cursor_mismatch');
   const result = fitTranscriptPage(turns, 0, query.maxResponseBytes, (start, end, truncatedByBytes) => ({
     scope: 'saved', provider, profileScopeId, coverage, total, turns: [], truncatedByBytes,
+    ...(query.flexibleWhitespace ? { flexibleWhitespace: true } : {}),
     nextCursor: offset + end < total ? cursorAt(offset + end) : null
   }));
   assertNoForbiddenSecrets(result, { field: 'savedTranscriptSearch' });

@@ -409,6 +409,121 @@ test('a search result reopens by exact turn ID even when a different message use
   }
 });
 
+test('flexible whitespace keeps original UTF-16 offsets, punctuation and turn boundaries', () => {
+  const input = makeConversation(1);
+  const source = '📚'.repeat(32) + 'Alpha\r\n\t  [x+1].*　Ω' + '🌍'.repeat(30);
+  const turns = [{ ...input.turns[0], text: 'separate alpha' }, { ...input.turns[1], text: source }];
+  const read = args => queryTranscript({ ...input, turns, query: args });
+  const search = 'alpha [X+1].* \tω';
+  const exact = read({ search });
+  assert.deepEqual(exact.turns, []);
+  assert.deepEqual(read({ search, flexibleWhitespace: false }), exact);
+  const request = { search, flexibleWhitespace: true, previewChars: 40 };
+  const page = read(request);
+  assert.equal(page.flexibleWhitespace, true);
+  assert.equal(page.turns.length, 1);
+  const [hit] = page.turns;
+  assert.equal(hit.matchStart, 64);
+  assert.equal(hit.matchEnd, source.indexOf('🌍'));
+  assert.equal(hit.text, source.slice(hit.textStart, hit.textStart + hit.text.length));
+  assert.ok(hit.text.includes('Alpha\r\n\t  [x+1].*　Ω') && hit.text.isWellFormed());
+  assert.equal(read({ turnId: hit.turnId, textStart: hit.textStart, previewChars: 40 }).turns[0].text, hit.text);
+  for (const text of ['alpha[x+1].* Ω', 'alpha x1 ω', 'separate alpha 📚', 'alpha [x+1].*ω']) {
+    assert.deepEqual(read({ ...request, search: text }).turns, []);
+  }
+  assert.deepEqual(read({ ...request, roles: ['user'] }).turns, []);
+  for (const extra of [{}, { turnId: 0 }, { search: ' ' }, { search, flexibleWhitespace: 'yes' }]) {
+    assert.throws(() => parseTranscriptQuery({ flexibleWhitespace: true, ...extra }), /transcript_query_/);
+  }
+});
+
+test('flexible whitespace includes the whole leading or trailing run and keeps escapes literal', () => {
+  const input = makeConversation(1);
+  const indent = '\n\t'.repeat(800);
+  const text = 'before' + indent + '\\s+?' + indent + 'after';
+  const read = search => queryTranscript({
+    ...input, turns: [{ ...input.turns[1], text }],
+    query: { search, flexibleWhitespace: true, previewChars: 16 }
+  }).turns;
+  const [hit] = read(' \\s+?\r\n');
+  assert.equal(hit.matchStart, 6);
+  assert.equal(hit.matchEnd, text.indexOf('after'));
+  assert.equal(hit.matchTruncated, true);
+  assert.equal(read('before ')[0].matchEnd, text.indexOf('\\'));
+  assert.deepEqual(read(' af ter'), []);
+  assert.deepEqual(read(' s+? '), []);
+});
+
+test('flexible whitespace groups nearby hits and pages variable-width overlaps in both directions', () => {
+  const input = makeConversation(1);
+  const spans = ['A\nB', 'a\t   B', 'A \n\n  B', 'A B'];
+  const text = spans.join('🌔'.repeat(30));
+  const read = (options, value = text) => queryTranscript({
+    ...input, turns: [{ ...input.turns[1], text: value }],
+    query: { search: 'a b', flexibleWhitespace: true, previewChars: 24, ...options }
+  });
+  const all = read({});
+  assert.deepEqual(all.turns.map(h => text.slice(h.matchStart, h.matchEnd)), spans);
+  const head = read({ limit: 2 });
+  const tail = read({ tail: 2 });
+  assert.deepEqual(read({ cursor: head.nextCursor }).turns, tail.turns);
+  assert.deepEqual(read({ cursor: tail.nextCursor }).turns, head.turns);
+  const reversed = read({ tail: 2, order: 'reverse' });
+  assert.deepEqual(reversed.turns, [...tail.turns].reverse());
+  assert.deepEqual(read({ cursor: reversed.nextCursor, order: 'reverse' }).turns, [...head.turns].reverse());
+  const close = read({}, 'a  b a\nb same line');
+  assert.equal(close.turns.length, 1);
+  assert.equal(close.turns[0].text, 'a  b a\nb same line');
+  const overlap = 'abcde   abcde \nabcde\tabcde';
+  const found = read({ search: 'abcde abcde', previewChars: 16 }, overlap);
+  assert.deepEqual(found.turns.map(t => [t.matchStart, t.matchEnd]), [[0, 13], [8, 20], [15, 26]]);
+  assert.ok(Buffer.byteLength(JSON.stringify(head)) > 512);
+  const budget = Buffer.byteLength(JSON.stringify(head)) - 1;
+  const small = read({ limit: 2, maxResponseBytes: budget });
+  assert.equal(small.turns.length, 1);
+  assert.ok(small.nextCursor && Buffer.byteLength(JSON.stringify(small)) <= budget);
+  assert.equal(read({ cursor: small.nextCursor }).turns[0].matchStart, all.turns[1].matchStart);
+});
+
+test('flexible whitespace reports a long match even when only the prefix fits', () => {
+  const input = makeConversation(1);
+  const text = '🌙' + 'first' + '\t  \n'.repeat(500) + 'last. first last';
+  const q = { search: 'first last', flexibleWhitespace: true, previewChars: 16 };
+  const read = query => queryTranscript({ ...input, turns: [{ ...input.turns[0], text }], query });
+  const { turns } = read(q);
+  assert.equal(turns.length, 2);
+  assert.equal(turns[0].matchStart, 2);
+  assert.equal(turns[0].textStart, 2);
+  assert.equal(turns[0].matchEnd, text.indexOf('.'));
+  assert.equal(turns[0].matchTruncated, true);
+  assert.equal(turns[0].text, text.slice(2, 18));
+  assert.equal(turns[1].matchEnd, text.length);
+  assert.equal(turns[1].matchTruncated, undefined);
+  const recovered = read({ turnId: turns[0].turnId, textStart: 2 }).turns[0];
+  assert.equal(recovered.text.slice(0, turns[0].matchEnd - 2), text.slice(2, text.indexOf('.')));
+});
+
+test('saved and single-chat cursors bind the spacing mode even if every match is identical', async () => {
+  const { identity, add, make, files } = savedLibrary();
+  const ref = add(identity('case'), 'one word' + '-'.repeat(40) + 'one word');
+  const input = files.get(ref.hash);
+  const service = make();
+  for (const read of [
+    async query => queryTranscript({ ...input, query }),
+    async query => service.query({ scope: 'saved', ...query })
+  ]) {
+    const opts = { search: 'one word', previewChars: 16, limit: 1 };
+    const a = await read(opts);
+    const b = await read({ ...opts, flexibleWhitespace: true });
+    assert.ok(a.nextCursor && b.nextCursor);
+    assert.equal(b.flexibleWhitespace, true);
+    assert.equal(b.turns[0].matchEnd, 8);
+    assert.equal((await read({ ...opts, cursor: a.nextCursor, flexibleWhitespace: false })).turns[0].matchStart, 48);
+    await assert.rejects(read({ ...opts, cursor: b.nextCursor }), /transcript_cursor_mismatch/);
+    await assert.rejects(read({ ...opts, cursor: a.nextCursor, flexibleWhitespace: true }), /transcript_cursor_mismatch/);
+  }
+});
+
 test('search finds literal text beyond the preview, preserving the original role, text and file counts', () => {
   const input = makeConversation(4, { textPad: '🧱'.repeat(300) + ' 档案 [A+b].* = 37\n' + '🧱'.repeat(300) });
   const query = { search: '[a+B].*', roles: ['assistant'], previewChars: 36 };
