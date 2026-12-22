@@ -131,6 +131,7 @@ export function createTranscriptQueryService({
   // - Tail requests coalesce with in-flight tail OR full captures.
   const inFlightTail = new Map();
   const inFlightFull = new Map();
+  const savedPages = new Map();
 
   // Interactive priority tracking so detached post-query background sync yields
   // tab exclusivity to interactive user queries and tail reads.
@@ -221,27 +222,15 @@ export function createTranscriptQueryService({
     }
   }
 
-  async function loadLatestOfflineSnapshot(identity, source, { preferLiveOnly = false } = {}) {
-    let latestImportedSnapshot = null;
-    if ((!preferLiveOnly || !source?.latestLiveSnapshot) && imported && typeof imported.latestImportedSnapshot === 'function') {
-      latestImportedSnapshot = await imported.latestImportedSnapshot(identity).catch(() => null);
+  async function loadSnapshot({ identity, latestLiveSnapshot, latestImportedSnapshot }, signal) {
+    const candidates = latestLiveSnapshot ? [latestLiveSnapshot] : [];
+    if (latestImportedSnapshot && latestImportedSnapshot.hash !== latestLiveSnapshot?.hash) {
+      candidates.push(latestImportedSnapshot);
     }
-    return await loadSnapshot({ identity, latestLiveSnapshot: source?.latestLiveSnapshot, latestImportedSnapshot });
-  }
-
-  async function loadSnapshot({ identity, latestLiveSnapshot, latestImportedSnapshot }) {
-    const candidates = [];
-    const seenHashes = new Set();
-    const addCandidate = (ref) => {
-      if (!ref || seenHashes.has(ref.hash)) return;
-      seenHashes.add(ref.hash);
-      candidates.push(ref);
-    };
-    addCandidate(latestLiveSnapshot);
-    addCandidate(latestImportedSnapshot);
     if (candidates.length === 0) return null;
     const loaded = [];
     for (const ref of candidates) {
+      signal?.throwIfAborted();
       const snapshot = await blobs.getSnapshot(ref);
       if (!sameConversationIdentity(snapshot.identity, identity)) {
         throw serviceError('transcript_snapshot_identity_mismatch');
@@ -485,7 +474,7 @@ export function createTranscriptQueryService({
   async function query(rawRequest = {}, { signal } = {}) {
     if (!isRecord(rawRequest)) throw serviceError('transcript_request_invalid');
     if (rawRequest.scope !== undefined) {
-      return await searchSavedTranscripts(rawRequest, { store, imported, loadSnapshot, signal });
+      return await searchSavedTranscripts(rawRequest, { store, imported, blobs, loadSnapshot, savedPages, signal });
     }
     if (rawRequest.provider !== undefined) throw serviceError('transcript_query_invalid');
     if (rawRequest.show !== undefined && typeof rawRequest.show !== 'boolean') {
@@ -518,7 +507,8 @@ export function createTranscriptQueryService({
 
       // Offline-only read (`refresh: 'never'`).
       if (parsedQuery.refresh === 'never') {
-        const latest = await loadLatestOfflineSnapshot(identity, source);
+        const latestImportedSnapshot = await imported?.latestImportedSnapshot?.(identity).catch(() => null);
+        const latest = await loadSnapshot({ identity, latestLiveSnapshot: source?.latestLiveSnapshot, latestImportedSnapshot });
         if (!latest) throw serviceError('transcript_no_complete_snapshot');
         return await queryFromLoadedSnapshot({ identity, ref: latest.ref, snapshot: latest.snapshot, query: parsedQuery, source });
       }
@@ -624,7 +614,7 @@ export function createTranscriptQueryService({
 
       // Fresh committed complete snapshot serves both tail and full queries with zero browser work.
       if (snapshotIsFresh) {
-        const latest = await loadLatestOfflineSnapshot(identity, source, { preferLiveOnly: true });
+        const latest = await loadSnapshot({ identity, latestLiveSnapshot: source.latestLiveSnapshot });
         if (latest) {
           return await queryFromLoadedSnapshot({
             identity,
@@ -714,6 +704,7 @@ export function createTranscriptQueryService({
       return state;
     },
     onSourceForgotten: (revokedLifetimeId, identityKey = null) => {
+      savedPages.clear();
       if (revokedLifetimeId) tailCache.invalidateLifetime(revokedLifetimeId);
       if (identityKey) {
         tailCache.evict(identityKey);

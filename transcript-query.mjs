@@ -417,6 +417,7 @@ export function savedPassages(turns, query, skip, limit) {
   for (const turn of turns) {
     checkMessageText(turn);
     const { turnId, role, text } = turn;
+    if (!text.isWellFormed()) throw queryError('library_blob_invalid_snapshot');
     if (roles && !roles.includes(role)) continue;
     for (const matchStart of passageOffsets(text, pattern, query)) {
       if (total++ < skip || hits.length >= limit) continue;

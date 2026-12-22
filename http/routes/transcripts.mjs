@@ -70,8 +70,10 @@ function isExactRecord(value, keys) {
 
 async function sendTranscriptResponse(res, operation) {
   try {
-    return sendJson(res, 200, await operation());
+    const result = await operation();
+    if (!res.destroyed) return sendJson(res, 200, result);
   } catch (error) {
+    if (res.destroyed) return;
     const mapped = transcriptHttpError(error);
     return sendJson(res, mapped.code, mapped.body);
   }
@@ -415,15 +417,13 @@ export function createTranscriptRoutes({
         if (!transcriptQuery || typeof transcriptQuery.query !== 'function') {
           throw transcriptRequestError('transcript_service_unavailable');
         }
-        if (body.scope === 'saved') {
-          const cancel = new AbortController();
-          res.once('close', () => cancel.abort());
-          return await transcriptQuery.query(body, { signal: cancel.signal });
-        }
-        if ((body.key || body.tabId) && !body.snapshot && body.refresh !== 'never') {
+        if (body.scope !== 'saved' && (body.key || body.tabId) && !body.snapshot && body.refresh !== 'never') {
           await assertChatTarget(body, url);
         }
-        const out = await transcriptQuery.query(body);
+        const cancel = new AbortController();
+        res.once('close', () => cancel.abort());
+        if (res.destroyed) cancel.abort();
+        const out = await transcriptQuery.query(body, { signal: cancel.signal });
         assertNoForbiddenSecrets(out, { field: 'http.transcripts.query' });
         return out;
       });

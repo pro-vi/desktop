@@ -18,34 +18,42 @@ export function parseSavedSearch(request) {
   const { scope, provider = 'chatgpt', profileScopeId = 'profile-main', cursor, ...options } = request;
   if (scope !== 'saved' || !isSupportedProviderId(provider) || Object.keys(request).some(key => !fields.has(key)) ||
     options.search === undefined || (options.refresh !== undefined && options.refresh !== 'never') ||
+    (options.roles !== undefined && (!Array.isArray(options.roles) || options.roles.some(role => typeof role !== 'string'))) ||
     (options.includeFiles !== undefined && options.includeFiles !== false)) {
     fail('transcript_query_invalid');
   }
   parseProfileScopeId(profileScopeId, { provider });
-  const offset = cursor === undefined ? 0 : Number(String(cursor).split('.')[0]);
-  if (cursor !== undefined && (typeof cursor !== 'string' || !SAVED_SEARCH_CURSOR.test(cursor) || !Number.isSafeInteger(offset))) {
-    fail('transcript_cursor_mismatch');
-  }
+  if (cursor !== undefined && (typeof cursor !== 'string' || !SAVED_SEARCH_CURSOR.test(cursor))) fail('transcript_cursor_mismatch');
+  const offset = cursor === undefined ? 0 : Number(cursor.split('.')[0]);
+  if (!Number.isSafeInteger(offset)) fail('transcript_cursor_mismatch');
   return { provider, profileScopeId, offset, query: parseTranscriptQuery(options) };
 }
 
 // Only current references are discoverable. Walking the blob directory
 // would also find previous versions and conversations the user forgot.
 async function savedSources(store, imported, provider, profileScopeId, signal) {
-  if (!store.list || (provider === 'chatgpt' && imported && !imported.list)) fail('transcript_service_unavailable');
+  if (typeof store.list !== 'function' || (provider === 'chatgpt' && imported && typeof imported.list !== 'function')) {
+    fail('transcript_service_unavailable');
+  }
   const selected = new Map();
   const inScope = identity => identity.provider === provider && identity.profileScopeId === profileScopeId;
   if (provider === 'chatgpt' && imported) {
     let cursor;
     do {
       signal?.throwIfAborted();
-      const page = await imported.list({ profileScopeId, cursor, limit: 100 });
+      let page;
+      try {
+        page = await imported.list({ profileScopeId, cursor, limit: 100 });
+      } catch (error) {
+        fail(error.code === 'catalog_cursor_mismatch' ? 'transcript_stale_capture' : 'transcript_service_unavailable');
+      }
       for (const { identity, latestImportedSnapshot } of page.items) {
         if (inScope(identity)) selected.set(formatConversationIdentity(identity), { identity, latestImportedSnapshot });
       }
       cursor = page.nextCursor;
     } while (cursor);
   }
+  signal?.throwIfAborted();
   for (const { id, identity, enabled, latestLiveSnapshot } of await store.list()) {
     if (!inScope(identity)) continue;
     const key = formatConversationIdentity(identity);
@@ -61,22 +69,37 @@ function unavailable(error) {
     error.code?.startsWith('library_blob_');
 }
 
-export async function searchSavedTranscripts(request, { store, imported, loadSnapshot, signal }) {
+export async function searchSavedTranscripts(request, { store, imported, blobs, loadSnapshot, savedPages, signal }) {
   const { provider, profileScopeId, offset, query } = parseSavedSearch(request);
   const { sources, digest } = await savedSources(store, imported, provider, profileScopeId, signal);
   const scan = createHash('sha256').update(JSON.stringify([digest, provider, profileScopeId,
     query.search, query.roles, query.previewChars]));
+  const key = scan.copy().digest('hex');
+  const previous = request.cursor ? savedPages.get(key) : null;
+  const counts = [];
   const coverage = { checked: 0, missing: 0, unavailable: 0 };
   const turns = [];
   let total = 0;
 
-  // Read a bounded group concurrently, then consume it in identity order.
-  // Every page rechecks the files, including those beyond the page.
+  // Only reuse counts outside this page. A file with competing live and
+  // imported versions always goes through snapshot selection again.
+  const read = async (source, index) => {
+    const prior = previous?.[index];
+    if (prior && (!prior.count || prior.start + prior.count <= offset || prior.start >= offset + query.limit) &&
+      await prior.unchanged()) return { prior };
+    const latest = await loadSnapshot(source, signal);
+    if (latest && !(source.latestLiveSnapshot && source.latestImportedSnapshot)) {
+      latest.unchanged = blobs.snapshotCheck?.(latest.snapshot);
+    }
+    return latest;
+  };
+
+  // Bound open files, then consume each group in identity order.
   const width = 4;
   for (let start = 0; start < sources.length; start += width) {
     signal?.throwIfAborted();
     const group = sources.slice(start, start + width);
-    const loaded = await Promise.allSettled(group.map(source => loadSnapshot(source)));
+    const loaded = await Promise.allSettled(group.map((source, i) => read(source, start + i)));
     for (const [i, result] of loaded.entries()) {
       signal?.throwIfAborted();
       try {
@@ -86,12 +109,19 @@ export async function searchSavedTranscripts(request, { store, imported, loadSna
           scan.update('missing');
           continue;
         }
-        const { snapshot, ref } = result.value;
-        const page = savedPassages(snapshot.turns, query, offset - total, query.limit - turns.length);
-        for (const hit of page.hits) turns.push({ conversation: group[i].identity, snapshot: ref, ...hit });
+        const { snapshot, ref, prior, unchanged } = result.value;
+        if (prior) {
+          counts[start + i] = prior;
+          scan.update(prior.hash);
+          total += prior.count;
+        } else {
+          const page = savedPassages(snapshot.turns, query, offset - total, query.limit - turns.length);
+          for (const hit of page.hits) turns.push({ conversation: group[i].identity, snapshot: ref, ...hit });
+          if (unchanged) counts[start + i] = { start: total, count: page.total, hash: ref.hash, unchanged };
+          scan.update(ref.hash);
+          total += page.total;
+        }
         coverage.checked++;
-        scan.update(ref.hash);
-        total += page.total;
       } catch (error) {
         if (!unavailable(error)) throw error;
         coverage.unavailable++;
@@ -109,5 +139,10 @@ export async function searchSavedTranscripts(request, { store, imported, loadSna
     nextCursor: offset + end < total ? cursorAt(offset + end) : null
   }));
   assertNoForbiddenSecrets(result, { field: 'savedTranscriptSearch' });
+  savedPages.delete(key);
+  if (result.nextCursor && counts.length) {
+    savedPages.set(key, counts);
+    if (savedPages.size > 2) savedPages.delete(savedPages.keys().next().value);
+  }
   return result;
 }

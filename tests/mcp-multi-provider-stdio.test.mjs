@@ -608,6 +608,66 @@ test('provider options explain a hidden menu without echoing provider data or op
   assert.deepEqual(stub.received.map((call) => call.path), ['/provider-options', '/provider-options']);
 });
 
+test('cancelling a saved search closes its HTTP request', { timeout: 10_000 }, async t => {
+  const entered = Promise.withResolvers();
+  const closed = Promise.withResolvers();
+  const stub = await startStubDesktop(t, {
+    'POST /transcripts/query': async ({ res }) => {
+      res.once('close', () => closed.resolve(!res.writableEnded));
+      entered.resolve();
+      await closed.promise;
+      return { body: {} };
+    }
+  });
+  const client = await connectMcp(t, { ...stub, profile: 'core' });
+  const cancel = new AbortController();
+  const call = client.callTool({
+    name: 'agentify_query_transcript', arguments: { scope: 'saved', search: 'word' }
+  }, undefined, { signal: cancel.signal });
+  await Promise.race([entered.promise, call]);
+  cancel.abort();
+  await assert.rejects(call);
+  assert.equal(await closed.promise, true);
+  assert.equal(stub.received.length, 1);
+});
+
+test('saved search refuses changes to an excerpt or its pinned snapshot on the same page', async t => {
+  let alter;
+  const stub = await startStubDesktop(t, {
+    'POST /transcripts/query': async () => {
+      const first = {
+        conversation: { provider: 'chatgpt', profileScopeId: 'profile-main', providerConversationId: 'owned' },
+        snapshot: { kind: 'snapshot', algorithm: 'sha256', hash: 'a'.repeat(64), contentHash: 'b'.repeat(64), byteLength: 1000 },
+        turnId: 'provider:first', textStart: 0, matchStart: 0, fullTextChars: 7, role: 'assistant', text: 'matched'
+      };
+      const second = { ...structuredClone(first), turnId: 'provider:second' };
+      alter(second);
+      return { body: {
+        scope: 'saved', provider: 'chatgpt', profileScopeId: 'profile-main',
+        coverage: { checked: 1, missing: 0, unavailable: 0 }, total: 2,
+        nextCursor: null, truncatedByBytes: false, turns: [first, second]
+      } };
+    }
+  });
+  const client = await connectMcp(t, { ...stub, profile: 'library' });
+  const call = () => client.callTool({ name: 'agentify_query_transcript', arguments: { scope: 'saved', search: 'matched' } });
+  alter = () => {};
+  assert.equal((await call()).structuredContent.turns.length, 2);
+  for (const [label, change] of [
+    ['content hash', hit => { hit.snapshot.contentHash = 'c'.repeat(64); }],
+    ['byte length', hit => { hit.snapshot.byteLength++; }],
+    ['duplicate', hit => { hit.turnId = 'provider:first'; }],
+    ['oversized turn', hit => { hit.fullTextChars = 2_000_000; }]
+  ]) {
+    await t.test(label, async () => {
+      alter = change;
+      const r = await call();
+      assert.equal(r.isError, true);
+      assert.equal(r.content[0].text, 'transcript_mcp_response_invalid');
+    });
+  }
+});
+
 test('saved search through MCP returns scoped passages and rejects private or inconsistent results', async t => {
   let change = () => {};
   const stub = await startStubDesktop(t, {

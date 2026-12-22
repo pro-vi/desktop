@@ -171,6 +171,85 @@ test('saved search refuses a removed source during reads and stops after cancell
   assert.ok(reads.length > 0 && reads.length < live.length);
 });
 
+test('saved search cancels before listing or opening another copy of the same conversation', async t => {
+  await t.test('already aborted', async () => {
+    let lists = 0;
+    const service = createTranscriptQueryService({
+      store: { list: async () => { lists++; return []; }, findSource: assert.fail, getGenerationState: assert.fail },
+      blobs: { getSnapshot: assert.fail, putSnapshot: assert.fail }
+    });
+    await assert.rejects(service.query({ scope: 'saved', search: 'hello' }, { signal: AbortSignal.abort() }), { name: 'AbortError' });
+    assert.equal(lists, 0);
+  });
+  await t.test('between the live and imported snapshots', async () => {
+    const { identity, add, make, reads } = savedLibrary();
+    const first = add(identity('duplicate'), 'live');
+    add(identity('duplicate'), 'imported', { imported: true });
+    const controller = new AbortController();
+    const service = make(() => controller.abort());
+    await assert.rejects(service.query({ scope: 'saved', search: 'hello' }, { signal: controller.signal }), { name: 'AbortError' });
+    assert.deepEqual(reads, [first.hash]);
+  });
+});
+
+test('saved search reports incomplete catalog reads instead of suggesting there were no matching chats', async t => {
+  for (const [code, expected] of [
+    ['catalog_cursor_mismatch', 'transcript_stale_capture'],
+    ['catalog_store_io', 'transcript_service_unavailable'],
+    ['catalog_store_corrupt_state', 'transcript_service_unavailable']
+  ]) {
+    await t.test(code, async () => {
+      const service = createTranscriptQueryService({
+        store: { list: async () => [], findSource: assert.fail, getGenerationState: assert.fail },
+        imported: {
+          list: async ({ cursor }) => {
+            if (!cursor) return { items: [], nextCursor: 'another' };
+            throw Object.assign(new Error('private cause'), { code });
+          }
+        },
+        blobs: { getSnapshot: assert.fail, putSnapshot: assert.fail }
+      });
+      await assert.rejects(service.query({ scope: 'saved', search: 'term' }), { code: expected, message: expected });
+    });
+  }
+});
+
+test('saved search invalidates a cursor even if the number of matching passages stays unchanged', async () => {
+  const { identity, add, make } = savedLibrary();
+  add(identity('one'), 'red fox');
+  add(identity('two'), 'red fox');
+  const other = add(identity('three'), 'unrelated');
+  let missing = false;
+  const service = make(ref => {
+    if (missing && ref.hash === other.hash) throw Object.assign(new Error('absent'), { code: 'library_blob_not_found' });
+  });
+  const query = { scope: 'saved', search: 'fox', limit: 1 };
+  const { nextCursor: cursor, total } = await service.query(query);
+  assert.equal(total, 2);
+  assert.ok(cursor);
+  const page = { ...query, cursor };
+  for (const filters of [{ search: 'red' }, { roles: ['assistant'] }, { previewChars: 32 }]) {
+    assert.equal((await service.query({ ...query, ...filters })).total, total);
+    await assert.rejects(service.query({ ...page, ...filters }), /transcript_cursor_mismatch/);
+  }
+  missing = true;
+  const gap = await service.query(query);
+  assert.equal(gap.total, total);
+  assert.equal(gap.coverage.unavailable, 1);
+  await assert.rejects(service.query(page), /transcript_cursor_mismatch/);
+  missing = false;
+  assert.equal((await service.query(page)).turns.length, 1);
+});
+
+test('saved search never substitutes a replacement character for malformed stored text', async () => {
+  const { identity, add, make } = savedLibrary();
+  add(identity('invalid'), 'matched\uD83C');
+  add(identity('valid'), 'matched🌙');
+  const result = await make().query({ scope: 'saved', search: 'matched' });
+  assert.deepEqual(result.coverage, { checked: 1, missing: 0, unavailable: 1 });
+  assert.deepEqual(result.turns.map(t => t.text), ['matched🌙']);
+});
+
 test('saved search withholds a whole unsafe chat and reports coverage gaps on misses', async () => {
   const { identity, add, make, files } = savedLibrary();
   const wrong = add(identity('wrong'), 'target in another conversation');

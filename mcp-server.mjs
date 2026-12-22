@@ -32,6 +32,7 @@ import {
 } from './conversation-identity.mjs';
 import {
   TRANSCRIPT_CAPTURE_REASONS,
+  TRANSCRIPT_TURN_MAX_TEXT_CHARS,
   TRANSCRIPT_TURN_ROLES,
   TRANSCRIPT_PROVIDER_MESSAGE_ID_PATTERN,
   parseTranscriptTurn
@@ -1405,8 +1406,10 @@ const savedSearchPage = z.object({
   total: savedCount, truncatedByBytes: z.boolean(), nextCursor: z.string().regex(SAVED_SEARCH_CURSOR).nullable(),
   turns: z.array(z.object({
     conversation: transcriptIdentitySchema, snapshot: transcriptSnapshotRefSchema,
-    turnId: z.string().regex(/^(?:provider:[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,511}|snapshot-local:\d+:[a-f0-9]{64})$/),
-    role: z.enum(TRANSCRIPT_TURN_ROLES), text: z.string(), fullTextChars: savedCount,
+    turnId: z.string().refine(id => id.startsWith('provider:')
+      ? TRANSCRIPT_PROVIDER_MESSAGE_ID_PATTERN.test(id.slice('provider:'.length))
+      : /^snapshot-local:\d+:[a-f0-9]{64}$/.test(id)),
+    role: z.enum(TRANSCRIPT_TURN_ROLES), text: z.string(), fullTextChars: savedCount.max(TRANSCRIPT_TURN_MAX_TEXT_CHARS),
     matchStart: savedCount, textStart: savedCount
   }).strict())
 }).strict();
@@ -1430,17 +1433,21 @@ async function querySavedChats(request, signal) {
   ];
   if (nextCursor) lines.push('nextCursor=' + nextCursor);
   const snapshots = new Map();
+  const passages = new Set();
   const pattern = transcriptSearchPattern(query.search);
   for (const t of turns) {
     const id = t.conversation.providerConversationId;
+    const pin = JSON.stringify(t.snapshot);
+    const key = JSON.stringify([id, t.turnId, t.matchStart]);
     const at = t.matchStart - t.textStart;
     pattern.lastIndex = at;
     if (t.conversation.provider !== provider || t.conversation.profileScopeId !== profileScopeId ||
-      (snapshots.has(id) && snapshots.get(id) !== t.snapshot.hash) ||
+      (snapshots.has(id) && snapshots.get(id) !== pin) || passages.has(key) ||
       (query.roles && !query.roles.includes(t.role)) || !t.text.isWellFormed() ||
       t.text.length > query.previewChars || t.textStart + t.text.length > t.fullTextChars ||
       at < 0 || pattern.exec(t.text)?.index !== at) invalid();
-    snapshots.set(id, t.snapshot.hash);
+    snapshots.set(id, pin);
+    passages.add(key);
     lines.push(`chat=${id} [${t.turnId}] (${t.role} matchStart=${t.matchStart} ${t.textStart}..${t.textStart + t.text.length}/${t.fullTextChars}) ${JSON.stringify(t.text)}`);
   }
   if (snapshots.size > coverage.checked) invalid();
@@ -1481,36 +1488,36 @@ registerTool(
   'agentify_query_transcript',
   {
     description:
-      'Read a chat by chatUrl or identity. Without a URL use scope="saved" and search to find passages across one account offline. Use turnId with includeReply for an exchange, or anchorTurnId for context.',
+      'Read by chatUrl or identity. Without a URL use scope="saved" with search for one account offline. Check missing and unavailable counts.',
     inputSchema: z.object({
-      scope: z.literal('saved').optional().describe('Only with search. Omit chat, tab and capture options. Check missing and unavailable counts.'),
-      provider: z.enum(SUPPORTED_PROVIDER_IDS).optional().describe('Saved search only. Defaults to chatgpt.'),
-      identity: transcriptIdentitySchema.optional().describe('Alternative to chatUrl.'),
-      chatUrl: z.string().url().optional().describe('Canonical conversation URL.'),
-      profileScopeId: z.string().regex(PROFILE_SCOPE_ID_PATTERN).optional().describe('Default profile-main. For saved Gemini or Kimi chats include the account or host suffix.'),
-      key: z.string().optional().describe('Live capture tab key.'),
-      tabId: z.string().optional().describe('Live capture tab ID.'),
-      snapshot: transcriptSnapshotRefSchema.optional().describe('Read this exact snapshot offline.'),
+      scope: z.literal('saved').optional().describe('Omit chat, tab, capture, tail, order, direction and includeFiles options.'),
+      provider: z.enum(SUPPORTED_PROVIDER_IDS).optional().describe('Saved only. Default chatgpt.'),
+      identity: transcriptIdentitySchema.optional(),
+      chatUrl: z.string().url().optional(),
+      profileScopeId: z.string().regex(PROFILE_SCOPE_ID_PATTERN).optional().describe('Default profile-main. Saved Gemini needs :acct-N, Kimi :kimi-ai or :kimi-com.'),
+      key: z.string().optional().describe('Live tab key.'),
+      tabId: z.string().optional(),
+      snapshot: transcriptSnapshotRefSchema.optional().describe('Pin an offline read.'),
       turnId: z.union([z.string().min(1), z.number().int().nonnegative()]).optional().describe('Turn ID, provider message ID or complete-history ordinal.'),
       textStart: z.number().int().nonnegative().optional().describe('UTF-16 offset for one turnId without includeReply. Continue at (textStart ?? 0) + text.length only while below fullTextChars.'),
-      includeReply: z.boolean().optional().describe('Include replies to the selected user turn.'),
-      anchorTurnId: z.union([z.string().min(1), z.number().int().nonnegative()]).optional().describe('Reference turn for relation.'),
+      includeReply: z.boolean().optional().describe('Replies to turnId.'),
+      anchorTurnId: z.union([z.string().min(1), z.number().int().nonnegative()]).optional().describe('For nearby turns.'),
       relation: z.enum(['before', 'after', 'around']).optional().describe('Default around.'),
       beforeCount: z.number().int().min(0).max(100).optional().describe('For around (default 2).'),
       afterCount: z.number().int().min(0).max(100).optional().describe('For around (default 2).'),
       includeAnchor: z.boolean().optional().describe('Include the anchor with before or after.'),
-      direction: z.enum(['forward', 'backward']).optional().describe('Page traversal.'),
+      direction: z.enum(['forward', 'backward']).optional(),
       tail: z.number().int().min(1).max(100).optional().describe('Latest N turns, or last N matching passages with search.'),
-      order: z.enum(['chronological', 'reverse']).optional().describe('Display order (default chronological).'),
+      order: z.enum(['chronological', 'reverse']).optional(),
       roles: z.array(z.enum(['user', 'assistant', 'system', 'tool'])).min(1).optional().describe('Filter roles across complete history.'),
       search: z.string().min(1).max(TRANSCRIPT_SEARCH_PREVIEW_CHARS).optional().describe(`Case-insensitive literal in complete history. Returns passages (default ${TRANSCRIPT_SEARCH_PREVIEW_CHARS} chars) with turnId. Omit turnId and anchorTurnId.`),
       cursor: z.union([transcriptQueryCursorSchema, z.string().regex(SAVED_SEARCH_CURSOR)]).optional().describe('Pass nextCursor with the same search, roles and previewChars. Omit tail.'),
       limit: z.number().int().min(1).max(100).optional().describe('Page size in turns or passages (default 20, overridden by tail).'),
       previewChars: z.number().int().min(16).max(50_000).optional().describe('Characters per preview. Must fit the search literal.'),
       includeFiles: z.boolean().optional().describe('Include attachments and artifacts with fileKey (default off for search, on otherwise).'),
-      maxResponseBytes: z.number().int().min(512).max(2 * 1024 * 1024).optional().describe('Structured bytes (default 200000). Increase if a whole search passage cannot fit.'),
-      show: z.boolean().optional().describe('Bring the verified tab to the front during live capture. Saved reads stay offline.'),
-      refresh: z.enum(['auto', 'tail', 'full', 'never']).optional().describe('"auto" uses locally fresh data. "tail" reads recent turns live. "full" recaptures history. "never" reads saved snapshots only.')
+      maxResponseBytes: z.number().int().min(512).max(2 * 1024 * 1024).optional().describe('Default 200000. Increase for oversized passages.'),
+      show: z.boolean().optional().describe('Foreground during live capture.'),
+      refresh: z.enum(['auto', 'tail', 'full', 'never']).optional().describe('Auto prefers fresh data, tail and full capture live, never stays offline.')
     }).strict()
   },
   async (request, extra) => {

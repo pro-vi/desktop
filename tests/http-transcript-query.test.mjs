@@ -266,6 +266,22 @@ test('saved search discovers a chat without its URL and pages exact pinned passa
   assert.deepEqual(h.calls, { full: 1, tail: 0 });
 });
 
+test('saved search rejects a non-string cursor before reading the account', async t => {
+  const h = await createQueryHarness(t);
+  const r = await h.query({ chatUrl: undefined, scope: 'saved', search: 'hello', cursor: { toString: 'invalid' } });
+  assert.equal(r.status, 409);
+  assert.deepEqual(r.data, { error: 'transcript_cursor_mismatch' });
+  assert.deepEqual(h.calls, { full: 0, tail: 0 });
+});
+
+test('saved search rejects malformed roles without coercing input', async t => {
+  const h = await createQueryHarness(t);
+  for (const role of [['assistant'], { toString: 'user' }]) {
+    const r = await h.query({ chatUrl: undefined, scope: 'saved', search: 'hello', roles: [role] });
+    assert.equal(r.status, 400);
+  }
+});
+
 test('saved search counts missing and damaged captures and rejects mixed live selectors', async t => {
   const h = await createQueryHarness(t);
   const query = { scope: 'saved', provider: 'chatgpt', chatUrl: undefined, search: 'first' };

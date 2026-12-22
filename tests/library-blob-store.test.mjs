@@ -12,6 +12,7 @@ import {
   makeTranscriptSnapshot
 } from '../library-blob-store.mjs';
 import { createPrivateFileSystem } from '../private-filesystem.mjs';
+import { createTranscriptQueryService } from '../transcript-query-service.mjs';
 import {
   normalizeArchiveConversation,
   normalizeLiveCapture
@@ -159,6 +160,44 @@ test('cold and cached snapshot reads leave private storage untouched', async t =
   assert.deepEqual(cold, fixture);
   assert.equal(await store.getSnapshot(ref), cold);
   assert.deepEqual(mutations, []);
+});
+
+test('continuing a saved search reads the page files and rechecks skipped snapshots', async t => {
+  const stateDir = await tempState(t, 'pages');
+  const writer = createPrivateLibraryBlobStore({ stateDir });
+  const sources = [];
+  for (let i = 0; i < 12; i++) {
+    const snapshot = snapshotFor({ ...completeCapture(), conversationUrl: 'https://chatgpt.com/c/article-' + i });
+    sources.push({ enabled: true, id: String(i), identity: snapshot.identity, latestLiveSnapshot: await writer.putSnapshot(snapshot) });
+  }
+  let reads = 0;
+  const fileSystem = createPrivateFileSystem({ operations: proxiedOperations({
+    open: async (...args) => {
+      const f = await fs.open(...args);
+      const read = f.readFile.bind(f);
+      f.readFile = (...params) => { reads++; return read(...params); };
+      return f;
+    }
+  }) });
+  const blobs = createPrivateLibraryBlobStore({ stateDir, fileSystem, maxCacheEntries: 4 });
+  const service = createTranscriptQueryService({
+    store: { list: async () => sources, findSource: assert.fail, getGenerationState: assert.fail }, blobs
+  });
+  const query = { scope: 'saved', profileScopeId: 'personal', search: 'stored', limit: 2 };
+  const first = await service.query(query);
+  assert.equal(first.total, 12);
+  assert.equal(reads, 12);
+  reads = 0;
+  const next = { ...query, cursor: first.nextCursor };
+  const second = await service.query(next);
+  assert.equal(new Set([...first.turns, ...second.turns].map(t => t.snapshot.hash)).size, 4);
+  assert.equal(reads, 2);
+  const oldFile = blobs.pathFor(first.turns[0].snapshot);
+  const original = await fs.readFile(oldFile, 'utf8');
+  await fs.writeFile(oldFile, original.replace('Stored reply', 'Edited reply'));
+  await assert.rejects(service.query(next), /transcript_cursor_mismatch/);
+  await fs.writeFile(oldFile, original);
+  assert.deepEqual(await service.query(next), second);
 });
 
 test('a missing snapshot does not create a library', async t => {

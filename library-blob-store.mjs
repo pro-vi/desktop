@@ -589,6 +589,19 @@ export function createPrivateLibraryBlobStore({
       left.ctimeNs === right.ctimeNs;
   }
 
+  // A search can keep this check after eviction without retaining the
+  // snapshot or any message text. A failed check requires a fresh read.
+  function recheck(filePath, stat) {
+    return async () => {
+      try {
+        const current = await fileSystem.statPrivateFile(filePath, { maxBytes: maxSnapshotBytes, boundaryPath: stateDir });
+        return sameStatSignature(stat, current);
+      } catch {
+        return false;
+      }
+    };
+  }
+
   function evictSnapshotCache(hash) {
     const existing = snapshotCache.get(hash);
     if (!existing) return;
@@ -815,6 +828,12 @@ export function createPrivateLibraryBlobStore({
         }
       }
       return await readSnapshotAt(filePath, ref);
+    },
+    snapshotCheck(snapshot) {
+      const cached = snapshotCache.get(snapshot.snapshotHash);
+      return cached?.snapshot === snapshot
+        ? recheck(filePathFor('snapshot', snapshot.snapshotHash), cached.stat)
+        : null;
     },
     pathFor(value) {
       const ref = value?.kind === 'raw' ? parseRawRecordRef(value) : parseSnapshotRef(value);

@@ -23,6 +23,8 @@ import {
 } from '../library-blob-store.mjs';
 import { createPrivateFileSystem } from '../private-filesystem.mjs';
 import { normalizeArchiveConversation } from '../transcript-contract.mjs';
+import { createTranscriptStore } from '../transcript-store.mjs';
+import { createTranscriptQueryService } from '../transcript-query-service.mjs';
 
 const NOW = '2026-07-31T12:00:00.000Z';
 
@@ -181,6 +183,32 @@ function byImportId(imports, importId) {
 function routeObservedAt(index) {
   return new Date(Date.parse('2026-08-01T00:00:00.000Z') + index * 1_000).toISOString();
 }
+
+test('saved search reads a committed ChatGPT export after restart and pins the original report', async t => {
+  const stateDir = await tempState(t, 'reader');
+  const blobs = createPrivateLibraryBlobStore({ stateDir });
+  const catalog = makeStore({ stateDir, blobs });
+  const started = await catalog.beginImport(manifest(), assignment(), importCapacity());
+  const prepared = await completePrepared({
+    blobs, importId: started.id, recordIndex: 0, conversationId: 'archived'
+  });
+  await commitOne(catalog, started.id, prepared.record, nextImportCursor(started.cursor));
+  await catalog.finishImport(started.id, { status: 'complete', importId: started.id, counts: counts({ recordsSeen: 1 }) });
+  const reader = createTranscriptQueryService({
+    blobs: createPrivateLibraryBlobStore({ stateDir }),
+    store: createTranscriptStore({ stateDir, blobs }),
+    imported: makeStore({ stateDir, blobs })
+  });
+  const result = await reader.query({ scope: 'saved', search: 'fixture reply' });
+  assert.equal(result.total, 1);
+  assert.deepEqual(result.coverage, { checked: 1, missing: 0, unavailable: 0 });
+  assert.equal(result.turns.length, 1);
+  const { conversation, snapshot, turnId } = result.turns[0];
+  assert.deepEqual(snapshot, prepared.importedSnapshot);
+  const pinned = await reader.query({ identity: conversation, snapshot, turnId });
+  assert.equal(pinned.turns[0].text, 'Fixture reply');
+  assert.equal((await reader.query({ scope: 'saved', search: 'reply', profileScopeId: 'other' })).total, 0);
+});
 
 test('catalog store: record and cursor publish atomically and exact replay/re-import are idempotent', async (t) => {
   const stateDir = await tempState(t, 'atomic');

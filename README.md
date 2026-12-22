@@ -587,11 +587,11 @@ When you remember words but have no URL, search the latest saved conversations i
 agentify_query_transcript({ scope: "saved", search: "retry interval", roles: ["assistant"] })
 ```
 
-The default is ChatGPT in `profile-main`. Use the exact provider and profile scope from a known conversation to search another account. For example, Gemini account 1 uses `provider: "gemini", profileScopeId: "profile-main:acct-1"`. For Kimi use the host suffix `:kimi-ai` or `:kimi-com`. Never add a chat URL, identity or tab to a saved search.
+The default is ChatGPT in `profile-main`. Use the exact provider and profile scope from a known conversation to search another account. For example, Gemini account 1 uses `provider: "gemini", profileScopeId: "profile-main:acct-1"`. For Kimi use the host suffix `:kimi-ai` or `:kimi-com`. Omit chat, tab, capture, file and ordering options. The search never opens a browser tab.
 
-This reads local snapshots only. It includes tracked chats and imported ChatGPT conversations, skips disabled sources and checks one latest complete snapshot per conversation. The first page reports how many chats it checked. `coverage.missing` counts chats without a snapshot and `coverage.unavailable` counts ones that could not be read safely. A miss cannot rule out unrecorded messages or gaps in coverage. For the original answer to a run use `agentify_list_runs({ answerSearch })`.
+This reads local snapshots only. It includes tracked chats and imported ChatGPT conversations, skips disabled sources and checks one latest complete snapshot per conversation. The first page reports how many chats it checked. `coverage.missing` counts chats without a snapshot and `coverage.unavailable` counts ones that could not be read safely. A miss cannot rule out unrecorded messages or gaps in coverage. To read the original answer from a run, find it with `agentify_list_runs({ answerSearch })`, then use `agentify_get_run({ runId, answerOnly: true })`.
 
-`total` counts matching passages. The reader groups nearby hits, visits conversations in identity order and returns up to 20 passages by default. Pass `cursor: nextCursor` with the same provider, profile, search, roles and preview size to continue. Restart without the cursor if the library changes. Use `limit` (up to 100), `previewChars` or `maxResponseBytes` to size a page.
+`total` counts matching passages. The reader groups nearby hits, visits conversations in identity order and returns up to 20 passages by default. Pass `cursor: nextCursor` with the same provider, profile, search, roles and preview size to continue. Restart without the cursor if the library changes. Use `limit: 100` when collecting all hits. Set `previewChars` or `maxResponseBytes` to adjust page size. Each page checks file state before reusing counts for chats outside the page.
 
 To continue reading a result from `turns`, use its original snapshot. Omit `scope` on this call.
 
