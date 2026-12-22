@@ -3925,6 +3925,8 @@ test('run pages filter at the server and leave ordinary HTTP and Control Center 
   });
   const old = await list();
   assert.deepEqual(old.data.runs, await server.listRuns({}));
+  assert.deepEqual((await list({ flexibleWhitespace: false })).data, old.data);
+  assert.deepEqual((await list(null, '?flexibleWhitespace=false')).data, old.data);
   assert.equal(old.data.runs[0].attachmentDebug.marker, 'internal-only');
   const options = { view: 'brief', key: 'boats', search: 'Low Tide', limit: 1 };
   const first = await list(options);

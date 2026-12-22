@@ -23,6 +23,7 @@ export function createRunRoutes({
     } else if (Object.hasOwn(body, 'flexibleWhitespace')) {
       options.flexibleWhitespace = body.flexibleWhitespace;
     }
+    if (options.flexibleWhitespace === false) delete options.flexibleWhitespace;
     if (Object.keys(options).length) {
       if (Object.hasOwn(body, 'includeArchived') && typeof body.includeArchived !== 'boolean' ||
         url.searchParams.has('includeArchived') && !/^(true|false)$/i.test(url.searchParams.get('includeArchived'))) {

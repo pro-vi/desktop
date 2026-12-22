@@ -368,14 +368,18 @@ export function passageStart(text, matchStart, width, matchLength) {
   return start > 0 && text.codePointAt(start - 1) > 0xffff ? start + 1 : start;
 }
 
-function excerptStart(text, matchStart, width, matchLength, pattern) {
+function excerptStart(text, { matchStart, matchEnd }, { previewChars: width, flexibleWhitespace }, pattern) {
   if (text.length <= width || matchStart === 0) return 0;
+  const matchLength = matchEnd - matchStart;
   const start = passageStart(text, matchStart, width, matchLength);
   if (matchLength >= width || start + width >= text.length) return start;
 
   // Share context between the first and last hits already grouped into
   // this passage. Only inspect the selected excerpt, never the full suffix.
-  const group = text.slice(matchStart, endOffset(text, start + width));
+  const end = endOffset(text, start + width);
+  let group = text.slice(matchStart, end);
+  // A separator that continues past this window belongs to the next passage.
+  if (flexibleWhitespace && /\s/u.test(text[end])) group = group.trimEnd();
   let span = matchLength;
   pattern.lastIndex = 0;
   let match;
@@ -411,22 +415,32 @@ export function matchFields(matchStart, matchEnd, width, flexibleWhitespace) {
   return { matchStart, matchEnd, ...(matchEnd - matchStart > width ? { matchTruncated: true } : {}) };
 }
 
+// A match crossing the right edge can contain at most this many non-space
+// units to its left. Keep the whitespace before them for leading separators.
+function firstOverlap(text, from, right, nonSpaceChars) {
+  for (let i = right - 1; i >= from; i--) {
+    if (!/\s/u.test(text[i]) && --nonSpaceChars < 0) return i + 1;
+  }
+  return from;
+}
+
 function* passageOffsets(text, pattern, { search, previewChars, flexibleWhitespace }, from = 0) {
-  const variable = flexibleWhitespace && /\s/u.test(search);
+  const nonSpaceChars = flexibleWhitespace && /\s/u.test(search) ? search.replace(/\s+/gu, '').length : 0;
   let right = 0;
   pattern.lastIndex = from;
   let match;
   while ((match = pattern.exec(text))) {
     const matchStart = match.index;
     const matchEnd = pattern.lastIndex;
+    let next = matchStart + 1;
     if (matchEnd > right) {
       yield { matchStart, matchEnd };
       const start = passageStart(text, matchStart, previewChars, matchEnd - matchStart);
       right = endOffset(text, start + previewChars);
+      if (right === text.length) return;
+      if (!nonSpaceChars) next = right - search.length + 1;
+      else if (right > matchEnd) next = firstOverlap(text, next, right, nonSpaceChars);
     }
-    // Only fixed-width matches can skip straight to the first start
-    // that would cross the right edge. Keep overlapping matches.
-    const next = variable ? matchStart + 1 : right - search.length + 1;
     pattern.lastIndex = text.codePointAt(next - 1) > 0xffff ? next + 1 : next;
   }
 }
@@ -443,13 +457,13 @@ export function savedPassages(turns, query, skip, limit) {
     const { turnId, role, text } = turn;
     if (!text.isWellFormed()) throw queryError('library_blob_invalid_snapshot');
     if (roles && !roles.includes(role)) continue;
-    for (const { matchStart, matchEnd } of passageOffsets(text, pattern, query)) {
+    for (const hit of passageOffsets(text, pattern, query)) {
       if (total++ < skip || hits.length >= limit) continue;
-      const textStart = excerptStart(text, matchStart, previewChars, matchEnd - matchStart, pattern);
+      const textStart = excerptStart(text, hit, query, pattern);
       const excerpt = text.slice(textStart, endOffset(text, textStart + previewChars));
       hits.push({
         turnId, role, textStart, fullTextChars: text.length,
-        ...matchFields(matchStart, matchEnd, previewChars, query.flexibleWhitespace),
+        ...matchFields(hit.matchStart, hit.matchEnd, previewChars, query.flexibleWhitespace),
         text: Buffer.from(excerpt).toString('utf8')
       });
     }
@@ -499,9 +513,9 @@ function searchPassages(turns, query) {
       checked.offsets = offsets;
     }
     for (let j = 0; j < offsets.length; j++) {
-      const { matchStart, matchEnd } = offsetAt(j);
-      const textStart = excerptStart(turn.text, matchStart, previewChars, matchEnd - matchStart, pattern);
-      page.push({ ...turn, textStart, ...matchFields(matchStart, matchEnd, previewChars, query.flexibleWhitespace) });
+      const hit = offsetAt(j);
+      const textStart = excerptStart(turn.text, hit, query, pattern);
+      page.push({ ...turn, textStart, ...matchFields(hit.matchStart, hit.matchEnd, previewChars, query.flexibleWhitespace) });
     }
   }
   return backward ? page.reverse() : page;

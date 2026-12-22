@@ -20,6 +20,7 @@ import {
 import { conversationUrlForLocation, locationFromConversationUrl } from '../provider-location.mjs';
 import { writeState, writeToken } from '../state.mjs';
 import { normalizeLiveCapture, normalizeLiveCaptureV2 } from '../transcript-contract.mjs';
+import { queryTranscript } from '../transcript-query.mjs';
 import { createTranscriptReadService } from '../transcript-read.mjs';
 import { createTranscriptStore } from '../transcript-store.mjs';
 
@@ -482,6 +483,33 @@ test('an answer-only deadline and cancellation cover the final read without touc
   assert.deepEqual(stub.received.map(r => r.path), ['/runs/wait', '/runs/get', '/runs/wait', '/runs/get']);
 });
 
+test('MCP flexible whitespace refuses a cursor issued for literal spacing or an impossible turn length', async t => {
+  const query = { search: 'one two', previewChars: 16, limit: 1 };
+  const page = flexibleWhitespace => queryTranscript({
+    identity: 'chatgpt/profile-main/owned', snapshotHash: 'c'.repeat(64),
+    turns: [{ turnId: 'provider:first', role: 'assistant', text: 'one two' + '-'.repeat(24) + 'one two' }],
+    query: { ...query, flexibleWhitespace }
+  });
+  const valid = page(true);
+  const badSize = structuredClone(valid);
+  badSize.turns[0].fullTextChars = 10_000_000;
+  const pages = [valid, { ...valid, nextCursor: page(false).nextCursor }, badSize];
+  const stub = await startStubDesktop(t, {
+    'POST /transcripts/query': async () => ({ body: pages.shift() })
+  });
+  const client = await connectMcp(t, { ...stub, profile: 'core' });
+  const result = [];
+  for (let i = 0; i < 3; i++) {
+    const r = await client.callTool({
+      name: 'agentify_query_transcript',
+      arguments: { ...query, flexibleWhitespace: true, chatUrl: 'https://chatgpt.com/c/owned' }
+    });
+    result.push(r.isError ? r.content[0].text : 'ok');
+  }
+  assert.deepEqual(result, ['ok', 'transcript_mcp_response_invalid', 'transcript_mcp_response_invalid']);
+  assert.equal(pages.length, 0);
+});
+
 test('MCP flexible whitespace verifies original ranges and refuses unsupported or misleading searches', async t => {
   let alter;
   const stub = await startStubDesktop(t, {
@@ -537,6 +565,14 @@ test('MCP flexible whitespace verifies original ranges and refuses unsupported o
     });
     alter = wide;
     assert.match((await call(name, args)).content[0].text, /matchEnd=500 matchTruncated=true/);
+    const pair = { ...args, [args.search ? 'search' : 'answerSearch']: 'a 🌕' };
+    const clipped = (_, hit) => Object.assign(hit, {
+      textStart: 0, matchStart: 0, text: 'a'.padEnd(width - 1), matchEnd: width + 1, matchTruncated: true
+    });
+    alter = clipped;
+    assert.equal((await call(name, pair)).structuredContent?.flexibleWhitespace, true);
+    alter = (page, hit) => { clipped(page, hit); hit.matchEnd += 10; };
+    assert.equal((await call(name, pair)).isError, true);
     for (const change of [
       page => { empty(page); delete page.flexibleWhitespace; },
       (_, hit) => { hit.matchEnd--; },

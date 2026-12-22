@@ -55,7 +55,7 @@ import { LIVE_RUN_STATUSES, RUN_STATUSES, isFailedRunStatus, matchesRunFilters, 
 import { RUN_STEPS, runFailureLine } from './run-failure.mjs';
 import { resolveMcpToolProfile } from './mcp-tool-profile.mjs';
 import { isSafeLibraryHttpErrorCode } from './library-http-errors.mjs';
-import { parseTranscriptQuery, transcriptSearchPattern, TRANSCRIPT_SEARCH_PREVIEW_CHARS } from './transcript-query.mjs';
+import { computeFilterHash, parseTranscriptQuery, transcriptSearchPattern, TRANSCRIPT_SEARCH_PREVIEW_CHARS } from './transcript-query.mjs';
 import { parseSavedSearch, SAVED_SEARCH_CURSOR } from './saved-transcript-search.mjs';
 import { CONTEXT_LIMIT_CAPS } from './context-packer.mjs';
 import { contextSelectionSchema } from './context-selections.mjs';
@@ -1399,7 +1399,7 @@ const transcriptQueryCursorSchema = z.discriminatedUnion('kind', [
 ]);
 
 const savedCount = z.number().int().nonnegative().safe();
-const flexibleWhitespaceOption = z.boolean().optional().describe('Treat runs of spaces, tabs or line breaks as one space. Keeps original offsets.');
+const flexibleWhitespaceOption = z.boolean().optional().describe('Search only. Treat whitespace runs as one space. Exclusive matchEnd in original UTF-16.');
 const matchRange = { matchEnd: savedCount.optional(), matchTruncated: z.literal(true).optional() };
 
 function matchPosition(hit) {
@@ -1432,7 +1432,8 @@ function checkExcerpt(search, flexibleWhitespace, width, firstOnly = false) {
     const suffix = needle.slice(seen.length);
     const remaining = matchEnd - matchStart - text.length;
     if (text.length < width && !(suffix.codePointAt(0) > 0xffff)) return false;
-    return remaining >= suffix.length && (remaining === suffix.length || seen.endsWith(' ') || suffix.includes(' '));
+    const canExtend = suffix.includes(' ') || (text.length === width && seen.endsWith(' '));
+    return remaining === suffix.length || (remaining > suffix.length && canExtend);
   };
 }
 
@@ -1496,7 +1497,8 @@ function validSearchPage(data, request) {
     return false;
   }
   const { turns, nextCursor, prevCursor, hasEarlier, hasLater } = data;
-  const { search, roles, direction, order, limit, previewChars, flexibleWhitespace } = parseTranscriptQuery(request);
+  const query = parseTranscriptQuery(request);
+  const { search, roles, direction, order, limit, previewChars, flexibleWhitespace } = query;
   if (data.flexibleWhitespace !== flexibleWhitespace) return false;
   if (!turns.length) {
     return !request.cursor && !hasEarlier && !hasLater && !data.truncatedByBytes && nextCursor == null && prevCursor == null;
@@ -1507,6 +1509,7 @@ function validSearchPage(data, request) {
     if (cursor == null) continue;
     if (!transcriptQueryCursorSchema.safeParse(cursor).success || cursor.kind !== 'snapshot' || cursor.order !== order) return false;
     if (cursor === nextCursor ? cursor.direction !== direction : cursor.direction === direction) return false;
+    if (flexibleWhitespace && cursor.filterHash !== computeFilterHash({ ...query, direction: cursor.direction })) return false;
     const fromEnd = (cursor.direction === 'forward') === (order === 'chronological');
     const edge = turns.at(fromEnd ? -1 : 0);
     if (cursor.anchorTurnId !== edge?.turnId || cursor.matchStart !== edge?.matchStart) return false;
@@ -1514,7 +1517,8 @@ function validSearchPage(data, request) {
   const valid = checkExcerpt(search, flexibleWhitespace, previewChars);
   return turns.every(t => {
     if (!t?.turnId || !t.role || (roles && !roles.includes(t.role)) || typeof t.text !== 'string') return false;
-    return valid(t, t.fullTextChars ?? t.text.length);
+    const size = t.fullTextChars ?? t.text.length;
+    return size <= TRANSCRIPT_TURN_MAX_TEXT_CHARS && valid(t, size);
   });
 }
 
@@ -1522,7 +1526,7 @@ registerTool(
   'agentify_query_transcript',
   {
     description:
-      'Read by chatUrl or identity. Without a URL use scope="saved" with search for one account offline. Check missing and unavailable counts.',
+      'Read by chatUrl or identity. Use scope="saved" to search one account offline. Check missing and unavailable.',
     inputSchema: z.object({
       scope: z.literal('saved').optional().describe('Omit chat, tab, capture, tail, order, direction and includeFiles options.'),
       provider: z.enum(SUPPORTED_PROVIDER_IDS).optional().describe('Saved only. Default chatgpt.'),
@@ -1536,20 +1540,20 @@ registerTool(
       textStart: z.number().int().nonnegative().optional().describe('UTF-16 offset for one turnId without includeReply. Continue at (textStart ?? 0) + text.length only while below fullTextChars.'),
       includeReply: z.boolean().optional().describe('Replies to turnId.'),
       anchorTurnId: z.union([z.string().min(1), z.number().int().nonnegative()]).optional().describe('For nearby turns.'),
-      relation: z.enum(['before', 'after', 'around']).optional().describe('Default around.'),
-      beforeCount: z.number().int().min(0).max(100).optional().describe('For around (default 2).'),
-      afterCount: z.number().int().min(0).max(100).optional().describe('For around (default 2).'),
+      relation: z.enum(['before', 'after', 'around']).optional().describe('Default around uses beforeCount and afterCount (2 each).'),
+      beforeCount: z.number().int().min(0).max(100).optional(),
+      afterCount: z.number().int().min(0).max(100).optional(),
       includeAnchor: z.boolean().optional().describe('Include the anchor with before or after.'),
       direction: z.enum(['forward', 'backward']).optional(),
-      tail: z.number().int().min(1).max(100).optional().describe('Latest N turns, or last N matching passages with search.'),
+      tail: z.number().int().min(1).max(100).optional().describe('Last N turns or matching passages.'),
       order: z.enum(['chronological', 'reverse']).optional(),
-      roles: z.array(z.enum(['user', 'assistant', 'system', 'tool'])).min(1).optional().describe('Filter roles across complete history.'),
-      search: z.string().min(1).max(TRANSCRIPT_SEARCH_PREVIEW_CHARS).optional().describe(`Case-insensitive literal in complete history. Returns passages (default ${TRANSCRIPT_SEARCH_PREVIEW_CHARS} chars) with turnId. Omit turnId and anchorTurnId.`),
+      roles: z.array(z.enum(['user', 'assistant', 'system', 'tool'])).min(1).optional().describe('Requires complete history.'),
+      search: z.string().min(1).max(TRANSCRIPT_SEARCH_PREVIEW_CHARS).optional().describe(`Case-insensitive literal in complete history. Omit turnId and anchorTurnId. Returns passages with turnId (default ${TRANSCRIPT_SEARCH_PREVIEW_CHARS} chars).`),
       flexibleWhitespace: flexibleWhitespaceOption,
       cursor: z.union([transcriptQueryCursorSchema, z.string().regex(SAVED_SEARCH_CURSOR)]).optional().describe('Repeat search options with nextCursor. Omit tail.'),
-      limit: z.number().int().min(1).max(100).optional().describe('Page size in turns or passages (default 20, overridden by tail).'),
-      previewChars: z.number().int().min(16).max(50_000).optional().describe('Characters per preview. A long match sets matchTruncated.'),
-      includeFiles: z.boolean().optional().describe('Include attachments and artifacts with fileKey (default off for search, on otherwise).'),
+      limit: z.number().int().min(1).max(100).optional().describe('Default 20 unless using tail.'),
+      previewChars: z.number().int().min(16).max(50_000).optional().describe('Must fit the search after whitespace folding. Longer source matches set matchTruncated.'),
+      includeFiles: z.boolean().optional().describe('Return file keys. Off for search, on otherwise.'),
       maxResponseBytes: z.number().int().min(512).max(2 * 1024 * 1024).optional().describe('Default 200000. Increase for oversized passages.'),
       show: z.boolean().optional().describe('Foreground during live capture.'),
       refresh: z.enum(['auto', 'tail', 'full', 'never']).optional().describe('Auto prefers fresh data, tail and full capture live, never stays offline.')
@@ -2185,16 +2189,16 @@ registerTool(
   'agentify_list_runs',
   {
     description: [
-      'Newest runs first. Counts cover all matches. Repeat filters with cursor=nextCursor. Use detail for full summaries.',
-      enabledTools.has('agentify_get_run') && 'Read the saved answer with agentify_get_run({runId,answerOnly:true}).',
+      'Newest first. Totals cover all matches. Repeat filters with cursor=nextCursor. Use detail for summaries.',
+      enabledTools.has('agentify_get_run') && 'Read with agentify_get_run({runId,answerOnly:true}).',
       enabledTools.has('agentify_query') && 'Follow up with agentify_query({prompt:{text,replyToRunId:runId}}).',
-      enabledTools.has('agentify_query_transcript') && 'Read chat context with agentify_query_transcript({chatUrl,profileScopeId}).'
+      enabledTools.has('agentify_query_transcript') && 'Get context with agentify_query_transcript({chatUrl,profileScopeId}).'
     ].filter(Boolean).join(' '),
     inputSchema: z.object({
       key: z.string().min(1).optional(), vendorId: z.string().min(1).optional(),
       kind: z.string().min(1).optional(), status: z.enum(['active', 'failed', ...RUN_STATUSES]).optional(),
-      search: z.string().min(1).max(TRANSCRIPT_SEARCH_PREVIEW_CHARS).optional().describe('Case-insensitive literal in prompts or older previews. Excludes Dot, packed files and replies.'),
-      answerSearch: z.string().min(1).max(TRANSCRIPT_SEARCH_PREVIEW_CHARS).optional().describe('Case-insensitive literal in verified saved replies. First excerpt per run. Can combine with prompt search.'),
+      search: z.string().min(1).max(TRANSCRIPT_SEARCH_PREVIEW_CHARS).optional().describe('Case-insensitive literal in prompts or old previews. Excludes Dot, packed files and replies.'),
+      answerSearch: z.string().min(1).max(TRANSCRIPT_SEARCH_PREVIEW_CHARS).optional().describe('Case-insensitive literal in verified replies. First excerpt per run. Combines with search.'),
       flexibleWhitespace: flexibleWhitespaceOption,
       includeArchived: z.boolean().optional(), cursor: z.string().min(1).optional(),
       limit: z.number().int().min(1).max(500).optional().describe('Default 20, 100 with detail.'),

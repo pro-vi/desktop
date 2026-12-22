@@ -485,6 +485,18 @@ test('flexible whitespace groups nearby hits and pages variable-width overlaps i
   assert.equal(read({ cursor: small.nextCursor }).turns[0].matchStart, all.turns[1].matchStart);
 });
 
+test('flexible whitespace excludes a clipped final separator when centering a passage', () => {
+  const input = makeConversation(1);
+  const text = '#'.repeat(16) + 'a x a       y' + '#'.repeat(12);
+  const page = queryTranscript({
+    ...input, turns: [{ ...input.turns[1], text }],
+    query: { search: 'a ', flexibleWhitespace: true, previewChars: 16 }
+  });
+  assert.deepEqual(page.turns.map(h => [h.matchStart, h.matchEnd]), [[16, 18], [20, 28]]);
+  assert.equal(page.turns[0].text, text.slice(9, 25));
+  assert.equal(page.turns[1].text, text.slice(16, 32));
+});
+
 test('flexible whitespace reports a long match even when only the prefix fits', () => {
   const input = makeConversation(1);
   const text = '🌙' + 'first' + '\t  \n'.repeat(500) + 'last. first last';
