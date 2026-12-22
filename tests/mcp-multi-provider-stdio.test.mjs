@@ -21,6 +21,7 @@ import { conversationUrlForLocation, locationFromConversationUrl } from '../prov
 import { writeState, writeToken } from '../state.mjs';
 import { normalizeLiveCapture, normalizeLiveCaptureV2 } from '../transcript-contract.mjs';
 import { queryTranscript } from '../transcript-query.mjs';
+import { createRunStore } from '../run-store.mjs';
 import { createTranscriptReadService } from '../transcript-read.mjs';
 import { createTranscriptStore } from '../transcript-store.mjs';
 
@@ -615,6 +616,11 @@ test('MCP request matches return quoted excerpts and distinguish a later occurre
   const client = await connectMcp(t, { ...stub, profile: 'core' });
   const list = options => client.callTool({ name: 'agentify_list_runs',
     arguments: { search: 'aba', requestMatch: true, ...options } });
+  const tools = (await client.listTools()).tools;
+  const mode = tools.find(t => t.name === 'agentify_list_runs').inputSchema.properties.requestMatch;
+  const targetSchema = mode.anyOf.find(choice => choice.type === 'object').properties;
+  assert.equal(targetSchema.matchStart.minimum, 0);
+  assert.equal(targetSchema.occurrence.anyOf.find(choice => choice.type === 'integer').minimum, 1);
   const first = await list();
   assert.equal(stub.received.at(-1)?.body.view, 'match');
   const row = first.structuredContent.runs[0];
@@ -665,6 +671,105 @@ test('MCP request matches return quoted excerpts and distinguish a later occurre
   assert.equal((await list({ requestMatch: target })).isError, true);
   alter = () => {};
   assert.equal((await list({ requestMatch: false })).isError, true);
+});
+
+test('MCP request matches reject a next offset inside a clipped whitespace run', async t => {
+  const store = createRunStore('/unused', { writeFile: async () => {} });
+  const prompt = ' a' + 'x'.repeat(350) + ' '.repeat(80) + 'a';
+  await store.create({ id: 'one', status: 'running', logicalRequest: { prompt } });
+  let next;
+  const stub = await startStubDesktop(t, {
+    'POST /runs/list': async ({ body }) => {
+      const page = store.listPage(body);
+      if (next !== undefined) page.runs[0].requestMatch.nextMatchStart = next;
+      return { body: { ok: true, ...page } };
+    }
+  });
+  const client = await connectMcp(t, { ...stub, profile: 'core' });
+  const call = () => client.callTool({ name: 'agentify_list_runs',
+    arguments: { search: ' a', flexibleWhitespace: true, requestMatch: true } });
+  assert.equal((await call()).structuredContent.runs[0].requestMatch.nextMatchStart, 352);
+  const refused = [];
+  for (next of [353, 383, 384]) refused.push((await call()).isError);
+  assert.deepEqual(refused, [true, true, true]);
+});
+
+test('MCP request matches verify an ordinal and reject a mismatched occurrence', async t => {
+  const store = createRunStore('/unused', { writeFile: async () => {} });
+  const prompt = '🦉 A A\nA ' + '🌱'.repeat(300) + ' A\t A';
+  await store.create({ id: 'one', status: 'running', logicalRequest: { prompt } });
+  let alter = () => {};
+  const stub = await startStubDesktop(t, {
+    'POST /runs/list': async ({ body }) => {
+      const page = store.listPage(body);
+      if (page.total) alter(page.runs[0].requestMatch);
+      return { body: { ok: true, ...page } };
+    }
+  });
+  const client = await connectMcp(t, { ...stub, profile: 'core' });
+  const call = (occurrence, extra) => client.callTool({ name: 'agentify_list_runs',
+    arguments: { search: 'a a', flexibleWhitespace: true, requestMatch: { runId: 'one', occurrence, ...extra } } });
+  const second = await call(2);
+  const hit = second.structuredContent?.runs[0].requestMatch;
+  assert.equal(hit?.occurrence, 2);
+  assert.equal(hit.matchStart, 5);
+  assert.equal(hit.nextMatchStart, prompt.indexOf('A\t A'));
+  assert.match(second.content[0].text, /occurrence=2/);
+  const final = (await call('last')).structuredContent.runs[0].requestMatch;
+  assert.equal(final.occurrence, 3);
+  assert.equal(final.nextMatchStart, undefined);
+  assert.equal(final.matchStart, hit.nextMatchStart);
+  assert.equal((await call(4)).structuredContent.total, 0);
+  const sent = stub.received.length;
+  for (const invalid of [-1, 0, '2', 'latest', 1.1, null]) assert.equal((await call(invalid)).isError, true);
+  assert.equal((await call(1, { matchStart: 3 })).isError, true);
+  assert.equal(stub.received.length, sent);
+  alter = match => { match.matchStart = 3; match.matchEnd = 6; match.nextMatchStart = 5; };
+  assert.equal((await call(2)).isError, true);
+  alter = match => { match.occurrence = 1; };
+  assert.equal((await call(2)).isError, true);
+  alter = match => { delete match.occurrence; };
+  assert.equal((await call('last')).isError, true);
+});
+
+test('MCP request matches rule out packed retry previews and impossible answer coverage', async t => {
+  let mutate = () => {};
+  const stub = await startStubDesktop(t, {
+    'POST /runs/list': async () => {
+      const hit = { origin: 'original', text: 'topic', textStart: 0, matchStart: 0, matchEnd: 5, fullTextChars: 5 };
+      const row = {
+        id: 'r', kind: 'query', key: 'key', vendorId: 'chatgpt', updatedAt: 1, conversationUrl: null,
+        status: 'success', retryOf: 'initial', requestMatch: hit,
+        answerMatch: { text: 'found', textStart: 0, matchStart: 0, outputChars: 5 }
+      };
+      const page = {
+        ok: true, requestMatch: true, total: 1, activeCount: 0, runs: [row], nextCursor: null,
+        searchCoverage: { original: 1, previewOnly: 0, unavailable: 0 },
+        answerCoverage: { verified: 1, unavailable: 0 }
+      };
+      mutate(page, hit);
+      return { body: page };
+    }
+  });
+  const client = await connectMcp(t, { ...stub, profile: 'core' });
+  const list = () => client.callTool({ name: 'agentify_list_runs', arguments: {
+    search: 'topic', answerSearch: 'found', requestMatch: { runId: 'r', matchStart: 0 }
+  } });
+  const allowed = await list();
+  assert.equal(allowed.structuredContent.runs[0].retryOf, 'initial');
+  assert.equal(allowed.structuredContent.runs[0].requestMatch.origin, 'original');
+  const results = [];
+  for (mutate of [
+    (page, hit) => {
+      hit.origin = 'preview';
+      page.searchCoverage = { original: 0, previewOnly: 1, unavailable: 0 };
+    },
+    page => { page.answerCoverage = { verified: 7, unavailable: 9 }; }
+  ]) {
+    const r = await list();
+    results.push(r.isError && !JSON.stringify(r).includes('topic'));
+  }
+  assert.deepEqual(results, [true, true]);
 });
 
 test('MCP answer search validates the excerpt, coverage and offsets before returning text', async t => {

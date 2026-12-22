@@ -3924,6 +3924,19 @@ test('HTTP request matches keep run filters and pinpoint later occurrences over 
   const matchStart = first.runs[0].requestMatch.nextMatchStart;
   assert.equal(matchStart, prompt.indexOf('PROJECT'));
   const targeted = { ...options, runId: 'first', matchStart, previewChars: 24 };
+  for (const occurrence of [2, 'last']) {
+    const exact = { ...options, runId: 'first', occurrence };
+    const ordinal = (await list(exact)).data;
+    assert.equal(ordinal.total, 1);
+    assert.equal(ordinal.runs[0].requestMatch.occurrence, 2);
+    assert.equal(ordinal.runs[0].requestMatch.matchStart, matchStart);
+    assert.deepEqual((await list(null, '?' + new URLSearchParams(exact))).data, ordinal);
+    assert.equal((await list({ ...exact, matchStart })).data.error, 'invalid_run_filter');
+  }
+  for (const value of ['0', '-1', '2.3', 'last&occurrence=1', '', 'latest']) {
+    const r = await list(null, '?view=match&search=port&runId=first&occurrence=' + value);
+    assert.equal(r.data.error, 'invalid_run_filter');
+  }
   const get = '?' + new URLSearchParams(targeted);
   const second = (await list(targeted)).data;
   assert.equal(second.total, 1);

@@ -252,6 +252,39 @@ test('request matches preserve whitespace and reopen a long match with the selec
   assert.equal(store.listPage({ ...opts, flexibleWhitespace: false }).total, 0);
 });
 
+test('request matches can jump to a one-based occurrence or the last overlapping hit', async () => {
+  const store = createRunStore('/unused', { writeFile: async () => {} });
+  const prompt = '🦉aBaBa' + '-'.repeat(600) + 'abaBa';
+  await store.create({ id: 'main', status: 'running', logicalRequest: { prompt } });
+  await store.create({ id: 'other', status: 'running', logicalRequest: { prompt } });
+  const select = (occurrence, extra) => store.listPage({ view: 'match', runId: 'main', search: 'aba', occurrence, ...extra });
+  for (const [index, matchStart] of [2, 4, 607, 609].entries()) {
+    const page = select(index + 1);
+    assert.equal(page.total, 1);
+    assert.equal(page.runs[0].id, 'main');
+    const hit = page.runs[0].requestMatch;
+    assert.equal(hit.matchStart, matchStart);
+    assert.equal(hit.occurrence, index + 1);
+    assert.equal(hit.matchEnd, matchStart + 3);
+    assert.equal(hit.text, prompt.slice(hit.textStart, hit.textStart + hit.text.length));
+  }
+  assert.deepEqual(select('last'), select(4));
+  assert.equal(select(5).total, 0);
+  assert.equal(select('last', { key: 'different' }).total, 0);
+  assert.equal(select('last', { search: 'absent' }).total, 0);
+  assert.throws(() => select(2, { matchStart: 4 }), /invalid_run_filter/);
+  assert.throws(() => select(2, { runId: undefined }), /invalid_run_filter/);
+  for (const invalid of [-1, 0, 1.1, false, null, '1', 'latest', 2 ** 54]) {
+    assert.throws(() => select(invalid), /invalid_run_filter/);
+  }
+  await store.patch('main', { logicalRequest: { prompt: 'A \nA\t\t\tA' } });
+  const changed = select('last', { search: 'a a', flexibleWhitespace: true }).runs[0].requestMatch;
+  assert.equal(changed.occurrence, 2);
+  assert.equal(changed.matchStart, 3);
+  assert.equal(changed.matchEnd, 8);
+  assert.equal(changed.nextMatchStart, undefined);
+});
+
 test('request matches check the complete source for privacy and malformed text before slicing', async () => {
   const store = createRunStore('/unused', { writeFile: async () => {} });
   const search = 'umbrella';

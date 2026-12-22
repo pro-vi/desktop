@@ -382,10 +382,8 @@ function excerptStart(text, { matchStart, matchEnd }, { previewChars: width, fle
   if (flexibleWhitespace && /\s/u.test(text[end])) group = group.trimEnd();
   let span = matchLength;
   pattern.lastIndex = 0;
-  let match;
-  while ((match = pattern.exec(group))) {
+  for (let match = pattern.exec(group); match; match = nextTextMatch(group, pattern, match.index)) {
     span = pattern.lastIndex;
-    pattern.lastIndex = match.index + (group.codePointAt(match.index) > 0xffff ? 2 : 1);
   }
   return passageStart(text, matchStart, width, span);
 }
@@ -410,8 +408,26 @@ export function transcriptSearchPattern(search, flexibleWhitespace = false) {
   return new RegExp(start + literal.replace(/\s+/gu, '\\s+'), 'giu');
 }
 
-export function matchFields(matchStart, matchEnd, width, flexibleWhitespace) {
-  if (!flexibleWhitespace) return { matchStart };
+export function nextTextMatch(text, pattern, at) {
+  // A repeated phrase can overlap the current one.
+  pattern.lastIndex = at + (text.codePointAt(at) > 0xffff ? 2 : 1);
+  return pattern.exec(text);
+}
+
+export function findTextOccurrence(text, pattern, wanted) {
+  pattern.lastIndex = 0;
+  let hit = pattern.exec(text);
+  for (let occurrence = 1; hit; occurrence++) {
+    if (occurrence === wanted) return { matchStart: hit.index, occurrence };
+    const next = nextTextMatch(text, pattern, hit.index);
+    if (!next && wanted === 'last') return { matchStart: hit.index, occurrence };
+    hit = next;
+  }
+  return null;
+}
+
+export function matchFields(matchStart, matchEnd, width, includeEnd) {
+  if (!includeEnd) return { matchStart };
   return { matchStart, matchEnd, ...(matchEnd - matchStart > width ? { matchTruncated: true } : {}) };
 }
 

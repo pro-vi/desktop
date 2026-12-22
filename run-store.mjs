@@ -5,7 +5,9 @@ import { createHash } from 'node:crypto';
 import { atomicWriteFile } from './fs-utils.mjs';
 import { PROFILE_SCOPE_ID_PATTERN } from './conversation-identity.mjs';
 import { assertNoForbiddenSecrets, detectForbiddenSecret } from './privacy-projection.mjs';
-import { TRANSCRIPT_SEARCH_PREVIEW_CHARS, endOffset, matchFields, passageStart, transcriptSearchPattern } from './transcript-query.mjs';
+import {
+  TRANSCRIPT_SEARCH_PREVIEW_CHARS, endOffset, findTextOccurrence, matchFields, nextTextMatch, passageStart, transcriptSearchPattern
+} from './transcript-query.mjs';
 import {
   DOT_SUBMISSION_STATES,
   MODE_READ_LIMIT,
@@ -358,7 +360,7 @@ function canQuoteRequest(run, text) {
   return safe;
 }
 
-function requestExcerpt(run, pattern, matchStart, width) {
+function requestExcerpt(run, pattern, { matchStart, occurrence }, width) {
   const original = requestText(run);
   const text = original ?? requestPreview(run);
   if (!text || !canQuoteRequest(run, text)) throw new Error('run_cursor_mismatch');
@@ -367,11 +369,10 @@ function requestExcerpt(run, pattern, matchStart, width) {
   if (!hit || (matchStart !== undefined && hit.index !== matchStart)) throw new Error('run_cursor_mismatch');
   const textStart = passageStart(text, hit.index, width, hit[0].length);
   const range = matchFields(hit.index, pattern.lastIndex, width, true);
-  // Advance one code point so a repeated phrase can overlap this occurrence.
-  pattern.lastIndex = hit.index + (text.codePointAt(hit.index) > 0xffff ? 2 : 1);
-  const next = pattern.exec(text);
+  const next = nextTextMatch(text, pattern, hit.index);
   return {
     origin: original ? 'original' : 'preview', fullTextChars: text.length, textStart, ...range,
+    ...(occurrence ? { occurrence } : {}),
     ...(next ? { nextMatchStart: next.index } : {}),
     text: text.slice(textStart, endOffset(text, textStart + width))
   };
@@ -634,8 +635,8 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
       .map((item) => summarizeRun(item));
   }
 
-  // Keep one ordered set of references for successive pages. A different
-  // query or any change to the records discards it. No query text is kept.
+  // Opening a match between pages must not replace the ordered run list.
+  // A different list query or any record change discards it.
   function selectRuns(filters, search) {
     const filterHash = createHash('sha256').update(JSON.stringify([filters, search])).digest('hex');
     if (lastSelection?.filterHash === filterHash) return lastSelection;
@@ -643,6 +644,7 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
     const searchCoverage = { original: 0, previewOnly: 0, unavailable: 0 };
     const matches = [];
     let activeCount = 0;
+    let target = { matchStart: filters.matchStart };
     const candidates = filters.runId ? [records.get(filters.runId)] : records.values();
     for (const run of candidates) {
       if (!run || !matchesRunFilters(run, filters)) continue;
@@ -659,7 +661,10 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
         }
         if (original) searchCoverage.original++;
         else searchCoverage.previewOnly++;
-        if (filters.matchStart === undefined) {
+        if (filters.occurrence !== undefined) {
+          target = findTextOccurrence(text, pattern, filters.occurrence);
+          if (!target) continue;
+        } else if (filters.matchStart === undefined) {
           if (text.search(pattern) === -1) continue;
         } else {
           pattern.lastIndex = filters.matchStart;
@@ -671,22 +676,25 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
     }
     matches.sort((a, b) => b.updatedAt - a.updatedAt);
     const hash = createHash('sha256').update(filterHash).update(JSON.stringify(matches.map(r => r.id)));
-    lastSelection = { filterHash, hash, matches, activeCount, searchCoverage };
-    return lastSelection;
+    const selection = { filterHash, hash, matches, activeCount, searchCoverage, target };
+    if (!filters.runId) lastSelection = selection;
+    return selection;
   }
 
   function preparePage({
     view = 'brief', includeArchived = false, limit = view === 'summary' ? 100 : 20,
     key, vendorId, status, kind, search, answerSearch, flexibleWhitespace = false, cursor,
-    runId, matchStart, previewChars
+    runId, matchStart, occurrence, previewChars
   } = {}) {
     const requestMatch = view === 'match';
-    const targeted = runId !== undefined || matchStart !== undefined || previewChars !== undefined;
+    const targeted = runId !== undefined || matchStart !== undefined || occurrence !== undefined || previewChars !== undefined;
     if (
       !['brief', 'preview', 'summary', 'match'].includes(view) || typeof includeArchived !== 'boolean' ||
       (requestMatch && !search) ||
       (targeted && (!requestMatch || cursor !== undefined || typeof runId !== 'string' || !runId || runId.trim() !== runId ||
-        !Number.isSafeInteger(matchStart) || matchStart < 0)) ||
+        (matchStart === undefined) === (occurrence === undefined))) ||
+      (matchStart !== undefined && (!Number.isSafeInteger(matchStart) || matchStart < 0)) ||
+      (occurrence !== undefined && occurrence !== 'last' && (!Number.isSafeInteger(occurrence) || occurrence < 1)) ||
       !Number.isSafeInteger(limit) || limit < 1 || limit > 500 ||
       typeof flexibleWhitespace !== 'boolean' || (flexibleWhitespace && !search && !answerSearch) ||
       [key, vendorId, kind, search, answerSearch].some(value => value !== undefined && (typeof value !== 'string' || !value.trim() || !value.isWellFormed())) ||
@@ -699,14 +707,14 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
     if (cursor !== undefined && (typeof cursor !== 'string' || !/^[1-9]\d*\.[\w-]{43}$/.test(cursor))) throw new Error('run_cursor_mismatch');
     const filters = { includeArchived, key, vendorId, status, kind };
     if (flexibleWhitespace) filters.flexibleWhitespace = true;
-    if (requestMatch) Object.assign(filters, { requestMatch, runId, matchStart });
+    if (requestMatch) Object.assign(filters, { requestMatch, runId, matchStart, occurrence });
     const selection = selectRuns(filters, search);
     const offset = cursor === undefined ? 0 : Number(cursor.split('.')[0]);
-    return { selection, view, limit, cursor, offset, search, answerSearch, flexibleWhitespace, matchStart, previewChars };
+    return { selection, view, limit, cursor, offset, search, answerSearch, flexibleWhitespace, target: selection.target, previewChars };
   }
 
   function projectPage({ selection, view, limit, cursor, offset, search, flexibleWhitespace,
-    matchStart, previewChars = TRANSCRIPT_SEARCH_PREVIEW_CHARS }) {
+    target, previewChars = TRANSCRIPT_SEARCH_PREVIEW_CHARS }) {
     // A run can move while the caller pages. Reject an offset if the
     // selection or its order changed, rather than silently skipping a run.
     const { matches, activeCount, searchCoverage, hash } = selection;
@@ -725,7 +733,7 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
     const pattern = view === 'match' && transcriptSearchPattern(search, flexibleWhitespace);
     if (pattern) result.requestMatch = true;
     result.runs = matches.slice(offset, end).map(run => {
-      if (pattern) return { ...briefRun(run, view), requestMatch: requestExcerpt(run, pattern, matchStart, previewChars) };
+      if (pattern) return { ...briefRun(run, view), requestMatch: requestExcerpt(run, pattern, target, previewChars) };
       if (view !== 'summary') return briefRun(run, view);
       const summary = summarizeRun(run);
       summary.promptPreview = requestPreview(run);

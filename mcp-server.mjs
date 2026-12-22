@@ -55,7 +55,9 @@ import { LIVE_RUN_STATUSES, RUN_STATUSES, isFailedRunStatus, matchesRunFilters, 
 import { RUN_STEPS, runFailureLine } from './run-failure.mjs';
 import { resolveMcpToolProfile } from './mcp-tool-profile.mjs';
 import { isSafeLibraryHttpErrorCode } from './library-http-errors.mjs';
-import { computeFilterHash, parseTranscriptQuery, transcriptSearchPattern, TRANSCRIPT_SEARCH_PREVIEW_CHARS } from './transcript-query.mjs';
+import {
+  computeFilterHash, findTextOccurrence, nextTextMatch, parseTranscriptQuery, transcriptSearchPattern, TRANSCRIPT_SEARCH_PREVIEW_CHARS
+} from './transcript-query.mjs';
 import { parseSavedSearch, SAVED_SEARCH_CURSOR } from './saved-transcript-search.mjs';
 import { CONTEXT_LIMIT_CAPS } from './context-packer.mjs';
 import { contextSelectionSchema } from './context-selections.mjs';
@@ -1398,14 +1400,13 @@ const transcriptQueryCursorSchema = z.discriminatedUnion('kind', [
   }).strict()
 ]);
 
-const savedCount = z.number().int().nonnegative().safe();
+const savedCount = z.number().int().safe().nonnegative();
 const flexibleWhitespaceOption = z.boolean().optional().describe('Search only. Treat whitespace runs as one space. Exclusive matchEnd in original UTF-16.');
 const matchRange = { matchEnd: savedCount.optional(), matchTruncated: z.literal(true).optional() };
 
 function matchPosition(hit) {
   let position = 'matchStart=' + hit.matchStart;
   if (hit.matchEnd !== undefined) position += ' matchEnd=' + hit.matchEnd;
-  if (hit.nextMatchStart !== undefined) position += ' nextMatchStart=' + hit.nextMatchStart;
   if (hit.matchTruncated) position += ' matchTruncated=true';
   return position;
 }
@@ -2090,7 +2091,7 @@ const runListIdentity = z.object({
   requestMatch: z.object({
     origin: z.enum(['original', 'preview']), text: z.string().min(1), fullTextChars: savedCount,
     textStart: savedCount, matchStart: savedCount, matchEnd: savedCount,
-    nextMatchStart: savedCount.optional(), matchTruncated: z.literal(true).optional()
+    nextMatchStart: savedCount.optional(), occurrence: savedCount.positive().optional(), matchTruncated: z.literal(true).optional()
   }).strict().optional(),
   answerMatch: z.object({
     textStart: runCount, matchStart: runCount, outputChars: runCount, ...matchRange,
@@ -2123,22 +2124,31 @@ const runPageSchema = z.object({
 }).strict();
 const detailedRunPageSchema = runPageSchema.extend({ runs: z.array(runListIdentity.passthrough()) });
 
-function checkRequestMatch({ search, flexibleWhitespace, matchStart, previewChars = TRANSCRIPT_SEARCH_PREVIEW_CHARS }) {
-  const valid = checkExcerpt(search, flexibleWhitespace, previewChars, { firstOnly: matchStart === undefined, includeEnd: true });
+function checkRequestMatch({ search, flexibleWhitespace, matchStart, occurrence, previewChars = TRANSCRIPT_SEARCH_PREVIEW_CHARS }) {
+  const firstOnly = matchStart === undefined && (occurrence === undefined || occurrence === 1);
+  const valid = checkExcerpt(search, flexibleWhitespace, previewChars, { firstOnly, includeEnd: true });
   const pattern = transcriptSearchPattern(search, flexibleWhitespace);
   const needle = flexibleWhitespace ? search.replace(/\s+/gu, ' ') : search;
   return hit => {
     if (!valid(hit, hit.fullTextChars) || (matchStart !== undefined && hit.matchStart !== matchStart)) return false;
+    if (occurrence === 'last' ? (!hit.occurrence || hit.nextMatchStart !== undefined) : hit.occurrence !== occurrence) return false;
     const { text, textStart, fullTextChars, nextMatchStart } = hit;
     const at = hit.matchStart - textStart;
-    pattern.lastIndex = at + (text.codePointAt(at) > 0xffff ? 2 : 1);
-    const next = pattern.exec(text);
+    if (hit.occurrence > hit.matchStart + 1) return false;
+    if (textStart + text.length < fullTextChars && text.length < previewChars - 1) return false;
+    // Only a visible prefix can confirm the number of earlier hits.
+    if (hit.occurrence && !textStart && !hit.matchTruncated &&
+        findTextOccurrence(text, pattern, hit.occurrence)?.matchStart !== at) return false;
+    const next = nextTextMatch(text, pattern, at);
     if (next) return nextMatchStart === textStart + next.index;
     if (nextMatchStart === undefined) return true;
     if (nextMatchStart <= hit.matchStart || nextMatchStart + needle.length > fullTextChars) return false;
     // A later occurrence can start in this excerpt and finish beyond it.
-    if (nextMatchStart >= textStart + text.length) return true;
-    const tail = text.slice(nextMatchStart - textStart);
+    const start = nextMatchStart - textStart;
+    if (start > text.length) return true;
+    if (flexibleWhitespace && needle.startsWith(' ') && /\s/u.test(text[start - 1])) return false;
+    if (start === text.length) return true;
+    const tail = text.slice(start);
     const prefix = flexibleWhitespace ? tail.replace(/\s+/gu, ' ') : tail;
     return prefix.length < needle.length && transcriptSearchPattern(prefix).exec(needle)?.index === 0 &&
       needle.length - prefix.length <= fullTextChars - textStart - text.length;
@@ -2168,7 +2178,11 @@ function checkRunPage(data, options) {
   const valid = options.answerSearch && checkExcerpt(options.answerSearch, options.flexibleWhitespace, TRANSCRIPT_SEARCH_PREVIEW_CHARS, { firstOnly: true });
   const validRequest = data.requestMatch && checkRequestMatch(options);
   const remaining = { ...data.searchCoverage };
-  if (options.runId && (data.total > 1 || remaining.original + remaining.previewOnly + remaining.unavailable > 1)) invalid();
+  if (validRequest) {
+    const searched = remaining.original + remaining.previewOnly;
+    if (options.runId && searched + remaining.unavailable > 1) invalid();
+    if (data.answerCoverage && data.answerCoverage.verified + data.answerCoverage.unavailable > searched) invalid();
+  }
   if (new Set(data.runs.map(run => run.id)).size !== data.runs.length) invalid();
   const otherActive = data.activeCount - data.runs.filter(r => LIVE_RUN_STATUSES.includes(r.status)).length;
   if (otherActive < 0 || otherActive > data.total - data.runs.length) invalid();
@@ -2181,7 +2195,11 @@ function checkRunPage(data, options) {
     if (options.runId && run.id !== options.runId) invalid();
     const request = run.requestMatch;
     if (!!request !== !!validRequest) invalid();
-    if (request && (!validRequest(request) || --remaining[request.origin === 'original' ? 'original' : 'previewOnly'] < 0)) invalid();
+    if (request) {
+      const preview = request.origin === 'preview';
+      if ((preview && run.retryOf !== undefined) || !validRequest(request)) invalid();
+      if (--remaining[preview ? 'previewOnly' : 'original'] < 0) invalid();
+    }
     const hit = run.answerMatch;
     if (!!valid !== !!hit) invalid();
     if (hit && (run.status !== 'success' || !['query', 'research'].includes(run.kind) || run.recipient?.kind === 'dot' ||
@@ -2204,10 +2222,17 @@ function answerWarningText(run) {
   ].filter(Boolean).join(' ');
 }
 
+function requestMatchLine(hit) {
+  return [
+    'request=' + hit.origin, hit.occurrence && 'occurrence=' + hit.occurrence, matchPosition(hit),
+    hit.nextMatchStart !== undefined && 'nextMatchStart=' + hit.nextMatchStart,
+    hit.textStart + '..' + (hit.textStart + hit.text.length) + '/' + hit.fullTextChars, JSON.stringify(hit.text)
+  ].filter(Boolean).join(' ');
+}
+
 function runListLine(run) {
   const field = value => /^[\w.:/-]+$/.test(value) ? value : JSON.stringify(value);
   const hit = run.answerMatch;
-  const request = run.requestMatch;
   return [
     'runId=' + field(run.id), run.status, field(run.kind), run.vendorId && field(run.vendorId),
     run.key && 'key=' + field(run.key), 'updatedAt=' + run.updatedAt,
@@ -2218,8 +2243,7 @@ function runListLine(run) {
     run.retryOf && 'retryOf=' + field(run.retryOf), run.archivedAt && 'archivedAt=' + run.archivedAt,
     run.conversationUrl && field(run.conversationUrl), run.profileScopeId && 'profileScopeId=' + run.profileScopeId,
     run.turnId && 'turnId=' + run.turnId, run.promptPreview && JSON.stringify(run.promptPreview),
-    request && 'request=' + request.origin + ' ' + matchPosition(request) + ' ' +
-      request.textStart + '..' + (request.textStart + request.text.length) + '/' + request.fullTextChars + ' ' + JSON.stringify(request.text),
+    run.requestMatch && requestMatchLine(run.requestMatch),
     hit?.matchEnd !== undefined && matchPosition(hit),
     hit && `answer=${hit.textStart}..${hit.textStart + hit.text.length}/${hit.outputChars} ${JSON.stringify(hit.text)}`
   ].filter(Boolean).join(' ');
@@ -2240,8 +2264,11 @@ registerTool(
       search: z.string().min(1).max(TRANSCRIPT_SEARCH_PREVIEW_CHARS).optional().describe('Case-insensitive literal in prompts or old previews. Excludes Dot, packed files and replies.'),
       requestMatch: z.union([z.boolean(), z.object({
         runId: z.string().min(1).refine(id => id.trim() === id),
-        matchStart: savedCount, previewChars: savedCount.min(16).max(1_000_000).optional()
-      }).strict()]).optional().describe('With search, true quotes the first match per run. Repeat with {runId,matchStart:nextMatchStart} for another. Omit includePreview and detail.'),
+        matchStart: savedCount.optional(), occurrence: z.union([savedCount.min(1), z.literal('last')]).optional(),
+        previewChars: savedCount.min(16).max(1_000_000).optional()
+      }).strict().refine(p => (p.matchStart === undefined) !== (p.occurrence === undefined))]).optional().describe(
+        'Set true with search to quote the first hit per run. Omit detail and includePreview. For one run omit cursor and give runId with occurrence (1-based or "last") or matchStart. Increase previewChars on matchTruncated.'
+      ),
       answerSearch: z.string().min(1).max(TRANSCRIPT_SEARCH_PREVIEW_CHARS).optional().describe('Case-insensitive literal in verified replies. First excerpt per run. Combines with search.'),
       flexibleWhitespace: flexibleWhitespaceOption,
       includeArchived: z.boolean().optional(), cursor: z.string().min(1).optional(),
