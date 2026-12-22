@@ -114,7 +114,7 @@ npm run start
 
 3. Click `Show default`, then sign in to ChatGPT in the browser window.
 
-4. Register the MCP server in your CLI.
+4. Register the MCP server in your CLI. For long waits, [set the Codex tool timeout](#codex) after registration.
 
 Codex:
 ```bash
@@ -273,7 +273,21 @@ That proves the artifact loop:
 
 If your normal ChatGPT workflow uses a Pro-only project, keep image generation on a separate key or project. `agentify_query`, `agentify_image_gen`, and `agentify_tab_create` accept a ChatGPT `modeIntent` (`extended-pro`, `thinking`, or `instant`) as a first-class routing hint, and `agentify_retry_run` takes one to replay a run at another mode. These stable API names map to levels on the model menu's Power slider: `extended-pro` selects **Pro** (step 5, 6.3 Astra Pro), `thinking` selects **Medium** (step 1, 6.2 Sol Medium), and `instant` selects **Instant** (step 0). Normal ChatGPT keys use their explicit/saved/default Agentify project URL for text requests. Image-generation calls honor the dedicated image key/project path without overwriting normal keyed chat routing. `agentify_query` also accepts explicit per-query `modelIntent` (any live model label discovered via `agentify_provider_options`, including View 2 primary and `Older models` entries), `effort`, `surface`, and `fast`; the unified two-view picker confirms every requested axis before sending and fails closed (`model_intent_unsupported`, `effort_intent_unsupported`, `picker_intent_ambiguous`, `surface_incompatible_with_model`, `fast_toggle_unsupported`, or `picker_confirmation_failed`) with live `availableOptions` rather than silently dropping a pin. If the completed answer's own message metadata names a different mode, the run fails with `mode_intent_activation_failed` and keeps the saved answer; if that metadata cannot be read, after up to three reads, the run succeeds with `modeVerification: "unverified"`, a `modeVerificationReason`, and each failed read in `modeReadFailures`. `modelIntent` is intentionally not accepted by `agentify_tab_create` or image-generation requests so per-query model pins never become sticky project/key defaults.
 
-For `fireAndForget` calls, record the returned `runId`. `agentify_get_run` is a non-blocking snapshot. Use `agentify_wait_run` when the caller should block until the run is genuinely terminal, or spawn the standalone waiter:
+### Wait for a verified answer
+
+After a query or research request with `fireAndForget: true`, save its `runId`. Make one wait call without a short polling deadline.
+
+```js
+agentify_wait_run({ runId, answerOnly: true })
+```
+
+This returns the first 384 UTF-16 units by default. Set `maxOutputChars` (2 to 1,000,000) to change the size. The result has `answerVerified: true` and a `verified=start..end/total` line. Check any warnings on that line. If the marker is missing, reconnect the MCP client before trusting the excerpt. An older server can ignore the option. With a truncated result, continue with `agentify_get_run({ runId, answerOnly: true, textStart: end })`. Use the actual end offset, since an excerpt can stop short of a split character.
+
+For file paths, images, transcript status or diagnostics, use `agentify_wait_run({ runId })`. It previews up to 2,000 units. Set `includeOutputText: false` for metadata only. Whenever a successful wait returns saved text, Desktop verifies the whole file against the completion receipt. A changed, unavailable or withheld answer returns an error. Verification covers the saved bytes. A page that was captured too early can still produce a short answer.
+
+Cancelling a wait or reaching a caller deadline leaves the provider run alone. Resume with the same ID. On a failed run, check `submission` before resending. Only `not-submitted` rules out a duplicate. Use `agentify_get_run` for a single status check.
+
+For a client with a shorter tool deadline, [configure Codex](#codex) or run the standalone waiter from the checkout.
 
 ```bash
 npm run wait-run -- <runId>
@@ -709,6 +723,8 @@ Confirm registration:
 ```bash
 codex mcp list
 ```
+
+For long requests, set `tool_timeout_sec = 7200` inside the existing `[mcp_servers.agentify-desktop]` section of `~/.codex/config.toml` (or the active Codex home). This gives each Agentify tool call two hours. Reconnect the MCP client and check the setting with `codex mcp get agentify-desktop`. Codex CLI 0.179.0 ended a default tool call at 300 seconds and cleared the custom timeout on re-registration. Recheck it after running Quickstart again.
 
 ### Claude Code
 From the repo root:

@@ -122,6 +122,7 @@ register_codex() {
     say "If it says the server already exists, run: codex mcp list"
   else
     REGISTERED_CLIENTS+=("codex")
+    say "For long waits, set tool_timeout_sec = 7200 under [mcp_servers.agentify-desktop] in ${CODEX_HOME:-$HOME/.codex}/config.toml after registration."
   fi
   say "Codex MCP servers:"
   codex mcp list || true

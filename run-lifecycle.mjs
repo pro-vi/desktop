@@ -48,6 +48,18 @@ export function isFailedRunStatus(status) {
   return FAILED_RUN_STATUSES.includes(String(status || '').trim().toLowerCase());
 }
 
+// A summary's detail may itself be an answer preview. Until a verified
+// read succeeds, carry only progress, completion proof and retry evidence.
+export function runProgress({ id, kind, status, revision, phase, completionReceipt, failure }) {
+  const run = { id, kind, status, revision, phase };
+  if (status === 'success') run.completionReceipt = completionReceipt;
+  if (isFailedRunStatus(status) && failure) {
+    const { step, code, submission } = failure;
+    run.failure = { step, code, submission };
+  }
+  return run;
+}
+
 export function matchesRunFilters(run, { includeArchived, key, vendorId, status, kind }) {
   if (!includeArchived && run.archivedAt) return false;
   if (key && key !== run.key) return false;

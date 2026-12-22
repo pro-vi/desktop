@@ -77,7 +77,7 @@ Probes against the real ChatGPT surface need explicit scoped consent from the us
 ## Ops gotchas
 
 - Raw HTTP `/runs/wait` waits until the run's revision passes the body's `afterRevision`, the run ends, or `waitTimeoutMs` runs out (not `timeoutMs`; default 25 s, at most 30 s). Pass back the `run.revision` from the last response as `afterRevision`: without it, or with an older one, the call returns at once and a loop around it spins. Loop until the run is terminal, as `run-waiter.mjs` does.
-- For long queries, submit with `fireAndForget`, then call `agentify_wait_run` or spawn `npm run wait-run -- <runId>`. The waiter succeeds only after receipt-backed output completion; its deadline does not mutate the run.
+- For long queries, use `fireAndForget` and call `agentify_wait_run({ runId, answerOnly: true })` once for a verified excerpt. Omit `answerOnly` for paths and the full status. If the client times out, resume the same ID or use `npm run wait-run -- <runId>`. A timeout leaves the run active until it finishes or is stopped.
 - An unused non-default tab closes after 15 minutes (`closeIdleTabs()` in `http/active-queries.mjs`): a hidden Electron window renders at the display's refresh rate with or without background throttling, so idle tabs cost GPU until closed. The key's conversation URL is persisted and a later call on that key reopens it; a stale `tabId` returns `tab_not_found`.
 - `gh` in this fork resolves to the upstream `agentify-sh/desktop` by default; a bare `gh run watch <id>` 404s against it. Use `-R pro-vi/desktop` on every command, or `gh repo set-default pro-vi/desktop` once per clone (done on this machine; fresh clones are not).
 

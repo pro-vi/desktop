@@ -1182,7 +1182,7 @@ registerTool(
       .catch(rethrowRunError).catch(rethrowComposeError);
     if (data.async) {
       const structuredContent = asyncQueryStructuredContent(data);
-      const content = [{ type: 'text', text: `Query submitted. runId=${structuredContent.runId || ''}. Next: call agentify_wait_run with this runId for proven completion. Use agentify_get_run only for a non-blocking snapshot.` }];
+      const content = [{ type: 'text', text: `Query submitted. runId=${structuredContent.runId || ''}. Next: call agentify_wait_run once with this runId. For a verified excerpt add answerOnly:true.` }];
       const notice = packedContextNotice(structuredContent.packedContextSummary);
       if (notice) content.push({ type: 'text', text: notice });
       return { content, structuredContent };
@@ -1267,7 +1267,7 @@ registerTool(
       }
     }).catch(rethrowComposeError);
     return {
-      content: [{ type: 'text', text: `Research submitted. runId=${data.runId || ''}. Next: call agentify_wait_run with this runId for receipt-backed completion.` }],
+      content: [{ type: 'text', text: `Research submitted. runId=${data.runId || ''}. Next: call agentify_wait_run once with this runId. For a verified excerpt add answerOnly:true.` }],
       structuredContent: data
     };
   }
@@ -2132,9 +2132,23 @@ const verifiedAnswerSchema = z.object({
   outputTruncated: z.boolean()
 }).strict();
 
-async function getVerifiedAnswer(conn, runId, textStart = 0, maxOutputChars = TRANSCRIPT_SEARCH_PREVIEW_CHARS) {
+const answerRangeFields = {
+  answerOnly: z.boolean().optional().describe('Verified query or research excerpt with warnings. Default 384 UTF-16 units.'),
+  textStart: z.number().int().nonnegative().optional().describe('With answerOnly, continue at the end offset while below outputChars.')
+};
+
+function checkAnswerRange({ answerOnly, textStart, maxOutputChars, includeOutputText, full }) {
+  if (textStart !== undefined && (!answerOnly || !Number.isSafeInteger(textStart))) throw new Error('invalid_answer_range');
+  if (!answerOnly) return;
+  if (full || includeOutputText === false) throw new Error('invalid_answer_range');
+  if (maxOutputChars !== undefined && (!Number.isSafeInteger(maxOutputChars) || maxOutputChars < 2 || maxOutputChars > 1_000_000)) {
+    throw new Error('invalid_answer_range');
+  }
+}
+
+async function getVerifiedAnswer(conn, { runId, textStart = 0, maxOutputChars = TRANSCRIPT_SEARCH_PREVIEW_CHARS }, signal, expectedKind) {
   const data = await requestJson({
-    ...conn, method: 'POST', path: '/runs/get',
+    ...conn, method: 'POST', path: '/runs/get', signal,
     body: { runId, view: 'answer', compact: true, textStart, maxOutputChars }
   }).catch(error => {
     const code = error?.data?.body?.error;
@@ -2145,7 +2159,8 @@ async function getVerifiedAnswer(conn, runId, textStart = 0, maxOutputChars = TR
   });
   if (!verifiedAnswerSchema.safeParse(data).success) throw new Error('run_answer_response_invalid');
   const end = textStart + data.outputText.length;
-  if (data.run.id !== runId || data.textStart !== textStart || !data.outputText.isWellFormed() ||
+  if (data.run.id !== runId || (expectedKind && data.run.kind !== expectedKind) ||
+    data.textStart !== textStart || !data.outputText.isWellFormed() ||
     data.outputText.length > maxOutputChars || end > data.outputChars ||
     data.outputTruncated !== (end < data.outputChars) || (data.outputTruncated && !data.outputText)) {
     throw new Error('run_answer_response_invalid');
@@ -2161,19 +2176,17 @@ registerTool(
     description: 'Read one run with answer and JSON-transcript paths. Do not poll this to await completion. Use agentify_wait_run.',
     inputSchema: {
       runId: z.string(),
-      answerOnly: z.boolean().optional().describe('Verified excerpt of successful query or research output. Default 384.'),
-      textStart: z.number().int().nonnegative().optional().describe('With answerOnly, continue at end offset while below outputChars.'),
+      ...answerRangeFields,
       full: z.boolean().optional().describe('Replay and debug record.'),
       includeOutputText: z.boolean().optional().describe('Include saved Markdown with run metadata.'),
       maxOutputChars: z.number().optional().describe('UTF-16 units. Range 2–1000000 for answerOnly. Default 200000 for includeOutputText.')
     }
   },
-  async ({ runId, full, includeOutputText, maxOutputChars, answerOnly, textStart }) => {
-    if ((answerOnly && (full || includeOutputText === false)) || (!answerOnly && textStart !== undefined)) {
-      throw new Error('invalid_answer_range');
-    }
+  async (args, extra) => {
+    checkAnswerRange(args);
+    const { runId, full, includeOutputText, maxOutputChars, answerOnly } = args;
     const conn = await getConn();
-    if (answerOnly) return await getVerifiedAnswer(conn, runId, textStart, maxOutputChars);
+    if (answerOnly) return await getVerifiedAnswer(conn, args, extra.signal);
     const data = await requestJson({
       ...conn,
       method: 'POST',
@@ -2201,29 +2214,46 @@ registerTool(
 registerTool(
   'agentify_wait_run',
   {
-    description: 'Wait for a durable output-bearing run to truly finish. Success is returned only after Agentify validates and registers the saved response artifacts, with answer-artifact and JSON-transcript paths for selective local reading. Waiting does not mutate the run, and cancelling the call ends only the wait. A failed run shows failure=<step>/<code> submission=<state> above its label: not-submitted means the prompt never reached the provider; unknown or submitted means check the conversation before sending again.',
-    inputSchema: {
-      runId: z.string().describe('Durable query or research run id. Dispatch-only send runs are unsupported.'),
-      timeoutMs: z.number().optional().describe('Caller-only wait deadline. Omit or use 0 to wait until the run ends or the call is cancelled; this never changes run state.'),
-      includeOutputText: z.boolean().optional().describe('Include saved response markdown. Defaults to true.'),
-      maxOutputChars: z.number().optional().describe('Maximum response characters to include. Defaults to 2000 (preview with truncation marker); pass a larger value for more, or read outputPath for the saved full response.')
-    }
+    description: 'Wait once for a query or research run. Use answerOnly for a verified excerpt, otherwise get status, paths and a preview. Cancellation ends only the wait. On failure check submission before resending. Only not-submitted rules out a duplicate.',
+    inputSchema: z.object({
+      runId: z.string().trim().min(1),
+      ...answerRangeFields,
+      timeoutMs: z.number().int().nonnegative().max(2_147_483_647).optional().describe('Omit for one continuous wait. A caller deadline leaves the run alone.'),
+      includeOutputText: z.boolean().optional().describe('False for metadata only. Conflicts with answerOnly.'),
+      maxOutputChars: z.number().optional().describe('Preview defaults to 2000. With answerOnly use 2–1000000.')
+    }).strict()
   },
-  async ({ runId, timeoutMs, includeOutputText, maxOutputChars }, extra) => {
+  async (args, extra) => {
+    checkAnswerRange(args);
+    const { runId, timeoutMs, includeOutputText, maxOutputChars, answerOnly } = args;
     const conn = await getConn();
+    // A single deadline covers both the wait and the verified file read.
+    const deadline = answerOnly && timeoutMs ? AbortSignal.timeout(timeoutMs) : null;
+    const signal = deadline ? AbortSignal.any([deadline, extra.signal]) : extra.signal;
     let data;
     try {
       // A cancelled call must stop polling; with no deadline it would not.
       data = await waitForRun({
         conn,
         runId,
-        timeoutMs: timeoutMs || 0,
+        progressOnly: answerOnly,
+        timeoutMs: answerOnly ? 0 : timeoutMs,
         includeOutputText: includeOutputText !== false,
         maxOutputChars: maxOutputChars || 2_000,
-        signal: extra?.signal
+        signal
       });
+      if (answerOnly && data.run.status === 'success') {
+        return await getVerifiedAnswer(conn, args, signal, data.run.kind);
+      }
     } catch (error) {
-      if (error?.message !== 'run_wait_timeout') throw error;
+      if (!deadline?.aborted && error?.message !== 'run_wait_timeout') throw error;
+      if (answerOnly) {
+        return {
+          content: [{ type: 'text', text: `waitTimedOut=true runId=${runId}. Resume waiting with this runId.` }],
+          structuredContent: { waitTimedOut: true, runId },
+          isError: true
+        };
+      }
       const fallbackData = error?.data?.run ? error.data : null;
       data = await requestJson({
             ...conn,

@@ -3695,6 +3695,86 @@ test('verified answer reads use the saved reply, respect Unicode and never retur
   assert.equal(changed.data.outputText, undefined);
 });
 
+test('wait and get verify the entire saved output before returning even a preview', async t => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-wait-files-'));
+  const artifacts = path.join(stateDir, 'artifacts');
+  await fs.mkdir(artifacts);
+  const store = createRunStore(stateDir);
+  const text = 'A🌙B.\n';
+  const pathFor = id => path.join(artifacts, id + '.md');
+  for (const id of ['reply', 'report', 'missing', 'edited', 'outside', 'withheld', 'invalid']) {
+    const report = id === 'report';
+    const bytes = id === 'withheld' ? Buffer.from('A https://oaiusercontent.com/file-fixture')
+      : id === 'invalid' ? Buffer.from([65, 255]) : Buffer.from(text);
+    const responsePath = id === 'outside' ? path.join(stateDir, 'outside.md') : pathFor(id);
+    if (id !== 'missing') await fs.writeFile(responsePath, id === 'edited' ? text.replace('B', 'C') : bytes);
+    await store.create({ id, kind: report ? 'research' : 'query', status: 'running' });
+    await store.finalize(id, {
+      status: 'success', detail: 'stored preview',
+      outputManifest: { responsePath: report ? pathFor('edited') : responsePath },
+      completionReceipt: {
+        version: 1, kind: report ? 'research-report' : 'assistant-response', responsePath,
+        responseSha256: crypto.createHash('sha256').update(bytes).digest('hex'), capturedAt: 1
+      }
+    });
+  }
+  const api = await startWaitKindsServer({ stateDir, controller: {} });
+  t.after(() => closeServerAndRemoveState(api.server, stateDir));
+  for (const pth of ['/runs/wait', '/runs/get']) {
+    const read = (runId, extra) => req({
+      port: api.port, token: 'secret', method: 'POST', pth,
+      body: { runId, view: 'summary', includeOutputText: true, maxOutputChars: 2, ...extra }
+    });
+    for (const id of ['reply', 'report']) {
+      await t.test(pth + ' ' + id, async () => {
+        const { res, data } = await read(id);
+        assert.equal(res.status, 200);
+        assert.equal(data.outputText, 'A');
+        assert.equal(data.outputTruncated, true);
+        assert.equal(data.outputChars, text.length);
+        assert.equal(data.outputPath, data.run.completionReceipt.responsePath);
+        assert.equal((await read(id, { maxOutputChars: 50 })).data.outputText, text);
+      });
+    }
+    for (const [id, error] of [
+      ['edited', 'run_answer_changed'], ['outside', 'run_answer_unavailable'], ['missing', 'run_answer_unavailable'],
+      ['invalid', 'run_answer_unavailable'], ['withheld', 'privacy_projection_forbidden']
+    ]) {
+      await t.test(pth + ' ' + id, async () => {
+        const response = await read(id);
+        assert.equal(response.res.ok, false);
+        assert.deepEqual(response.data, { error });
+        const metadata = await read(id, { includeOutputText: false });
+        assert.equal(metadata.data.run.status, 'success');
+        assert.equal(metadata.data.outputText, undefined);
+      });
+    }
+  }
+});
+
+test('progress waits omit prompt and answer text while preserving the revision and receipt', async t => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-wait-progress-'));
+  const { promise, resolve } = Promise.withResolvers();
+  const api = await startWaitKindsServer({ stateDir, controller: {
+    runExclusive: fn => fn(), query: () => promise, getUrl: async () => 'https://chatgpt.com/c/wait-progress'
+  } });
+  t.after(() => closeServerAndRemoveState(api.server, stateDir));
+  const runId = await api.submit();
+  const wait = afterRevision => api.wait({ runId, afterRevision, view: 'progress', compact: true });
+  const start = await wait(0);
+  resolve({ text: 'Private answer', meta: { completionEvidence: { source: 'assistant-node', observedAt: 1 } } });
+  assert.equal(start.res.status, 202);
+  assert.ok(start.data.run.revision > 0);
+  assert.doesNotMatch(JSON.stringify(start.data), /count waits|promptPreview|logicalRequest/);
+  let r = start;
+  while (r.res.status === 202) r = await wait(r.data.run.revision);
+  assert.equal(r.res.status, 200);
+  assert.equal(r.data.run.id, runId);
+  assert.equal(r.data.run.status, 'success');
+  assert.equal(r.data.run.completionReceipt.kind, 'assistant-response');
+  assert.doesNotMatch(JSON.stringify(r.data), /Private answer|detail|promptPreview|outputManifest/);
+});
+
 test('answer search checks saved bytes, counts gaps and pages matching conversations only', async t => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-answer-search-'));
   await fs.mkdir(path.join(stateDir, 'artifacts'));

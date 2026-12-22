@@ -1,4 +1,4 @@
-import { isTerminalRunStatus } from '../../run-lifecycle.mjs';
+import { isTerminalRunStatus, runProgress } from '../../run-lifecycle.mjs';
 import { positiveIntOr, requestSourceForBody } from '../request-fields.mjs';
 import { parseBody, sendJson } from '../router.mjs';
 
@@ -53,11 +53,20 @@ export function createRunRoutes({
         signal: abortController.signal
       });
       if (res.destroyed || !waited) return;
-      if (isTerminalRunStatus(waited.status) && waited.status === 'success') {
+      const statusCode = isTerminalRunStatus(waited.status) ? 200 : 202;
+      // The verified reader only needs a receipt before requesting its slice.
+      // A transcript can still be publishing, independently of the saved answer.
+      if (body.view === 'progress') {
+        return sendJson(res, statusCode, { ok: true, run: runProgress(waited) });
+      }
+      if (waited.status === 'success') {
         await awaitRunTranscriptTerminal(waited.id);
       }
-      const payload = await getRunPayload({ ...body, runId: waited.id });
-      return sendJson(res, isTerminalRunStatus(waited.status) ? 200 : 202, payload);
+      const payload = await getRunPayload({
+        ...body, runId: waited.id,
+        includeOutputText: waited.status === 'success' && body.includeOutputText === true
+      });
+      return sendJson(res, statusCode, payload);
     },
 
     'POST /runs/archive': async ({ req, res }) => {

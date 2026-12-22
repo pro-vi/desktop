@@ -2,6 +2,7 @@ import {
   isTerminalRunStatus,
   normalizeRunKind,
   normalizeRunStatus,
+  runProgress,
   validateCompletionReceipt
 } from './run-lifecycle.mjs';
 import { requestJson } from './mcp-lib.mjs';
@@ -60,6 +61,7 @@ export async function waitForRun({
   runId,
   timeoutMs = 0,
   includeOutputText = true,
+  progressOnly = false,
   maxOutputChars,
   signal,
   request = requestJson
@@ -79,10 +81,10 @@ export async function waitForRun({
       path: '/runs/wait',
       body: {
         runId: id,
-        view: 'summary',
+        ...(progressOnly ? { view: 'progress', compact: true } : { view: 'summary' }),
         afterRevision,
         waitTimeoutMs: Math.min(30_000, Number.isFinite(remaining) ? Math.max(1, remaining) : 25_000),
-        includeOutputText,
+        includeOutputText: !progressOnly && includeOutputText,
         maxOutputChars
       }
     };
@@ -91,10 +93,13 @@ export async function waitForRun({
       : await request({ ...requestOptions, signal });
     lastData = data;
     const run = data?.run;
-    if (!run) throw new Error('invalid_run_wait_response');
+    if (run?.id !== id) throw new Error('invalid_run_wait_response');
     afterRevision = Math.max(afterRevision, Number(run.revision) || 0);
     const status = normalizeRunStatus(run.status);
     const kind = normalizeRunKind(run.kind);
+    if (progressOnly && (run.status !== status || run.kind !== kind || !['query', 'research'].includes(kind))) {
+      throw new Error('invalid_run_wait_response');
+    }
     if (isTerminalRunStatus(status)) {
       if (status === 'success' && ['query', 'research'].includes(kind)) {
         const receipt = validateCompletionReceipt(run.completionReceipt);
@@ -103,7 +108,8 @@ export async function waitForRun({
           throw new Error('success_without_completion_receipt');
         }
       }
-      return data;
+      // A running older Desktop can return the whole summary instead.
+      return progressOnly ? { ok: true, run: runProgress(run) } : data;
     }
   }
 }

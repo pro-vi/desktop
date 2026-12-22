@@ -213,6 +213,163 @@ test('MCP reads one verified slice of an answer and rejects incompatible or mism
   assert.equal((await answer('target', { answerOnly: false })).isError, true);
 });
 
+test('one answer-only wait follows revisions and returns the same verified range as get', async t => {
+  const receipt = {
+    version: 1, kind: 'research-report', responsePath: '/fixture/report.md',
+    responseSha256: 'a'.repeat(64), capturedAt: 1
+  };
+  const run = { id: 'report', kind: 'research' };
+  const stub = await startStubDesktop(t, {
+    'POST /runs/wait': async ({ body }) => ({
+      body: { ok: true, run: {
+        ...run, detail: 'unrequested', revision: body.afterRevision + 3,
+        ...(body.afterRevision === 0 ? { status: 'running' } : { status: 'success', completionReceipt: receipt })
+      } }
+    }),
+    'POST /runs/get': async () => ({ body: {
+      ok: true, answerVerified: true,
+      run: { ...run, status: 'success', promptDeliveryIncomplete: true, modeDowngraded: true, sourcesIncomplete: true },
+      textStart: 7, outputText: '🦉', outputChars: 12, outputTruncated: true
+    } })
+  });
+  const client = await connectMcp(t, { ...stub, profile: 'core' });
+  const args = { runId: run.id, answerOnly: true, textStart: 7, maxOutputChars: 2 };
+  const result = await client.callTool({ name: 'agentify_wait_run', arguments: args });
+  assert.equal(result.isError || false, false);
+  assert.equal(result.structuredContent.answerVerified, true);
+  assert.equal(result.structuredContent.outputText, '🦉');
+  assert.equal(result.structuredContent.outputTruncated, true);
+  assert.match(result.content[0].text, /^verified=7\.\.9\/12 .*prompt_delivery_incomplete.*mode_downgraded.*sources_incomplete\n🦉$/);
+  assert.doesNotMatch(JSON.stringify(result), /unrequested|report\.md|completionReceipt/);
+  assert.deepEqual(stub.received.map(r => r.path), ['/runs/wait', '/runs/wait', '/runs/get']);
+  assert.deepEqual(stub.received.slice(0, 2).map(r => r.body.afterRevision), [0, 3]);
+  assert.ok(stub.received.slice(0, 2).every(r => r.body.includeOutputText === false));
+  assert.equal(stub.received.at(-1).body.view, 'answer');
+  assert.deepEqual(result, await client.callTool({ name: 'agentify_get_run', arguments: args }));
+});
+
+test('answer-only waits reject invalid requests before waiting and never substitute unchecked text', async t => {
+  const stub = await startStubDesktop(t, {
+    'POST /runs/wait': async ({ body: { runId } }) => ({
+      body: { ok: true, run: {
+        id: runId === 'other' ? 'different' : runId, kind: 'query', status: 'success', detail: 'unchecked',
+        completionReceipt: runId === 'missing' ? null : {
+          version: 1, kind: 'assistant-response', responsePath: '/fixture/output.md',
+          responseSha256: 'a'.repeat(64), capturedAt: 1
+        }
+      } }
+    }),
+    'POST /runs/get': async ({ body: { runId } }) => runId === 'changed'
+      ? { status: 409, body: { error: 'run_answer_changed', message: 'unchecked' } }
+      : { body: { ok: true, run: { id: runId, status: 'success', detail: 'unchecked' } } }
+  });
+  const client = await connectMcp(t, { ...stub, profile: 'core' });
+  const wait = args => client.callTool({
+    name: 'agentify_wait_run', arguments: { runId: 'report', answerOnly: true, ...args }
+  });
+  for (const args of [
+    { answerOnly: false, textStart: 0 }, { includeOutputText: false }, { textStart: -1 },
+    { maxOutputChars: 1 }, { maxOutputChars: 1_000_001 }, { maxOutputChars: 4.5 }, { full: true }
+  ]) {
+    assert.equal((await wait(args)).isError, true);
+  }
+  assert.equal(stub.received.length, 0);
+  for (const runId of ['missing', 'other', 'changed', 'older']) {
+    const r = await wait({ runId });
+    assert.equal(r.isError, true, runId);
+    assert.doesNotMatch(JSON.stringify(r), /unchecked|different|output\.md/);
+    if (runId === 'changed') assert.equal(r.content[0].text, 'run_answer_changed');
+  }
+  assert.deepEqual(stub.received.filter(r => r.path === '/runs/get').map(r => r.body.runId), ['changed', 'older']);
+});
+
+test('answer-only waits retain failure evidence and never fetch an answer after a failed run', async t => {
+  const stub = await startStubDesktop(t, {
+    'POST /runs/wait': async ({ body: { runId } }) => ({ body: { ok: true, run: {
+      id: runId, kind: 'query', status: runId, revision: 7,
+      failure: { step: 'wait', code: 'query_aborted', submission: 'submitted' }
+    } } })
+  });
+  const client = await connectMcp(t, { ...stub, profile: 'core' });
+  for (const status of ['error', 'stopped', 'interrupted', 'unverified']) {
+    const result = await client.callTool({ name: 'agentify_wait_run', arguments: { runId: status, answerOnly: true } });
+    assert.equal(result.isError, true);
+    assert.equal(result.structuredContent.run.status, status);
+    assert.equal(result.structuredContent.answerVerified, undefined);
+    if (status !== 'unverified') assert.match(result.content[0].text, /failure=wait\/query_aborted submission=submitted/);
+  }
+  assert.equal(stub.received.length, 4);
+  assert.ok(stub.received.every(r => r.path === '/runs/wait' && r.body.includeOutputText === false));
+});
+
+test('compact waits never expose an unverified preview or a failed replay from an older desktop', async t => {
+  const stub = await startStubDesktop(t, {
+    'POST /runs/wait': async ({ body: { runId } }) => ({ body: {
+      ok: true, outputText: 'unverified body', run: {
+        id: runId, kind: 'query', status: runId, revision: 3, detail: 'unverified preview',
+        promptPreview: 'private question', outputManifest: { responsePath: '/private/output.md' },
+        ...(runId === 'error' ? { failure: { step: 'send', code: 'send_not_triggered', submission: 'unknown' } } : {})
+      }
+    } })
+  });
+  const client = await connectMcp(t, { ...stub, profile: 'core' });
+  for (const runId of ['unverified', 'error']) {
+    await t.test(runId, async () => {
+      const r = await client.callTool({ name: 'agentify_wait_run', arguments: { runId, answerOnly: true } });
+      assert.equal(r.isError, true);
+      assert.equal(r.structuredContent.run.status, runId);
+      assert.doesNotMatch(JSON.stringify(r), /private|unverified (preview|body)|outputManifest|promptPreview/);
+      if (runId === 'error') {
+        assert.equal(r.structuredContent.run.failure.submission, 'unknown');
+        assert.match(r.content[0].text, /submission=unknown/);
+      }
+    });
+  }
+});
+
+test('an answer-only deadline and cancellation cover the final read without touching the run', { timeout: 15_000 }, async t => {
+  const reads = new Map(['timeout', 'cancel'].map(id => [id, {
+    entered: Promise.withResolvers(), closed: Promise.withResolvers()
+  }]));
+  const stub = await startStubDesktop(t, {
+    'POST /runs/wait': async ({ body }) => ({ body: { ok: true, run: {
+      id: body.runId, kind: 'query', status: 'success', detail: 'private preview',
+      completionReceipt: {
+        version: 1, kind: 'assistant-response', responsePath: '/fixture/reply.md',
+        responseSha256: 'a'.repeat(64), capturedAt: 1
+      }
+    } } }),
+    'POST /runs/get': async ({ body, res }) => {
+      const read = reads.get(body.runId);
+      read.entered.resolve();
+      await new Promise(resolve => {
+        const timer = setTimeout(resolve, 3_000);
+        res.on('close', () => { clearTimeout(timer); read.closed.resolve(!res.writableEnded); resolve(); });
+      });
+      return { body: { ok: true, run: { detail: 'private preview' } } };
+    }
+  });
+  const client = await connectMcp(t, { ...stub, profile: 'core' });
+  const deadline = await client.callTool({
+    name: 'agentify_wait_run', arguments: { runId: 'timeout', answerOnly: true, timeoutMs: 1_000 }
+  });
+  assert.equal(deadline.isError, true);
+  assert.equal(deadline.structuredContent?.waitTimedOut, true);
+  assert.doesNotMatch(JSON.stringify(deadline), /private preview|reply\.md/);
+  assert.equal(stub.received.at(-1).path, '/runs/get');
+  assert.equal(await reads.get('timeout').closed.promise, true);
+
+  const cancel = new AbortController();
+  const waiting = client.callTool({
+    name: 'agentify_wait_run', arguments: { runId: 'cancel', answerOnly: true }
+  }, undefined, { signal: cancel.signal });
+  await reads.get('cancel').entered.promise;
+  cancel.abort();
+  await assert.rejects(waiting);
+  assert.equal(await reads.get('cancel').closed.promise, true);
+  assert.deepEqual(stub.received.map(r => r.path), ['/runs/wait', '/runs/get', '/runs/wait', '/runs/get']);
+});
+
 test('MCP answer search validates the excerpt, coverage and offsets before returning text', async t => {
   const stub = await startStubDesktop(t, {
     'POST /runs/list': async ({ body }) => {

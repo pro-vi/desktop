@@ -51,6 +51,17 @@ export function createSavedRuns({
 
   const readRunOutputText = async (run, { maxOutputChars } = {}) => {
     const max = positiveIntOr(maxOutputChars, 200_000, 1_000_000);
+    if (run.status === 'success' && ['query', 'research'].includes(run.kind)) {
+      const text = await verifiedAnswerText(run);
+      const end = endOffset(text, max);
+      return {
+        outputPath: run.completionReceipt.responsePath,
+        outputText: text.slice(0, end),
+        outputTruncated: end < text.length,
+        outputChars: text.length,
+        maxOutputChars: max
+      };
+    }
     const manifest = outputManifestForRun(run);
     const outputPath = String(manifest?.responsePath || manifest?.exportedMarkdownPath || '').trim();
     const base = {
