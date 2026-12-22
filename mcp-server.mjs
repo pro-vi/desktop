@@ -2173,8 +2173,8 @@ function checkTextMatch({ search, flexibleWhitespace, matchStart, occurrence }, 
     if (nextMatchStart === undefined) return true;
     if (nextMatchStart <= hit.matchStart || nextMatchStart + needle.length > fullTextChars) return false;
     const start = nextMatchStart - textStart;
-    // A trailing separator consumes the whole run of whitespace.
-    if (flexibleWhitespace && nextMatchStart === hit.matchEnd && needle.endsWith(' ') && needle.startsWith(' ')) return false;
+    // Even when two hits touch, an overlap can force an earlier start.
+    if (nextMatchStart === hit.matchEnd && nextTextMatch(needle + needle, pattern, 0)?.index !== needle.length) return false;
     if (hit.matchTruncated && nextMatchStart < hit.matchEnd) {
       // A clipped match has flexible spacing. Only its separators can
       // consume extra units on either side of the proposed next start.

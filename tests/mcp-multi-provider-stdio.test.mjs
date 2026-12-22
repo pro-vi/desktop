@@ -373,6 +373,9 @@ test('answer search rejects overlaps that cannot fit across either edge of an ex
     [{ nextMatchStart: 7 }, { nextMatchStart: 13 }]);
   await read('a b a', 'a' + ' '.repeat(12) + 'B a b a', { matchStart: 0, occurrence: 1 }, 5,
     [{ nextMatchStart: 7 }, { nextMatchStart: 14 }]);
+  await read('a b ', 'a' + ' '.repeat(8) + 'b a b ', { matchStart: 0, occurrence: 1 }, 4, []);
+  await read('a a ', 'a' + ' '.repeat(8) + 'a a a ', { matchStart: 0, occurrence: 1 }, 4,
+    [{ nextMatchStart: 11 }]);
 });
 
 test('a clipped answer must point to the first subsequent match that fits the saved text', async t => {
