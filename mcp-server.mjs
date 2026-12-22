@@ -56,7 +56,7 @@ import { RUN_STEPS, runFailureLine } from './run-failure.mjs';
 import { resolveMcpToolProfile } from './mcp-tool-profile.mjs';
 import { isSafeLibraryHttpErrorCode } from './library-http-errors.mjs';
 import {
-  computeFilterHash, findTextOccurrence, nextTextMatch, parseTranscriptQuery, searchFitsPreview, transcriptSearchPattern, TRANSCRIPT_SEARCH_PREVIEW_CHARS
+  computeFilterHash, nextTextMatch, parseTranscriptQuery, searchFitsPreview, transcriptSearchPattern, TRANSCRIPT_SEARCH_PREVIEW_CHARS
 } from './transcript-query.mjs';
 import { parseSavedSearch, SAVED_SEARCH_CURSOR } from './saved-transcript-search.mjs';
 import { CONTEXT_LIMIT_CAPS } from './context-packer.mjs';
@@ -2139,24 +2139,40 @@ function checkTextMatch({ search, flexibleWhitespace, matchStart, occurrence }, 
     if (occurrence === 'last' ? (!hit.occurrence || hit.nextMatchStart !== undefined) : hit.occurrence !== occurrence) return false;
     const { text, textStart, nextMatchStart } = hit;
     const at = hit.matchStart - textStart;
-    if (hit.occurrence > hit.matchStart + 1) return false;
-    if (textStart + text.length < fullTextChars && text.length < previewChars - 1) return false;
-    // Only a visible prefix can confirm the number of earlier hits.
-    if (hit.occurrence && !textStart && !hit.matchTruncated &&
-        findTextOccurrence(text, pattern, hit.occurrence)?.matchStart !== at) return false;
+    const remaining = fullTextChars - textStart - text.length;
+    const cutPair = remaining > 0 && text.length < previewChars;
+    if (cutPair && (text.length !== previewChars - 1 || remaining < 2)) return false;
+    if (hit.occurrence && !firstOnly) {
+      // Each omitted UTF-16 unit can hide at most one earlier start.
+      let visible = 1;
+      pattern.lastIndex = 0;
+      for (let prev = pattern.exec(text); prev && prev.index < at; prev = nextTextMatch(text, pattern, prev.index)) {
+        if (++visible > hit.occurrence) return false;
+      }
+      if (hit.occurrence - visible > textStart) return false;
+    }
     const next = nextTextMatch(text, pattern, at);
     if (next) return nextMatchStart === textStart + next.index;
     if (nextMatchStart === undefined) return true;
     if (nextMatchStart <= hit.matchStart || nextMatchStart + needle.length > fullTextChars) return false;
-    // A later occurrence can start in this excerpt and finish beyond it.
     const start = nextMatchStart - textStart;
-    if (start > text.length) return true;
+    if (hit.matchTruncated && start >= text.length && nextMatchStart < hit.matchEnd) {
+      // After the final separator, the remaining word is fixed. Any extra
+      // space before it still belongs to the separator already in view.
+      const suffix = needle.slice(text.replace(/\s+/gu, ' ').length);
+      const overlap = hit.matchEnd - nextMatchStart;
+      if (!suffix.includes(' ') && (overlap > suffix.length ||
+        transcriptSearchPattern(suffix.slice(-overlap)).exec(needle)?.index !== 0)) return false;
+    }
+    // A short, nonfinal excerpt stopped just before a surrogate pair.
+    if (start > text.length) return !cutPair || start !== text.length + 1;
     if (flexibleWhitespace && needle.startsWith(' ') && /\s/u.test(text[start - 1])) return false;
-    if (start === text.length) return true;
     const tail = text.slice(start);
     const prefix = flexibleWhitespace ? tail.replace(/\s+/gu, ' ') : tail;
+    if (cutPair && !(needle.codePointAt(prefix.length) > 0xffff)) return false;
+    if (!prefix) return true;
     return prefix.length < needle.length && transcriptSearchPattern(prefix).exec(needle)?.index === 0 &&
-      needle.length - prefix.length <= fullTextChars - textStart - text.length;
+      needle.length - prefix.length <= remaining;
   };
 }
 
@@ -2235,10 +2251,8 @@ function matchDetails(hit) {
 }
 
 function requestMatchLine(hit) {
-  return [
-    'request=' + hit.origin, matchDetails(hit),
-    hit.textStart + '..' + (hit.textStart + hit.text.length) + '/' + hit.fullTextChars, JSON.stringify(hit.text)
-  ].filter(Boolean).join(' ');
+  const end = hit.textStart + hit.text.length;
+  return `request=${hit.origin} ${matchDetails(hit)} ${hit.textStart}..${end}/${hit.fullTextChars} ${JSON.stringify(hit.text)}`;
 }
 
 function runListLine(run) {
@@ -2333,13 +2347,13 @@ const verifiedMatchSchema = verifiedAnswer.extend({
 });
 
 const answerRangeFields = {
-  // Older MCP servers ignore unknown fields but reject a non-boolean answerOnly.
+  // Nesting search here lets boolean-only schemas reject it.
   answerOnly: z.union([z.boolean(), z.object({
     search: z.string().min(1).max(TRANSCRIPT_SEARCH_PREVIEW_CHARS), ...matchSelector, flexibleWhitespace: z.boolean().optional()
   }).strict()]).optional().describe(
     'Verified answer with warnings. True for a range or {search} for a case-insensitive literal. First hit by default. Use occurrence (1-based or "last") or matchStart. flexibleWhitespace treats whitespace runs as one space. Default 384 UTF-16 units.'
   ),
-  textStart: z.number().int().nonnegative().optional().describe('With answerOnly, continue at the end offset while below outputChars.')
+  textStart: z.number().int().nonnegative().optional().describe('Only with answerOnly=true. Continue at the end offset while below outputChars.')
 };
 
 function checkAnswerRange({ runId, answerOnly, textStart, maxOutputChars, includeOutputText, full }) {
@@ -2448,15 +2462,16 @@ registerTool(
   {
     description: 'Wait once for a query or research run. Returns a preview with answer and JSON-transcript paths when available. Use answerOnly for a verified excerpt. Cancellation ends only the wait. Check submission before resending.',
     inputSchema: z.object({
-      runId: z.string().trim().min(1),
+      runId: z.string().min(1).refine(id => !!id.trim()),
       ...answerRangeFields,
       timeoutMs: z.number().int().nonnegative().max(2_147_483_647).optional().describe('Omit for one continuous wait. A caller deadline leaves the run alone.'),
       includeOutputText: z.boolean().optional().describe('False omits outputText. Conflicts with answerOnly.'),
       maxOutputChars: z.number().optional().describe('Preview defaults to 2000. With answerOnly use 2–1000000.')
     }).strict()
   },
-  async (args, extra) => {
-    checkAnswerRange(args);
+  async (input, extra) => {
+    checkAnswerRange(input);
+    const args = { ...input, runId: input.runId.trim() };
     const { runId, timeoutMs, includeOutputText, maxOutputChars, answerOnly } = args;
     // One deadline covers connection, progress and the verified read.
     const deadline = answerOnly && timeoutMs ? AbortSignal.timeout(timeoutMs) : null;

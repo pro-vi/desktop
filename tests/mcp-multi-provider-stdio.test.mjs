@@ -20,7 +20,7 @@ import {
 import { conversationUrlForLocation, locationFromConversationUrl } from '../provider-location.mjs';
 import { writeState, writeToken } from '../state.mjs';
 import { normalizeLiveCapture, normalizeLiveCaptureV2 } from '../transcript-contract.mjs';
-import { queryTranscript } from '../transcript-query.mjs';
+import { queryTranscript, textMatchExcerpt, transcriptSearchPattern } from '../transcript-query.mjs';
 import { createRunStore } from '../run-store.mjs';
 import { createTranscriptReadService } from '../transcript-read.mjs';
 import { createTranscriptStore } from '../transcript-store.mjs';
@@ -285,6 +285,73 @@ test('MCP answer search rejects ambiguous selectors before connecting to a run',
       const result = await client.callTool({ name, arguments: { runId: 'r', answerOnly: { search: 'term' }, ...invalid } });
       assert.equal(result.isError, true, name + ' ' + JSON.stringify(invalid));
     }
+  }
+  assert.deepEqual(stub.received, []);
+});
+
+test('answer search checks the reported occurrence against earlier visible matches on get and wait', async t => {
+  const run = { id: 'result', kind: 'query', status: 'success' };
+  let answerMatch;
+  const stub = await startStubDesktop(t, {
+    'POST /runs/wait': async () => ({ body: { ok: true, run: { ...run, completionReceipt: {
+      version: 1, kind: 'assistant-response', responsePath: '/fixture/answer.md',
+      responseSha256: 'a'.repeat(64), capturedAt: 1
+    } } } }),
+    'POST /runs/get': async () => ({ body: { ok: true, run, answerVerified: true, outputChars: 6, answerMatch } })
+  });
+  const client = await connectMcp(t, { ...stub, profile: 'core' });
+  for (const name of ['agentify_get_run', 'agentify_wait_run']) {
+    const read = (search, occurrence, maxOutputChars) => client.callTool({
+      name, arguments: { runId: run.id, answerOnly: { search, occurrence }, maxOutputChars }
+    });
+    answerMatch = { text: 'aba', textStart: 3, matchStart: 5, matchEnd: 6, occurrence: 2 };
+    assert.deepEqual((await read('a', 'last', 5)).structuredContent.answerMatch, answerMatch);
+    for (const n of [1, 6]) {
+      answerMatch.occurrence = n;
+      assert.equal((await read('a', 'last', 5)).isError, true);
+    }
+    answerMatch = { text: 'aaaa', textStart: 2, matchStart: 4, matchEnd: 6, occurrence: 3 };
+    assert.deepEqual((await read('aa', 3, 6)).structuredContent.answerMatch, answerMatch);
+    answerMatch.occurrence = 2;
+    assert.equal((await read('aa', 2, 6)).isError, true);
+  }
+});
+
+test('answer search rejects next offsets contradicted by a clipped character or separator', async t => {
+  let data;
+  const stub = await startStubDesktop(t, { 'POST /runs/get': async () => ({ body: data }) });
+  const client = await connectMcp(t, { ...stub, profile: 'core' });
+  const check = async (source, search, maxOutputChars, next, invalid) => {
+    const flexibleWhitespace = search.includes(' ');
+    const pattern = transcriptSearchPattern(search, flexibleWhitespace);
+    const hit = textMatchExcerpt(source, pattern, { matchStart: 0, occurrence: 1 }, maxOutputChars);
+    assert.equal(hit.nextMatchStart, next);
+    data = {
+      ok: true, answerVerified: true, run: { id: 'saved', status: 'success', kind: 'query' },
+      outputChars: source.length, answerMatch: hit, ...(flexibleWhitespace ? { flexibleWhitespace } : {})
+    };
+    const read = () => client.callTool({ name: 'agentify_get_run',
+      arguments: { runId: 'saved', answerOnly: { search, flexibleWhitespace }, maxOutputChars } });
+    assert.deepEqual((await read()).structuredContent.answerMatch, hit);
+    for (const at of invalid) {
+      assert.equal(textMatchExcerpt(source, pattern, { matchStart: at }, maxOutputChars), null);
+      hit.nextMatchStart = at;
+      assert.equal((await read()).isError, true, search + ' at ' + at);
+    }
+  };
+  await check('aa🌱aa', 'aa', 3, 4, [1, 2, 3]);
+  await check('🌱🌱', '🌱', 3, 2, [3]);
+  await check('a🌱a🌱a', 'a🌱a', 5, 3, [4]);
+  await check('a' + ' '.repeat(12) + 'a a', 'a a', 4, 13, [4, 6, 12]);
+  await check('a' + ' '.repeat(12) + 'b a b', 'a b', 4, 15, [4, 6, 13]);
+});
+
+test('answer search requires the exact run ID before get or wait', async t => {
+  const stub = await startStubDesktop(t, {});
+  const client = await connectMcp(t, { ...stub, profile: 'core' });
+  for (const name of ['agentify_get_run', 'agentify_wait_run']) {
+    const result = await client.callTool({ name, arguments: { runId: ' padded ', answerOnly: { search: 'a' } } });
+    assert.equal(result.isError, true);
   }
   assert.deepEqual(stub.received, []);
 });
