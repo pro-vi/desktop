@@ -377,6 +377,53 @@ Skipping occurrences already covered by the preview reduced that to
 3,250 across the same 13 pages. The reader still recounts the message
 on each page that includes it.
 
+### Read the matching part of a request
+
+When the request itself contains the detail, add `requestMatch: true`
+to `agentify_list_runs({ search })`. The response includes the run ID
+and an excerpt from the prompt or sent text. Check for `origin: "preview"`
+when only a preview was available.
+
+A synthetic test used 18 requests of 320, 2,403 and 8,165 UTF-16 units,
+with one fact near the start, middle or end. Half the runs had additional
+packed context. All four strategies found the intended facts. Every chat
+had a complete snapshot in this comparison.
+
+| Path | Calls | Text tokens | Bytes |
+| --- | ---: | ---: | ---: |
+| Opening preview, then full record on a miss | 30 | 32,076 | 311,748 |
+| Opening preview, then linked chat on a miss | 30 | 3,902 | 43,694 |
+| Saved chat search for user turns | 18 | 3,088 | 30,644 |
+| Request excerpt with run ID | 18 | 3,022 | 26,552 |
+
+Saved chat search returns a turn without a run ID. A linked chat read
+needs a snapshot containing the request. A full record includes replay
+data, which returned packed text in six cases here. The six facts
+near the opening were cheaper with ordinary previews, at 678 tokens
+compared with 1,030 for excerpts.
+
+For a known position use `requestMatch: { runId, occurrence: 145 }`.
+The number starts at one and includes overlaps. Use `"last"` for the final
+match. In a separate 160-match stress case, reading occurrence 145 took
+two calls and 369 tokens including discovery. Following each offset took
+145 calls and 27,960 tokens. Expanding the first excerpt to the whole
+request took two calls and 13,740 tokens. A caller who does not know
+the position may need several passages.
+
+Opening a match between pages keeps the run list cached. For 500
+synthetic runs across 25 pages with 24 individual reads, the initial
+implementation (`9cc0eeb`) performed 12,500 prompt searches for list
+selection. The revised reader performed 500. Writing a record invalidates
+the selection.
+
+The 18 requests used `3e2b80f` and `e082993`. The repeated-hit tests
+compared `9cc0eeb` with `e082993`. All used Node 24.14.0,
+MCP SDK 1.26.0, stdio and local HTTP. Tokens include JSON arguments
+and tool text with tiktoken 0.14.0 and `o200k_base`. Temporary file paths
+can change the full-record count. Bytes include both result channels.
+These figures exclude setup, reasoning and billing. The core tool
+catalog grew from 6,205 to 6,370 tokens.
+
 ## Who polls `/runs/wait`
 
 - Measured: `tool-usage.json` held 3,639,412 `/runs/wait` calls, 1 of them an

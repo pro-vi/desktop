@@ -573,13 +573,28 @@ agentify_get_run({ runId, answerOnly: true, maxOutputChars: 600 })
 Pick the matching `runId` from either list. The last call checks the saved Markdown against the completion receipt, then reads up to 600 UTF-16 units. The default is 384. Each call verifies the whole file. Use a larger `maxOutputChars` to read longer replies in one call. To continue, pass `textStart` equal to the returned end offset while it is below `outputChars`. A missing receipt, missing or changed file, invalid UTF-8 or privacy refusal gives an error. A chat can change after the run. For conversation context use `conversationUrl` as `chatUrl` with any `profileScopeId`.
 
 - `search` matches a case-insensitive literal of up to 384 UTF-16 units in original prompts and sent text. It excludes Dot messages, files packed into context and replies. `searchCoverage` counts requests searched in full, previews only, and requests without text. An `unreadableCount` flags files skipped on load. A miss with incomplete coverage cannot establish that nothing was sent.
+- Add `requestMatch: true` to `search` for the first matching passage in each run. The ordinary list omits request text. Use `includePreview` for the opening words instead. The match view excludes unreadable or unsafe text and counts it in `searchCoverage.unavailable`.
 - `answerSearch` matches a case-insensitive literal of up to 384 UTF-16 units in saved query and research answers. Combine it with `search` to require both. The first match per run includes a short excerpt in `answerMatch.text`, its `textStart`, the `matchStart` and the full `outputChars`. Use `agentify_get_run` with that `textStart` and a larger limit for more.
 - For a copied phrase whose line breaks changed, add `flexibleWhitespace: true`. It applies to both searches. A run of one or more spaces, tabs, line breaks or other whitespace matches any other run. Punctuation stays literal. Leave it off when indentation or paragraph breaks matter.
 - With this option, `answerMatch.matchEnd` is the exclusive end in the original UTF-16 text. If `matchTruncated` is true, read from `matchStart` with `answerOnly: true` and a larger `maxOutputChars`.
 - `answerCoverage` counts verified files and unavailable answers after the other filters. Missing receipts, changed or missing files and privacy refusals leave gaps. A miss with gaps cannot rule out a reply. A fresh search checks the files again. Each subsequent page rechecks the answers it returns.
 - Use `key`, `vendorId`, `kind` and `status` as exact filters. `status: "active"` groups queued, running and blocked runs. `"failed"` groups stopped, interrupted and error runs. Check `failure.submission` before a retry. Unknown, submitted or missing evidence means sending again can duplicate the request.
 - The default returns 20 compact rows, newest update first. `total` and `activeCount` cover all matches. Add `includeArchived: true` for archived runs. Pass `nextCursor` as `cursor` with the same filters for more rows. If the set or order changes, restart without a cursor.
-- Add `includePreview: true` to browse prompt previews. Clients that parsed the former JSON array in the first text block can request `detail: true` for full summaries and the former 100-row default. Both formats expose `structuredContent.runs`. The maximum page size is 500. The raw `/runs/list` endpoint retains its ordinary summary response. Use `view: "brief"`, `"preview"` or `"summary"` for the paginated response.
+- Add `includePreview: true` to browse prompt previews. Clients that parsed the former JSON array in the first text block can request `detail: true` for full summaries and the former 100-row default. Both formats expose `structuredContent.runs`. The maximum page size is 500. The raw `/runs/list` endpoint retains its ordinary summary response. Use `view: "brief"`, `"preview"`, `"summary"` or `"match"` for a paginated response.
+
+For example, to find a correction in a long request, pick the run from the first call and use its `id` as `runId`. The next two calls show alternative ways to select a passage.
+
+```js
+agentify_list_runs({ search: "retry interval", requestMatch: true })
+agentify_list_runs({ search: "retry interval", requestMatch: { runId, occurrence: "last" } })
+agentify_list_runs({ search: "retry interval", requestMatch: { runId, matchStart: hit.nextMatchStart, previewChars: 800 } })
+```
+
+Here `hit` is the selected row’s `requestMatch`. Its `origin` is `original` for a stored request or `preview` when only an older preview was searchable. The excerpt, `textStart`, `[matchStart, matchEnd)` and `fullTextChars` refer to that source in UTF-16 units. Check `origin` before quoting. A preview cannot establish what the omitted text said. A failed run can still have a saved request. Check delivery separately.
+
+Use a one-based `occurrence` or `"last"` to jump directly. Overlapping occurrences count. To follow them in order, pass `nextMatchStart` as `matchStart` while present. A lookup for a missing occurrence or unmatched offset returns zero rows. Keep the same filters, including `flexibleWhitespace` and `includeArchived`. Omit the list cursor for a single run. The list cursor remains usable for the next page of runs.
+
+The default width is 384. A single-run lookup accepts `previewChars` from 16 to 1,000,000. The width must fit the search after any whitespace folding. If a long separator sets `matchTruncated`, repeat with that hit’s `matchStart` and a larger width. Omit `detail` and `includePreview` in match mode. For raw GET or POST `/runs/list`, use `view: "match"` and put `runId`, `occurrence` or `matchStart`, and any `previewChars` at the top level.
 
 #### Find a passage across saved chats
 
