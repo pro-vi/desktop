@@ -346,6 +346,35 @@ test('answer search rejects next offsets contradicted by a clipped character or 
   await check('a' + ' '.repeat(12) + 'b a b', 'a b', 4, 15, [4, 6, 13]);
 });
 
+test('answer search rejects overlaps that cannot fit across either edge of an excerpt', async t => {
+  let data;
+  const stub = await startStubDesktop(t, { 'POST /runs/get': async () => ({ body: data }) });
+  const client = await connectMcp(t, { ...stub, profile: 'core' });
+  const read = async (search, source, target, width, bad) => {
+    const flexibleWhitespace = search.includes(' ');
+    const pattern = transcriptSearchPattern(search, flexibleWhitespace);
+    const hit = textMatchExcerpt(source, pattern, target, width);
+    data = {
+      ok: true, answerVerified: true, run: { id: 'saved', status: 'success', kind: 'query' },
+      outputChars: source.length, answerMatch: hit, ...(flexibleWhitespace ? { flexibleWhitespace } : {})
+    };
+    const ask = () => client.callTool({ name: 'agentify_get_run', arguments: { runId: 'saved',
+      answerOnly: { search, flexibleWhitespace, occurrence: target.occurrence === 1 ? 1 : 'last' }, maxOutputChars: width } });
+    assert.deepEqual((await ask()).structuredContent.answerMatch, hit);
+    for (const patch of bad) {
+      data.answerMatch = { ...hit, ...patch };
+      assert.equal((await ask()).isError, true, JSON.stringify(patch));
+    }
+  };
+  await read('ab', 'xabab', { matchStart: 3, occurrence: 2 }, 6, [{ occurrence: 3 }]);
+  await read('ab', 'ababab', { matchStart: 4, occurrence: 3 }, 2, [{ occurrence: 4 }]);
+  await read('aba', 'ababa', { matchStart: 2, occurrence: 2 }, 5, [{ occurrence: 3 }]);
+  await read('a b c', 'a' + ' '.repeat(12) + 'b c a b c', { matchStart: 0, occurrence: 1 }, 5,
+    [{ nextMatchStart: 7 }, { nextMatchStart: 13 }]);
+  await read('a b a', 'a' + ' '.repeat(12) + 'B a b a', { matchStart: 0, occurrence: 1 }, 5,
+    [{ nextMatchStart: 7 }, { nextMatchStart: 14 }]);
+});
+
 test('answer search requires the exact run ID before get or wait', async t => {
   const stub = await startStubDesktop(t, {});
   const client = await connectMcp(t, { ...stub, profile: 'core' });

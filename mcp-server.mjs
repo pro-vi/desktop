@@ -2134,6 +2134,16 @@ function checkTextMatch({ search, flexibleWhitespace, matchStart, occurrence }, 
   const valid = checkExcerpt(search, flexibleWhitespace, previewChars, { firstOnly, includeEnd: true });
   const pattern = transcriptSearchPattern(search, flexibleWhitespace);
   const needle = flexibleWhitespace ? search.replace(/\s+/gu, ' ') : search;
+  // If two matches overlap, the end of the first must also match the
+  // beginning of the second. Keep the search's Unicode case rules.
+  const overlaps = (gap, right) => {
+    pattern.lastIndex = 0;
+    return pattern.test(needle.slice(0, gap) + right.slice(0, needle.length - gap));
+  };
+  const minimumGap = right => {
+    for (let gap = 1; gap < needle.length; gap++) if (overlaps(gap, right)) return gap;
+    return needle.length;
+  };
   return (hit, fullTextChars) => {
     if (!valid(hit, fullTextChars) || (matchStart !== undefined && hit.matchStart !== matchStart)) return false;
     if (occurrence === 'last' ? (!hit.occurrence || hit.nextMatchStart !== undefined) : hit.occurrence !== occurrence) return false;
@@ -2143,26 +2153,42 @@ function checkTextMatch({ search, flexibleWhitespace, matchStart, occurrence }, 
     const cutPair = remaining > 0 && text.length < previewChars;
     if (cutPair && (text.length !== previewChars - 1 || remaining < 2)) return false;
     if (hit.occurrence && !firstOnly) {
-      // Each omitted UTF-16 unit can hide at most one earlier start.
       let visible = 1;
       pattern.lastIndex = 0;
       for (let prev = pattern.exec(text); prev && prev.index < at; prev = nextTextMatch(text, pattern, prev.index)) {
         if (++visible > hit.occurrence) return false;
       }
-      if (hit.occurrence - visible > textStart) return false;
+      const hidden = hit.occurrence - visible;
+      if (hidden > textStart) return false;
+      if (hidden * needle.length > textStart) {
+        // The last hidden hit can overlap the excerpt. Earlier hits can
+        // overlap each other by a different amount.
+        const prefix = hit.matchTruncated ? needle : flexibleWhitespace ? text.replace(/\s+/gu, ' ') : text;
+        const earlier = hidden > 1 ? (hidden - 1) * minimumGap(needle) : 0;
+        if (earlier + minimumGap(prefix) > textStart) return false;
+      }
     }
     const next = nextTextMatch(text, pattern, at);
     if (next) return nextMatchStart === textStart + next.index;
     if (nextMatchStart === undefined) return true;
     if (nextMatchStart <= hit.matchStart || nextMatchStart + needle.length > fullTextChars) return false;
     const start = nextMatchStart - textStart;
-    if (hit.matchTruncated && start >= text.length && nextMatchStart < hit.matchEnd) {
-      // After the final separator, the remaining word is fixed. Any extra
-      // space before it still belongs to the separator already in view.
-      const suffix = needle.slice(text.replace(/\s+/gu, ' ').length);
-      const overlap = hit.matchEnd - nextMatchStart;
-      if (!suffix.includes(' ') && (overlap > suffix.length ||
-        transcriptSearchPattern(suffix.slice(-overlap)).exec(needle)?.index !== 0)) return false;
+    if (hit.matchTruncated && nextMatchStart < hit.matchEnd) {
+      // A clipped match has flexible spacing. Only its separators can
+      // consume extra units on either side of the proposed next start.
+      const seen = text.slice(0, start).replace(/\s+/gu, ' ');
+      const before = Math.max(0, start - text.length);
+      const after = hit.matchEnd - nextMatchStart;
+      const fits = (part, size, extend = false) => part.length === size ||
+        (part.length < size && (extend || part.includes(' ')));
+      let possible = false;
+      for (let gap = seen.length; gap < needle.length && gap <= seen.length + before; gap++) {
+        if (!fits(needle.slice(seen.length, gap), before, !cutPair && seen.endsWith(' ')) ||
+          !fits(needle.slice(gap), after) || !overlaps(gap, needle)) continue;
+        possible = true;
+        break;
+      }
+      if (!possible) return false;
     }
     // A short, nonfinal excerpt stopped just before a surrogate pair.
     if (start > text.length) return !cutPair || start !== text.length + 1;
