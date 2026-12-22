@@ -393,6 +393,44 @@ export function transcriptSearchPattern(search) {
   return new RegExp(search.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&'), 'giu');
 }
 
+function* passageOffsets(text, pattern, { search, previewChars }, from = 0) {
+  pattern.lastIndex = from;
+  let match;
+  while ((match = pattern.exec(text))) {
+    yield match.index;
+    const start = passageStart(text, match.index, previewChars, search.length);
+    const end = endOffset(text, start + previewChars);
+    // Even overlapping matches need a new passage if they cross the
+    // right edge. Never restart inside a surrogate pair.
+    const next = end - search.length + 1;
+    pattern.lastIndex = text.codePointAt(next - 1) > 0xffff ? next + 1 : next;
+  }
+}
+
+// Count the whole conversation, but copy only the requested page. Check
+// every turn before publishing any part of a previously unknown chat.
+export function savedPassages(turns, query, skip, limit) {
+  const { search, previewChars, roles } = query;
+  const pattern = transcriptSearchPattern(search);
+  const hits = [];
+  let total = 0;
+  for (const turn of turns) {
+    checkMessageText(turn);
+    const { turnId, role, text } = turn;
+    if (roles && !roles.includes(role)) continue;
+    for (const matchStart of passageOffsets(text, pattern, query)) {
+      if (total++ < skip || hits.length >= limit) continue;
+      const textStart = excerptStart(text, matchStart, previewChars, search.length, pattern);
+      const excerpt = text.slice(textStart, endOffset(text, textStart + previewChars));
+      hits.push({
+        turnId, role, textStart, matchStart, fullTextChars: text.length,
+        text: Buffer.from(excerpt).toString('utf8')
+      });
+    }
+  }
+  return { total, hits };
+}
+
 // Keep one page, its anchor and one lookahead. Group from the left in
 // both directions so that the same matches share a passage.
 function searchPassages(turns, query) {
@@ -421,20 +459,12 @@ function searchPassages(turns, query) {
     // A literal inside an earlier excerpt is not a passage boundary.
     // Resume directly only from a boundary we actually computed.
     const verified = anchor !== undefined && checked.filterHash === filterHash && checked.offsets.includes(anchor);
-    pattern.lastIndex = !backward && verified ? anchor : 0;
-    let match;
-    while ((match = pattern.exec(turn.text))) {
-      if (backward || anchor === undefined || match.index >= anchor) {
-        offsets[count % remaining] = match.index;
+    for (const index of passageOffsets(turn.text, pattern, query, !backward && verified ? anchor : 0)) {
+      if (backward || anchor === undefined || index >= anchor) {
+        offsets[count % remaining] = index;
         count++;
-        if (backward ? match.index === anchor : count === remaining) break;
+        if (backward ? index === anchor : count === remaining) break;
       }
-      const start = passageStart(turn.text, match.index, previewChars, search.length);
-      const end = endOffset(turn.text, start + previewChars);
-      // Even overlapping matches need a new passage if they cross the
-      // right edge. Never restart inside a surrogate pair.
-      const next = end - search.length + 1;
-      pattern.lastIndex = turn.text.codePointAt(next - 1) > 0xffff ? next + 1 : next;
     }
     const offsetAt = j => offsets[backward ? (count - 1 - j) % remaining : j];
     if (anchor !== undefined && offsetAt(0) !== anchor) throw queryError('transcript_cursor_mismatch');
@@ -528,7 +558,7 @@ function jsonBytes(value) {
   return Buffer.byteLength(JSON.stringify(value));
 }
 
-function fitResponse(turns, pivot, maxBytes, envelope, around) {
+export function fitTranscriptPage(turns, pivot, maxBytes, envelope, around = false) {
   // Grow a contiguous range from the requested turn, or the page's leading
   // edge. Measure turns once. The cursors can change size or disappear when
   // the range reaches a boundary, so check the largest possible range first.
@@ -864,7 +894,7 @@ export function prepareTranscriptQuery({
         requestedStart: query.textStart,
         localLookup
       }));
-      const result = fitResponse(projected, pivot, query.maxResponseBytes, envelope, query.relation === 'around');
+      const result = fitTranscriptPage(projected, pivot, query.maxResponseBytes, envelope, query.relation === 'around');
       if (query.order === 'reverse') result.turns.reverse();
       assertNoForbiddenSecrets(result, { field: 'queryResult' });
       return result;

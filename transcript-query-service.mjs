@@ -30,6 +30,7 @@ import {
   prepareTranscriptQuery
 } from './transcript-query.mjs';
 import { createTailCaptureCache } from './tail-capture-cache.mjs';
+import { searchSavedTranscripts } from './saved-transcript-search.mjs';
 
 const DEFAULT_PROFILE_SCOPE_ID = 'profile-main';
 const DEFAULT_PENDING_WAIT_MS = 5_000;
@@ -221,6 +222,14 @@ export function createTranscriptQueryService({
   }
 
   async function loadLatestOfflineSnapshot(identity, source, { preferLiveOnly = false } = {}) {
+    let latestImportedSnapshot = null;
+    if ((!preferLiveOnly || !source?.latestLiveSnapshot) && imported && typeof imported.latestImportedSnapshot === 'function') {
+      latestImportedSnapshot = await imported.latestImportedSnapshot(identity).catch(() => null);
+    }
+    return await loadSnapshot({ identity, latestLiveSnapshot: source?.latestLiveSnapshot, latestImportedSnapshot });
+  }
+
+  async function loadSnapshot({ identity, latestLiveSnapshot, latestImportedSnapshot }) {
     const candidates = [];
     const seenHashes = new Set();
     const addCandidate = (ref) => {
@@ -228,11 +237,8 @@ export function createTranscriptQueryService({
       seenHashes.add(ref.hash);
       candidates.push(ref);
     };
-    if (source?.latestLiveSnapshot) addCandidate(source.latestLiveSnapshot);
-    if ((!preferLiveOnly || candidates.length === 0) && imported && typeof imported.latestImportedSnapshot === 'function') {
-      const importedRef = await imported.latestImportedSnapshot(identity).catch(() => null);
-      if (importedRef) addCandidate(importedRef);
-    }
+    addCandidate(latestLiveSnapshot);
+    addCandidate(latestImportedSnapshot);
     if (candidates.length === 0) return null;
     const loaded = [];
     for (const ref of candidates) {
@@ -476,8 +482,12 @@ export function createTranscriptQueryService({
     }
   }
 
-  async function query(rawRequest = {}) {
+  async function query(rawRequest = {}, { signal } = {}) {
     if (!isRecord(rawRequest)) throw serviceError('transcript_request_invalid');
+    if (rawRequest.scope !== undefined) {
+      return await searchSavedTranscripts(rawRequest, { store, imported, loadSnapshot, signal });
+    }
+    if (rawRequest.provider !== undefined) throw serviceError('transcript_query_invalid');
     if (rawRequest.show !== undefined && typeof rawRequest.show !== 'boolean') {
       throw serviceError('transcript_query_invalid', { field: 'show' });
     }

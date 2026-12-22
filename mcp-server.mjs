@@ -32,6 +32,7 @@ import {
 } from './conversation-identity.mjs';
 import {
   TRANSCRIPT_CAPTURE_REASONS,
+  TRANSCRIPT_TURN_ROLES,
   TRANSCRIPT_PROVIDER_MESSAGE_ID_PATTERN,
   parseTranscriptTurn
 } from './transcript-contract.mjs';
@@ -54,6 +55,7 @@ import { RUN_STEPS, runFailureLine } from './run-failure.mjs';
 import { resolveMcpToolProfile } from './mcp-tool-profile.mjs';
 import { isSafeLibraryHttpErrorCode } from './library-http-errors.mjs';
 import { parseTranscriptQuery, transcriptSearchPattern, TRANSCRIPT_SEARCH_PREVIEW_CHARS } from './transcript-query.mjs';
+import { parseSavedSearch, SAVED_SEARCH_CURSOR } from './saved-transcript-search.mjs';
 import { CONTEXT_LIMIT_CAPS } from './context-packer.mjs';
 import { contextSelectionSchema } from './context-selections.mjs';
 
@@ -700,10 +702,10 @@ function safeTranscriptHttpError(error) {
   return 'transcript_mcp_request_failed';
 }
 
-async function requestTranscriptJson({ method, path, body }) {
+async function requestTranscriptJson({ method, path, body, signal }) {
   try {
-    const conn = await getConn();
-    return await requestJson({ ...conn, method, path, body });
+    const conn = await getConn(signal);
+    return await requestJson({ ...conn, method, path, body, signal });
   } catch (error) {
     throw transcriptMcpError(safeTranscriptHttpError(error));
   }
@@ -1395,6 +1397,57 @@ const transcriptQueryCursorSchema = z.discriminatedUnion('kind', [
   }).strict()
 ]);
 
+const savedCount = z.number().int().nonnegative().safe();
+const savedSearchPage = z.object({
+  scope: z.literal('saved'), provider: z.enum(SUPPORTED_PROVIDER_IDS),
+  profileScopeId: z.string().regex(PROFILE_SCOPE_ID_PATTERN),
+  coverage: z.object({ checked: savedCount, missing: savedCount, unavailable: savedCount }).strict(),
+  total: savedCount, truncatedByBytes: z.boolean(), nextCursor: z.string().regex(SAVED_SEARCH_CURSOR).nullable(),
+  turns: z.array(z.object({
+    conversation: transcriptIdentitySchema, snapshot: transcriptSnapshotRefSchema,
+    turnId: z.string().regex(/^(?:provider:[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,511}|snapshot-local:\d+:[a-f0-9]{64})$/),
+    role: z.enum(TRANSCRIPT_TURN_ROLES), text: z.string(), fullTextChars: savedCount,
+    matchStart: savedCount, textStart: savedCount
+  }).strict())
+}).strict();
+
+async function querySavedChats(request, signal) {
+  const { provider, profileScopeId, offset, query } = parseSavedSearch(request);
+  const data = parseTranscriptResponse(savedSearchPage, await requestTranscriptJson({
+    method: 'POST', path: '/transcripts/query', body: request, signal
+  }));
+  const invalid = () => { throw transcriptMcpError('transcript_mcp_response_invalid'); };
+  const { coverage, total, turns, nextCursor, truncatedByBytes } = data;
+  const end = offset + turns.length;
+  if (data.provider !== provider || data.profileScopeId !== profileScopeId ||
+    Buffer.byteLength(JSON.stringify(data)) > query.maxResponseBytes ||
+    end > total || (offset && !turns.length) || (total && !turns.length) ||
+    (truncatedByBytes ? turns.length >= query.limit || end >= total : turns.length !== Math.min(query.limit, total - offset)) ||
+    (end < total ? !nextCursor?.startsWith(end + '.') : nextCursor !== null)) invalid();
+
+  const lines = [
+    `scope=saved provider=${provider} profileScopeId=${profileScopeId} checked=${coverage.checked} missing=${coverage.missing} unavailable=${coverage.unavailable} total=${total} shown=${turns.length}`
+  ];
+  if (nextCursor) lines.push('nextCursor=' + nextCursor);
+  const snapshots = new Map();
+  const pattern = transcriptSearchPattern(query.search);
+  for (const t of turns) {
+    const id = t.conversation.providerConversationId;
+    const at = t.matchStart - t.textStart;
+    pattern.lastIndex = at;
+    if (t.conversation.provider !== provider || t.conversation.profileScopeId !== profileScopeId ||
+      (snapshots.has(id) && snapshots.get(id) !== t.snapshot.hash) ||
+      (query.roles && !query.roles.includes(t.role)) || !t.text.isWellFormed() ||
+      t.text.length > query.previewChars || t.textStart + t.text.length > t.fullTextChars ||
+      at < 0 || pattern.exec(t.text)?.index !== at) invalid();
+    snapshots.set(id, t.snapshot.hash);
+    lines.push(`chat=${id} [${t.turnId}] (${t.role} matchStart=${t.matchStart} ${t.textStart}..${t.textStart + t.text.length}/${t.fullTextChars}) ${JSON.stringify(t.text)}`);
+  }
+  if (snapshots.size > coverage.checked) invalid();
+  assertNoForbiddenSecrets(data, { field: 'mcp.savedSearch' });
+  return { content: [{ type: 'text', text: lines.join('\n') }], structuredContent: data };
+}
+
 function validSearchPage(data, request) {
   if (data.coverage !== 'complete' || typeof data.hasEarlier !== 'boolean' || typeof data.hasLater !== 'boolean') {
     return false;
@@ -1428,11 +1481,13 @@ registerTool(
   'agentify_query_transcript',
   {
     description:
-      'Read one ChatGPT, Gemini or Kimi chat by chatUrl or identity. Use search for a phrase, tail for recent turns, roles with previewChars for an outline, turnId with includeReply for an exchange, or anchorTurnId for context. Use agentify_read_conversation for a live file export.',
+      'Read a chat by chatUrl or identity. Without a URL use scope="saved" and search to find passages across one account offline. Use turnId with includeReply for an exchange, or anchorTurnId for context.',
     inputSchema: z.object({
+      scope: z.literal('saved').optional().describe('Only with search. Omit chat, tab and capture options. Check missing and unavailable counts.'),
+      provider: z.enum(SUPPORTED_PROVIDER_IDS).optional().describe('Saved search only. Defaults to chatgpt.'),
       identity: transcriptIdentitySchema.optional().describe('Alternative to chatUrl.'),
       chatUrl: z.string().url().optional().describe('Canonical conversation URL.'),
-      profileScopeId: z.string().regex(PROFILE_SCOPE_ID_PATTERN).optional().describe('Scope for chatUrl (default profile-main).'),
+      profileScopeId: z.string().regex(PROFILE_SCOPE_ID_PATTERN).optional().describe('Default profile-main. For saved Gemini or Kimi chats include the account or host suffix.'),
       key: z.string().optional().describe('Live capture tab key.'),
       tabId: z.string().optional().describe('Live capture tab ID.'),
       snapshot: transcriptSnapshotRefSchema.optional().describe('Read this exact snapshot offline.'),
@@ -1449,7 +1504,7 @@ registerTool(
       order: z.enum(['chronological', 'reverse']).optional().describe('Display order (default chronological).'),
       roles: z.array(z.enum(['user', 'assistant', 'system', 'tool'])).min(1).optional().describe('Filter roles across complete history.'),
       search: z.string().min(1).max(TRANSCRIPT_SEARCH_PREVIEW_CHARS).optional().describe(`Case-insensitive literal in complete history. Returns passages (default ${TRANSCRIPT_SEARCH_PREVIEW_CHARS} chars) with turnId. Omit turnId and anchorTurnId.`),
-      cursor: transcriptQueryCursorSchema.optional().describe('Replace tail with nextCursor or prevCursor. Repeat search, roles and previewChars.'),
+      cursor: z.union([transcriptQueryCursorSchema, z.string().regex(SAVED_SEARCH_CURSOR)]).optional().describe('Pass nextCursor with the same search, roles and previewChars. Omit tail.'),
       limit: z.number().int().min(1).max(100).optional().describe('Page size in turns or passages (default 20, overridden by tail).'),
       previewChars: z.number().int().min(16).max(50_000).optional().describe('Characters per preview. Must fit the search literal.'),
       includeFiles: z.boolean().optional().describe('Include attachments and artifacts with fileKey (default off for search, on otherwise).'),
@@ -1458,10 +1513,12 @@ registerTool(
       refresh: z.enum(['auto', 'tail', 'full', 'never']).optional().describe('"auto" uses locally fresh data. "tail" reads recent turns live. "full" recaptures history. "never" reads saved snapshots only.')
     }).strict()
   },
-  async (request) => {
+  async (request, extra) => {
+    if (request.scope === 'saved') return await querySavedChats(request, extra.signal);
+    if (request.provider !== undefined || typeof request.cursor === 'string') throw transcriptMcpError('transcript_query_invalid');
     let data;
     try {
-      data = await requestTranscriptJson({ method: 'POST', path: '/transcripts/query', body: request });
+      data = await requestTranscriptJson({ method: 'POST', path: '/transcripts/query', body: request, signal: extra.signal });
     } catch (error) {
       if (error.code !== 'transcript_capture_incomplete' || request.show) throw error;
       const provider = request.identity?.provider ?? detectProviderFromUrl(request.chatUrl);

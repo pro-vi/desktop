@@ -608,6 +608,61 @@ test('provider options explain a hidden menu without echoing provider data or op
   assert.deepEqual(stub.received.map((call) => call.path), ['/provider-options', '/provider-options']);
 });
 
+test('saved search through MCP returns scoped passages and rejects private or inconsistent results', async t => {
+  let change = () => {};
+  const stub = await startStubDesktop(t, {
+    'POST /transcripts/query': async () => {
+      const body = {
+        scope: 'saved', provider: 'chatgpt', profileScopeId: 'profile-main',
+        coverage: { checked: 8, missing: 1, unavailable: 2 }, total: 2, nextCursor: '1.' + 'a'.repeat(43),
+        truncatedByBytes: false, turns: [{
+          conversation: { provider: 'chatgpt', profileScopeId: 'profile-main', providerConversationId: 'thread' },
+          snapshot: { kind: 'snapshot', algorithm: 'sha256', hash: 'a'.repeat(64), contentHash: 'b'.repeat(64), byteLength: 8192 },
+          turnId: 'provider:one', role: 'assistant', text: 'A [quote] here', textStart: 3, matchStart: 5, fullTextChars: 100
+        }]
+      };
+      change(body, body.turns[0]);
+      return { body };
+    }
+  });
+  const client = await connectMcp(t, { ...stub, profile: 'core' });
+  const call = args => client.callTool({
+    name: 'agentify_query_transcript', arguments: { scope: 'saved', search: '[QuOtE]', limit: 1, roles: ['assistant'], ...args }
+  });
+  const result = await call();
+  assert.equal(result.isError || false, false);
+  assert.equal(result.structuredContent.turns[0].conversation.providerConversationId, 'thread');
+  const text = result.content[0].text;
+  for (const field of ['checked=8', 'missing=1', 'unavailable=2', 'nextCursor=1.', 'thread', 'provider:one', '[quote]', 'matchStart=5']) {
+    assert.ok(text.includes(field), field);
+  }
+  assert.equal(stub.received[0].body.scope, 'saved');
+  for (const extra of [{ key: 'other' }, { show: true }, { refresh: 'auto' }, { search: '' }, { includeFiles: true }, { provider: 'gemini' }]) {
+    assert.equal((await call(extra)).isError, true);
+  }
+  assert.equal(stub.received.length, 1);
+  for (const alter of [
+    page => { delete page.coverage; },
+    page => { page.profileScopeId = 'foreign'; },
+    page => { page.total = 0; },
+    page => { page.nextCursor = null; },
+    page => { page.coverage.checked = 0; },
+    (_, hit) => { hit.conversation.profileScopeId = 'foreign'; },
+    (_, hit) => { hit.conversation.provider = 'gemini'; },
+    (_, hit) => { hit.path = '/unrequested'; },
+    (_, hit) => { hit.role = 'user'; },
+    (_, hit) => { hit.snapshot.hash = 'invalid'; },
+    (_, hit) => { hit.matchStart++; },
+    (_, hit) => { hit.fullTextChars = 2; },
+    (_, hit) => { hit.text += ' https://oaiusercontent.com/file-fixture'; }
+  ]) {
+    change = alter;
+    const refused = await call();
+    assert.equal(refused.isError, true);
+    assert.doesNotMatch(JSON.stringify(refused), /unrequested|foreign|thread|\[quote\]|oaiusercontent/);
+  }
+});
+
 test('Gemini incomplete history offers a visible retry without retrying or revealing the request', async (t) => {
   const stub = await startStubDesktop(t, {
     'POST /transcripts/query': async () => ({ status: 409, body: { error: 'transcript_capture_incomplete' } })

@@ -225,6 +225,77 @@ async function createQueryHarness(t, {
   };
 }
 
+test('saved search discovers a chat without its URL and pages exact pinned passages offline', async t => {
+  const h = await createQueryHarness(t);
+  const capture = await h.query({ refresh: 'full' });
+  assert.equal(capture.status, 200);
+  const query = { chatUrl: undefined, scope: 'saved', search: 'RePLy', roles: ['assistant'], limit: 1 };
+  const first = await h.query(query);
+  assert.equal(first.status, 200);
+  const page = first.data;
+  assert.equal(page.scope, 'saved');
+  assert.equal(page.provider, 'chatgpt');
+  assert.equal(page.profileScopeId, 'profile-main');
+  assert.deepEqual(page.coverage, { checked: 1, missing: 0, unavailable: 0 });
+  assert.equal(page.total, 2);
+  assert.equal(page.turns.length, 1);
+  assert.equal(page.turns[0].text, 'First reply');
+  assert.equal(page.turns[0].matchStart, 6);
+  assert.equal(page.turns[0].textStart, 0);
+  assert.deepEqual(page.turns[0].conversation, h.identity);
+  assert.deepEqual(page.turns[0].snapshot, capture.data.snapshot);
+  assert.doesNotMatch(JSON.stringify(page), /q-key|Query Thread|https:|attachments|First prompt/);
+  const cursor = page.nextCursor;
+  assert.ok(cursor);
+  const second = (await h.query({ ...query, cursor })).data;
+  assert.equal(second.nextCursor, null);
+  assert.equal(second.turns[0].text, 'Second reply');
+  const { conversation, snapshot, turnId } = second.turns[0];
+  const pinned = await h.query({ chatUrl: undefined, identity: conversation, snapshot, turnId });
+  assert.equal(pinned.data.turns[0].text, 'Second reply');
+  for (const diff of [{ search: 'First' }, { roles: ['user'] }, { previewChars: 48 }, { profileScopeId: 'another' }]) {
+    const invalid = await h.query({ ...query, cursor, ...diff });
+    assert.equal(invalid.data.error, 'transcript_cursor_mismatch');
+  }
+  const empty = await h.query({ ...query, search: 'absent' });
+  assert.equal(empty.data.total, 0);
+  assert.equal(empty.data.nextCursor, null);
+  await h.store.forget(h.tracked.id);
+  assert.equal((await h.query({ ...query, cursor })).data.error, 'transcript_cursor_mismatch');
+  assert.equal((await h.query(query)).data.coverage.checked, 0);
+  assert.deepEqual(h.calls, { full: 1, tail: 0 });
+});
+
+test('saved search counts missing and damaged captures and rejects mixed live selectors', async t => {
+  const h = await createQueryHarness(t);
+  const query = { scope: 'saved', provider: 'chatgpt', chatUrl: undefined, search: 'first' };
+  const missing = await h.query(query);
+  assert.equal(missing.status, 200);
+  assert.deepEqual(missing.data.coverage, { checked: 0, missing: 1, unavailable: 0 });
+  const capture = await h.query({ refresh: 'full' });
+  const file = h.blobs.pathFor(capture.data.snapshot);
+  const bytes = await fs.readFile(file, 'utf8');
+  assert.ok(bytes.includes('First reply'));
+  await fs.writeFile(file, bytes.replace('First reply', 'Other reply'));
+  const damaged = await h.query(query);
+  assert.equal(damaged.status, 200);
+  assert.deepEqual(damaged.data.coverage, { checked: 0, missing: 0, unavailable: 1 });
+  assert.deepEqual(damaged.data.turns, []);
+  await h.store.setEnabled(h.tracked.id, false);
+  assert.deepEqual((await h.query(query)).data.coverage, { checked: 0, missing: 0, unavailable: 0 });
+  for (const extra of [
+    { search: undefined }, { search: '  ' }, { search: 's'.repeat(385) }, { chatUrl: h.chatUrl },
+    { identity: h.identity }, { key: 'q-key' }, { tabId: 'tab-q' }, { turnId: 'a-1' },
+    { snapshot: capture.data.snapshot }, { includeFiles: true }, { refresh: 'full' }, { show: true },
+    { scope: 'all' }, { provider: 'unknown' }, { provider: 'gemini' }, { provider: 'kimi' },
+    { profileScopeId: 'profile-main:acct-1' }, { roles: [] }, { limit: 0 }, { tail: 2 }, { offset: 4 }
+  ]) {
+    const rejected = await h.query({ ...query, ...extra });
+    assert.equal(rejected.status, 400, JSON.stringify(extra));
+  }
+  assert.deepEqual(h.calls, { full: 1, tail: 0 });
+});
+
 test('show is explicit and reaches only a live transcript capture', async (t) => {
   const shown = [];
   const h = await createQueryHarness(t, {

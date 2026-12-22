@@ -59,6 +59,132 @@ function makeConversation(turnPairs = 6, { textPad = '' } = {}) {
   };
 }
 
+function savedLibrary() {
+  const live = [], catalog = [], files = new Map(), reads = [];
+  const identity = (id, provider = 'chatgpt', profileScopeId = 'profile-main') =>
+    ({ provider, profileScopeId, providerConversationId: id });
+  function add(account, text, { imported = false, enabled = true, date = 1, role = 'assistant' } = {}) {
+    const hash = (files.size + 1).toString(16).padStart(64, '0');
+    const ref = { kind: 'snapshot', algorithm: 'sha256', hash, contentHash: hash, byteLength: 1024 };
+    files.set(hash, {
+      identity: account, schemaVersion: 1, snapshotHash: hash, contentHash: hash,
+      capturedAt: new Date(date).toISOString(),
+      turns: [{ role, turnId: 'provider:turn', ordinal: 0, text }]
+    });
+    if (imported) catalog.push({ identity: account, latestImportedSnapshot: ref });
+    else live.push({ id: hash, identity: account, latestLiveSnapshot: ref, enabled });
+    return ref;
+  }
+  const make = (beforeRead = () => {}) => createTranscriptQueryService({
+    store: { list: async () => structuredClone(live), findSource: assert.fail, getGenerationState: assert.fail },
+    imported: {
+      list: async ({ cursor }) => ({
+        items: catalog.slice(Number(cursor || 0), Number(cursor || 0) + 1),
+        nextCursor: Number(cursor || 0) + 1 < catalog.length ? String(Number(cursor || 0) + 1) : null
+      }),
+      latestImportedSnapshot: assert.fail
+    },
+    blobs: {
+      getSnapshot: async ref => {
+        reads.push(ref.hash);
+        await beforeRead(ref);
+        return files.get(ref.hash);
+      },
+      putSnapshot: assert.fail
+    }
+  });
+  return { identity, add, live, catalog, files, reads, make };
+}
+
+test('saved search isolates accounts and providers and selects one latest snapshot per chat', async () => {
+  const { identity, add, reads, make } = savedLibrary();
+  const live = add(identity('one'), 'Marker live', { date: 3 });
+  add(identity('one'), 'Marker superseded', { imported: true });
+  add(identity('two'), 'Marker superseded');
+  const archive = add(identity('two'), 'Marker imported', { date: 3, imported: true });
+  add(identity('three'), 'Marker import only', { imported: true });
+  add(identity('four'), 'Marker disabled', { enabled: false });
+  add(identity('five', 'chatgpt', 'elsewhere'), 'Marker elsewhere');
+  add(identity('six'), 'Marker question', { role: 'user' });
+  const gem = add(identity('abc', 'gemini', 'profile-main:acct-1'), 'Marker Gemini');
+  add(identity('xyz', 'gemini', 'profile-main:acct-2'), 'Marker second account');
+  const kimi = add(identity('xyz', 'kimi', 'profile-main:kimi-ai'), 'Marker Kimi');
+  const service = make();
+  const query = { scope: 'saved', search: 'marker', roles: ['assistant'] };
+  const result = await service.query(query);
+  assert.deepEqual(result.coverage, { checked: 4, missing: 0, unavailable: 0 });
+  assert.deepEqual(result.turns.map(t => t.text).sort(), ['Marker import only', 'Marker imported', 'Marker live']);
+  assert.equal(result.turns.find(t => t.text === 'Marker live').snapshot.hash, live.hash);
+  assert.equal(result.turns.find(t => t.text === 'Marker imported').snapshot.hash, archive.hash);
+  assert.equal(reads.length, 6);
+  for (const [provider, profileScopeId, ref] of [
+    ['gemini', 'profile-main:acct-1', gem], ['kimi', 'profile-main:kimi-ai', kimi]
+  ]) {
+    const page = await service.query({ ...query, provider, profileScopeId });
+    assert.equal(page.total, 1);
+    assert.equal(page.turns[0].snapshot.hash, ref.hash);
+    assert.equal(reads.at(-1), ref.hash);
+  }
+  assert.equal(reads.length, 8);
+});
+
+test('saved search pages the same grouped matches as a single chat and accounts for the whole byte budget', async () => {
+  const { identity, add, make, files } = savedLibrary();
+  const text = '🌙'.repeat(70) + (' [A+b] first [a+B] ' + '木'.repeat(100)).repeat(7);
+  const ref = add(identity('short'), text);
+  const query = { scope: 'saved', search: '[a+b]', limit: 3, previewChars: 48 };
+  const snap = files.get(ref.hash);
+  const single = queryTranscript({ ...snap, query: { search: query.search, previewChars: query.previewChars } });
+  const service = make();
+  const page = await service.query(query);
+  assert.equal(page.total, single.turns.length);
+  assert.ok(page.total > page.turns.length);
+  const width = Buffer.byteLength(JSON.stringify(page));
+  const bytes = await service.query({ ...query, maxResponseBytes: width - 1 });
+  assert.ok(bytes.truncatedByBytes && bytes.turns.length === 2);
+  assert.ok(Buffer.byteLength(JSON.stringify(bytes)) < width);
+  const collected = [...bytes.turns];
+  let cursor = bytes.nextCursor;
+  while (cursor) {
+    const part = await service.query({ ...query, cursor });
+    collected.push(...part.turns);
+    assert.ok(collected.length <= page.total);
+    cursor = part.nextCursor;
+  }
+  const tuple = t => [t.turnId, t.textStart, t.matchStart, t.text];
+  assert.deepEqual(collected.map(tuple), single.turns.map(tuple));
+  assert.ok(collected.every(t => t.text.isWellFormed() && text.slice(t.textStart, t.textStart + t.text.length) === t.text));
+  await assert.rejects(service.query({ ...query, maxResponseBytes: 512 }), /transcript_query_budget_too_small/);
+  await assert.rejects(service.query({ ...query, cursor: '1.' + 'z'.repeat(43) }), /transcript_cursor_mismatch/);
+});
+
+test('saved search refuses a removed source during reads and stops after cancellation', async () => {
+  const { identity, add, make, live, reads } = savedLibrary();
+  for (let i = 0; i < 12; i++) add(identity('chat-' + i), 'target');
+  const query = { scope: 'saved', search: 'target' };
+  const remove = make(() => { if (reads.length === 1) live.shift(); });
+  await assert.rejects(remove.query(query), /transcript_stale_capture/);
+  reads.length = 0;
+  const controller = new AbortController();
+  const cancel = make(() => controller.abort());
+  await assert.rejects(cancel.query(query, { signal: controller.signal }), { name: 'AbortError' });
+  assert.ok(reads.length > 0 && reads.length < live.length);
+});
+
+test('saved search withholds a whole unsafe chat and reports coverage gaps on misses', async () => {
+  const { identity, add, make, files } = savedLibrary();
+  const wrong = add(identity('wrong'), 'target in another conversation');
+  files.get(wrong.hash).identity = identity('elsewhere');
+  const unsafe = add(identity('private'), 'target before a withheld turn');
+  files.get(unsafe.hash).turns.push({ role: 'user', turnId: 'provider:user', text: 'https://oaiusercontent.com/file-fixture' });
+  add(identity('normal'), 'answer');
+  const service = make();
+  const page = await service.query({ scope: 'saved', search: 'target', roles: ['assistant'], limit: 1 });
+  assert.deepEqual(page.coverage, { checked: 1, missing: 0, unavailable: 2 });
+  assert.equal(page.total, 0);
+  assert.deepEqual(page.turns, []);
+});
+
 test('transcript query supports direct turn lookup with paired reply and per-turn files', () => {
   const conv = makeConversation(4);
   const res = queryTranscript({

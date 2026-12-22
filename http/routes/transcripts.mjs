@@ -405,13 +405,20 @@ export function createTranscriptRoutes({
           !body ||
           typeof body !== 'object' ||
           Array.isArray(body) ||
-          (!Object.hasOwn(body, 'identity') && !Object.hasOwn(body, 'chatUrl')) ||
-          Object.keys(body).some((key) => !TRANSCRIPT_REQUEST_KEYS.query.includes(key))
+          (body.scope !== 'saved' && (
+            (!Object.hasOwn(body, 'identity') && !Object.hasOwn(body, 'chatUrl')) ||
+            Object.keys(body).some((key) => !TRANSCRIPT_REQUEST_KEYS.query.includes(key))
+          ))
         ) {
           throw transcriptRequestError();
         }
         if (!transcriptQuery || typeof transcriptQuery.query !== 'function') {
           throw transcriptRequestError('transcript_service_unavailable');
+        }
+        if (body.scope === 'saved') {
+          const cancel = new AbortController();
+          res.once('close', () => cancel.abort());
+          return await transcriptQuery.query(body, { signal: cancel.signal });
         }
         if ((body.key || body.tabId) && !body.snapshot && body.refresh !== 'never') {
           await assertChatTarget(body, url);
