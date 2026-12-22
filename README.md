@@ -288,8 +288,51 @@ or the text line `verified=start..end/total`. Read the warnings, including
 any incomplete prompt delivery. If the marker is missing, check that your MCP
 server supports `answerOnly` and reconnect. An older server can ignore this option.
 
+If you know the run ID and want a specific detail, put the search inside
+`answerOnly`. Use `agentify_get_run` for a finished run. A single
+`agentify_wait_run` can wait for completion and search the saved answer.
+
+```js
+agentify_get_run({ runId, answerOnly: { search: "retry interval" } })
+agentify_wait_run({ runId, answerOnly: { search: "retry interval", occurrence: "last" } })
+```
+
+Read `answerVerified: true` and `answerMatch` in the structured result.
+A verified `null` means the requested phrase, occurrence or exact
+position was absent. A missing field leaves the search unconfirmed.
+A changed or unavailable file returns an error. Search works on archived
+runs and needs no chat URL or transcript.
+
+Search is a case-insensitive literal of up to 384 UTF-16 units. Add
+`flexibleWhitespace: true` inside `answerOnly` for changed spacing or line
+breaks. Matches count from one, including overlaps. The first match is the
+default. Pass a number or `"last"` as `occurrence`, or pass an exact
+`matchStart`. Keep the phrase and spacing mode when following a hit.
+
+```js
+const hit = result.structuredContent.answerMatch
+if (hit?.nextMatchStart !== undefined) {
+  agentify_get_run({
+    runId, answerOnly: { search: "retry interval", matchStart: hit.nextMatchStart }
+  })
+}
+```
+
+`hit.text` starts at `hit.textStart`. The match spans
+`[hit.matchStart, hit.matchEnd)` in the original answer. If
+`hit.matchTruncated` is true, repeat the same search and spacing mode with
+`matchStart: hit.matchStart` and a larger top-level `maxOutputChars`.
+The width must fit the phrase after any whitespace folding. Use an exact
+run ID without surrounding spaces. Reserve `textStart` for range reads
+with `answerOnly: true`.
+
+For raw `POST /runs/get`, use `view: "answer-match"` and `compact: true`.
+Put `runId`, `search` and any optional selectors or size limit at the
+top level. Omit `answerOnly`. Check that `answerMatch` is present
+before interpreting the result on an older Desktop.
+
 Set `maxOutputChars` between 2 and 1,000,000 to choose the size. Each read
-checks the whole file, so request enough for your task. For all remaining text,
+checks the whole file, so request enough for your task. For range reads,
 continue while `outputTruncated` is true. The JavaScript end offset is
 `textStart + outputText.length`, which counts a whole surrogate pair when a
 character needs two units.

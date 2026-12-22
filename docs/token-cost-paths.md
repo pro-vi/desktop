@@ -424,6 +424,44 @@ can change the full-record count. Bytes include both result channels.
 These figures exclude setup, reasoning and billing. The core tool
 catalog grew from 6,205 to 6,370 tokens.
 
+### Search a verified answer by run ID
+
+Use `answerOnly: { search }` on `agentify_get_run` for a completed run.
+Use the same argument on `agentify_wait_run` while waiting for one. To
+read a correction, set `occurrence: "last"` inside `answerOnly`. Both
+tools verify one saved Markdown file. Search still reads the whole file
+to check its receipt, including on a miss.
+
+A synthetic test located 24 facts in replies of 700, 2,403, 6,688 and
+25,628 UTF-16 units. Eight were near the start, eight near the middle
+and eight were corrections to an earlier value. Half the runs shared
+one key. Every chat had a complete matching snapshot. Each strategy
+found every fact.
+
+| Strategy | Calls | Text tokens | Bytes |
+| --- | ---: | ---: | ---: |
+| Read the whole answer | 24 | 35,574 | 436,556 |
+| Read the opening, then expand if needed | 40 | 24,906 | 304,812 |
+| Search by key, then expand for corrections | 32 | 32,241 | 334,440 |
+| Read run metadata, then search its chat | 48 | 5,875 | 100,944 |
+| Search a known chat URL | 24 | 5,347 | 64,248 |
+| Wait for the opening, then search if needed | 40 | 3,814 | 44,160 |
+| Search by ID with get or wait | 24 | 2,536 | 27,948 |
+
+The opening preview was cheaper for the eight early facts, at 710 tokens
+compared with 822 for direct search. Search by key can return other
+runs and shows only the first match per run. Chat search requires an
+available snapshot and does not verify the saved answer file. We tested
+waits on completed runs to measure the cost of reading results. When the
+opening omitted the fact, the next call searched the verified answer.
+
+The comparison used `22eb078` and `3352029` over stdio and local HTTP
+with Node 24.14.0 and MCP SDK 1.26.0. Tokens count JSON arguments
+and tool text using tiktoken 0.14.0 with `o200k_base`. Bytes include
+arguments and both response channels as JSON. These figures exclude
+protocol framing, reasoning and setup. The core tool list grew from
+6,370 to 6,652 tokens.
+
 ## Who polls `/runs/wait`
 
 - Measured: `tool-usage.json` held 3,639,412 `/runs/wait` calls, 1 of them an
