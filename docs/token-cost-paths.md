@@ -309,6 +309,42 @@ The client can also end a tool call independently of the server. See
 [Codex setup](../README.md#codex). Resume a timed-out wait on the same
 run ID to avoid sending another prompt.
 
+### Search an account without a chat URL
+
+Use `agentify_query_transcript({ scope: "saved", search })` for a phrase
+from an unknown chat. For a known URL, use the single-chat reader.
+Both use the same literal matching and preserve original text offsets.
+
+Six searches across 60 saved chats returned seven identical passages in
+six alternating pairs of trials. The fixture included a miss, a repeated
+phrase, both speaker roles, Unicode and literal punctuation. Other accounts
+and providers held decoys. The selected account also had one chat without a
+snapshot, reported as missing.
+
+| Strategy | MCP calls | Text tokens | Bytes | Median time |
+| --- | ---: | ---: | ---: | ---: |
+| List once, then search each saved chat (`c38b54b`) | 361 | 26,828 | 506,528 | 21.38 s |
+| Search the account directly (`000b11f`) | 6 | 1,073 | 10,207 | 1.01 s |
+
+The comparison used Node 24.14.0, the MCP SDK 1.26.0 over stdio and local
+HTTP. Tokens cover JSON arguments and tool text using tiktoken 0.14.0 with
+`o200k_base`. Bytes include both result channels. Filtering in client code
+first gave 1,182 tokens of identical selected data on either side. These
+counts exclude setup, model reasoning and billing. Wall times ranged from
+17.89 to 28.93 seconds and 0.68 to 2.19 seconds on the test machine.
+The 16 core tool definitions took 6,191 tokens, down from 6,203.
+
+The timing includes removing directory setup from snapshot reads. In six
+paired trials, 12 cached reads returned identical bytes without the prior
+96 permission changes and 96 directory syncs. Each read still checks the
+private path and file state.
+
+A continuation can reuse match counts for unchanged files outside its page.
+For 223 hits in 905 synthetic chats, the first implementation at `65c2c54`
+read 10,860 files across 12 pages. The revised reader at `000b11f` read
+1,108. Both performed 10,860 file-state checks. For large result sets,
+`limit: 100` also reduces the number of passes.
+
 ## Who polls `/runs/wait`
 
 - Measured: `tool-usage.json` held 3,639,412 `/runs/wait` calls, 1 of them an
