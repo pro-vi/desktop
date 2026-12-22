@@ -5127,7 +5127,7 @@ test('http-api: research is async, clamps timeout, persists outputs, and retries
   assert.equal(retriedRun.data.run.materializedReplay.kind, 'research');
 });
 
-test('http-api: timed-out research navigation releases its provider slot for another tab', async (t) => {
+test('http-api: timed-out research navigation releases its provider slot for another tab', { timeout: 10_000 }, async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-research-navigation-timeout-'));
   let settleNavigation;
   const navigation = new Promise((resolve) => { settleNavigation = resolve; });
@@ -5190,10 +5190,7 @@ test('http-api: timed-out research navigation releases its provider slot for ano
   });
   assert.equal(started.res.status, 202);
 
-  const failed = await waitFor(async () => {
-    const run = await req({ port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId: started.data.runId } });
-    return run.data.run?.finishedAt ? run.data.run : null;
-  });
+  const failed = await readFinishedRun(t, port, started.data.runId);
   assert.equal(failed.status, 'error');
   assert.equal(failed.label, 'Navigation timed out');
   assert.equal(failed.providerSlot.status, 'released');
