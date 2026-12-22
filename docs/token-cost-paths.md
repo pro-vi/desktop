@@ -345,6 +345,38 @@ read 10,860 files across 12 pages. The revised reader at `000b11f` read
 1,108. Both performed 10,860 file-state checks. For large result sets,
 `limit: 100` also reduces the number of passes.
 
+### Find copied phrases across line breaks
+
+Use `flexibleWhitespace: true` when line breaks changed between the original
+and a copied phrase. Use literal spacing when indentation, paragraphs or
+table columns matter. The flexible search can cross these boundaries
+within one message.
+
+Twenty synthetic lookups covered one chat, saved chats, original requests
+and verified answers. Each group had two literal matches, two phrases
+with changed whitespace and one absent phrase. The fixture held 48 chats
+and 48 runs. Other records shared the first word of each present phrase.
+
+| Search strategy | Intended hits | Other rows | MCP calls | Text tokens |
+| --- | ---: | ---: | ---: | ---: |
+| Literal on both revisions | 8 | 0 | 20 | 1,716 |
+| Literal, retry each miss with its first word (`d37dbd3`) | 16 | 12 | 32 | 4,427 |
+| Flexible whitespace (`16db229`) | 16 | 0 | 20 | 2,912 |
+
+These counts held across six alternating trials on Node 24.14.0 with
+MCP SDK 1.26.0 over stdio and local HTTP. Tokens cover JSON arguments
+and result text using tiktoken 0.14.0 with `o200k_base`. The comparison
+excludes setup, reasoning and billing. The core tool catalog grew from
+6,191 to 6,205 tokens. The savings depend on how often a phrase misses
+and what the shorter retry returns.
+
+For a separate stress test, a 48,000-character message repeated the same
+two words. The first flexible implementation (`eb2d0b5`) called the
+full-text matcher 156,013 times while paging through 249 passages.
+Skipping occurrences already covered by the preview reduced that to
+3,250 across the same 13 pages. The reader still recounts the message
+on each page that includes it.
+
 ## Who polls `/runs/wait`
 
 - Measured: `tool-usage.json` held 3,639,412 `/runs/wait` calls, 1 of them an

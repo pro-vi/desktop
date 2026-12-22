@@ -574,6 +574,8 @@ Pick the matching `runId` from either list. The last call checks the saved Markd
 
 - `search` matches a case-insensitive literal of up to 384 UTF-16 units in original prompts and sent text. It excludes Dot messages, files packed into context and replies. `searchCoverage` counts requests searched in full, previews only, and requests without text. An `unreadableCount` flags files skipped on load. A miss with incomplete coverage cannot establish that nothing was sent.
 - `answerSearch` matches a case-insensitive literal of up to 384 UTF-16 units in saved query and research answers. Combine it with `search` to require both. The first match per run includes a short excerpt in `answerMatch.text`, its `textStart`, the `matchStart` and the full `outputChars`. Use `agentify_get_run` with that `textStart` and a larger limit for more.
+- For a copied phrase whose line breaks changed, add `flexibleWhitespace: true`. It applies to both searches. A run of one or more spaces, tabs, line breaks or other whitespace matches any other run. Punctuation stays literal. Leave it off when indentation or paragraph breaks matter.
+- With this option, `answerMatch.matchEnd` is the exclusive end in the original UTF-16 text. If `matchTruncated` is true, read from `matchStart` with `answerOnly: true` and a larger `maxOutputChars`.
 - `answerCoverage` counts verified files and unavailable answers after the other filters. Missing receipts, changed or missing files and privacy refusals leave gaps. A miss with gaps cannot rule out a reply. A fresh search checks the files again. Each subsequent page rechecks the answers it returns.
 - Use `key`, `vendorId`, `kind` and `status` as exact filters. `status: "active"` groups queued, running and blocked runs. `"failed"` groups stopped, interrupted and error runs. Check `failure.submission` before a retry. Unknown, submitted or missing evidence means sending again can duplicate the request.
 - The default returns 20 compact rows, newest update first. `total` and `activeCount` cover all matches. Add `includeArchived: true` for archived runs. Pass `nextCursor` as `cursor` with the same filters for more rows. If the set or order changes, restart without a cursor.
@@ -585,13 +587,16 @@ When you remember words but have no URL, search the latest saved conversations i
 
 ```js
 agentify_query_transcript({ scope: "saved", search: "retry interval", roles: ["assistant"] })
+agentify_query_transcript({ scope: "saved", search: "retry interval", flexibleWhitespace: true })
 ```
+
+The first call looks for literal spacing in assistant turns. The second searches all roles and also finds “retry” and “interval” on consecutive lines in the same message. It preserves the original text. Both modes ignore case.
 
 The default is ChatGPT in `profile-main`. Use the exact provider and profile scope from a known conversation to search another account. For example, Gemini account 1 uses `provider: "gemini", profileScopeId: "profile-main:acct-1"`. For Kimi use the host suffix `:kimi-ai` or `:kimi-com`. Omit chat, tab, capture, file and ordering options. The search never opens a browser tab.
 
 This reads local snapshots only. It includes tracked chats and imported ChatGPT conversations, skips disabled sources and checks one latest complete snapshot per conversation. The first page reports how many chats it checked. `coverage.missing` counts chats without a snapshot and `coverage.unavailable` counts ones that could not be read safely. A miss cannot rule out unrecorded messages or gaps in coverage. To read the original answer from a run, find it with `agentify_list_runs({ answerSearch })`, then use `agentify_get_run({ runId, answerOnly: true })`.
 
-`total` counts matching passages. The reader groups nearby hits, visits conversations in identity order and returns up to 20 passages by default. Pass `cursor: nextCursor` with the same provider, profile, search, roles and preview size to continue. Restart without the cursor if the library changes. Use `limit: 100` when collecting all hits. Set `previewChars` or `maxResponseBytes` to adjust page size. Each page checks file state before reusing counts for chats outside the page.
+`total` counts matching passages. The reader groups nearby hits, visits conversations in identity order and returns up to 20 passages by default. Pass `cursor: nextCursor` with the same provider, profile, search, spacing mode, roles and preview size to continue. Restart without the cursor if the library changes. Use `limit: 100` when collecting all hits. Set `previewChars` or `maxResponseBytes` to adjust page size. Each page checks file state before reusing counts for chats outside the page.
 
 To continue reading a result from `turns`, use its original snapshot. Omit `scope` on this call.
 
@@ -616,9 +621,11 @@ agentify_query_transcript({ chatUrl, turnId, includeReply: true })
 ```
 
 - Search looks for a case-insensitive literal in message text. It returns passages of up to 384 UTF-16 units by default. Set `previewChars` to change the length. Nearby matches can share a passage. Distant matches can repeat a `turnId`. Set `includeFiles: true` to get file descriptors with a search.
+- For copied prose, `flexibleWhitespace: true` treats each whitespace run in the search and the message as one space. It never joins turns or inserts missing spaces. Keep literal spacing for code and tables. The search is limited to 384 UTF-16 units and must fit `previewChars` after applying the spacing rule.
+- A flexible match spans `[matchStart, matchEnd)` in the original text. If `matchTruncated` is true, only the start fits. Read from `matchStart` using the same `turnId` and `snapshot` with a larger preview. The same offsets work across saved chats.
 - Search needs complete history. The default `refresh: "auto"` can capture it. Use `"never"` for saved snapshots only, `"full"` for out-of-band browser edits. A partial capture cannot establish absence.
 - A minimized Gemini tab can stop drawing frames before it verifies the start of a scrollable chat. If a live read returns `transcript_capture_incomplete`, retry with `refresh: "full", show: true` when bringing the verified conversation to the front is appropriate. Showing a tab is opt-in. A saved read never shows it.
-- Use `tail` for the last matching passages. To read every match, request up to `limit: 100` passages at a time. For another page replace `tail` with `cursor: nextCursor` and keep the same search, roles and preview size. Pass the returned `snapshot` when present to pin subsequent reads. A URL-only read of an untracked thread can expire from memory. Restart the search if its cursor expires.
+- Use `tail` for the last matching passages. To read every match, request up to `limit: 100` passages at a time. For another page replace `tail` with `cursor: nextCursor` and keep the same search, spacing mode, roles and preview size. Pass the returned `snapshot` when present to pin subsequent reads. A URL-only read of an untracked thread can expire from memory. Restart the search if its cursor expires.
 - Each passage has `textStart` and `matchStart` offsets in the original message. To read more, query its `turnId` with `textStart` and `previewChars`, omitting `search` and `includeReply`. Continue at `(textStart ?? 0) + text.length` only while that offset is below `fullTextChars`.
 - `maxResponseBytes` limits the serialized structured result, including metadata and cursors. Increase it on `transcript_query_budget_too_small`. Search keeps a whole passage or reports that error.
 

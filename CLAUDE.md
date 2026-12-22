@@ -44,6 +44,8 @@ To find a specific run, use `agentify_list_runs({ search })` for a prompt or `ag
 
 If a caller has a URL and needs one detail, use `agentify_query_transcript({ chatUrl, search, roles })`. Search uses complete history. A turn may have several passages. Use its `turnId`, `textStart` and `previewChars` to read a range, pinning `snapshot` when available. Use `refresh: "never"` for saved snapshots only. For a full export use `agentify_read_conversation` with a small `maxChars`.
 
+When copying prose between a chat and a saved answer, set `flexibleWhitespace: true` on `agentify_query_transcript` or `agentify_list_runs` to tolerate changed spacing and line breaks. Keep literal spacing for code and tables. Reuse the same option with a cursor. A flexible hit gives original UTF-16 offsets from `matchStart` up to `matchEnd` exclusive. If `matchTruncated` is true, read more from `matchStart` before quoting the phrase.
+
 For a new message in a confirmed run’s chat, use `agentify_query({ prompt: { text, replyToRunId: runId } })` with no other destination. Keep the selectors inside the MCP prompt object so older servers reject the request. Use `prompt.contextSelections` for line ranges, Markdown sections or tracked file diffs. Whole files for upload go in `attachments`. A retry repeats a saved request. Use the new run ID to await a follow-up.
 
 ## Tool usage counter
