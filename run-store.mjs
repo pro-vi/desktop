@@ -6,7 +6,7 @@ import { atomicWriteFile } from './fs-utils.mjs';
 import { PROFILE_SCOPE_ID_PATTERN } from './conversation-identity.mjs';
 import { assertNoForbiddenSecrets, detectForbiddenSecret } from './privacy-projection.mjs';
 import {
-  TRANSCRIPT_SEARCH_PREVIEW_CHARS, endOffset, findTextOccurrence, matchFields, nextTextMatch, passageStart, transcriptSearchPattern
+  TRANSCRIPT_SEARCH_PREVIEW_CHARS, endOffset, findTextOccurrence, matchFields, passageStart, textMatchExcerpt, transcriptSearchPattern
 } from './transcript-query.mjs';
 import {
   DOT_SUBMISSION_STATES,
@@ -360,22 +360,13 @@ function canQuoteRequest(run, text) {
   return safe;
 }
 
-function requestExcerpt(run, pattern, { matchStart, occurrence }, width) {
+function requestExcerpt(run, pattern, target, width) {
   const original = requestText(run);
   const text = original ?? requestPreview(run);
   if (!text || !canQuoteRequest(run, text)) throw new Error('run_cursor_mismatch');
-  pattern.lastIndex = matchStart ?? 0;
-  const hit = pattern.exec(text);
-  if (!hit || (matchStart !== undefined && hit.index !== matchStart)) throw new Error('run_cursor_mismatch');
-  const textStart = passageStart(text, hit.index, width, hit[0].length);
-  const range = matchFields(hit.index, pattern.lastIndex, width, true);
-  const next = nextTextMatch(text, pattern, hit.index);
-  return {
-    origin: original ? 'original' : 'preview', fullTextChars: text.length, textStart, ...range,
-    ...(occurrence ? { occurrence } : {}),
-    ...(next ? { nextMatchStart: next.index } : {}),
-    text: text.slice(textStart, endOffset(text, textStart + width))
-  };
+  const excerpt = textMatchExcerpt(text, pattern, target, width);
+  if (!excerpt) throw new Error('run_cursor_mismatch');
+  return { origin: original ? 'original' : 'preview', fullTextChars: text.length, ...excerpt };
 }
 
 // Project straight from the normalized record. Listing candidates should

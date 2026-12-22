@@ -219,6 +219,76 @@ test('MCP reads one verified slice of an answer and rejects incompatible or mism
   assert.equal((await answer('target', { answerOnly: false })).isError, true);
 });
 
+test('MCP answer search returns the same verified passage on get and wait, including warnings on a miss', async t => {
+  const run = { id: 'result', kind: 'research', status: 'success', modeDowngraded: true };
+  const hit = { text: 'Retry now. RETRY\nnow.', textStart: 0, matchStart: 11, matchEnd: 20, occurrence: 2 };
+  const reply = { ok: true, run, answerVerified: true, outputChars: hit.text.length, flexibleWhitespace: true, answerMatch: hit };
+  let data = reply;
+  const stub = await startStubDesktop(t, {
+    'POST /runs/wait': async () => ({ body: { ok: true, run: { ...run, completionReceipt: {
+      version: 1, kind: 'research-report', responsePath: '/fixture/report.md',
+      responseSha256: 'a'.repeat(64), capturedAt: 1
+    } } } }),
+    'POST /runs/get': async () => ({ body: data })
+  });
+  const client = await connectMcp(t, { ...stub, profile: 'core' });
+  const answerOnly = { search: 'retry now', occurrence: 'last', flexibleWhitespace: true };
+  const read = (args = {}, name = 'agentify_get_run') =>
+    client.callTool({ name, arguments: { runId: run.id, answerOnly, ...args } });
+  const result = await read();
+  assert.deepEqual(result.structuredContent, reply);
+  assert.match(result.content[0].text, /^verified=0\.\.21\/21 .*occurrence=2.*matchStart=11 matchEnd=20.*mode_downgraded\nRetry now\. RETRY\nnow\.$/);
+  assert.deepEqual(await read({}, 'agentify_wait_run'), result);
+  assert.deepEqual(stub.received.map(r => r.path), ['/runs/get', '/runs/wait', '/runs/get']);
+  assert.equal(stub.received[1].body.view, 'progress');
+  assert.equal(stub.received[1].body.includeOutputText, false);
+  assert.equal(stub.received[1].body.search, undefined);
+  assert.deepEqual(stub.received[0].body, { runId: run.id, compact: true, view: 'answer-match', ...answerOnly, maxOutputChars: 384 });
+  assert.deepEqual(stub.received.at(-1).body, stub.received[0].body);
+  data = { ...reply, answerMatch: null };
+  const miss = await read();
+  assert.deepEqual(miss.structuredContent, data);
+  assert.match(miss.content[0].text, /answerMatch=null.*mode_downgraded/);
+  assert.doesNotMatch(miss.content[0].text, /retry/i);
+  for (const patch of [
+    { answerVerified: false }, { run: { ...run, id: 'different' } }, { run: { ...run, kind: 'send' } },
+    { run: { ...run, status: 'error' } }, { outputChars: 20 }, { flexibleWhitespace: undefined },
+    { answerMatch: undefined, outputText: 'unrequested' }, { answerMatch: null, flexibleWhitespace: undefined },
+    ...[{ occurrence: 1 }, { text: hit.text.replace('RETRY', 'FOUND') }, { matchStart: 0 }, { matchEnd: 21 },
+      { nextMatchStart: 20 }, { logicalRequest: 'unrequested' }].map(change => ({ answerMatch: { ...hit, ...change } }))
+  ]) {
+    data = { ...reply, ...patch };
+    const bad = await read();
+    assert.equal(bad.isError, true, JSON.stringify(patch));
+    assert.equal(bad.content[0].text, 'run_answer_response_invalid');
+    assert.equal(bad.structuredContent, undefined);
+  }
+  data = { ...reply, run: { ...run, kind: 'query' } };
+  assert.equal((await read({}, 'agentify_wait_run')).isError, true);
+  data = { ...reply, answerMatch: { ...hit, occurrence: undefined } };
+  const exact = { search: 'retry now', matchStart: 11, flexibleWhitespace: true };
+  assert.equal((await read({ answerOnly: exact })).structuredContent.answerMatch.matchStart, 11);
+  assert.equal((await read({ answerOnly: { ...exact, matchStart: 0 } })).isError, true);
+});
+
+test('MCP answer search rejects ambiguous selectors before connecting to a run', async t => {
+  const stub = await startStubDesktop(t, {});
+  const client = await connectMcp(t, { ...stub, profile: 'core' });
+  for (const name of ['agentify_get_run', 'agentify_wait_run']) {
+    for (const invalid of [
+      { full: true }, { textStart: 0 }, { includeOutputText: false }, { maxOutputChars: 2 },
+      { search: 'term', answerOnly: true }, { occurrence: 'last' },
+      ...[{ search: ' ' }, { search: 'x'.repeat(385) }, { search: '\ud800' }, { occurrence: 0 },
+        { matchStart: -1 }, { matchStart: 0, occurrence: 1 }, { last: true }, { flexibleWhitespace: 1 }]
+        .map(o => ({ answerOnly: { search: 'term', ...o } }))
+    ]) {
+      const result = await client.callTool({ name, arguments: { runId: 'r', answerOnly: { search: 'term' }, ...invalid } });
+      assert.equal(result.isError, true, name + ' ' + JSON.stringify(invalid));
+    }
+  }
+  assert.deepEqual(stub.received, []);
+});
+
 test('one answer-only wait follows revisions and returns the same verified range as get', async t => {
   const receipt = {
     version: 1, kind: 'research-report', responsePath: '/fixture/report.md',

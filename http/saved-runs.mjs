@@ -10,7 +10,9 @@ import { scopedConversationKeyFromUrl } from './conversation-locations.mjs';
 import { runRecordPath } from '../run-store.mjs';
 import { answerWarnings, transcriptAnswerId, withoutAnswerPreview } from '../run-lifecycle.mjs';
 import { assertNoForbiddenSecrets } from '../privacy-projection.mjs';
-import { endOffset, TRANSCRIPT_SEARCH_PREVIEW_CHARS } from '../transcript-query.mjs';
+import {
+  endOffset, findTextOccurrence, searchFitsPreview, textMatchExcerpt, transcriptSearchPattern, TRANSCRIPT_SEARCH_PREVIEW_CHARS
+} from '../transcript-query.mjs';
 import { atomicWriteFile } from '../fs-utils.mjs';
 import { positiveIntOr } from './request-fields.mjs';
 import { successLabel } from './run-outcomes.mjs';
@@ -114,20 +116,39 @@ export function createSavedRuns({
     return { outputText: text.slice(textStart, end), outputChars: text.length, outputTruncated: end < text.length };
   };
 
-  const readVerifiedAnswer = async (run, { textStart = 0, maxOutputChars = TRANSCRIPT_SEARCH_PREVIEW_CHARS }) => {
+  const readVerifiedAnswer = async (run, body) => {
+    const { textStart = 0, maxOutputChars = TRANSCRIPT_SEARCH_PREVIEW_CHARS } = body;
     if (!Number.isSafeInteger(textStart) || textStart < 0 ||
       !Number.isSafeInteger(maxOutputChars) || maxOutputChars < 2 || maxOutputChars > 1_000_000) {
       throw new Error('invalid_answer_range');
     }
-    return {
-      ok: true, answerVerified: true, run: { id: run.id, kind: run.kind, status: run.status, ...answerWarnings(run) },
-      textStart, ...await verifiedRange(run, textStart, maxOutputChars)
+    const result = {
+      ok: true, answerVerified: true, run: { id: run.id, kind: run.kind, status: run.status, ...answerWarnings(run) }
     };
+    if (body.view === 'answer') return { ...result, textStart, ...await verifiedRange(run, textStart, maxOutputChars) };
+
+    const { search, flexibleWhitespace = false, occurrence, matchStart } = body;
+    if (body.textStart !== undefined || body.full || body.includeOutputText === false ||
+      typeof flexibleWhitespace !== 'boolean' || !searchFitsPreview(search, flexibleWhitespace, maxOutputChars) ||
+      (occurrence !== undefined && occurrence !== 'last' && (!Number.isSafeInteger(occurrence) || occurrence < 1)) ||
+      (matchStart !== undefined && (occurrence !== undefined || !Number.isSafeInteger(matchStart) || matchStart < 0))) {
+      throw new Error('invalid_answer_range');
+    }
+    // Even a miss depends on the entire file still matching the receipt.
+    const text = await verifiedAnswerText(run);
+    const pattern = transcriptSearchPattern(search, flexibleWhitespace);
+    const target = matchStart === undefined ? findTextOccurrence(text, pattern, occurrence ?? 1) : { matchStart };
+    const answerMatch = target && textMatchExcerpt(text, pattern, target, maxOutputChars);
+    return { ...result, outputChars: text.length, ...(flexibleWhitespace ? { flexibleWhitespace } : {}), answerMatch };
   };
 
   const getRunPayload = async (body = {}) => {
+    if (body.view !== 'answer-match' && ['search', 'occurrence', 'matchStart', 'flexibleWhitespace'].some(k => Object.hasOwn(body, k))) {
+      throw new Error('invalid_answer_range');
+    }
     const fullRun = getRunRecordOrThrow(body.runId);
-    if (body.view === 'answer') return await readVerifiedAnswer(fullRun, body);
+    if (body.view === 'answer-match' && fullRun.id !== body.runId) throw new Error('invalid_run_id');
+    if (body.view === 'answer' || body.view === 'answer-match') return await readVerifiedAnswer(fullRun, body);
     const run = compactRunViewRequested(body)
       ? withoutAnswerPreview(getRunSummaryOrThrow(body.runId))
       : fullRun;

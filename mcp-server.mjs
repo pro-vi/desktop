@@ -56,7 +56,7 @@ import { RUN_STEPS, runFailureLine } from './run-failure.mjs';
 import { resolveMcpToolProfile } from './mcp-tool-profile.mjs';
 import { isSafeLibraryHttpErrorCode } from './library-http-errors.mjs';
 import {
-  computeFilterHash, findTextOccurrence, nextTextMatch, parseTranscriptQuery, transcriptSearchPattern, TRANSCRIPT_SEARCH_PREVIEW_CHARS
+  computeFilterHash, findTextOccurrence, nextTextMatch, parseTranscriptQuery, searchFitsPreview, transcriptSearchPattern, TRANSCRIPT_SEARCH_PREVIEW_CHARS
 } from './transcript-query.mjs';
 import { parseSavedSearch, SAVED_SEARCH_CURSOR } from './saved-transcript-search.mjs';
 import { CONTEXT_LIMIT_CAPS } from './context-packer.mjs';
@@ -2084,14 +2084,19 @@ const answerWarningsSchema = {
   modeDowngraded: z.literal(true).optional(), sourcesIncomplete: z.literal(true).optional()
 };
 const runCount = z.number().int().nonnegative();
+const matchSelector = {
+  matchStart: savedCount.optional(), occurrence: z.union([savedCount.min(1), z.literal('last')]).optional()
+};
+const textMatchFields = {
+  text: z.string().min(1), textStart: savedCount, matchStart: savedCount, matchEnd: savedCount,
+  nextMatchStart: savedCount.optional(), occurrence: savedCount.positive().optional(), matchTruncated: z.literal(true).optional()
+};
 const runListIdentity = z.object({
   id: z.string().min(1), status: z.enum(RUN_STATUSES), kind: z.string(),
   vendorId: z.string().nullable(), key: z.string().nullable(),
   updatedAt: z.number(), conversationUrl: z.string().nullable(),
   requestMatch: z.object({
-    origin: z.enum(['original', 'preview']), text: z.string().min(1), fullTextChars: savedCount,
-    textStart: savedCount, matchStart: savedCount, matchEnd: savedCount,
-    nextMatchStart: savedCount.optional(), occurrence: savedCount.positive().optional(), matchTruncated: z.literal(true).optional()
+    origin: z.enum(['original', 'preview']), fullTextChars: savedCount, ...textMatchFields
   }).strict().optional(),
   answerMatch: z.object({
     textStart: runCount, matchStart: runCount, outputChars: runCount, ...matchRange,
@@ -2124,15 +2129,15 @@ const runPageSchema = z.object({
 }).strict();
 const detailedRunPageSchema = runPageSchema.extend({ runs: z.array(runListIdentity.passthrough()) });
 
-function checkRequestMatch({ search, flexibleWhitespace, matchStart, occurrence, previewChars = TRANSCRIPT_SEARCH_PREVIEW_CHARS }) {
+function checkTextMatch({ search, flexibleWhitespace, matchStart, occurrence }, previewChars = TRANSCRIPT_SEARCH_PREVIEW_CHARS) {
   const firstOnly = matchStart === undefined && (occurrence === undefined || occurrence === 1);
   const valid = checkExcerpt(search, flexibleWhitespace, previewChars, { firstOnly, includeEnd: true });
   const pattern = transcriptSearchPattern(search, flexibleWhitespace);
   const needle = flexibleWhitespace ? search.replace(/\s+/gu, ' ') : search;
-  return hit => {
-    if (!valid(hit, hit.fullTextChars) || (matchStart !== undefined && hit.matchStart !== matchStart)) return false;
+  return (hit, fullTextChars) => {
+    if (!valid(hit, fullTextChars) || (matchStart !== undefined && hit.matchStart !== matchStart)) return false;
     if (occurrence === 'last' ? (!hit.occurrence || hit.nextMatchStart !== undefined) : hit.occurrence !== occurrence) return false;
-    const { text, textStart, fullTextChars, nextMatchStart } = hit;
+    const { text, textStart, nextMatchStart } = hit;
     const at = hit.matchStart - textStart;
     if (hit.occurrence > hit.matchStart + 1) return false;
     if (textStart + text.length < fullTextChars && text.length < previewChars - 1) return false;
@@ -2176,7 +2181,7 @@ function checkRunPage(data, options) {
   if (!!options.answerSearch !== !!data.answerCoverage) invalid();
   if (data.answerCoverage && (data.activeCount || data.answerCoverage.verified < data.total)) invalid();
   const valid = options.answerSearch && checkExcerpt(options.answerSearch, options.flexibleWhitespace, TRANSCRIPT_SEARCH_PREVIEW_CHARS, { firstOnly: true });
-  const validRequest = data.requestMatch && checkRequestMatch(options);
+  const validRequest = data.requestMatch && checkTextMatch(options, options.previewChars);
   const remaining = { ...data.searchCoverage };
   if (validRequest) {
     const searched = remaining.original + remaining.previewOnly;
@@ -2197,7 +2202,7 @@ function checkRunPage(data, options) {
     if (!!request !== !!validRequest) invalid();
     if (request) {
       const preview = request.origin === 'preview';
-      if ((preview && run.retryOf !== undefined) || !validRequest(request)) invalid();
+      if ((preview && run.retryOf !== undefined) || !validRequest(request, request.fullTextChars)) invalid();
       if (--remaining[preview ? 'previewOnly' : 'original'] < 0) invalid();
     }
     const hit = run.answerMatch;
@@ -2222,10 +2227,16 @@ function answerWarningText(run) {
   ].filter(Boolean).join(' ');
 }
 
+function matchDetails(hit) {
+  return [
+    hit.occurrence && 'occurrence=' + hit.occurrence, matchPosition(hit),
+    hit.nextMatchStart !== undefined && 'nextMatchStart=' + hit.nextMatchStart
+  ].filter(Boolean).join(' ');
+}
+
 function requestMatchLine(hit) {
   return [
-    'request=' + hit.origin, hit.occurrence && 'occurrence=' + hit.occurrence, matchPosition(hit),
-    hit.nextMatchStart !== undefined && 'nextMatchStart=' + hit.nextMatchStart,
+    'request=' + hit.origin, matchDetails(hit),
     hit.textStart + '..' + (hit.textStart + hit.text.length) + '/' + hit.fullTextChars, JSON.stringify(hit.text)
   ].filter(Boolean).join(' ');
 }
@@ -2264,7 +2275,7 @@ registerTool(
       search: z.string().min(1).max(TRANSCRIPT_SEARCH_PREVIEW_CHARS).optional().describe('Case-insensitive literal in prompts or old previews. Excludes Dot, packed files and replies.'),
       requestMatch: z.union([z.boolean(), z.object({
         runId: z.string().min(1).refine(id => id.trim() === id),
-        matchStart: savedCount.optional(), occurrence: z.union([savedCount.min(1), z.literal('last')]).optional(),
+        ...matchSelector,
         previewChars: savedCount.min(16).max(1_000_000).optional()
       }).strict().refine(p => (p.matchStart === undefined) !== (p.occurrence === undefined))]).optional().describe(
         'Set true with search to quote the first hit per run. Omit detail and includePreview. For one run omit cursor and give runId with occurrence (1-based or "last") or matchStart. Increase previewChars on matchTruncated.'
@@ -2307,26 +2318,43 @@ registerTool(
   }
 );
 
-const verifiedAnswerSchema = z.object({
+const verifiedAnswer = z.object({
   ok: z.literal(true), answerVerified: z.literal(true),
   run: z.object({
     id: z.string(), kind: z.enum(['query', 'research']), status: z.literal('success'), ...answerWarningsSchema
   }).strict(),
-  textStart: z.number().int().nonnegative(), outputText: z.string(), outputChars: z.number().int().positive(),
-  outputTruncated: z.boolean()
+  outputChars: savedCount.positive()
 }).strict();
+const verifiedAnswerSchema = verifiedAnswer.extend({
+  textStart: savedCount, outputText: z.string(), outputTruncated: z.boolean()
+});
+const verifiedMatchSchema = verifiedAnswer.extend({
+  flexibleWhitespace: z.literal(true).optional(), answerMatch: z.object(textMatchFields).strict().nullable()
+});
 
 const answerRangeFields = {
-  answerOnly: z.boolean().optional().describe('Verified query or research excerpt with warnings. Default 384 UTF-16 units.'),
+  // Older MCP servers ignore unknown fields but reject a non-boolean answerOnly.
+  answerOnly: z.union([z.boolean(), z.object({
+    search: z.string().min(1).max(TRANSCRIPT_SEARCH_PREVIEW_CHARS), ...matchSelector, flexibleWhitespace: z.boolean().optional()
+  }).strict()]).optional().describe(
+    'Verified answer with warnings. True for a range or {search} for a case-insensitive literal. First hit by default. Use occurrence (1-based or "last") or matchStart. flexibleWhitespace treats whitespace runs as one space. Default 384 UTF-16 units.'
+  ),
   textStart: z.number().int().nonnegative().optional().describe('With answerOnly, continue at the end offset while below outputChars.')
 };
 
-function checkAnswerRange({ answerOnly, textStart, maxOutputChars, includeOutputText, full }) {
+function checkAnswerRange({ runId, answerOnly, textStart, maxOutputChars, includeOutputText, full }) {
   if (textStart !== undefined && (!answerOnly || !Number.isSafeInteger(textStart))) throw new Error('invalid_answer_range');
   if (!answerOnly) return;
   if (full || includeOutputText === false) throw new Error('invalid_answer_range');
   if (maxOutputChars !== undefined && (!Number.isSafeInteger(maxOutputChars) || maxOutputChars < 2 || maxOutputChars > 1_000_000)) {
     throw new Error('invalid_answer_range');
+  }
+  if (typeof answerOnly === 'object') {
+    const { search, flexibleWhitespace, matchStart, occurrence } = answerOnly;
+    if (!runId || runId.trim() !== runId || textStart !== undefined || (matchStart !== undefined && occurrence !== undefined) ||
+      !searchFitsPreview(search, flexibleWhitespace, maxOutputChars ?? TRANSCRIPT_SEARCH_PREVIEW_CHARS)) {
+      throw new Error('invalid_answer_range');
+    }
   }
 }
 
@@ -2338,21 +2366,38 @@ function answerReadError(error) {
   ].includes(code) ? code : 'run_answer_unavailable');
 }
 
-async function getVerifiedAnswer(conn, { runId, textStart = 0, maxOutputChars = TRANSCRIPT_SEARCH_PREVIEW_CHARS }, signal, expectedKind) {
+async function getVerifiedAnswer(conn, { runId, answerOnly, textStart = 0, maxOutputChars = TRANSCRIPT_SEARCH_PREVIEW_CHARS }, signal, expectedKind) {
+  const selector = typeof answerOnly === 'object' ? answerOnly : null;
   const data = await requestJson({
     ...conn, method: 'POST', path: '/runs/get', signal,
-    body: { runId, view: 'answer', compact: true, textStart, maxOutputChars }
+    body: { runId, compact: true, maxOutputChars, ...(selector ? { view: 'answer-match', ...selector } : { view: 'answer', textStart }) }
   }).catch(error => { throw answerReadError(error); });
-  if (!verifiedAnswerSchema.safeParse(data).success) throw new Error('run_answer_response_invalid');
+  const schema = selector ? verifiedMatchSchema : verifiedAnswerSchema;
+  if (!schema.safeParse(data).success || data.run.id !== runId || (expectedKind && data.run.kind !== expectedKind)) {
+    throw new Error('run_answer_response_invalid');
+  }
+  assertNoForbiddenSecrets(data, { field: 'run.answer' });
+  const warnings = answerWarningText(data.run);
+  if (selector) {
+    const hit = data.answerMatch;
+    const occurrence = selector.matchStart === undefined ? selector.occurrence ?? 1 : undefined;
+    if (data.flexibleWhitespace !== (selector.flexibleWhitespace || undefined) ||
+      (hit && !checkTextMatch({ ...selector, occurrence }, maxOutputChars)(hit, data.outputChars))) {
+      throw new Error('run_answer_response_invalid');
+    }
+    const header = [
+      hit ? 'verified=' + hit.textStart + '..' + (hit.textStart + hit.text.length) + '/' + data.outputChars : 'verified=' + data.outputChars,
+      hit ? matchDetails(hit) : 'answerMatch=null', warnings
+    ].filter(Boolean).join(' ');
+    return { content: [{ type: 'text', text: hit ? header + '\n' + hit.text : header }], structuredContent: data };
+  }
   const end = textStart + data.outputText.length;
-  if (data.run.id !== runId || (expectedKind && data.run.kind !== expectedKind) ||
-    data.textStart !== textStart || !data.outputText.isWellFormed() ||
+  if (data.textStart !== textStart || !data.outputText.isWellFormed() ||
     data.outputText.length > maxOutputChars || end > data.outputChars ||
     data.outputTruncated !== (end < data.outputChars) || (data.outputTruncated && !data.outputText)) {
     throw new Error('run_answer_response_invalid');
   }
-  assertNoForbiddenSecrets(data, { field: 'run.answer' });
-  const header = [`verified=${textStart}..${end}/${data.outputChars}`, answerWarningText(data.run)].filter(Boolean).join(' ');
+  const header = [`verified=${textStart}..${end}/${data.outputChars}`, warnings].filter(Boolean).join(' ');
   return { content: [{ type: 'text', text: header + '\n' + data.outputText }], structuredContent: data };
 }
 
@@ -2360,13 +2405,13 @@ registerTool(
   'agentify_get_run',
   {
     description: 'Read one run with answer and JSON-transcript paths. Do not poll this to await completion. Use agentify_wait_run.',
-    inputSchema: {
+    inputSchema: z.object({
       runId: z.string(),
       ...answerRangeFields,
       full: z.boolean().optional().describe('Replay and debug record.'),
       includeOutputText: z.boolean().optional().describe('Include saved Markdown with run metadata.'),
       maxOutputChars: z.number().optional().describe('UTF-16 units. Range 2–1000000 for answerOnly. Default 200000 for includeOutputText.')
-    }
+    }).strict()
   },
   async (args, extra) => {
     checkAnswerRange(args);
@@ -2423,7 +2468,7 @@ registerTool(
       data = await waitForRun({
         conn,
         runId,
-        progressOnly: answerOnly,
+        progressOnly: !!answerOnly,
         timeoutMs: answerOnly ? 0 : timeoutMs,
         includeOutputText: includeOutputText !== false,
         maxOutputChars: maxOutputChars || 2_000,

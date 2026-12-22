@@ -195,11 +195,7 @@ export function parseTranscriptQuery(input = {}) {
   const previewChars = input.previewChars === undefined || input.previewChars === null
     ? (hasSearch ? TRANSCRIPT_SEARCH_PREVIEW_CHARS : null)
     : parseIntInRange(input.previewChars, 'previewChars', { min: 16, max: 100_000 });
-  if (hasSearch && (
-    typeof input.search !== 'string' || !input.search.trim() || !input.search.isWellFormed() ||
-    input.search.length > TRANSCRIPT_SEARCH_PREVIEW_CHARS ||
-    (input.flexibleWhitespace ? input.search.replace(/\s+/gu, ' ') : input.search).length > previewChars
-  )) {
+  if (hasSearch && !searchFitsPreview(input.search, input.flexibleWhitespace, previewChars)) {
     throw queryError('transcript_query_invalid', { field: 'search' });
   }
   const maxResponseBytes = input.maxResponseBytes === undefined || input.maxResponseBytes === null
@@ -399,6 +395,11 @@ function checkMessageText(turn) {
   return checked;
 }
 
+export function searchFitsPreview(search, flexibleWhitespace, width) {
+  return typeof search === 'string' && search.length <= TRANSCRIPT_SEARCH_PREVIEW_CHARS &&
+    !!search.trim() && search.isWellFormed() && (flexibleWhitespace ? search.replace(/\s+/gu, ' ') : search).length <= width;
+}
+
 export function transcriptSearchPattern(search, flexibleWhitespace = false) {
   const literal = search.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&');
   if (!flexibleWhitespace) return new RegExp(literal, 'giu');
@@ -429,6 +430,21 @@ export function findTextOccurrence(text, pattern, wanted) {
 export function matchFields(matchStart, matchEnd, width, includeEnd) {
   if (!includeEnd) return { matchStart };
   return { matchStart, matchEnd, ...(matchEnd - matchStart > width ? { matchTruncated: true } : {}) };
+}
+
+export function textMatchExcerpt(text, pattern, { matchStart, occurrence }, width) {
+  pattern.lastIndex = matchStart ?? 0;
+  const hit = pattern.exec(text);
+  if (!hit || (matchStart !== undefined && hit.index !== matchStart)) return null;
+  const textStart = passageStart(text, hit.index, width, hit[0].length);
+  const range = matchFields(hit.index, pattern.lastIndex, width, true);
+  const next = nextTextMatch(text, pattern, hit.index);
+  return {
+    textStart, ...range,
+    ...(occurrence ? { occurrence } : {}),
+    ...(next ? { nextMatchStart: next.index } : {}),
+    text: text.slice(textStart, endOffset(text, textStart + width))
+  };
 }
 
 // A match crossing the right edge can contain at most this many non-space

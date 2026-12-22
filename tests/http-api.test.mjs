@@ -3697,6 +3697,87 @@ test('verified answer reads use the saved reply, respect Unicode and never retur
   assert.equal(changed.data.outputText, undefined);
 });
 
+test('answer search reads one verified run, including repeated phrases and archived research', async t => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-answer-search-'));
+  const root = path.join(stateDir, 'artifacts');
+  await fs.mkdir(root);
+  const store = createRunStore(stateDir);
+  const text = 'a.a.a ' + '🌙'.repeat(300) + 'A.A  retry\n' + ' '.repeat(500) + 'interval 🦉';
+  const file = id => path.join(root, id + '.md');
+  for (const id of ['reply', 'report', 'private', 'failed']) {
+    const research = id === 'report';
+    const bytes = id === 'private' ? text + ' https://oaiusercontent.com/file-fixture' : text;
+    await fs.writeFile(file(id), bytes);
+    await store.create({ id, kind: research ? 'research' : 'query', status: 'running',
+      key: 'shared', logicalRequest: { prompt: 'Unrelated request' } });
+    if (id === 'failed') {
+      await store.finalize(id, { status: 'error', failure: { step: 'send', code: 'send_unconfirmed', submission: 'unknown' } });
+      continue;
+    }
+    await store.finalize(id, {
+      status: 'success', detail: 'Unrelated preview', outputManifest: { responsePath: file('private'), modeVerification: 'unverified' },
+      completionReceipt: { version: 1, kind: research ? 'research-report' : 'assistant-response',
+        responsePath: file(id), responseSha256: crypto.createHash('sha256').update(bytes).digest('hex'), capturedAt: 1 }
+    });
+    if (research) await store.archive(id);
+  }
+  const api = await startWaitKindsServer({ stateDir, controller: {} });
+  t.after(() => closeServerAndRemoveState(api.server, stateDir));
+  const read = (extra = {}) => req({
+    port: api.port, token: 'secret', method: 'POST', pth: '/runs/get',
+    body: { view: 'answer-match', runId: 'reply', search: 'a.a', ...extra }
+  });
+  const first = (await read()).data;
+  assert.equal(first.answerVerified, true);
+  assert.deepEqual(first.run, { id: 'reply', kind: 'query', status: 'success', modeUnverified: true });
+  assert.equal(first.outputChars, text.length);
+  assert.deepEqual(first.answerMatch, {
+    textStart: 0, matchStart: 0, matchEnd: 3, occurrence: 1, nextMatchStart: 2, text: text.slice(0, 384)
+  });
+  assert.doesNotMatch(JSON.stringify(first), /Unrelated|outputText|responsePath|outputManifest|logicalRequest/);
+  const second = (await read({ matchStart: first.answerMatch.nextMatchStart, maxOutputChars: 5 })).data.answerMatch;
+  assert.deepEqual(second, { textStart: 1, matchStart: 2, matchEnd: 5, nextMatchStart: text.indexOf('A.A'), text: '.a.a ' });
+  assert.equal((await read({ occurrence: 2 })).data.answerMatch.matchStart, 2);
+  const last = (await read({ runId: 'report', occurrence: 'last', maxOutputChars: 8 })).data;
+  assert.equal(last.run.kind, 'research');
+  assert.equal(last.answerMatch.occurrence, 3);
+  assert.equal(last.answerMatch.matchStart, text.indexOf('A.A'));
+  assert.equal(last.answerMatch.nextMatchStart, undefined);
+  assert.ok(last.answerMatch.text.isWellFormed() && last.answerMatch.text.length <= 8);
+  for (const options of [{ search: 'Unrelated' }, { search: 'retry interval' }, { occurrence: 4 }, { matchStart: 1 }]) {
+    const miss = (await read(options)).data;
+    assert.deepEqual(miss, { ok: true, run: first.run, answerVerified: true, outputChars: text.length, answerMatch: null });
+  }
+  const search = { search: 'retry interval', flexibleWhitespace: true };
+  const clipped = (await read(search)).data;
+  assert.equal(clipped.flexibleWhitespace, true);
+  const { matchStart, matchEnd, matchTruncated } = clipped.answerMatch;
+  assert.equal(matchTruncated, true);
+  assert.equal(matchStart, text.indexOf('retry'));
+  assert.equal(matchEnd, text.indexOf(' 🦉'));
+  const whole = (await read({ ...search, matchStart, maxOutputChars: matchEnd - matchStart })).data.answerMatch;
+  assert.equal(whole.text, text.slice(matchStart, matchEnd));
+  assert.equal(whole.matchTruncated, undefined);
+  for (const invalid of [
+    { search: '' }, { search: '  ' }, { search: 'x'.repeat(385) }, { search: '\ud800' }, { search: null },
+    { flexibleWhitespace: 'true' }, { occurrence: 0 }, { occurrence: '2' }, { occurrence: 1.5 },
+    { matchStart: -1 }, { matchStart: 2 ** 53 }, { matchStart: 0, occurrence: 1 },
+    { maxOutputChars: 2 }, { maxOutputChars: 1_000_001 }, { textStart: 0 }, { full: true }, { view: 'answer' }
+  ]) {
+    const result = await read(invalid);
+    assert.equal(result.res.status, 400, JSON.stringify(invalid));
+    assert.deepEqual(result.data, { error: 'invalid_answer_range' });
+  }
+  await fs.writeFile(file('reply'), text + 'edited after the matching passage');
+  await fs.unlink(file('report'));
+  for (const [runId, error] of [
+    ['reply', 'run_answer_changed'], ['report', 'run_answer_unavailable'], ['failed', 'run_answer_unavailable'],
+    ['private', 'privacy_projection_forbidden'], ['unknown', 'run_not_found']
+  ]) {
+    for (const search of ['a.a', 'absent']) assert.deepEqual((await read({ runId, search })).data, { error });
+  }
+});
+
 test('wait and get verify the entire saved output before returning even a preview', async t => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-wait-files-'));
   const artifacts = path.join(stateDir, 'artifacts');
