@@ -1405,18 +1405,19 @@ const matchRange = { matchEnd: savedCount.optional(), matchTruncated: z.literal(
 function matchPosition(hit) {
   let position = 'matchStart=' + hit.matchStart;
   if (hit.matchEnd !== undefined) position += ' matchEnd=' + hit.matchEnd;
+  if (hit.nextMatchStart !== undefined) position += ' nextMatchStart=' + hit.nextMatchStart;
   if (hit.matchTruncated) position += ' matchTruncated=true';
   return position;
 }
 
-function checkExcerpt(search, flexibleWhitespace, width, firstOnly = false) {
+function checkExcerpt(search, flexibleWhitespace, width, { firstOnly = false, includeEnd = flexibleWhitespace } = {}) {
   const pattern = transcriptSearchPattern(search, flexibleWhitespace);
   return ({ text, textStart, matchStart, matchEnd, matchTruncated }, size) => {
     if (!Number.isSafeInteger(size) || !Number.isSafeInteger(textStart) || !Number.isSafeInteger(matchStart) ||
       textStart < 0 || matchStart < textStart || !text.isWellFormed() || text.length > width || textStart + text.length > size) return false;
     const at = matchStart - textStart;
     pattern.lastIndex = firstOnly ? 0 : at;
-    if (!flexibleWhitespace) {
+    if (!includeEnd) {
       return matchEnd === undefined && matchTruncated === undefined && pattern.exec(text)?.index === at;
     }
     if (!Number.isSafeInteger(matchEnd) || matchEnd <= matchStart || matchEnd > size) return false;
@@ -1425,7 +1426,7 @@ function checkExcerpt(search, flexibleWhitespace, width, firstOnly = false) {
     }
     // A long indent can push the last word outside the returned text.
     // Check the visible prefix and whether the missing suffix can fit.
-    if (matchTruncated !== true || at || matchEnd - matchStart <= width || text.length < width - 1) return false;
+    if (!flexibleWhitespace || matchTruncated !== true || at || matchEnd - matchStart <= width || text.length < width - 1) return false;
     const needle = search.replace(/\s+/gu, ' ');
     const seen = text.replace(/\s+/gu, ' ');
     if (seen.length > needle.length || transcriptSearchPattern(seen).exec(needle)?.index !== 0) return false;
@@ -2086,6 +2087,11 @@ const runListIdentity = z.object({
   id: z.string().min(1), status: z.enum(RUN_STATUSES), kind: z.string(),
   vendorId: z.string().nullable(), key: z.string().nullable(),
   updatedAt: z.number(), conversationUrl: z.string().nullable(),
+  requestMatch: z.object({
+    origin: z.enum(['original', 'preview']), text: z.string().min(1), fullTextChars: savedCount,
+    textStart: savedCount, matchStart: savedCount, matchEnd: savedCount,
+    nextMatchStart: savedCount.optional(), matchTruncated: z.literal(true).optional()
+  }).strict().optional(),
   answerMatch: z.object({
     textStart: runCount, matchStart: runCount, outputChars: runCount, ...matchRange,
     text: z.string().min(1).max(TRANSCRIPT_SEARCH_PREVIEW_CHARS)
@@ -2108,6 +2114,7 @@ const briefRunSchema = runListIdentity.extend({
 const runPageSchema = z.object({
   ok: z.literal(true), total: runCount, activeCount: runCount,
   flexibleWhitespace: z.literal(true).optional(),
+  requestMatch: z.literal(true).optional(),
   unreadableCount: runCount.optional(),
   nextCursor: z.string().regex(/^[1-9]\d*\.[\w-]{43}$/).nullable(),
   searchCoverage: z.object({ original: runCount, previewOnly: runCount, unavailable: runCount }).strict().optional(),
@@ -2115,6 +2122,28 @@ const runPageSchema = z.object({
   runs: z.array(briefRunSchema)
 }).strict();
 const detailedRunPageSchema = runPageSchema.extend({ runs: z.array(runListIdentity.passthrough()) });
+
+function checkRequestMatch({ search, flexibleWhitespace, matchStart, previewChars = TRANSCRIPT_SEARCH_PREVIEW_CHARS }) {
+  const valid = checkExcerpt(search, flexibleWhitespace, previewChars, { firstOnly: matchStart === undefined, includeEnd: true });
+  const pattern = transcriptSearchPattern(search, flexibleWhitespace);
+  const needle = flexibleWhitespace ? search.replace(/\s+/gu, ' ') : search;
+  return hit => {
+    if (!valid(hit, hit.fullTextChars) || (matchStart !== undefined && hit.matchStart !== matchStart)) return false;
+    const { text, textStart, fullTextChars, nextMatchStart } = hit;
+    const at = hit.matchStart - textStart;
+    pattern.lastIndex = at + (text.codePointAt(at) > 0xffff ? 2 : 1);
+    const next = pattern.exec(text);
+    if (next) return nextMatchStart === textStart + next.index;
+    if (nextMatchStart === undefined) return true;
+    if (nextMatchStart <= hit.matchStart || nextMatchStart + needle.length > fullTextChars) return false;
+    // A later occurrence can start in this excerpt and finish beyond it.
+    if (nextMatchStart >= textStart + text.length) return true;
+    const tail = text.slice(nextMatchStart - textStart);
+    const prefix = flexibleWhitespace ? tail.replace(/\s+/gu, ' ') : tail;
+    return prefix.length < needle.length && transcriptSearchPattern(prefix).exec(needle)?.index === 0 &&
+      needle.length - prefix.length <= fullTextChars - textStart - text.length;
+  };
+}
 
 // Older apps ignore filters and send the entire summary array. In particular
 // an empty first page from one must never be read as "nothing was sent".
@@ -2127,6 +2156,7 @@ function checkRunPage(data, options) {
   }
   if (!schema.safeParse(data).success) invalid();
   if (data.flexibleWhitespace !== (options.flexibleWhitespace || undefined)) invalid();
+  if (!!data.requestMatch !== (options.view === 'match')) invalid();
   const offset = options.cursor ? Number(options.cursor.split('.')[0]) : 0;
   const end = Math.min(data.total, offset + options.limit);
   if (data.runs.length !== end - offset || (options.cursor && offset >= data.total)) invalid();
@@ -2135,7 +2165,10 @@ function checkRunPage(data, options) {
   if (data.searchCoverage && data.searchCoverage.original + data.searchCoverage.previewOnly < data.total) invalid();
   if (!!options.answerSearch !== !!data.answerCoverage) invalid();
   if (data.answerCoverage && (data.activeCount || data.answerCoverage.verified < data.total)) invalid();
-  const valid = options.answerSearch && checkExcerpt(options.answerSearch, options.flexibleWhitespace, TRANSCRIPT_SEARCH_PREVIEW_CHARS, true);
+  const valid = options.answerSearch && checkExcerpt(options.answerSearch, options.flexibleWhitespace, TRANSCRIPT_SEARCH_PREVIEW_CHARS, { firstOnly: true });
+  const validRequest = data.requestMatch && checkRequestMatch(options);
+  const remaining = { ...data.searchCoverage };
+  if (options.runId && (data.total > 1 || remaining.original + remaining.previewOnly + remaining.unavailable > 1)) invalid();
   if (new Set(data.runs.map(run => run.id)).size !== data.runs.length) invalid();
   const otherActive = data.activeCount - data.runs.filter(r => LIVE_RUN_STATUSES.includes(r.status)).length;
   if (otherActive < 0 || otherActive > data.total - data.runs.length) invalid();
@@ -2145,6 +2178,10 @@ function checkRunPage(data, options) {
   }
   for (const run of data.runs) {
     if (!matchesRunFilters(run, options) || (options.search && run.recipient?.kind === 'dot')) invalid();
+    if (options.runId && run.id !== options.runId) invalid();
+    const request = run.requestMatch;
+    if (!!request !== !!validRequest) invalid();
+    if (request && (!validRequest(request) || --remaining[request.origin === 'original' ? 'original' : 'previewOnly'] < 0)) invalid();
     const hit = run.answerMatch;
     if (!!valid !== !!hit) invalid();
     if (hit && (run.status !== 'success' || !['query', 'research'].includes(run.kind) || run.recipient?.kind === 'dot' ||
@@ -2170,6 +2207,7 @@ function answerWarningText(run) {
 function runListLine(run) {
   const field = value => /^[\w.:/-]+$/.test(value) ? value : JSON.stringify(value);
   const hit = run.answerMatch;
+  const request = run.requestMatch;
   return [
     'runId=' + field(run.id), run.status, field(run.kind), run.vendorId && field(run.vendorId),
     run.key && 'key=' + field(run.key), 'updatedAt=' + run.updatedAt,
@@ -2180,6 +2218,8 @@ function runListLine(run) {
     run.retryOf && 'retryOf=' + field(run.retryOf), run.archivedAt && 'archivedAt=' + run.archivedAt,
     run.conversationUrl && field(run.conversationUrl), run.profileScopeId && 'profileScopeId=' + run.profileScopeId,
     run.turnId && 'turnId=' + run.turnId, run.promptPreview && JSON.stringify(run.promptPreview),
+    request && 'request=' + request.origin + ' ' + matchPosition(request) + ' ' +
+      request.textStart + '..' + (request.textStart + request.text.length) + '/' + request.fullTextChars + ' ' + JSON.stringify(request.text),
     hit?.matchEnd !== undefined && matchPosition(hit),
     hit && `answer=${hit.textStart}..${hit.textStart + hit.text.length}/${hit.outputChars} ${JSON.stringify(hit.text)}`
   ].filter(Boolean).join(' ');
@@ -2198,6 +2238,10 @@ registerTool(
       key: z.string().min(1).optional(), vendorId: z.string().min(1).optional(),
       kind: z.string().min(1).optional(), status: z.enum(['active', 'failed', ...RUN_STATUSES]).optional(),
       search: z.string().min(1).max(TRANSCRIPT_SEARCH_PREVIEW_CHARS).optional().describe('Case-insensitive literal in prompts or old previews. Excludes Dot, packed files and replies.'),
+      requestMatch: z.union([z.boolean(), z.object({
+        runId: z.string().min(1).refine(id => id.trim() === id),
+        matchStart: savedCount, previewChars: savedCount.min(16).max(1_000_000).optional()
+      }).strict()]).optional().describe('With search, true quotes the first match per run. Repeat with {runId,matchStart:nextMatchStart} for another. Omit includePreview and detail.'),
       answerSearch: z.string().min(1).max(TRANSCRIPT_SEARCH_PREVIEW_CHARS).optional().describe('Case-insensitive literal in verified replies. First excerpt per run. Combines with search.'),
       flexibleWhitespace: flexibleWhitespaceOption,
       includeArchived: z.boolean().optional(), cursor: z.string().min(1).optional(),
@@ -2206,10 +2250,12 @@ registerTool(
       detail: z.boolean().optional()
     }).strict()
   },
-  async ({ detail, includePreview, limit = detail ? 100 : 20, ...filters }, extra) => {
+  async ({ detail, includePreview, requestMatch, limit = detail ? 100 : 20, ...filters }, extra) => {
     if (filters.flexibleWhitespace && !filters.search && !filters.answerSearch) throw new Error('invalid_run_filter');
+    const target = typeof requestMatch === 'object' ? requestMatch : undefined;
+    if (requestMatch && (!filters.search || includePreview || detail || (target && filters.cursor))) throw new Error('invalid_run_filter');
     const conn = await getConn();
-    const body = { ...filters, limit, view: detail ? 'summary' : includePreview ? 'preview' : 'brief' };
+    const body = { ...filters, ...target, limit, view: requestMatch ? 'match' : detail ? 'summary' : includePreview ? 'preview' : 'brief' };
     const data = await requestJson({ ...conn, method: 'POST', path: '/runs/list', body, signal: extra?.signal }).catch(error => {
       const code = error?.data?.body?.error;
       if (code === 'run_cursor_mismatch') throw new Error('run_cursor_mismatch. Restart the list without cursor.');

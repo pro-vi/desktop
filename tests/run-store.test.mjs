@@ -150,6 +150,164 @@ test('run discovery reports the coverage of partial records and counts active ma
   }
 });
 
+test('request matches quote the original prompt, sent text or older preview without replay data', async () => {
+  const store = createRunStore('/unused', { writeFile: async () => {} });
+  const prompt = '📗'.repeat(260) + 'Tide [A+3] is 21.\n' + '🧭'.repeat(200);
+  const search = 'tide [a+3]';
+  const options = { view: 'match', search };
+  const add = row => store.create({ status: 'running', ...row });
+  await add({ id: 'main', logicalRequest: { prompt }, promptPreview: 'Opening preview',
+    materializedReplay: { prompt: 'private packed bytes' }, imageDebug: { text: 'diagnostics' } });
+  await add({ id: 'sent', kind: 'send', logicalRequest: { text: 'Tide [a+3] is 32.', prompt: 'decoy' } });
+  await add({ id: 'report', kind: 'research', logicalRequest: { prompt: search } });
+  await add({ id: 'old', promptPreview: 'short Tide [A+3]…' });
+  await add({ id: 'retry', retryOf: 'main', promptPreview: 'private packed bytes', logicalRequest: { prompt } });
+  await add({ id: 'lost', retryOf: 'old', promptPreview: 'private packed bytes' });
+  assert.ok(store.listPage({ search }).runs.every(row => !row.requestMatch));
+  assert.equal(store.listPage({ search, view: 'preview' }).runs.find(row => row.id === 'main').promptPreview, 'Opening preview');
+  const page = store.listPage(options);
+  assert.equal(page.requestMatch, true);
+  assert.equal(page.total, 5);
+  assert.equal(page.activeCount, 5);
+  assert.deepEqual(page.searchCoverage, { original: 4, previewOnly: 1, unavailable: 1 });
+  const hit = id => page.runs.find(row => row.id === id).requestMatch;
+  const first = hit('main');
+  assert.equal(first.origin, 'original');
+  assert.equal(first.matchStart, 520);
+  assert.equal(first.matchEnd, 530);
+  assert.equal(first.fullTextChars, prompt.length);
+  assert.ok(first.text.includes('Tide [A+3] is 21.') && first.text.isWellFormed() && first.text.length <= 384);
+  assert.equal(first.text, prompt.slice(first.textStart, first.textStart + first.text.length));
+  assert.deepEqual(hit('retry'), first);
+  assert.equal(hit('sent').text, 'Tide [a+3] is 32.');
+  assert.equal(hit('report').matchEnd, search.length);
+  assert.deepEqual(hit('old'), { origin: 'preview', text: 'short Tide [A+3]…', fullTextChars: 17, textStart: 0, matchStart: 6, matchEnd: 16 });
+  assert.doesNotMatch(JSON.stringify(page), /packed|diagnostics|decoy|Opening preview|promptPreview|logicalRequest|materializedReplay/);
+  assert.equal(store.listPage({ ...options, search: 'private packed bytes' }).total, 0);
+});
+
+test('request matches advance through overlapping and distant occurrences independently of run pages', async () => {
+  const store = createRunStore('/unused', { writeFile: async () => {} });
+  const prompt = '🍀aBaBa (old)' + '🪴'.repeat(300) + 'ABA (corrected)';
+  const opts = { view: 'match', search: 'aba', limit: 1 };
+  await store.create({ id: 'second', key: 'work', status: 'running', updatedAt: 1, logicalRequest: { prompt: 'aba' } });
+  await store.create({ id: 'first', key: 'work', status: 'running', updatedAt: 2, logicalRequest: { prompt } });
+  const first = store.listPage(opts);
+  assert.equal(first.runs[0].id, 'first');
+  assert.equal(first.total, 2);
+  assert.ok(first.nextCursor);
+  const a = first.runs[0].requestMatch;
+  assert.equal(a.matchStart, 2);
+  assert.equal(a.nextMatchStart, 4);
+  const targeted = { ...opts, runId: 'first', matchStart: a.nextMatchStart };
+  const second = store.listPage(targeted);
+  assert.equal(second.total, 1);
+  assert.equal(second.nextCursor, null);
+  const b = second.runs[0].requestMatch;
+  assert.equal(b.matchStart, 4);
+  assert.equal(b.nextMatchStart, prompt.indexOf('ABA'));
+  assert.equal(b.text, a.text);
+  const c = store.listPage({ ...targeted, matchStart: b.nextMatchStart, previewChars: 32 }).runs[0].requestMatch;
+  assert.equal(c.matchStart, b.nextMatchStart);
+  assert.equal(c.nextMatchStart, undefined);
+  assert.ok(c.text.includes('ABA (corrected)') && c.text.isWellFormed() && c.text.length <= 32);
+  assert.equal(store.listPage({ ...opts, cursor: first.nextCursor }).runs[0].id, 'second');
+  for (const changed of [{ matchStart: 1 }, { matchStart: 3 }, { matchStart: 1_000_000 }, { runId: 'second' },
+    { runId: 'missing' }, { key: 'other' }, { status: 'success' }, { search: 'absent' }]) {
+    const page = store.listPage({ ...targeted, ...changed });
+    assert.equal(page.total, 0);
+    assert.deepEqual(page.runs, []);
+  }
+  assert.throws(() => store.listPage({ ...opts, view: 'brief', cursor: first.nextCursor }), /run_cursor_mismatch/);
+  const plain = store.listPage({ ...opts, view: 'brief' });
+  assert.throws(() => store.listPage({ ...opts, cursor: plain.nextCursor }), /run_cursor_mismatch/);
+  for (const changed of [{ view: 'preview' }, { view: 'brief' }, { view: 'summary' }, { runId: undefined },
+    { runId: ' first ' }, { matchStart: undefined }, { matchStart: '4' }, { matchStart: -1 }, { matchStart: 4.5 },
+    { previewChars: 1 }, { previewChars: 1_000_001 }, { search: undefined }, { cursor: first.nextCursor }]) {
+    assert.throws(() => store.listPage({ ...targeted, ...changed }), /invalid_run_filter/);
+  }
+  assert.throws(() => store.listPage({ view: 'match' }), /invalid_run_filter/);
+  assert.throws(() => store.listPage({ ...opts, previewChars: 900 }), /invalid_run_filter/);
+});
+
+test('request matches preserve whitespace and reopen a long match with the selected width', async () => {
+  const store = createRunStore('/unused', { writeFile: async () => {} });
+  const gap = '\r\n '.repeat(200);
+  const prompt = '🐬' + 'Fix' + gap + 'this' + '🐬'.repeat(40) + 'FIX\tthis';
+  await store.create({ id: 'run', status: 'running', logicalRequest: { prompt } });
+  const opts = { view: 'match', search: 'fix this', flexibleWhitespace: true };
+  const a = store.listPage(opts).runs[0].requestMatch;
+  assert.equal(a.matchStart, 2);
+  assert.equal(a.matchEnd, gap.length + 9);
+  assert.equal(a.nextMatchStart, prompt.indexOf('FIX'));
+  assert.equal(a.matchTruncated, true);
+  assert.equal(a.text, prompt.slice(2, 386));
+  const q = { ...opts, runId: 'run', matchStart: a.matchStart, previewChars: 1000 };
+  const whole = store.listPage(q).runs[0].requestMatch;
+  assert.equal(whole.text, prompt);
+  assert.equal(whole.matchTruncated, undefined);
+  const end = store.listPage({ ...q, matchStart: a.nextMatchStart }).runs[0].requestMatch;
+  assert.equal(prompt.slice(end.matchStart, end.matchEnd), 'FIX\tthis');
+  assert.equal(end.nextMatchStart, undefined);
+  assert.equal(store.listPage({ ...opts, flexibleWhitespace: false }).total, 0);
+});
+
+test('request matches check the complete source for privacy and malformed text before slicing', async () => {
+  const store = createRunStore('/unused', { writeFile: async () => {} });
+  const search = 'umbrella';
+  for (const [id, prompt] of [['allowed', search], ['hidden', 'https://oaiusercontent.com/fixture'],
+    ['broken', '\ud800'], ['irrelevant', 'unused https://oaiusercontent.com/fixture']]) {
+    await store.create({ id, status: 'running', logicalRequest: {
+      prompt: id === 'allowed' || id === 'irrelevant' ? prompt : prompt + ' '.repeat(600) + search
+    }, promptPreview: 'unsafe preview umbrella' });
+  }
+  const recipient = { kind: 'dot', dotUrl: 'https://chatgpt.com/dots/private' };
+  await store.create({
+    id: 'dot', kind: 'send', status: 'running', recipient, dotSubmission: initialDotSubmission(),
+    dotBinding: { dotUrl: recipient.dotUrl, conversationId: 'private', roomId: 'private-room', peerAeonId: 'private-peer', accountKey: 'private-account' },
+    logicalRequest: { recipient, text: search }, promptPreview: search
+  });
+  const opts = { view: 'match', search };
+  const page = store.listPage(opts);
+  assert.deepEqual(page.runs.map(r => r.id), ['allowed']);
+  assert.deepEqual(page.searchCoverage, { original: 1, previewOnly: 0, unavailable: 3 });
+  assert.doesNotMatch(JSON.stringify(page), /fixture|private|unsafe|dot|broken|hidden/);
+  const dot = store.listPage({ ...opts, runId: 'dot', matchStart: 0 });
+  assert.equal(dot.total, 0);
+  assert.deepEqual(dot.searchCoverage, { original: 0, previewOnly: 0, unavailable: 0 });
+  await store.patch('allowed', { logicalRequest: { prompt: search + ' https://oaiusercontent.com/fixture' } });
+  assert.equal(store.listPage(opts).total, 0);
+});
+
+test('request matches and verified answer matches belong to the same filtered run on every page', async () => {
+  const store = createRunStore('/unused', { writeFile: async () => {} });
+  for (const id of ['one', 'two', 'three']) {
+    await store.create({ id, status: 'running', logicalRequest: { prompt: id + ' port port' } });
+    await store.finalize(id, { status: 'success', completionReceipt: completionReceipt() });
+  }
+  const reads = [];
+  const list = q => store.listAnswerPage({ view: 'match', search: 'port', answerSearch: 'size', limit: 1, ...q }, async run => {
+    reads.push(run.id);
+    return run.id === 'two' ? 'none' : run.id + ' size=17';
+  });
+  const first = await list({});
+  assert.equal(first.total, 2);
+  const last = await list({ cursor: first.nextCursor });
+  const hit = last.runs[0];
+  assert.notEqual(hit.id, first.runs[0].id);
+  assert.equal(hit.requestMatch.text, hit.id + ' port port');
+  assert.equal(hit.answerMatch.text, hit.id + ' size=17');
+  const q = { runId: hit.id, matchStart: hit.requestMatch.nextMatchStart };
+  reads.length = 0;
+  const selected = await list(q);
+  assert.equal(selected.runs[0].requestMatch.matchStart, q.matchStart);
+  assert.deepEqual(reads, [hit.id]);
+  assert.equal((await list({ runId: 'two', matchStart: 4 })).total, 0);
+  await store.archive(hit.id);
+  assert.equal((await list(q)).total, 0);
+  assert.equal((await list({ ...q, includeArchived: true })).total, 1);
+});
+
 test('flexible whitespace filters requests and verified answers without exposing packed content', async () => {
   const store = createRunStore('/unused', { writeFile: async () => {} });
   const outputs = ['🌙'.repeat(350) + 'Try \r\n  [a+]X', 'try [a+]x', 'try[a+]x'];

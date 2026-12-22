@@ -14,6 +14,17 @@ export function createRunRoutes({
       if (Object.hasOwn(body, field)) options[field] = body[field];
       else if (url.searchParams.has(field)) options[field] = url.searchParams.get(field);
     }
+    for (const field of ['runId', 'matchStart', 'previewChars']) {
+      const values = url.searchParams.getAll(field);
+      if (!values.length) {
+        if (Object.hasOwn(body, field)) options[field] = body[field];
+        continue;
+      }
+      if (Object.hasOwn(body, field) || values.length !== 1 || (field !== 'runId' && !/^\d+$/.test(values[0]))) {
+        throw new Error('invalid_run_filter');
+      }
+      options[field] = field === 'runId' ? values[0] : Number(values[0]);
+    }
     if (url.searchParams.has('flexibleWhitespace')) {
       const values = url.searchParams.getAll('flexibleWhitespace');
       if (Object.hasOwn(body, 'flexibleWhitespace') || values.length !== 1 || !['true', 'false'].includes(values[0])) {

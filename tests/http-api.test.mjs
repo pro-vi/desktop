@@ -3896,6 +3896,52 @@ test('answer search checks saved bytes, counts gaps and pages matching conversat
   assert.deepEqual(updated.answerCoverage, { verified: 2, unavailable: 7 });
 });
 
+test('HTTP request matches keep run filters and pinpoint later occurrences over GET and POST', async t => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-request-match-'));
+  const dir = path.join(stateDir, 'runs');
+  await fs.mkdir(dir);
+  const prompt = '🌕 Project port 22' + '\n'.repeat(800) + 'PROJECT\tport 42';
+  for (const id of ['first', 'other']) {
+    await fs.writeFile(path.join(dir, id + '.json'), JSON.stringify({
+      id, key: 'local', kind: 'query', status: 'error', startedAt: 1, updatedAt: 2, vendorId: 'chatgpt',
+      logicalRequest: { prompt }, promptPreview: 'Opening preview', materializedReplay: { prompt: 'Packed example' }
+    }));
+  }
+  const server = await startHttpApi({
+    port: 0, token: 'secret', stateDir, serverId: 'request-match',
+    providerTabOperations: createProviderTabOperationLeases(), tabs: { listTabs: () => [] },
+    defaultTabId: 't0', getStatus: async () => ({ ok: true })
+  });
+  t.after(() => closeServerAndRemoveState(server, stateDir));
+  const list = (body, suffix = '') => req({
+    port: server.address().port, token: 'secret', method: body ? 'POST' : 'GET', pth: '/runs/list' + suffix, body
+  });
+  const options = { view: 'match', search: 'project port', flexibleWhitespace: true };
+  const first = (await list(options)).data;
+  assert.equal(first.total, 2);
+  assert.equal(first.requestMatch, true);
+  assert.ok(first.runs[0].requestMatch.text.includes('port 22'));
+  const matchStart = first.runs[0].requestMatch.nextMatchStart;
+  assert.equal(matchStart, prompt.indexOf('PROJECT'));
+  const targeted = { ...options, runId: 'first', matchStart, previewChars: 24 };
+  const get = '?' + new URLSearchParams(targeted);
+  const second = (await list(targeted)).data;
+  assert.equal(second.total, 1);
+  assert.deepEqual((await list(null, get)).data, second);
+  assert.equal(second.runs[0].id, 'first');
+  assert.ok(second.runs[0].requestMatch.text.includes('port 42') && second.runs[0].requestMatch.text.length <= 24);
+  assert.doesNotMatch(JSON.stringify(second), /port 22|Packed|Opening|other/);
+  assert.equal((await list({ ...targeted, key: 'elsewhere' })).data.total, 0);
+  for (const q of [get + '&matchStart=1', get + '&runId=other', get + '&previewChars=90',
+    get.replace('previewChars=24', 'previewChars=1e2'), get.replace('matchStart=' + matchStart, 'matchStart=')]) {
+    assert.equal((await list(null, q)).data.error, 'invalid_run_filter');
+  }
+  for (const bad of [{ matchStart: String(matchStart) }, { runId: [] }, { previewChars: '24' }, { view: 'brief' }]) {
+    assert.equal((await list({ ...targeted, ...bad })).data.error, 'invalid_run_filter');
+  }
+  assert.equal((await list(targeted, '?runId=other')).data.error, 'invalid_run_filter');
+});
+
 test('run pages filter at the server and leave ordinary HTTP and Control Center listings intact', async t => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-list-runs-'));
   const directory = path.join(stateDir, 'runs');

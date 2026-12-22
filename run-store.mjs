@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 
 import { atomicWriteFile } from './fs-utils.mjs';
 import { PROFILE_SCOPE_ID_PATTERN } from './conversation-identity.mjs';
-import { assertNoForbiddenSecrets } from './privacy-projection.mjs';
+import { assertNoForbiddenSecrets, detectForbiddenSecret } from './privacy-projection.mjs';
 import { TRANSCRIPT_SEARCH_PREVIEW_CHARS, endOffset, matchFields, passageStart, transcriptSearchPattern } from './transcript-query.mjs';
 import {
   DOT_SUBMISSION_STATES,
@@ -347,6 +347,36 @@ function requestPreview(run) {
   return text?.isWellFormed() ? trimPreview(text) || null : null;
 }
 
+// A different phrase can search the same record. Reuse only the decision
+// about the full source, never an excerpt or the caller's search text.
+const checkedRequests = new WeakMap();
+function canQuoteRequest(run, text) {
+  const previous = checkedRequests.get(run);
+  if (previous?.text === text) return previous.safe;
+  const safe = text.isWellFormed() && !detectForbiddenSecret(text).forbidden;
+  checkedRequests.set(run, { text, safe });
+  return safe;
+}
+
+function requestExcerpt(run, pattern, matchStart, width) {
+  const original = requestText(run);
+  const text = original ?? requestPreview(run);
+  if (!text || !canQuoteRequest(run, text)) throw new Error('run_cursor_mismatch');
+  pattern.lastIndex = matchStart ?? 0;
+  const hit = pattern.exec(text);
+  if (!hit || (matchStart !== undefined && hit.index !== matchStart)) throw new Error('run_cursor_mismatch');
+  const textStart = passageStart(text, hit.index, width, hit[0].length);
+  const range = matchFields(hit.index, pattern.lastIndex, width, true);
+  // Advance one code point so a repeated phrase can overlap this occurrence.
+  pattern.lastIndex = hit.index + (text.codePointAt(hit.index) > 0xffff ? 2 : 1);
+  const next = pattern.exec(text);
+  return {
+    origin: original ? 'original' : 'preview', fullTextChars: text.length, textStart, ...range,
+    ...(next ? { nextMatchStart: next.index } : {}),
+    text: text.slice(textStart, endOffset(text, textStart + width))
+  };
+}
+
 // Project straight from the normalized record. Listing candidates should
 // never copy replay inputs, provider diagnostics or output manifests.
 function briefRun(run, view) {
@@ -613,21 +643,28 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
     const searchCoverage = { original: 0, previewOnly: 0, unavailable: 0 };
     const matches = [];
     let activeCount = 0;
-    for (const run of records.values()) {
-      if (!matchesRunFilters(run, filters)) continue;
+    const candidates = filters.runId ? [records.get(filters.runId)] : records.values();
+    for (const run of candidates) {
+      if (!run || !matchesRunFilters(run, filters)) continue;
       if (pattern) {
         // Search only authored requests. Packed context can mention the
         // phrase in an attached file, and Dot messages are private.
         if (run.recipient?.kind === 'dot') continue;
         const original = requestText(run);
         const text = original ?? requestPreview(run);
-        if (!text) {
+        // Clipping first can hide the identifying part of a private URL.
+        if (!text || (filters.requestMatch && !canQuoteRequest(run, text))) {
           searchCoverage.unavailable++;
           continue;
         }
         if (original) searchCoverage.original++;
         else searchCoverage.previewOnly++;
-        if (text.search(pattern) === -1) continue;
+        if (filters.matchStart === undefined) {
+          if (text.search(pattern) === -1) continue;
+        } else {
+          pattern.lastIndex = filters.matchStart;
+          if (pattern.exec(text)?.index !== filters.matchStart) continue;
+        }
       }
       matches.push(run);
       if (LIVE_RUN_STATUSES.includes(run.status)) activeCount++;
@@ -640,24 +677,36 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
 
   function preparePage({
     view = 'brief', includeArchived = false, limit = view === 'summary' ? 100 : 20,
-    key, vendorId, status, kind, search, answerSearch, flexibleWhitespace = false, cursor
+    key, vendorId, status, kind, search, answerSearch, flexibleWhitespace = false, cursor,
+    runId, matchStart, previewChars
   } = {}) {
+    const requestMatch = view === 'match';
+    const targeted = runId !== undefined || matchStart !== undefined || previewChars !== undefined;
     if (
-      !['brief', 'preview', 'summary'].includes(view) || typeof includeArchived !== 'boolean' ||
+      !['brief', 'preview', 'summary', 'match'].includes(view) || typeof includeArchived !== 'boolean' ||
+      (requestMatch && !search) ||
+      (targeted && (!requestMatch || cursor !== undefined || typeof runId !== 'string' || !runId || runId.trim() !== runId ||
+        !Number.isSafeInteger(matchStart) || matchStart < 0)) ||
       !Number.isSafeInteger(limit) || limit < 1 || limit > 500 ||
       typeof flexibleWhitespace !== 'boolean' || (flexibleWhitespace && !search && !answerSearch) ||
       [key, vendorId, kind, search, answerSearch].some(value => value !== undefined && (typeof value !== 'string' || !value.trim() || !value.isWellFormed())) ||
       search?.length > TRANSCRIPT_SEARCH_PREVIEW_CHARS || answerSearch?.length > TRANSCRIPT_SEARCH_PREVIEW_CHARS ||
       (status !== undefined && !['active', 'failed', ...RUN_STATUSES].includes(status))
     ) throw new Error('invalid_run_filter');
+    if (previewChars !== undefined && (!Number.isSafeInteger(previewChars) || previewChars < 16 || previewChars > 1_000_000 ||
+      previewChars < (flexibleWhitespace ? search.replace(/\s+/gu, ' ') : search).length)) throw new Error('invalid_run_filter');
 
     if (cursor !== undefined && (typeof cursor !== 'string' || !/^[1-9]\d*\.[\w-]{43}$/.test(cursor))) throw new Error('run_cursor_mismatch');
-    const selection = selectRuns({ includeArchived, key, vendorId, status, kind, ...(flexibleWhitespace ? { flexibleWhitespace } : {}) }, search);
+    const filters = { includeArchived, key, vendorId, status, kind };
+    if (flexibleWhitespace) filters.flexibleWhitespace = true;
+    if (requestMatch) Object.assign(filters, { requestMatch, runId, matchStart });
+    const selection = selectRuns(filters, search);
     const offset = cursor === undefined ? 0 : Number(cursor.split('.')[0]);
-    return { selection, view, limit, cursor, offset, search, answerSearch, flexibleWhitespace };
+    return { selection, view, limit, cursor, offset, search, answerSearch, flexibleWhitespace, matchStart, previewChars };
   }
 
-  function projectPage({ selection, view, limit, cursor, offset, search, flexibleWhitespace }) {
+  function projectPage({ selection, view, limit, cursor, offset, search, flexibleWhitespace,
+    matchStart, previewChars = TRANSCRIPT_SEARCH_PREVIEW_CHARS }) {
     // A run can move while the caller pages. Reject an offset if the
     // selection or its order changed, rather than silently skipping a run.
     const { matches, activeCount, searchCoverage, hash } = selection;
@@ -673,7 +722,10 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
     if (unreadableCount) result.unreadableCount = unreadableCount;
     if (flexibleWhitespace) result.flexibleWhitespace = true;
     if (search) result.searchCoverage = { ...searchCoverage };
+    const pattern = view === 'match' && transcriptSearchPattern(search, flexibleWhitespace);
+    if (pattern) result.requestMatch = true;
     result.runs = matches.slice(offset, end).map(run => {
+      if (pattern) return { ...briefRun(run, view), requestMatch: requestExcerpt(run, pattern, matchStart, previewChars) };
       if (view !== 'summary') return briefRun(run, view);
       const summary = summarizeRun(run);
       summary.promptPreview = requestPreview(run);
