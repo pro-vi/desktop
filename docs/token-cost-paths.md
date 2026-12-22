@@ -272,6 +272,43 @@ Narrow by key, vendor or request when possible. Two interleaved searches
 can reuse their match lists. Returning to a page rechecks the files on
 that page. A fresh search always starts over.
 
+### Wait once for verified output
+
+Keep the `runId` from a detached query or a research request.
+`agentify_wait_run({ runId, answerOnly: true })` follows progress until a
+terminal status and reads the verified answer on success. Its default
+excerpt covers up to 384 UTF-16 units. Choose a larger `maxOutputChars`
+when you need the full text. Each excerpt checks the entire file.
+
+The tests below compare `ff31970` and `0b8229a` on Node 24.14.0. Both used
+MCP over stdio, the Desktop HTTP service and simulated replies. Each pair
+alternated order over six trials. Tokens count compact JSON arguments
+and returned text using tiktoken 0.14.0 with `o200k_base`. Bytes include
+arguments and both result channels. Counts exclude setup, dispatch,
+independent verification, protocol framing and model reasoning.
+
+| Task | MCP calls | Text tokens | Serialized bytes |
+| --- | ---: | ---: | ---: |
+| Read the same verified excerpts from 6 short and 6 long replies | 24 → 12 | 4,366 → 1,924 | 66,254 → 10,956 |
+| Wait for 6 short answers through Codex CLI 0.179.0 | 36 → 6 | 3,246 → 286 | 90,990 → 2,454 |
+
+The first comparison used a continuous wait with `includeOutputText: false`
+followed by a verified get on the reference build. The compact call still
+makes a local read after checking the receipt. Its intermediate responses
+omit the prompt, detailed diagnostics and transcript. Both sides returned
+the same answer ranges. An ordinary wait remains one MCP call for agents
+that need paths, diagnostics or images.
+
+The second comparison includes two effects. Instead of repeatedly waiting
+330 ms for a 1,920 ms fixture, the caller waited once without a short deadline
+and requested a compact result. The complete short answers matched.
+Median wait times were 1,998 ms and 1,974 ms. These measurements show
+fewer calls and less text for the caller. They establish no provider speedup.
+
+The client can also end a tool call independently of the server. See
+[Codex setup](../README.md#codex). Resume a timed-out wait on the same
+run ID to avoid sending another prompt.
+
 ## Who polls `/runs/wait`
 
 - Measured: `tool-usage.json` held 3,639,412 `/runs/wait` calls, 1 of them an
