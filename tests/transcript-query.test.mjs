@@ -428,7 +428,7 @@ test('flexible whitespace keeps original UTF-16 offsets, punctuation and turn bo
   assert.equal(hit.text, source.slice(hit.textStart, hit.textStart + hit.text.length));
   assert.ok(hit.text.includes('Alpha\r\n\t  [x+1].*　Ω') && hit.text.isWellFormed());
   assert.equal(read({ turnId: hit.turnId, textStart: hit.textStart, previewChars: 40 }).turns[0].text, hit.text);
-  for (const text of ['alpha[x+1].* Ω', 'alpha x1 ω', 'separate alpha 📚', 'alpha [x+1].*ω']) {
+  for (const text of ['alpha[x+1].* Ω', 'alpha x1 ω', 'separate alpha 📚', 'alpha [x+1].*ω', 'alpha [x+1] .* Ω', '📚 📚']) {
     assert.deepEqual(read({ ...request, search: text }).turns, []);
   }
   assert.deepEqual(read({ ...request, roles: ['user'] }).turns, []);
