@@ -375,6 +375,34 @@ test('answer search rejects overlaps that cannot fit across either edge of an ex
     [{ nextMatchStart: 7 }, { nextMatchStart: 14 }]);
 });
 
+test('a clipped answer must point to the first subsequent match that fits the saved text', async t => {
+  let data;
+  const stub = await startStubDesktop(t, { 'POST /runs/get': async () => ({ body: data }) });
+  const client = await connectMcp(t, { ...stub, profile: 'core' });
+  const rejected = [];
+  for (const [search, source, next, wrong] of [
+    ['a a a', 'a    a    a', undefined, 5],
+    ['🌱 🌱 🌱', '🌱      🌱      🌱', undefined, 8],
+    ['a a a', 'a' + ' '.repeat(9) + 'a a a a', 10, 12],
+    [' a ', ' a  X a  ', 5, 4]
+  ]) {
+    const pattern = transcriptSearchPattern(search, true);
+    const hit = textMatchExcerpt(source, pattern, { matchStart: 0, occurrence: 1 }, search.length);
+    assert.equal(hit.matchTruncated, true);
+    assert.equal(hit.nextMatchStart, next);
+    data = {
+      ok: true, answerVerified: true, run: { id: 'saved', status: 'success', kind: 'query' },
+      outputChars: source.length, answerMatch: hit, flexibleWhitespace: true
+    };
+    const read = () => client.callTool({ name: 'agentify_get_run',
+      arguments: { runId: 'saved', answerOnly: { search, flexibleWhitespace: true }, maxOutputChars: search.length } });
+    assert.deepEqual((await read()).structuredContent.answerMatch, hit);
+    hit.nextMatchStart = wrong;
+    rejected.push(!!(await read()).isError);
+  }
+  assert.deepEqual(rejected, [true, true, true, true]);
+});
+
 test('answer search requires the exact run ID before get or wait', async t => {
   const stub = await startStubDesktop(t, {});
   const client = await connectMcp(t, { ...stub, profile: 'core' });

@@ -2173,6 +2173,8 @@ function checkTextMatch({ search, flexibleWhitespace, matchStart, occurrence }, 
     if (nextMatchStart === undefined) return true;
     if (nextMatchStart <= hit.matchStart || nextMatchStart + needle.length > fullTextChars) return false;
     const start = nextMatchStart - textStart;
+    // A trailing separator consumes the whole run of whitespace.
+    if (flexibleWhitespace && nextMatchStart === hit.matchEnd && needle.endsWith(' ') && needle.startsWith(' ')) return false;
     if (hit.matchTruncated && nextMatchStart < hit.matchEnd) {
       // A clipped match has flexible spacing. Only its separators can
       // consume extra units on either side of the proposed next start.
@@ -2182,9 +2184,12 @@ function checkTextMatch({ search, flexibleWhitespace, matchStart, occurrence }, 
       const fits = (part, size, extend = false) => part.length === size ||
         (part.length < size && (extend || part.includes(' ')));
       let possible = false;
-      for (let gap = seen.length; gap < needle.length && gap <= seen.length + before; gap++) {
+      // The second hit needs at least gap more units after the first.
+      const maxGap = Math.min(needle.length - 1, seen.length + before, fullTextChars - hit.matchEnd);
+      for (let gap = seen.length; gap <= maxGap; gap++) {
         if (!fits(needle.slice(seen.length, gap), before, !cutPair && seen.endsWith(' ')) ||
           !fits(needle.slice(gap), after) || !overlaps(gap, needle)) continue;
+        if (nextTextMatch(needle.slice(0, gap) + needle, pattern, 0)?.index !== gap) continue;
         possible = true;
         break;
       }
