@@ -4431,8 +4431,9 @@ test('http-api: runs open saved conversations and retry exact materialized repla
   assert.equal(afterDetachedCleanup.res.status, 200);
 });
 
-test('http-api: fire-and-forget query persists in-flight conversationUrl for reopen after restart', async (t) => {
+test('http-api: fire-and-forget query persists in-flight conversationUrl for reopen after restart', { timeout: 20_000 }, async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-runs-reconnect-'));
+  const progressSaved = Promise.withResolvers();
   const conversationUrl = 'https://chatgpt.com/g/g-p-reconnect/c/live-thread';
   const projectUrl = 'https://chatgpt.com/g/g-p-reconnect/project';
   const listedTabs1 = [{ id: 't0', key: 'reconnect-key', vendorId: 'chatgpt', vendorName: 'ChatGPT', projectUrl: null }];
@@ -4469,6 +4470,9 @@ test('http-api: fire-and-forget query persists in-flight conversationUrl for reo
     defaultTabId: 't0',
     serverId: 'sid-test-1',
     stateDir,
+    onRunsChanged: ([run]) => {
+      if (run?.phase === 'waiting_for_response' || run?.finishedAt) progressSaved.resolve();
+    },
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, url: conversationUrl, blocked: false, promptVisible: true, kind: null, tabs: tabs1.listTabs() })
   });
@@ -4491,14 +4495,10 @@ test('http-api: fire-and-forget query persists in-flight conversationUrl for reo
   assert.equal(started.res.status, 202);
 
   const runPath = path.join(stateDir, 'runs', `${started.data.runId}.json`);
-  const persisted = await waitFor(async () => {
-    try {
-      const run = JSON.parse(await fs.readFile(runPath, 'utf8'));
-      return run.conversationUrl ? run : null;
-    } catch {
-      return null;
-    }
-  });
+  // Progress queues the write. Wait for its notification, then check the
+  // actual file the second server will read.
+  await progressSaved.promise;
+  const persisted = JSON.parse(await fs.readFile(runPath, 'utf8'));
   assert.equal(persisted.status, 'running');
   assert.equal(persisted.phase, 'waiting_for_response');
   assert.equal(persisted.conversationUrl, conversationUrl);
@@ -4550,7 +4550,7 @@ test('http-api: fire-and-forget query persists in-flight conversationUrl for reo
     getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
     getStatus: async ({ tabId }) => ({ ok: true, tabId, url: currentUrl2, blocked: false, promptVisible: true, kind: null, tabs: tabs2.listTabs() })
   });
-  t.after(() => closeServer(server2));
+  t.after(() => closeServerAndRemoveState(server2, stateDir));
   const port2 = server2.address().port;
 
   const reopened = await req({
