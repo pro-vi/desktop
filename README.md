@@ -579,6 +579,31 @@ Pick the matching `runId` from either list. The last call checks the saved Markd
 - The default returns 20 compact rows, newest update first. `total` and `activeCount` cover all matches. Add `includeArchived: true` for archived runs. Pass `nextCursor` as `cursor` with the same filters for more rows. If the set or order changes, restart without a cursor.
 - Add `includePreview: true` to browse prompt previews. Clients that parsed the former JSON array in the first text block can request `detail: true` for full summaries and the former 100-row default. Both formats expose `structuredContent.runs`. The maximum page size is 500. The raw `/runs/list` endpoint retains its ordinary summary response. Use `view: "brief"`, `"preview"` or `"summary"` for the paginated response.
 
+#### Find a passage across saved chats
+
+When you remember words but have no URL, search the latest saved conversations in one account.
+
+```js
+agentify_query_transcript({ scope: "saved", search: "retry interval", roles: ["assistant"] })
+```
+
+The default is ChatGPT in `profile-main`. Use the exact provider and profile scope from a known conversation to search another account. For example, Gemini account 1 uses `provider: "gemini", profileScopeId: "profile-main:acct-1"`. For Kimi use the host suffix `:kimi-ai` or `:kimi-com`. Never add a chat URL, identity or tab to a saved search.
+
+This reads local snapshots only. It includes tracked chats and imported ChatGPT conversations, skips disabled sources and checks one latest complete snapshot per conversation. The first page reports how many chats it checked. `coverage.missing` counts chats without a snapshot and `coverage.unavailable` counts ones that could not be read safely. A miss cannot rule out unrecorded messages or gaps in coverage. For the original answer to a run use `agentify_list_runs({ answerSearch })`.
+
+`total` counts matching passages. The reader groups nearby hits, visits conversations in identity order and returns up to 20 passages by default. Pass `cursor: nextCursor` with the same provider, profile, search, roles and preview size to continue. Restart without the cursor if the library changes. Use `limit` (up to 100), `previewChars` or `maxResponseBytes` to size a page.
+
+To continue reading a result from `turns`, use its original snapshot. Omit `scope` on this call.
+
+```js
+agentify_query_transcript({
+  identity: hit.conversation, snapshot: hit.snapshot, turnId: hit.turnId,
+  textStart: hit.textStart, previewChars: 1200
+})
+```
+
+These same requests work over `POST /transcripts/query`. After an upgrade, let active runs finish before restarting Desktop and reconnecting MCP.
+
 #### Find a passage in one conversation
 
 With a ChatGPT, Gemini or Kimi URL, use `agentify_query_transcript` (`POST /transcripts/query`). Each example is a separate read.
