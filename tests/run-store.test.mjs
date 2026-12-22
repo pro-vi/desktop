@@ -186,6 +186,34 @@ test('request matches quote the original prompt, sent text or older preview with
   assert.equal(store.listPage({ ...options, search: 'private packed bytes' }).total, 0);
 });
 
+test('request matches keep the run list cached across a single lookup until a record changes', async t => {
+  const store = createRunStore('/unused', { writeFile: async () => {} });
+  const prompt = 'Crossing time. Revised crossing time.';
+  for (const id of ['one', 'two', 'three']) {
+    await store.create({ id, status: 'running', logicalRequest: { prompt } });
+  }
+  const search = 'crossing';
+  let scans = 0;
+  const find = String.prototype.search;
+  t.mock.method(String.prototype, 'search', function (pattern) {
+    if (this === prompt && pattern.source === search) scans++;
+    return find.call(this, pattern);
+  });
+  const q = { view: 'match', search, limit: 1 };
+  const page = store.listPage(q);
+  assert.equal(scans, 3);
+  const row = page.runs[0];
+  const focused = store.listPage({ ...q, runId: row.id, matchStart: row.requestMatch.nextMatchStart });
+  assert.equal(focused.total, 1);
+  const before = scans;
+  const next = store.listPage({ ...q, cursor: page.nextCursor });
+  assert.notEqual(next.runs[0].id, row.id);
+  assert.equal(scans, before);
+  await store.patch(row.id, { logicalRequest: { prompt: 'Updated' } });
+  assert.throws(() => store.listPage({ ...q, cursor: page.nextCursor }), /run_cursor_mismatch/);
+  assert.ok(scans > before);
+});
+
 test('request matches advance through overlapping and distant occurrences independently of run pages', async () => {
   const store = createRunStore('/unused', { writeFile: async () => {} });
   const prompt = '🍀aBaBa (old)' + '🪴'.repeat(300) + 'ABA (corrected)';
