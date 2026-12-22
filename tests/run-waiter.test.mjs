@@ -29,6 +29,40 @@ test('run waiter follows revisions until a receipt-backed terminal result', asyn
   assert.ok(bodies.every((body) => body.view === 'summary'));
 });
 
+test('a quiet wait can return the same revision before the next change', async () => {
+  const revisions = [];
+  const result = await waitForRun({
+    conn: {}, runId: 'quiet', progressOnly: true,
+    request: async ({ body }) => {
+      revisions.push(body.afterRevision);
+      assert.equal(body.view, 'progress');
+      assert.equal(body.compact, true);
+      assert.equal(body.includeOutputText, false);
+      const terminal = revisions.length === 3;
+      return { ok: true, run: {
+        id: 'quiet', kind: 'query', status: terminal ? 'stopped' : 'running', revision: terminal ? 6 : 5
+      } };
+    }
+  });
+  assert.equal(result.run.status, 'stopped');
+  assert.deepEqual(revisions, [0, 5, 5]);
+});
+
+test('a missing or backwards live revision cannot cause an immediate retry loop', async () => {
+  for (const revision of [undefined, 0, 2]) {
+    let calls = 0;
+    await assert.rejects(waitForRun({
+      conn: {}, runId: 'invalid',
+      request: async () => {
+        calls++;
+        assert.ok(calls <= 2);
+        return { ok: true, run: { id: 'invalid', kind: 'query', status: 'running', revision: calls === 1 ? 3 : revision } };
+      }
+    }), /invalid_run_wait_response/);
+    assert.equal(calls, 2);
+  }
+});
+
 test('run waiter refuses a legacy output success without completion proof', async () => {
   await assert.rejects(() => waitForRun({
     conn: {},

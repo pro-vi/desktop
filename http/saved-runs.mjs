@@ -8,7 +8,7 @@ import { identityFromOwnedLocation } from '../conversation-identity.mjs';
 import { conversationUrlForLocation, derivedChatKey, locationFromConversationUrl } from '../provider-location.mjs';
 import { scopedConversationKeyFromUrl } from './conversation-locations.mjs';
 import { runRecordPath } from '../run-store.mjs';
-import { answerWarnings, transcriptAnswerId } from '../run-lifecycle.mjs';
+import { answerWarnings, transcriptAnswerId, withoutAnswerPreview } from '../run-lifecycle.mjs';
 import { assertNoForbiddenSecrets } from '../privacy-projection.mjs';
 import { endOffset, TRANSCRIPT_SEARCH_PREVIEW_CHARS } from '../transcript-query.mjs';
 import { atomicWriteFile } from '../fs-utils.mjs';
@@ -52,15 +52,8 @@ export function createSavedRuns({
   const readRunOutputText = async (run, { maxOutputChars } = {}) => {
     const max = positiveIntOr(maxOutputChars, 200_000, 1_000_000);
     if (run.status === 'success' && ['query', 'research'].includes(run.kind)) {
-      const text = await verifiedAnswerText(run);
-      const end = endOffset(text, max);
-      return {
-        outputPath: run.completionReceipt.responsePath,
-        outputText: text.slice(0, end),
-        outputTruncated: end < text.length,
-        outputChars: text.length,
-        maxOutputChars: max
-      };
+      const range = await verifiedRange(run, 0, max);
+      return { ...range, outputPath: run.completionReceipt.responsePath, maxOutputChars: max };
     }
     const manifest = outputManifestForRun(run);
     const outputPath = String(manifest?.responsePath || manifest?.exportedMarkdownPath || '').trim();
@@ -114,17 +107,21 @@ export function createSavedRuns({
     return text;
   };
 
+  const verifiedRange = async (run, textStart, maxOutputChars) => {
+    const text = await verifiedAnswerText(run);
+    if (textStart > text.length || text.codePointAt(textStart - 1) > 0xffff) throw new Error('invalid_answer_range');
+    const end = endOffset(text, textStart + maxOutputChars);
+    return { outputText: text.slice(textStart, end), outputChars: text.length, outputTruncated: end < text.length };
+  };
+
   const readVerifiedAnswer = async (run, { textStart = 0, maxOutputChars = TRANSCRIPT_SEARCH_PREVIEW_CHARS }) => {
     if (!Number.isSafeInteger(textStart) || textStart < 0 ||
       !Number.isSafeInteger(maxOutputChars) || maxOutputChars < 2 || maxOutputChars > 1_000_000) {
       throw new Error('invalid_answer_range');
     }
-    const text = await verifiedAnswerText(run);
-    if (textStart > text.length || text.codePointAt(textStart - 1) > 0xffff) throw new Error('invalid_answer_range');
-    const end = endOffset(text, textStart + maxOutputChars);
     return {
       ok: true, answerVerified: true, run: { id: run.id, kind: run.kind, status: run.status, ...answerWarnings(run) },
-      textStart, outputText: text.slice(textStart, end), outputChars: text.length, outputTruncated: end < text.length
+      textStart, ...await verifiedRange(run, textStart, maxOutputChars)
     };
   };
 
@@ -132,7 +129,7 @@ export function createSavedRuns({
     const fullRun = getRunRecordOrThrow(body.runId);
     if (body.view === 'answer') return await readVerifiedAnswer(fullRun, body);
     const run = compactRunViewRequested(body)
-      ? getRunSummaryOrThrow(body.runId)
+      ? withoutAnswerPreview(getRunSummaryOrThrow(body.runId))
       : fullRun;
     const payload = { ok: true, run };
     if (body.includeOutputText === true) {

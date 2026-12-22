@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs/promises';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 import { readState, readToken } from './state.mjs';
@@ -8,10 +9,6 @@ import { parseChatGptCompatibilityStatus } from './chatgpt-compatibility.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-
-async function sleep(ms) {
-  return new Promise((r) => setTimeout(r, ms));
-}
 
 async function fileExists(p) {
   try {
@@ -107,6 +104,7 @@ export async function requestJson({ baseUrl, token, method, path: pth, body, fet
 
 export async function ensureDesktopRunning({
   stateDir,
+  signal: callerSignal,
   fetchImpl = fetch,
   spawnImpl = spawn,
   timeoutMs = 30_000,
@@ -114,17 +112,20 @@ export async function ensureDesktopRunning({
   platform = process.platform
 }) {
   const deadline = Date.now() + timeoutMs;
-  const signal = AbortSignal.timeout(timeoutMs);
+  const startup = AbortSignal.timeout(timeoutMs);
+  const signal = callerSignal ? AbortSignal.any([callerSignal, startup]) : startup;
+  callerSignal?.throwIfAborted();
   const conn = await loadConnection({ stateDir });
   if (conn) {
     try {
       const v = await validateConn({ conn, fetchImpl, signal });
-      if (v.ok) return conn;
+      if (v.ok && !signal.aborted) return conn;
     } catch {
       // fallthrough to spawn
     }
   }
 
+  callerSignal?.throwIfAborted();
   const entry = path.join(__dirname, 'main.mjs');
   const launch = await electronLaunch({ platform, allowFallback: spawnImpl !== spawn });
   if (!(await fileExists(entry))) throw new Error('missing_desktop_entry');
@@ -136,10 +137,11 @@ export async function ensureDesktopRunning({
     if (c) {
       try {
         const v = await validateConn({ conn: c, fetchImpl, signal });
-        if (v.ok) return c;
+        if (v.ok && !signal.aborted) return c;
       } catch {}
     }
-    if (Date.now() >= deadline) break;
+    callerSignal?.throwIfAborted();
+    if (signal.aborted || Date.now() >= deadline) break;
     // Lock denial exits normally. Retry after that launcher exits, since
     // shutdown can close HTTP before Electron releases its instance lock.
     if (!spawned || launcher?.exitCode === 0) {
@@ -156,7 +158,8 @@ export async function ensureDesktopRunning({
       spawned = true;
       launcher?.unref?.();
     }
-    await sleep(Math.max(0, Math.min(300, deadline - Date.now())));
+    await sleep(Math.max(0, Math.min(300, deadline - Date.now())), undefined, { signal: callerSignal });
   }
+  callerSignal?.throwIfAborted();
   throw new Error('desktop_start_timeout');
 }

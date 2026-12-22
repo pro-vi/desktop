@@ -45,7 +45,7 @@ async function main() {
   } catch (error) {
     if (abortController.signal.aborted) process.exitCode = 130;
     else if (error?.message === 'run_wait_timeout') process.exitCode = 75;
-    else process.exitCode = error?.data?.status === 409 || /^missing_|^invalid_|^unknown_argument/.test(error?.message || '') ? 64 : 2;
+    else process.exitCode = error?.message === 'run_wait_unsupported' || /^missing_|^invalid_|^unknown_argument/.test(error?.message || '') ? 64 : 2;
     process.stderr.write(`${error?.message || 'run_wait_failed'}\n`);
   } finally {
     process.removeListener('SIGINT', onSignal);

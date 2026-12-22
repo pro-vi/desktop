@@ -40,6 +40,8 @@ async function startStubDesktop(t, handlers) {
       return;
     }
     if (url.pathname === '/status') {
+      await handlers['GET /status']?.({ req, res });
+      if (res.destroyed) return;
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ ok: true, serverId: 'stub-mp', tabs: [] }));
       return;
@@ -294,7 +296,7 @@ test('answer-only waits retain failure evidence and never fetch an answer after 
   for (const status of ['error', 'stopped', 'interrupted', 'unverified']) {
     const result = await client.callTool({ name: 'agentify_wait_run', arguments: { runId: status, answerOnly: true } });
     assert.equal(result.isError, true);
-    assert.equal(result.structuredContent.run.status, status);
+    assert.equal(result.structuredContent?.run?.status, status);
     assert.equal(result.structuredContent.answerVerified, undefined);
     if (status !== 'unverified') assert.match(result.content[0].text, /failure=wait\/query_aborted submission=submitted/);
   }
@@ -325,6 +327,90 @@ test('compact waits never expose an unverified preview or a failed replay from a
       }
     });
   }
+});
+
+test('an older desktop cannot add a page preview to an ordinary wait or its deadline snapshot', async t => {
+  const makeResult = body => ({
+    ok: true, run: {
+      id: body.runId, kind: 'research', status: 'success', phase: 'completed', revision: 2,
+      detail: 'Unrelated page capture',
+      completionReceipt: {
+        version: 1, kind: 'research-report', responsePath: '/fixture/report.md',
+        responseSha256: 'b'.repeat(64), capturedAt: 1
+      }
+    },
+    ...(body.includeOutputText ? { outputText: 'AB', outputTruncated: true, maxOutputChars: 2 } : {})
+  });
+  const stub = await startStubDesktop(t, {
+    'POST /runs/wait': async ({ body }) => {
+      if (body.runId === 'timeout') await new Promise(resolve => setTimeout(resolve, 1_000));
+      return { body: makeResult(body) };
+    },
+    'POST /runs/get': async ({ body }) => ({ body: makeResult(body) })
+  });
+  const client = await connectMcp(t, { ...stub, profile: 'core' });
+  for (const args of [
+    { runId: 'short', maxOutputChars: 2 }, { runId: 'status', includeOutputText: false },
+    { runId: 'timeout', timeoutMs: 100 }
+  ]) {
+    await t.test(args.runId, async () => {
+      const r = await client.callTool({ name: 'agentify_wait_run', arguments: args });
+      assert.equal(r.structuredContent.run.status, 'success');
+      assert.equal(!!r.isError, args.runId === 'timeout');
+      assert.equal(!!r.structuredContent.waitTimedOut, args.runId === 'timeout');
+      assert.equal(r.structuredContent.outputText, args.runId === 'short' ? 'AB' : undefined);
+      assert.doesNotMatch(JSON.stringify(r), /Unrelated page capture/);
+    });
+  }
+});
+
+test('compact waits reject unusable revisions and keep private errors out of the result', async t => {
+  const seen = new Set();
+  const stub = await startStubDesktop(t, {
+    'POST /runs/wait': async ({ body: { runId } }) => {
+      if (seen.has(runId)) return { status: 500, body: { error: 'unexpected_repeat' } };
+      seen.add(runId);
+      if (runId === 'conflict') return {
+        status: 409, body: { error: 'run_status_unconfirmed', message: 'unrequested diagnostics' }
+      };
+      const run = { id: runId, kind: 'query', status: 'running' };
+      if (runId === 'zero') run.revision = 0;
+      if (runId === 'nested') Object.assign(run, {
+        status: 'error', revision: { reason: 'unrequested details' },
+        failure: { code: { value: 'unrequested cause' }, step: 'send', submission: 'submitted' }
+      });
+      if (runId === 'status') run.status = 'unrequested status';
+      return { body: { ok: true, run } };
+    }
+  });
+  const client = await connectMcp(t, { ...stub, profile: 'core' });
+  for (const runId of ['missing', 'zero', 'nested', 'status', 'conflict']) {
+    await t.test(runId, async () => {
+      const result = await client.callTool({ name: 'agentify_wait_run', arguments: { runId, answerOnly: true } });
+      assert.equal(result.isError, true);
+      assert.doesNotMatch(JSON.stringify(result), /unrequested/);
+      assert.equal(result.content[0].text, runId === 'conflict' ? 'run_status_unconfirmed' : 'invalid_run_wait_response');
+      assert.equal(stub.received.filter(x => x.body.runId === runId).length, 1);
+    });
+  }
+});
+
+test('an answer-only deadline also cancels the connection check', { timeout: 10_000 }, async t => {
+  const closed = Promise.withResolvers();
+  const stub = await startStubDesktop(t, {
+    'GET /status': async ({ res }) => new Promise(resolve => {
+      const timer = setTimeout(resolve, 2_000);
+      res.on('close', () => { clearTimeout(timer); closed.resolve(!res.writableEnded); resolve(); });
+    })
+  });
+  const client = await connectMcp(t, { ...stub, profile: 'core' });
+  const result = await client.callTool({
+    name: 'agentify_wait_run', arguments: { runId: 'connecting', answerOnly: true, timeoutMs: 500 }
+  });
+  assert.equal(result.isError, true);
+  assert.equal(result.structuredContent?.waitTimedOut, true);
+  assert.equal(await closed.promise, true);
+  assert.deepEqual(stub.received, []);
 });
 
 test('an answer-only deadline and cancellation cover the final read without touching the run', { timeout: 15_000 }, async t => {

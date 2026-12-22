@@ -49,7 +49,7 @@ import { defaultStateDir } from './state.mjs';
 import { ensureDesktopRunning, normalizeDesktopStatus, requestJson } from './mcp-lib.mjs';
 import { waitForRun } from './run-waiter.mjs';
 import { hiddenWindowNote } from './provider-errors.mjs';
-import { LIVE_RUN_STATUSES, RUN_STATUSES, isFailedRunStatus, matchesRunFilters, publishedAnswerId } from './run-lifecycle.mjs';
+import { LIVE_RUN_STATUSES, RUN_STATUSES, isFailedRunStatus, matchesRunFilters, publishedAnswerId, withoutAnswerPreview } from './run-lifecycle.mjs';
 import { RUN_STEPS, runFailureLine } from './run-failure.mjs';
 import { resolveMcpToolProfile } from './mcp-tool-profile.mjs';
 import { isSafeLibraryHttpErrorCode } from './library-http-errors.mjs';
@@ -366,8 +366,8 @@ function registerTool(name, def, handler) {
   });
 }
 
-async function getConn() {
-  return await ensureDesktopRunning({ stateDir, showTabs });
+async function getConn(signal) {
+  return await ensureDesktopRunning({ stateDir, showTabs, signal });
 }
 
 const TRANSCRIPT_SHA256 = /^[a-f0-9]{64}$/;
@@ -2146,17 +2146,19 @@ function checkAnswerRange({ answerOnly, textStart, maxOutputChars, includeOutput
   }
 }
 
+function answerReadError(error) {
+  const code = error?.data?.body?.error;
+  return new Error([
+    'invalid_answer_range', 'run_not_found', 'run_status_unconfirmed', 'run_wait_unsupported',
+    'run_answer_unavailable', 'run_answer_changed', 'privacy_projection_forbidden'
+  ].includes(code) ? code : 'run_answer_unavailable');
+}
+
 async function getVerifiedAnswer(conn, { runId, textStart = 0, maxOutputChars = TRANSCRIPT_SEARCH_PREVIEW_CHARS }, signal, expectedKind) {
   const data = await requestJson({
     ...conn, method: 'POST', path: '/runs/get', signal,
     body: { runId, view: 'answer', compact: true, textStart, maxOutputChars }
-  }).catch(error => {
-    const code = error?.data?.body?.error;
-    if (['invalid_answer_range', 'run_not_found', 'run_status_unconfirmed', 'run_answer_unavailable', 'run_answer_changed', 'privacy_projection_forbidden'].includes(code)) {
-      throw new Error(code);
-    }
-    throw new Error('run_answer_unavailable');
-  });
+  }).catch(error => { throw answerReadError(error); });
   if (!verifiedAnswerSchema.safeParse(data).success) throw new Error('run_answer_response_invalid');
   const end = textStart + data.outputText.length;
   if (data.run.id !== runId || (expectedKind && data.run.kind !== expectedKind) ||
@@ -2185,7 +2187,7 @@ registerTool(
   async (args, extra) => {
     checkAnswerRange(args);
     const { runId, full, includeOutputText, maxOutputChars, answerOnly } = args;
-    const conn = await getConn();
+    const conn = await getConn(extra.signal);
     if (answerOnly) return await getVerifiedAnswer(conn, args, extra.signal);
     const data = await requestJson({
       ...conn,
@@ -2198,6 +2200,7 @@ registerTool(
         maxOutputChars: maxOutputChars || undefined
       }
     });
+    if (!full) data.run = withoutAnswerPreview(data.run);
     if (full && !includeOutputText) {
       return {
         content: [{ type: 'text', text: JSON.stringify(data.run || null, null, 2) }],
@@ -2214,24 +2217,24 @@ registerTool(
 registerTool(
   'agentify_wait_run',
   {
-    description: 'Wait once for a query or research run. Use answerOnly for a verified excerpt, otherwise get status, paths and a preview. Cancellation ends only the wait. On failure check submission before resending. Only not-submitted rules out a duplicate.',
+    description: 'Wait once for a query or research run. Returns a preview with answer and JSON-transcript paths when available. Use answerOnly for a verified excerpt. Cancellation ends only the wait. Check submission before resending.',
     inputSchema: z.object({
       runId: z.string().trim().min(1),
       ...answerRangeFields,
       timeoutMs: z.number().int().nonnegative().max(2_147_483_647).optional().describe('Omit for one continuous wait. A caller deadline leaves the run alone.'),
-      includeOutputText: z.boolean().optional().describe('False for metadata only. Conflicts with answerOnly.'),
+      includeOutputText: z.boolean().optional().describe('False omits outputText. Conflicts with answerOnly.'),
       maxOutputChars: z.number().optional().describe('Preview defaults to 2000. With answerOnly use 2–1000000.')
     }).strict()
   },
   async (args, extra) => {
     checkAnswerRange(args);
     const { runId, timeoutMs, includeOutputText, maxOutputChars, answerOnly } = args;
-    const conn = await getConn();
-    // A single deadline covers both the wait and the verified file read.
+    // One deadline covers connection, progress and the verified read.
     const deadline = answerOnly && timeoutMs ? AbortSignal.timeout(timeoutMs) : null;
     const signal = deadline ? AbortSignal.any([deadline, extra.signal]) : extra.signal;
-    let data;
+    let conn, data;
     try {
+      conn = await getConn(signal);
       // A cancelled call must stop polling; with no deadline it would not.
       data = await waitForRun({
         conn,
@@ -2246,22 +2249,22 @@ registerTool(
         return await getVerifiedAnswer(conn, args, signal, data.run.kind);
       }
     } catch (error) {
-      if (!deadline?.aborted && error?.message !== 'run_wait_timeout') throw error;
       if (answerOnly) {
+        if (!deadline?.aborted) throw error?.data?.status ? answerReadError(error) : error;
         return {
           content: [{ type: 'text', text: `waitTimedOut=true runId=${runId}. Resume waiting with this runId.` }],
           structuredContent: { waitTimedOut: true, runId },
           isError: true
         };
       }
+      if (error?.message !== 'run_wait_timeout') throw error;
       const fallbackData = error?.data?.run ? error.data : null;
       data = await requestJson({
-            ...conn,
-            method: 'POST',
-            path: '/runs/get',
-            body: { runId, view: 'summary', includeOutputText: false }
-          }).catch(() => fallbackData);
+        ...conn, method: 'POST', path: '/runs/get', signal,
+        body: { runId, view: 'summary', includeOutputText: false }
+      }).catch(() => fallbackData);
       if (!data?.run) throw error;
+      data.run = withoutAnswerPreview(data.run);
       return {
         content: [{ type: 'text', text: `waitTimedOut=true\n${runStatusText(data.run || null, data)}` }],
         structuredContent: { ...runMetadataContent(data), waitTimedOut: true },

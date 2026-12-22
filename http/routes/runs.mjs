@@ -1,4 +1,4 @@
-import { isTerminalRunStatus, runProgress } from '../../run-lifecycle.mjs';
+import { isTerminalRunStatus, runProgress, withoutAnswerPreview } from '../../run-lifecycle.mjs';
 import { positiveIntOr, requestSourceForBody } from '../request-fields.mjs';
 import { parseBody, sendJson } from '../router.mjs';
 
@@ -62,10 +62,8 @@ export function createRunRoutes({
       if (waited.status === 'success') {
         await awaitRunTranscriptTerminal(waited.id);
       }
-      const payload = await getRunPayload({
-        ...body, runId: waited.id,
-        includeOutputText: waited.status === 'success' && body.includeOutputText === true
-      });
+      const payload = await getRunPayload({ ...body, runId: waited.id });
+      payload.run = withoutAnswerPreview(payload.run);
       return sendJson(res, statusCode, payload);
     },
 

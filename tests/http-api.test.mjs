@@ -8,7 +8,9 @@ import crypto from 'node:crypto';
 import { startHttpApi } from '../http-api.mjs';
 import { ChatGPTController } from '../chatgpt-controller.mjs';
 import { TabManager } from '../tab-manager.mjs';
-import { writeProjects } from '../state.mjs';
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { writeProjects, writeState, writeToken } from '../state.mjs';
 import { identityFromOwnedLocation } from '../conversation-identity.mjs';
 import { locationFromConversationUrl } from '../providers/chatgpt/location.mjs';
 import { createPrivateLibraryBlobStore } from '../library-blob-store.mjs';
@@ -3730,6 +3732,7 @@ test('wait and get verify the entire saved output before returning even a previe
         const { res, data } = await read(id);
         assert.equal(res.status, 200);
         assert.equal(data.outputText, 'A');
+        assert.doesNotMatch(JSON.stringify(data), /stored preview/);
         assert.equal(data.outputTruncated, true);
         assert.equal(data.outputChars, text.length);
         assert.equal(data.outputPath, data.run.completionReceipt.responsePath);
@@ -3746,10 +3749,45 @@ test('wait and get verify the entire saved output before returning even a previe
         assert.deepEqual(response.data, { error });
         const metadata = await read(id, { includeOutputText: false });
         assert.equal(metadata.data.run.status, 'success');
+        assert.doesNotMatch(JSON.stringify(metadata.data), /stored preview/);
         assert.equal(metadata.data.outputText, undefined);
       });
     }
   }
+});
+
+test('the standalone waiter distinguishes unreadable output from invalid usage', async t => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-wait-exit-'));
+  const api = await startWaitKindsServer({ stateDir, controller: {
+    runExclusive: fn => fn(), getUrl: async () => 'https://chatgpt.com/c/wait-exit',
+    query: async () => ({ text: 'Saved text', meta: { completionEvidence: { source: 'assistant-node', observedAt: 1 } } })
+  } });
+  t.after(() => closeServerAndRemoveState(api.server, stateDir));
+  await writeToken('secret', stateDir);
+  await writeState({ port: api.port, serverId: 'sid-wait-kinds' }, stateDir);
+  const runId = await api.submit();
+  const script = fileURLToPath(new URL('../wait-run.mjs', import.meta.url));
+  const run = (...args) => new Promise(resolve => {
+    execFile(process.execPath, [script, runId, ...args], {
+      env: { ...process.env, AGENTIFY_DESKTOP_STATE_DIR: stateDir }, timeout: 15_000
+    }, (error, stdout, stderr) => resolve({ exit: error?.code ?? 0, stdout, stderr: stderr.trim() }));
+  });
+  const ok = await run();
+  assert.equal(ok.exit, 0);
+  const answer = JSON.parse(ok.stdout);
+  assert.equal(answer.outputText, 'Saved text\n');
+  assert.equal((await run('--invalid')).exit, 64);
+  await fs.writeFile(answer.outputPath, 'Other text\n');
+  await t.test('edited file', async () => {
+    assert.deepEqual(await run(), { exit: 2, stdout: '', stderr: 'run_answer_changed' });
+  });
+  await fs.unlink(answer.outputPath);
+  await t.test('missing file', async () => {
+    assert.deepEqual(await run(), { exit: 2, stdout: '', stderr: 'run_answer_unavailable' });
+  });
+  const status = await run('--no-output');
+  assert.equal(status.exit, 0);
+  assert.doesNotMatch(status.stdout, /Saved text|Other text/);
 });
 
 test('progress waits omit prompt and answer text while preserving the revision and receipt', async t => {

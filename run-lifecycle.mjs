@@ -51,13 +51,21 @@ export function isFailedRunStatus(status) {
 // A summary's detail may itself be an answer preview. Until a verified
 // read succeeds, carry only progress, completion proof and retry evidence.
 export function runProgress({ id, kind, status, revision, phase, completionReceipt, failure }) {
-  const run = { id, kind, status, revision, phase };
+  const run = { id, kind, status, revision, phase: phaseForRunStatus(status, phase) };
   if (status === 'success') run.completionReceipt = completionReceipt;
   if (isFailedRunStatus(status) && failure) {
     const { step, code, submission } = failure;
     run.failure = { step, code, submission };
   }
   return run;
+}
+
+// Successful detail is a second preview from the page. It can exceed the
+// requested range or differ from the exported report. Keep failure details.
+export function withoutAnswerPreview(run) {
+  if (run?.status !== 'success' || !['query', 'research'].includes(run.kind) || !Object.hasOwn(run, 'detail')) return run;
+  const { detail, ...rest } = run;
+  return rest;
 }
 
 export function matchesRunFilters(run, { includeArchived, key, vendorId, status, kind }) {

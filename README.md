@@ -275,17 +275,45 @@ If your normal ChatGPT workflow uses a Pro-only project, keep image generation o
 
 ### Wait for a verified answer
 
-After a query or research request with `fireAndForget: true`, save its `runId`. Make one wait call without a short polling deadline.
+Keep the `runId` from `agentify_query` with `fireAndForget: true` or from
+`agentify_research`, which already runs in the background. Call once and
+omit `timeoutMs` for a continuous wait.
 
 ```js
 agentify_wait_run({ runId, answerOnly: true })
 ```
 
-This returns the first 384 UTF-16 units by default. Set `maxOutputChars` (2 to 1,000,000) to change the size. The result has `answerVerified: true` and a `verified=start..end/total` line. Check any warnings on that line. If the marker is missing, reconnect the MCP client before trusting the excerpt. An older server can ignore the option. With a truncated result, continue with `agentify_get_run({ runId, answerOnly: true, textStart: end })`. Use the actual end offset, since an excerpt can stop short of a split character.
+The default excerpt covers up to 384 UTF-16 units. Look for `answerVerified: true`
+or the text line `verified=start..end/total`. Read the warnings, including
+any incomplete prompt delivery. If the marker is missing, check that your MCP
+server supports `answerOnly` and reconnect. An older server can ignore this option.
 
-For file paths, images, transcript status or diagnostics, use `agentify_wait_run({ runId })`. It previews up to 2,000 units. Set `includeOutputText: false` for metadata only. Whenever a successful wait returns saved text, Desktop verifies the whole file against the completion receipt. A changed, unavailable or withheld answer returns an error. Verification covers the saved bytes. A page that was captured too early can still produce a short answer.
+Set `maxOutputChars` between 2 and 1,000,000 to choose the size. Each read
+checks the whole file, so request enough for your task. For all remaining text,
+continue while `outputTruncated` is true. The JavaScript end offset is
+`textStart + outputText.length`, which counts a whole surrogate pair when a
+character needs two units.
 
-Cancelling a wait or reaching a caller deadline leaves the provider run alone. Resume with the same ID. On a failed run, check `submission` before resending. Only `not-submitted` rules out a duplicate. Use `agentify_get_run` for a single status check.
+```js
+agentify_get_run({ runId, answerOnly: true, textStart: end, maxOutputChars: 1_000_000 })
+```
+
+Use `agentify_wait_run({ runId })` for file paths, images, transcript status
+or diagnostics. It includes up to 2,000 units by default. Set `includeOutputText: false`
+to omit the answer body. Ordinary waits can also carry output with an **error**
+when the answering mode differed from the requested mode. A compact wait
+returns the failure and submission state for that case.
+
+On the updated Desktop, successful reads check the entire saved file against
+its receipt before returning text. A changed, unavailable or withheld answer
+returns an error. Check that the original capture looks complete too.
+After upgrading, finish active runs before restarting Desktop, then reconnect
+the MCP client. Restarting MCP alone leaves the running Desktop unchanged.
+
+Cancelling a wait or reaching a caller deadline leaves the provider run alone.
+Resume with the same ID. On failure, check `submission` before resending.
+Only `not-submitted` rules out a duplicate. Use `agentify_get_run` for a single
+status check.
 
 For a client with a shorter tool deadline, [configure Codex](#codex) or run the standalone waiter from the checkout.
 

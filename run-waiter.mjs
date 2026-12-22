@@ -1,10 +1,13 @@
 import {
+  RUN_STATUSES,
   isTerminalRunStatus,
   normalizeRunKind,
   normalizeRunStatus,
   runProgress,
-  validateCompletionReceipt
+  validateCompletionReceipt,
+  withoutAnswerPreview
 } from './run-lifecycle.mjs';
+import { parseRunFailure } from './run-failure.mjs';
 import { requestJson } from './mcp-lib.mjs';
 
 export const RUN_EXIT_CODE_BY_STATUS = Object.freeze({
@@ -94,12 +97,13 @@ export async function waitForRun({
     lastData = data;
     const run = data?.run;
     if (run?.id !== id) throw new Error('invalid_run_wait_response');
-    afterRevision = Math.max(afterRevision, Number(run.revision) || 0);
-    const status = normalizeRunStatus(run.status);
-    const kind = normalizeRunKind(run.kind);
-    if (progressOnly && (run.status !== status || run.kind !== kind || !['query', 'research'].includes(kind))) {
+    if (progressOnly && (data.ok !== true || !RUN_STATUSES.includes(run.status) ||
+      !['query', 'research'].includes(run.kind) ||
+      (run.revision !== undefined && !Number.isSafeInteger(run.revision)))) {
       throw new Error('invalid_run_wait_response');
     }
+    const status = normalizeRunStatus(run.status);
+    const kind = normalizeRunKind(run.kind);
     if (isTerminalRunStatus(status)) {
       if (status === 'success' && ['query', 'research'].includes(kind)) {
         const receipt = validateCompletionReceipt(run.completionReceipt);
@@ -109,8 +113,15 @@ export async function waitForRun({
         }
       }
       // A running older Desktop can return the whole summary instead.
-      return progressOnly ? { ok: true, run: runProgress(run) } : data;
+      if (progressOnly) return { ok: true, run: runProgress({ ...run, failure: parseRunFailure(run.failure) }) };
+      return { ...data, run: withoutAnswerPreview(run) };
     }
+    // A quiet wait may return the same revision. Reusing zero on a live
+    // run would instead make each subsequent request return immediately.
+    if (!Number.isSafeInteger(run.revision) || run.revision <= 0 || run.revision < afterRevision) {
+      throw new Error('invalid_run_wait_response');
+    }
+    afterRevision = run.revision;
   }
 }
 
