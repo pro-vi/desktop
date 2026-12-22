@@ -139,6 +139,49 @@ test('library blob store: raw and snapshot writes are private immutable and idem
   assert.equal((await allNames(store.root)).filter((name) => String(name).includes('.tmp-')).length, 0);
 });
 
+test('cold and cached snapshot reads leave private storage untouched', async t => {
+  const stateDir = await tempState(t, 'snapshot-reads');
+  const fixture = snapshotFor();
+  const ref = await createPrivateLibraryBlobStore({ stateDir }).putSnapshot(fixture);
+  const mutations = [];
+  const fileSystem = createPrivateFileSystem({ operations: proxiedOperations({
+    chmod: async (...args) => { mutations.push('chmod'); return fs.chmod(...args); },
+    mkdir: async (...args) => { mutations.push('mkdir'); return fs.mkdir(...args); },
+    open: async (...args) => {
+      const handle = await fs.open(...args);
+      const sync = handle.sync.bind(handle);
+      handle.sync = async () => { mutations.push('sync'); await sync(); };
+      return handle;
+    }
+  }) });
+  const store = createPrivateLibraryBlobStore({ stateDir, fileSystem });
+  const cold = await store.getSnapshot(ref);
+  assert.deepEqual(cold, fixture);
+  assert.equal(await store.getSnapshot(ref), cold);
+  assert.deepEqual(mutations, []);
+});
+
+test('a missing snapshot does not create a library', async t => {
+  const source = createPrivateLibraryBlobStore({ stateDir: await tempState(t, 'snapshot-present') });
+  const ref = await source.putSnapshot(snapshotFor());
+  const stateDir = await tempState(t, 'snapshot-missing');
+  await assert.rejects(createPrivateLibraryBlobStore({ stateDir }).getSnapshot(ref), /library_blob_not_found/);
+  assert.deepEqual(await fs.readdir(stateDir), []);
+});
+
+test('a cached snapshot refuses a public parent without silently repairing it', { skip: process.platform === 'win32' }, async t => {
+  const stateDir = await tempState(t, 'snapshot-parent');
+  const store = createPrivateLibraryBlobStore({ stateDir });
+  const ref = await store.putSnapshot(snapshotFor());
+  await store.getSnapshot(ref);
+  const parent = path.join(store.root, 'snapshot');
+  await fs.chmod(parent, 0o755);
+  await assert.rejects(store.getSnapshot(ref), /library_blob_corrupt/);
+  assert.equal((await fs.stat(parent)).mode & 0o777, 0o755);
+  await fs.chmod(parent, 0o700);
+  assert.equal((await store.getSnapshot(ref)).snapshotHash, ref.hash);
+});
+
 test('library blob store: canonical snapshots are stable across object key insertion order', async (t) => {
   const stateDir = await tempState(t, 'canonical');
   const store = createPrivateLibraryBlobStore({ stateDir });

@@ -796,7 +796,6 @@ export function createPrivateLibraryBlobStore({
     },
     async getSnapshot(value) {
       const ref = parseSnapshotRef(value);
-      await ensureLayout();
       const filePath = filePathFor('snapshot', ref.hash);
       const cached = snapshotCache.get(ref.hash);
       if (cached && typeof fileSystem.statPrivateFile === 'function') {
