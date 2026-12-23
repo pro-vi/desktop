@@ -2152,6 +2152,14 @@
     "dependency": "two-view-power-slider-thumb",
     "reason": "the provider-visible View 1 Power slider thumb carries role=\"slider\" inside the active Power row and is read and focused for keyboard stepping",
     "selector": "[role=\"slider\"]"
+  },
+  {
+    "id": "controller-dom-069",
+    "capabilityId": "mode-model",
+    "kind": "dependency",
+    "dependency": "model-picker-merged-with-work",
+    "reason": "the provider-visible model menu states in data-merged-picker whether its levels span Chat and Work (\"true\") or Chat alone (\"false\")",
+    "selector": "[data-merged-picker]"
   }
 ]
 }

@@ -315,6 +315,8 @@ export function createProviderOptionsSnapshot({
     efforts: Object.freeze((Array.isArray(efforts) ? efforts : []).map((e) => Object.freeze({
       optionId: String(e.optionId || normalizeOptionLabel(e.label || '')),
       label: normalizeOptionLabel(e.label || ''),
+      // False when the page did not name this level, so its label is a placeholder.
+      named: e.named !== false,
       sliderIndex: Number.isSafeInteger(e.sliderIndex) ? e.sliderIndex : null,
       modelLabel: e.modelLabel ? normalizeOptionLabel(e.modelLabel) : null,
       impliedSurface: normalizeImpliedSurface(e.impliedSurface),

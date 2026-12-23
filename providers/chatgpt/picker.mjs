@@ -48,13 +48,57 @@ function modelMatchesQuery(optionLabel, requestedModel) {
   return optNoGpt === reqNoGpt || opt.includes(req) || (reqNoGpt.length >= 4 && optNoGpt === reqNoGpt);
 }
 
+// `GPT-6` is a prefix of `GPT-6.2`, so an exact label wins over a partial one.
+function findModel(items, requestedModel, labelsOf) {
+  const wanted = normCompact(requestedModel);
+  return items.find((item) => labelsOf(item).some((label) => normCompact(label) === wanted)) ||
+    items.find((item) => labelsOf(item).some((label) => modelMatchesQuery(label, requestedModel))) ||
+    null;
+}
+
+// The list entry that pins no model: "Default" on the merged Chat/Work menu,
+// "Latest" on the Chat-only menu seen 2026-12-22.
+function isUnpinnedModelLabel(label) {
+  return ['default', 'latest'].includes(normCompact(label));
+}
+
+// The level name an effort request asks for; null when it asks for a position.
+function requestedLevelName(effort) {
+  if (typeof effort !== 'string') return null;
+  const req = normToken(effort);
+  if (req === 'extended pro') return 'pro';
+  if (req === 'reasoning') return 'medium';
+  return req || null;
+}
+
+const LEGACY_MODE_LEVELS = Object.freeze({
+  'extended-pro': Object.freeze({ name: 'pro', position: 5 }),
+  thinking: Object.freeze({ name: 'medium', position: 1 }),
+  instant: Object.freeze({ name: 'instant', position: 0 })
+});
+
 function effortMatchesStep(step, requestedEffort) {
   if (typeof requestedEffort === 'number') return step.sliderIndex === requestedEffort;
-  const req = normToken(requestedEffort);
-  if (!req) return false;
-  if (req === 'extended pro' || req === 'extended-pro') return normToken(step.label) === 'pro';
-  if (req === 'reasoning') return normToken(step.label) === 'medium';
-  return normToken(step.label) === req;
+  const name = requestedLevelName(requestedEffort);
+  return name !== null && normToken(step.label) === name;
+}
+
+// The level the Power row states for the thumb's own position ("Pro, 5 of 5.").
+// A status whose place or count disagrees with the thumb lags a move and names
+// no level.
+export function powerLevelName(slider) {
+  const match = /^(.+?),\s*(\d+) of (\d+)\./.exec(String(slider?.statusText || '').trim());
+  if (!match || !Number.isSafeInteger(slider.value)) return null;
+  const min = slider.min ?? 0;
+  const agrees = Number(match[2]) === slider.value - min + 1 && Number(match[3]) === (slider.max ?? 5) - min + 1;
+  return agrees ? match[1].trim() : null;
+}
+
+// A menu that is not merged with Work offers Chat models only.
+function surfaceForMenu({ mergedPicker, modelLabel }) {
+  const implied = inferImpliedSurface(modelLabel || '');
+  if (implied !== 'unknown') return implied;
+  return mergedPicker === false ? 'chat' : 'unknown';
 }
 
 function inferImpliedSurface(label, explicit = null) {
@@ -129,14 +173,6 @@ export function resolveLegacyAliases(intent) {
         legacyModeIntent: rawMode
       });
     }
-    if (pinnedSurface !== null && pinnedSurface !== 'work') {
-      throw pickerError('picker_intent_conflict', {
-        axis: 'surface',
-        reason: 'legacy_mode_conflicts_with_axis',
-        requested: pinnedSurface,
-        legacyModeIntent: rawMode
-      });
-    }
     if (pinnedModel !== null && normCompact(pinnedModel).includes('62sol')) {
       throw pickerError('picker_intent_conflict', {
         axis: 'model',
@@ -145,9 +181,10 @@ export function resolveLegacyAliases(intent) {
         legacyModeIntent: rawMode
       });
     }
+    // Pro runs on Work in the merged menu and on Chat in the Chat-only menu, so
+    // the live plan takes the surface from the page.
     return {
-      effort: pinnedEffort !== null ? pinnedEffort : 'pro',
-      surface: 'work'
+      effort: pinnedEffort !== null ? pinnedEffort : 'pro'
     };
   }
 
@@ -194,14 +231,6 @@ export function resolveLegacyAliases(intent) {
       legacyModeIntent: rawMode
     });
   }
-  if (pinnedSurface !== null && pinnedSurface !== 'work') {
-    throw pickerError('picker_intent_conflict', {
-      axis: 'surface',
-      reason: 'legacy_mode_conflicts_with_axis',
-      requested: pinnedSurface,
-      legacyModeIntent: rawMode
-    });
-  }
   if (pinnedModel !== null && normCompact(pinnedModel) !== 'default') {
     return {
       model: pinnedModel,
@@ -236,15 +265,15 @@ export function resolveChatGptPickerPlan({
   const aliasPatch = resolveLegacyAliases(baseIntent);
   const intent = aliasPatch ? mergeResolvedLegacyAliases(baseIntent, aliasPatch) : baseIntent;
   const models = Array.isArray(options?.models) ? options.models : [];
-  const defaultModel = models.find((m) => normCompact(m.label) === 'default' && !m.disabled) || null;
+  const defaultModel = models.find((m) => isUnpinnedModelLabel(m.label) && !m.disabled) || null;
   const currentModel = options?.current?.model || null;
-  const isCurrentlyDefault = !currentModel || normCompact(currentModel) === 'default';
+  const isCurrentlyDefault = !currentModel || isUnpinnedModelLabel(currentModel);
 
   // 1. Resolve explicit model if requested.
   let targetModel = null;
   let switchingBackToDefault = false;
   if (intent.model !== null) {
-    targetModel = models.find((m) => modelMatchesQuery(m.label, intent.model) || modelMatchesQuery(m.optionId, intent.model)) || null;
+    targetModel = findModel(models, intent.model, (m) => [m.label, m.optionId]);
     if (!targetModel) {
       throw pickerError('model_intent_unsupported', {
         axis: 'model',
@@ -268,29 +297,38 @@ export function resolveChatGptPickerPlan({
     // ChatGPT persists a previous View-2 model selection (e.g. GPT-6.1 Terra,
     // which has only a 3-step Work slider) across tabs. When a caller targets
     // Chat surface, a 6-level Power slider step, a legacy mode alias, or Fast
-    // without naming a non-Default model, switch View 2 back to `Default` so
-    // the 6-level Power slider is restored before applying effort/surface/fast.
+    // without naming a model, switch View 2 back to the unpinned entry so its
+    // Power slider is restored before applying effort/surface/fast.
     targetModel = defaultModel;
     switchingBackToDefault = true;
   }
 
-  const useSixStepDefaultCatalog =
-    switchingBackToDefault ||
-    (targetModel && normCompact(targetModel.label) === 'default');
-  const efforts = useSixStepDefaultCatalog
+  // Levels are known only for the merged menu's `Default` entry and for the
+  // model whose slider discovery read. Any other model's levels are read after
+  // it is selected.
+  const discoveredEfforts = Array.isArray(options?.efforts) ? options.efforts : [];
+  const levelsReadForTarget = !targetModel || targetModel.selected ||
+    discoveredEfforts.some((e) => e.modelLabel && modelMatchesQuery(e.modelLabel, targetModel.label));
+  const efforts = targetModel && normCompact(targetModel.label) === 'default'
     ? CHATGPT_POWER_SLIDER_STEPS.map((s) => ({ ...s, selected: false, disabled: false }))
-    : (Array.isArray(options?.efforts) && options.efforts.length > 0
-        ? options.efforts
-        : CHATGPT_POWER_SLIDER_STEPS.map((s) => ({ ...s, selected: false, disabled: false })));
+    : (levelsReadForTarget ? discoveredEfforts : []);
 
   // 2. Resolve target slider step / effort.
   let targetStep = null;
-  const canonicalLegacyMode = intent.legacyModeIntent
-    ? normalizeChatGptModeIntent(intent.legacyModeIntent, { fallback: null })
+  let targetEffort = null;
+  const legacyLevel = intent.legacyModeIntent
+    ? LEGACY_MODE_LEVELS[normalizeChatGptModeIntent(intent.legacyModeIntent, { fallback: null })] || null
     : null;
+  const targetLevelName = legacyLevel && intent.effort === legacyLevel.position
+    ? legacyLevel.name
+    : requestedLevelName(intent.effort);
 
   if (intent.effort !== null) {
-    let candidates = efforts.filter((e) => !e.disabled && effortMatchesStep(e, intent.effort));
+    // A legacy mode's position is where the merged menu puts its level; other
+    // sliders are matched by the level's name.
+    const searchByName = targetLevelName !== null && efforts.some((e) => e.named === false);
+    const wanted = searchByName ? targetLevelName : intent.effort;
+    let candidates = efforts.filter((e) => !e.disabled && effortMatchesStep(e, wanted));
     if (targetModel && normCompact(targetModel.label) !== 'default') {
       const modelScoped = candidates.filter((e) => e.modelLabel && modelMatchesQuery(e.modelLabel, targetModel.label));
       if (modelScoped.length > 0) candidates = modelScoped;
@@ -299,11 +337,14 @@ export function resolveChatGptPickerPlan({
         candidates = candidates.filter((e) => compatIds.has(e.sliderIndex) || compatIds.has(normToken(e.label)));
       }
     }
-    if (candidates.length === 0 && canonicalLegacyMode === 'extended-pro' && !targetModel && efforts.length >= 3) {
-      const highest = efforts.at(-1);
-      if (highest && !highest.disabled) candidates = [highest];
-    }
-    if (candidates.length === 0) {
+    if (candidates.length === 0 && (efforts.length === 0 || searchByName)) {
+      // The page names only the level the thumb is on, so this one is looked
+      // for on the live slider.
+      targetEffort = Object.freeze({
+        name: targetLevelName,
+        sliderIndex: targetLevelName === null ? intent.effort : null
+      });
+    } else if (candidates.length === 0) {
       throw pickerError('effort_intent_unsupported', {
         axis: 'effort',
         requested: intent.effort,
@@ -332,11 +373,12 @@ export function resolveChatGptPickerPlan({
         availableOptions: options
       });
     }
-    targetStep = candidates[0];
+    targetStep = candidates[0] || null;
   } else if (intent.surface !== null && !targetModel) {
     // Surface-only request without explicit model or effort:
     if (intent.surface === 'chat') {
-      targetStep = efforts.find((e) => e.impliedSurface === 'chat' && !e.disabled) || null;
+      targetStep = efforts.find((e) => e.selected && e.impliedSurface === 'chat' && !e.disabled) ||
+        efforts.find((e) => e.impliedSurface === 'chat' && !e.disabled) || null;
       if (!targetStep) {
         throw pickerError('surface_incompatible_with_model', {
           axis: 'surface',
@@ -428,6 +470,8 @@ export function resolveChatGptPickerPlan({
   return Object.freeze({
     targetModel,
     targetStep,
+    targetEffort,
+    targetLevelName,
     targetSurface: intent.surface || (effectiveSurface !== 'unknown' ? effectiveSurface : null),
     targetFast: intent.fast,
     requiresView2: Boolean(targetModel && (switchingBackToDefault || !targetModel.selected)),
@@ -592,9 +636,12 @@ export function readChatGptTwoViewPickerDom(a, h) {
     });
   }
 
+  const mergedAttr = document.querySelectorAll('[data-merged-picker]')[0]?.getAttribute('data-merged-picker');
+
   return {
     url: String(location.href || ''),
     activeMode,
+    mergedPicker: mergedAttr === 'true' ? true : mergedAttr === 'false' ? false : null,
     trigger: trigger ? { text: triggerText, reasoningAttr, rect: h.rectOf(trigger) } : null,
     menuOpen,
     slider: sliderInfo,
@@ -760,6 +807,38 @@ async function moveSliderToStep(page, read, slider, targetIndex) {
   return state;
 }
 
+// Returns the menu from the model list to the Power view. The merged menu keeps
+// its toggle in both views. The Chat-only menu has none in the model list, where
+// choosing the model already checked leads back and changes nothing.
+async function showPowerView(page, read, state, { timeoutMs = 1_500 } = {}) {
+  if (!state?.menuOpen || state.slider || !state.modelItems?.length) return state;
+  const rect = state.viewToggle?.rect || state.modelItems.find((item) => item.selected && !item.disabled)?.rect;
+  if (!rect) return state;
+  await clickCenter(page, rect);
+  return await waitForPickerState(read, (s) => Boolean(s?.slider || !s?.menuOpen), { timeoutMs });
+}
+
+// Moves the thumb until the page names the requested level. Pro is looked for
+// from the top and the others from the bottom, which only saves moves: the name
+// decides.
+async function moveSliderToNamedLevel(page, read, state, name) {
+  const { min = 0, max = 5, value: start } = state.slider;
+  const positions = Array.from({ length: Math.max(0, max - min) + 1 }, (_, i) => min + i);
+  if (name === 'pro') positions.reverse();
+  const levels = [];
+  for (const position of [start, ...positions.filter((p) => p !== start)]) {
+    if (!state?.slider) return { state, levels, found: false };
+    if (state.slider.value !== position) state = await moveSliderToStep(page, read, state.slider, position);
+    state = await waitForPickerState(read, (s) => !s?.slider || powerLevelName(s.slider) !== null, { timeoutMs: 400, pollMs: 40 });
+    const level = powerLevelName(state?.slider);
+    if (level === null) continue;
+    if (normToken(level) === name) return { state, levels, found: true };
+    if (!levels.includes(level)) levels.push(level);
+  }
+  if (state?.slider && state.slider.value !== start) state = await moveSliderToStep(page, read, state.slider, start);
+  return { state, levels, found: false };
+}
+
 // Read-only conditionally aware discovery of ChatGPT's two-view merged picker
 // (View 1 slider + Fast; View 2 models + Older models). Restores ONLY the
 // overlays opened by this discovery call without mutating active selection.
@@ -781,6 +860,7 @@ export async function discoverChatGptProviderOptions(page, { tabId = null, waitM
 
     const view1Slider = state?.slider || null;
     const view1Fast = state?.fastToggle || null;
+    const mergedPicker = state?.mergedPicker ?? null;
     const activeMode = state?.activeMode || 'chatgpt';
     const currentIndex = Number.isSafeInteger(view1Slider?.value) ? view1Slider.value : null;
 
@@ -825,6 +905,7 @@ export async function discoverChatGptProviderOptions(page, { tabId = null, waitM
     const preliminarySelectedLabel = preliminarySelected ? normalizeOptionLabel(preliminarySelected.rawLabel) : null;
     const isDefaultSixLevelSlider = Boolean(
       view1Slider &&
+      mergedPicker !== false &&
       (view1Slider.max ?? 5) === 5 &&
       (!preliminarySelectedLabel || normCompact(preliminarySelectedLabel) === 'default')
     );
@@ -832,9 +913,7 @@ export async function discoverChatGptProviderOptions(page, { tabId = null, waitM
       ? (CHATGPT_POWER_SLIDER_STEPS[currentIndex] || null)
       : null;
 
-    const statusEffortLabel = !isDefaultSixLevelSlider && view1Slider?.statusText
-      ? String(view1Slider.statusText).split(',')[0].trim() || null
-      : null;
+    const statusEffortLabel = isDefaultSixLevelSlider ? null : powerLevelName(view1Slider);
 
     const efforts = view1Slider
       ? (isDefaultSixLevelSlider
@@ -846,11 +925,13 @@ export async function discoverChatGptProviderOptions(page, { tabId = null, waitM
           : Array.from({ length: Math.max(1, (view1Slider.max ?? 0) - (view1Slider.min ?? 0) + 1) }, (_, idx) => {
               const sliderIndex = (view1Slider.min ?? 0) + idx;
               const stepModel = preliminarySelectedLabel || null;
-              const implied = stepModel ? inferImpliedSurface(stepModel) : 'work';
+              const implied = surfaceForMenu({ mergedPicker, modelLabel: stepModel });
+              const named = sliderIndex === currentIndex && Boolean(statusEffortLabel);
               return {
                 sliderIndex,
                 optionId: `step-${sliderIndex}`,
-                label: sliderIndex === currentIndex && statusEffortLabel ? statusEffortLabel : `Level ${sliderIndex + 1}`,
+                label: named ? statusEffortLabel : `Level ${sliderIndex + 1}`,
+                named,
                 modelLabel: stepModel,
                 effortToken: null,
                 impliedSurface: implied === 'unknown' ? 'work' : implied,
@@ -872,7 +953,7 @@ export async function discoverChatGptProviderOptions(page, { tabId = null, waitM
         group: item.group || 'primary',
         selected: Boolean(item.selected),
         disabled: Boolean(item.disabled),
-        impliedSurface: inferImpliedSurface(label, item.impliedSurface),
+        impliedSurface: item.impliedSurface || surfaceForMenu({ mergedPicker, modelLabel: label }),
         supportsFast: inferSupportsFast(label, item.supportsFast),
         compatibleEfforts: isAstra
           ? CHATGPT_POWER_SLIDER_STEPS.filter((s) => s.modelLabel === '6.3 Astra')
@@ -885,7 +966,7 @@ export async function discoverChatGptProviderOptions(page, { tabId = null, waitM
     });
 
     const selectedModel = models.find((m) => m.selected)?.label || currentStepMeta?.modelLabel || null;
-    const currentSurface = currentStepMeta?.impliedSurface || (selectedModel ? inferImpliedSurface(selectedModel) : null);
+    const currentSurface = currentStepMeta?.impliedSurface || surfaceForMenu({ mergedPicker, modelLabel: selectedModel });
 
     return {
       activeMode,
@@ -906,7 +987,7 @@ export async function discoverChatGptProviderOptions(page, { tabId = null, waitM
         efforts,
         surfaces: [
           { id: 'chat', label: 'Chat', active: currentSurface === 'chat', supported: activeMode === 'chatgpt' },
-          { id: 'work', label: 'Work', active: currentSurface === 'work', supported: activeMode === 'chatgpt' }
+          { id: 'work', label: 'Work', active: currentSurface === 'work', supported: activeMode === 'chatgpt' && mergedPicker !== false }
         ],
         tools: [
           { id: 'research', label: 'Deep research', supported: activeMode === 'chatgpt', active: false }
@@ -920,11 +1001,10 @@ export async function discoverChatGptProviderOptions(page, { tabId = null, waitM
       await sleep(60);
     }
     if (switchedToView2) {
+      // The page keeps the last view for a few hundred milliseconds after the
+      // menu closes, so a menu closed on the model list reopens there.
       const current = await read().catch(() => null);
-      if (!current?.slider && current?.viewToggle?.rect) {
-        await clickCenter(page, current.viewToggle.rect).catch(() => {});
-        await waitForPickerState(read, (s) => Boolean(s?.slider || !s?.menuOpen), { timeoutMs: 500, pollMs: 40 }).catch(() => null);
-      }
+      await showPowerView(page, read, current, { timeoutMs: 500 }).catch(() => null);
     }
     if (openedMenu) {
       await dismissOpenMenus(page, read);
@@ -932,7 +1012,7 @@ export async function discoverChatGptProviderOptions(page, { tabId = null, waitM
   }
 }
 
-// Applies a multi-axis ChatGPT PickerIntent across View 1 (6-level Power slider
+// Applies a multi-axis ChatGPT PickerIntent across View 1 (Power slider
 // + Fast) and View 2 (models + Older models), NEVER clicking occluded opacity: 0
 // items, and re-reading ALL requested axes before returning confirmed.
 export async function applyChatGptTwoViewPicker(page, {
@@ -995,9 +1075,7 @@ export async function applyChatGptTwoViewPicker(page, {
         const beforeCount = state?.modelItems?.length || 0;
         state = await openOlderModelsSubmenu(page, read, state.olderTrigger, beforeCount, { timeoutMs: Math.min(menuWaitMs, 1_200) });
       }
-      const match = (state?.modelItems || []).find((item) =>
-        modelMatchesQuery(item.rawLabel, plan.targetModel.label)
-      );
+      const match = findModel(state?.modelItems || [], plan.targetModel.label, (item) => [normalizeOptionLabel(item.rawLabel)]);
       if (!match || match.disabled) {
         throw pickerError('model_intent_unsupported', {
           axis: 'model',
@@ -1015,22 +1093,27 @@ export async function applyChatGptTwoViewPicker(page, {
             : Boolean(s?.slider || (s?.modelItems || []).find((i) => modelMatchesQuery(i.rawLabel, plan.targetModel.label))?.selected)),
         { timeoutMs: Math.min(menuWaitMs, 1_200) }
       );
+      // Still on the list with another model checked: the click did not land, and
+      // going back to the slider would set the level on the wrong model.
+      if (state?.menuOpen && !state.slider && state.modelItems?.length > 0 &&
+        !findModel(state.modelItems, plan.targetModel.label, (item) => [normalizeOptionLabel(item.rawLabel)])?.selected) {
+        throw pickerError('picker_confirmation_failed', {
+          axis: 'model',
+          reason: 'model_not_selected',
+          expected: plan.targetModel.label,
+          availableOptions
+        });
+      }
     }
 
     // 2. Select slider step in View 1 if required.
-    if (plan.targetStep) {
-      if (!state?.slider && (state?.modelItems?.length > 0) && state?.viewToggle?.rect) {
-        await clickCenter(page, state.viewToggle.rect);
-        state = await waitForPickerState(read, (s) => Boolean(s?.slider), { timeoutMs: menuWaitMs });
-      }
+    if (plan.targetStep || plan.targetEffort) {
+      state = await showPowerView(page, read, state, { timeoutMs: menuWaitMs });
       if (!state?.menuOpen && state?.trigger?.rect) {
         await clickCenter(page, state.trigger.rect);
         openedMenu = true;
         state = await waitForPickerState(read, (s) => Boolean(s?.slider || (s?.modelItems?.length > 0)), { timeoutMs: menuWaitMs });
-        if (!state?.slider && (state?.modelItems?.length > 0) && state?.viewToggle?.rect) {
-          await clickCenter(page, state.viewToggle.rect);
-          state = await waitForPickerState(read, (s) => Boolean(s?.slider), { timeoutMs: menuWaitMs });
-        }
+        state = await showPowerView(page, read, state, { timeoutMs: menuWaitMs });
       }
       if (!state?.slider) {
         throw pickerError('picker_confirmation_failed', {
@@ -1039,17 +1122,43 @@ export async function applyChatGptTwoViewPicker(page, {
           availableOptions
         });
       }
-      if (state.slider.value !== plan.targetStep.sliderIndex) {
-        state = await moveSliderToStep(page, read, state.slider, plan.targetStep.sliderIndex);
+      const position = plan.targetStep?.sliderIndex ?? plan.targetEffort.sliderIndex;
+      if (position === null) {
+        const moved = await moveSliderToNamedLevel(page, read, state, plan.targetEffort.name);
+        state = moved.state;
+        if (!moved.found) {
+          throw moved.levels.length > 0
+            ? pickerError('effort_intent_unsupported', {
+                axis: 'effort',
+                reason: 'level_not_on_slider',
+                requested: plan.targetEffort.name,
+                supported: moved.levels,
+                model: plan.targetModel?.label || availableOptions.current.model,
+                availableOptions
+              })
+            : pickerError('picker_confirmation_failed', {
+                axis: 'effort',
+                reason: 'level_name_unreadable',
+                expected: plan.targetEffort.name,
+                availableOptions
+              });
+        }
+      } else if (position < state.slider.min || position > state.slider.max) {
+        throw pickerError('effort_intent_unsupported', {
+          axis: 'effort',
+          reason: 'position_not_on_slider',
+          requested: position,
+          model: plan.targetModel?.label || availableOptions.current.model,
+          availableOptions
+        });
+      } else if (state.slider.value !== position) {
+        state = await moveSliderToStep(page, read, state.slider, position);
       }
     }
 
     // 3. Apply explicit Fast checkbox (`true` or `false`) if requested.
     if (plan.targetFast !== null) {
-      if (!state?.slider && (state?.modelItems?.length > 0) && state?.viewToggle?.rect) {
-        await clickCenter(page, state.viewToggle.rect);
-        state = await waitForPickerState(read, (s) => Boolean(s?.slider || s?.fastToggle), { timeoutMs: menuWaitMs });
-      }
+      state = await showPowerView(page, read, state, { timeoutMs: menuWaitMs });
       if (!state?.menuOpen && state?.trigger?.rect) {
         await clickCenter(page, state.trigger.rect);
         openedMenu = true;
@@ -1072,8 +1181,12 @@ export async function applyChatGptTwoViewPicker(page, {
     // 4. Re-read ALL requested axes after mutations to confirm before Send.
     // Clicking a Radix menuitemcheckbox (e.g. Fast) or menuitemradio can close
     // the popover; reopen once so slider + Fast state are freshly confirmed.
-    let reread = await read();
-    if (!reread?.menuOpen && (plan.targetStep || plan.targetFast !== null) && reread?.trigger?.rect) {
+    let reread = await waitForPickerState(
+      read,
+      (s) => !s?.slider || plan.targetLevelName === null || powerLevelName(s.slider) !== null,
+      { timeoutMs: 400, pollMs: 40 }
+    );
+    if (!reread?.menuOpen && (plan.targetStep || plan.targetEffort || plan.targetFast !== null) && reread?.trigger?.rect) {
       await clickCenter(page, reread.trigger.rect);
       openedMenu = true;
       reread = await waitForPickerState(
@@ -1084,27 +1197,30 @@ export async function applyChatGptTwoViewPicker(page, {
     }
     const observedSlider = reread?.slider?.value ?? null;
     const targetIsDefault = !plan.targetModel || normCompact(plan.targetModel.label) === 'default';
-    const isDefaultSixStepSlider = Boolean(reread?.slider && (reread.slider.max ?? 5) === 5 && targetIsDefault);
+    const isDefaultSixStepSlider = Boolean(reread?.slider && reread.mergedPicker !== false && (reread.slider.max ?? 5) === 5 && targetIsDefault);
     const observedStep = isDefaultSixStepSlider && Number.isSafeInteger(observedSlider)
       ? (CHATGPT_POWER_SLIDER_STEPS[observedSlider] || null)
       : null;
-    const statusEffortLabel = !observedStep && reread?.slider?.statusText
-      ? String(reread.slider.statusText).split(',')[0].trim() || null
-      : null;
+    const observedLevelName = powerLevelName(reread?.slider);
     const hasFastControl = Boolean(reread?.fastToggle);
     const observedFast = hasFastControl ? reread.fastToggle.checked : false;
+    const observedModel = plan.targetModel && normCompact(plan.targetModel.label) !== 'default'
+      ? plan.targetModel.label
+      : (observedStep?.modelLabel || plan.targetModel?.label || availableOptions.current.model);
     const triggerSurface = inferImpliedSurface(reread?.trigger?.text || '');
     const observedSurface =
       observedStep?.impliedSurface ||
+      (reread?.mergedPicker === false ? surfaceForMenu({ mergedPicker: false, modelLabel: observedModel }) : null) ||
       (reread?.slider && (reread.slider.max ?? 5) < 5 ? 'work' : null) ||
       (triggerSurface !== 'unknown' ? triggerSurface : null) ||
       plan.targetSurface ||
       null;
 
-    if (plan.targetStep && observedSlider !== plan.targetStep.sliderIndex) {
+    const expectedPosition = plan.targetStep?.sliderIndex ?? plan.targetEffort?.sliderIndex ?? null;
+    if (expectedPosition !== null && observedSlider !== expectedPosition) {
       throw pickerError('picker_confirmation_failed', {
         axis: 'effort',
-        expected: plan.targetStep.sliderIndex,
+        expected: expectedPosition,
         observed: observedSlider,
         availableOptions
       });
@@ -1126,13 +1242,22 @@ export async function applyChatGptTwoViewPicker(page, {
       });
     }
 
+    if (plan.targetLevelName !== null && normToken(observedLevelName) !== plan.targetLevelName) {
+      throw pickerError('picker_confirmation_failed', {
+        axis: 'effort',
+        reason: observedLevelName === null ? 'level_name_unreadable' : 'level_name_mismatch',
+        expected: plan.targetLevelName,
+        observed: observedLevelName,
+        availableOptions
+      });
+    }
+
     return Object.freeze({
       confirmed: true,
-      model: (plan.targetModel && normCompact(plan.targetModel.label) !== 'default')
-        ? plan.targetModel.label
-        : (observedStep?.modelLabel || plan.targetModel?.label || null),
-      effort: observedStep?.label || statusEffortLabel || (plan.targetStep?.label ?? null),
+      model: observedModel,
+      effort: observedLevelName || observedStep?.label || (plan.targetStep?.label ?? null),
       sliderIndex: observedSlider,
+      sliderMax: reread?.slider?.max ?? null,
       surface: observedSurface,
       fast: plan.targetFast !== null ? observedFast : (hasFastControl ? observedFast : null),
       hasFastControl,
@@ -1169,7 +1294,7 @@ export function buildChatGptPickerVerification({
   const observedSurface = slug ? (slug.endsWith('-wm') ? 'work' : 'chat') : null;
 
   const modelStatus = slug
-    ? (requested.model && !modelMatchesQuery(slug, requested.model) && normCompact(requested.model) !== 'default'
+    ? (requested.model && !modelMatchesQuery(slug, requested.model) && !isUnpinnedModelLabel(requested.model)
         ? (slug.includes('astra') && normCompact(requested.model).includes('astra') ? 'observed'
           : slug.includes('6-2') && normCompact(requested.model).includes('62sol') ? 'observed'
           : 'mismatch')
@@ -1194,9 +1319,12 @@ export function buildChatGptPickerVerification({
     }
   }
 
+  // A legacy mode asks for the surface of the level confirmed before Send.
+  const requestedSurface = requested.surface ??
+    (requested.legacyModeIntent ? confirmedBeforeSend?.surface ?? null : null);
   let surfaceStatus = 'unverified';
   if (observedSurface) {
-    if (requested.surface && requested.surface !== observedSurface) {
+    if (requestedSurface && requestedSurface !== observedSurface) {
       surfaceStatus = 'mismatch';
     } else {
       surfaceStatus = 'observed';
@@ -1257,7 +1385,7 @@ export function buildChatGptPickerVerification({
       source: observedEffortLabel ? 'response_metadata' : null
     }),
     surface: createAxisVerification({
-      requested: requested.surface ?? null,
+      requested: requestedSurface,
       confirmedBeforeSend: confirmedBeforeSend?.surface ?? null,
       afterAnswer: observedSurface,
       status: surfaceStatus,
@@ -1274,7 +1402,7 @@ export function buildModeIntentProvenance({ confirmation = null, modeIntent = nu
   if (!requestedIntent) return null;
   const confirmed = Boolean(confirmation?.confirmed);
   const activeIntent = confirmation
-    ? (confirmation.sliderIndex === 0 ? 'instant'
+    ? (normToken(confirmation.effort) === 'instant' ? 'instant'
       : normToken(confirmation.effort) === 'pro' ? 'extended-pro'
       : normToken(confirmation.effort) === 'medium' || normToken(confirmation.effort) === 'thinking' ? 'thinking'
       : requestedIntent)
@@ -1291,7 +1419,7 @@ export function buildModeIntentProvenance({ confirmation = null, modeIntent = nu
     attempts: [],
     evidenceKind: confirmation ? 'two-view-picker' : null,
     powerMin: confirmation && Number.isInteger(confirmation.sliderIndex) ? 0 : null,
-    powerMax: confirmation && Number.isInteger(confirmation.sliderIndex) ? 5 : null,
+    powerMax: confirmation && Number.isInteger(confirmation.sliderIndex) ? confirmation.sliderMax ?? null : null,
     powerIndex: Number.isInteger(confirmation?.sliderIndex) ? confirmation.sliderIndex : null,
     targetPowerIndex: Number.isInteger(confirmation?.sliderIndex) ? confirmation.sliderIndex : null,
     stage,
