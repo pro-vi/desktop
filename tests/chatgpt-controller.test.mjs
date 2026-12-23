@@ -12847,6 +12847,70 @@ test('chatgpt-controller: research fails closed with tab_busy on a quarantined t
   assert.ok(evals > 0);
 });
 
+test('chatgpt-controller: a first answer under a temporary chat URL is saved under the conversation it becomes', async () => {
+  const temporaryUrl = 'https://chatgpt.com/g/g-p-test/c/local-chatgpt%3A11111111-2222-4333-8444-555555555555';
+  const conversationUrl = 'https://chatgpt.com/g/g-p-test/c/22222222-3333-4444-8555-666666666666';
+  let sent = false;
+  let answered = false;
+  let readsAfterAnswer = 0;
+  const page = {
+    async navigate() {},
+    async evaluate(js) {
+      const text = String(js || '');
+      if (text.includes('const hasTurnstile')) return readyState();
+      if (text.includes('missing_prompt_textarea')) return { ok: true, rect: { x: 10, y: 10, w: 240, h: 48 } };
+      if (text.includes('already_generating')) return { ok: true, rect: { x: 320, y: 320, w: 30, h: 30 }, host: 'chatgpt.com', promptLen: 5 };
+      if (text.includes('return { count: nodes.length')) return { count: 0, lastText: '', pageText: '' };
+      if (text.includes('promptLen')) return { stopVisible: false, sendDisabled: true, promptLen: 0 };
+      if (text.includes('fallbackMainText')) {
+        return {
+          stop: false, stopCount: 0, sendEnabled: true, sendFound: true, txt: 'ready', count: 1,
+          providerMessageId: 'msg-first-answer', usedFallback: false, hasError: false, hasContinue: false,
+          hasRegenerate: false, isThinking: false, imageCandidateCount: 0, pageText: 'ready', currentUrl: temporaryUrl
+        };
+      }
+      if (text.includes('const codes = Array.from')) { answered = true; return { codeBlocks: [] }; }
+      if (text.includes('[data-message-author-role="user"]')) return 'probe';
+      throw new Error(`unexpected_eval:${text.slice(0, 80)}`);
+    },
+    async getUrl() {
+      if (!sent) return 'https://chatgpt.com/g/g-p-test/project';
+      if (!answered) return temporaryUrl;
+      readsAfterAnswer += 1;
+      return readsAfterAnswer > 2 ? conversationUrl : temporaryUrl;
+    },
+    async sendKey() {},
+    async insertText() {},
+    async moveMouse() {},
+    async mouseDown(x, y) { if (x >= 320 && y >= 320) sent = true; },
+    async mouseUp() {},
+    async setFileInputFiles() {}
+  };
+  const controller = new ChatGPTController({
+    vendorId: 'chatgpt',
+    page,
+    selectors: {
+      promptTextarea: '#prompt-textarea',
+      sendButton: 'button[data-testid="send-button"]',
+      stopButton: 'button[data-testid="stop-button"]',
+      assistantMessage: '[data-message-author-role="assistant"]'
+    }
+  });
+  const modeReads = [];
+  controller.readAnswerMode = async (request) => {
+    modeReads.push(request.conversationUrl);
+    return { responseModeEvidence: null, unverifiedReason: 'answer_message_not_found', modeReadFailures: null };
+  };
+  const started = [];
+  controller.onMutationStart = async ({ identity }) => { started.push(identity.providerConversationId); };
+
+  const result = await controller.query({ prompt: 'probe', timeoutMs: 20_000 });
+  assert.equal(result.text, 'ready');
+  assert.equal(result.meta.conversationUrl, conversationUrl);
+  assert.deepEqual(modeReads, [conversationUrl]);
+  assert.deepEqual(started, ['22222222-3333-4444-8555-666666666666']);
+});
+
 test('chatgpt-controller: query merges legacy modeIntent aliases so non-work Chat slug reports surface mismatch', async () => {
   const realNow = Date.now;
   let fakeNow = 17_000_000;

@@ -8,6 +8,7 @@ import {
   parseEntryTarget,
   projectUrlForLocation
 } from '../provider-location.mjs';
+import { isTemporaryConversationUrl } from '../providers/chatgpt/location.mjs';
 import {
   formatConversationIdentity,
   identityFromOwnedLocation
@@ -27,7 +28,7 @@ function normalizeLocationUrl(value) {
 
 export function extractConversationUrl(value) {
   const text = normalizeLocationUrl(value);
-  if (!text) return null;
+  if (!text || isTemporaryConversationUrl(text)) return null;
   try {
     const target = parseEntryTarget(text);
     if (target?.kind === 'canonical-conversation') return target.chatUrl;

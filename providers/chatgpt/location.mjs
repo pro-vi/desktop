@@ -8,6 +8,10 @@ import {
 
 const CHATGPT_HOST = 'chatgpt.com';
 const CHATGPT_ALLOWED_HOSTS = Object.freeze([CHATGPT_HOST]);
+// ChatGPT shows a new chat's first turn under a temporary id
+// (`/c/local-chatgpt%3A<uuid>`, live 2026-12-23) and puts the conversation's own
+// id in the URL later. The temporary one names no conversation.
+const TEMPORARY_CONVERSATION_PATH = /^(?:\/g\/g-p-[^/]+)?\/c\/local-chatgpt(?::|%3A)[^/]+$/i;
 const FOREIGN_SCOPE_SUFFIX = /:(?:acct-\d+|kimi-(?:ai|com))$/;
 
 function parseUrl(value, { field = 'chatUrl' } = {}) {
@@ -24,13 +28,22 @@ function projectUrlForConversation(parsed) {
   return match ? `https://${CHATGPT_HOST}/g/${match[1]}/project` : null;
 }
 
+export function isTemporaryConversationUrl(value) {
+  try {
+    return TEMPORARY_CONVERSATION_PATH.test(parseUrl(value)?.pathname || '');
+  } catch {
+    return false;
+  }
+}
+
 export function parseChatGptEntryTarget(value) {
   const parsed = parseUrl(value);
   if (!parsed) return null;
   if (/^\/share\/[^/]+$/.test(parsed.pathname)) {
     return { kind: 'shared-snapshot', chatUrl: parsed.url };
   }
-  if (/^\/c\/[^/]+$/.test(parsed.pathname) || /^\/g\/g-p-[^/]+\/c\/[^/]+$/.test(parsed.pathname)) {
+  if (!TEMPORARY_CONVERSATION_PATH.test(parsed.pathname) &&
+    (/^\/c\/[^/]+$/.test(parsed.pathname) || /^\/g\/g-p-[^/]+\/c\/[^/]+$/.test(parsed.pathname))) {
     return { kind: 'canonical-conversation', chatUrl: parsed.url };
   }
   const error = new Error('invalid_chatgpt_url');

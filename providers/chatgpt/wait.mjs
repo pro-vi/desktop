@@ -3,7 +3,7 @@ import {
   isQualifiedCompletionEvidence
 } from '../../chatgpt-completion-evidence.mjs';
 import { captureConversation } from './capture.mjs';
-import { parseChatGptEntryTarget } from './location.mjs';
+import { isTemporaryConversationUrl, parseChatGptEntryTarget } from './location.mjs';
 import {
   applyAssistantNodeBasis,
   captureExtendsAssistantBaseline,
@@ -33,6 +33,7 @@ const DEEP_RESEARCH_OBSERVATION_INTERVAL_MS = 5_000;
 // last changing, and the previous reload.
 const RESPONSE_RENDER_STALL_MS = 30_000;
 const MAX_RESPONSE_RENDER_RELOADS = 2;
+const CONVERSATION_URL_WAIT_MS = 15_000;
 // Pro can think for many minutes, and an answer that lands after the hard
 // deadline is never attached to its run, so the default grace stretches the
 // hard deadline (soft deadline + grace) to at least this long.
@@ -70,13 +71,29 @@ function isProgressOnlyAssistantText(value) {
 }
 export function extractConversationUrl(value) {
   const text = String(value || '').trim();
-  if (!text) return null;
+  if (!text || isTemporaryConversationUrl(text)) return null;
   try {
     const parsed = new URL(text);
     return /\/c\/[^/]+\/?$/.test(parsed.pathname) ? parsed.toString() : null;
   } catch {
     return /\/c\/[^/?#]+/.test(text) ? text : null;
   }
+}
+
+// A short first answer can finish while the page still shows the chat's
+// temporary id. Saving the answer and reading its model need the real one.
+async function waitForConversationUrl(page, run, currentUrl, { pollMs }) {
+  if (!isTemporaryConversationUrl(currentUrl)) return null;
+  const deadline = Date.now() + CONVERSATION_URL_WAIT_MS;
+  while (Date.now() < deadline) {
+    const conversationUrl = extractConversationUrl(await page.getUrl().catch(() => ''));
+    if (conversationUrl) {
+      await run.progress({ conversationUrl });
+      return conversationUrl;
+    }
+    await sleep(pollMs);
+  }
+  return null;
 }
 
 // Reads which model wrote one saved answer by reloading the page, which must
@@ -740,6 +757,7 @@ async function waitForAssistantStableImpl(page, run, {
         // first poll; emit the completing snapshot so post-mortems see the state
         // that actually satisfied the done condition.
         await run.progress({ phase: 'response_received', responseDebug: { ...lastResponseDebug } });
+        const servedConversationUrl = conversationUrl || await waitForConversationUrl(page, run, snap?.currentUrl, { pollMs });
         // Qualify the surface this completion came from. Error surfaces carry
         // no evidence (they are not final output); fallback page text without
         // an assistant node is not a qualified surface either — only image
@@ -758,7 +776,7 @@ async function waitForAssistantStableImpl(page, run, {
             count: snap?.count || 0,
             hasError: !!snap?.hasError,
             providerMessageId: snap?.providerMessageId || null,
-            conversationUrl,
+            conversationUrl: servedConversationUrl,
             nodeBasis: snap?.nodeBasis || 'verbatim',
             modeUsed: null,
             actualModeIntent: null,

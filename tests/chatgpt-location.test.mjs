@@ -4,9 +4,12 @@ import assert from 'node:assert/strict';
 import {
   decodePersistedChatGptLocation,
   derivedChatKey,
+  isTemporaryConversationUrl,
   parseChatGptEntryTarget,
   resolveChatGptLocation
 } from '../providers/chatgpt/location.mjs';
+import { extractConversationUrl } from '../http/conversation-locations.mjs';
+import { extractConversationUrl as extractWaitConversationUrl } from '../providers/chatgpt/wait.mjs';
 
 test('chatgpt-location: parses supported entry URL families', () => {
   assert.deepEqual(parseChatGptEntryTarget('https://chatgpt.com/c/abc?x=1'), {
@@ -17,6 +20,20 @@ test('chatgpt-location: parses supported entry URL families', () => {
     kind: 'shared-snapshot',
     chatUrl: 'https://chatgpt.com/share/shared-1'
   });
+});
+
+test('chatgpt-location: a chat still under its temporary id names no conversation', () => {
+  for (const prefix of ['', '/g/g-p-agentify']) {
+    for (const id of ['local-chatgpt%3A11111111-2222-4333-8444-555555555555', 'local-chatgpt:11111111-2222-4333-8444-555555555555']) {
+      const url = `https://chatgpt.com${prefix}/c/${id}`;
+      assert.throws(() => parseChatGptEntryTarget(url), /invalid_chatgpt_url/);
+      assert.equal(isTemporaryConversationUrl(url), true);
+      assert.equal(extractConversationUrl(url), null);
+      assert.equal(extractWaitConversationUrl(url), null);
+    }
+  }
+  assert.equal(isTemporaryConversationUrl('https://chatgpt.com/c/11111111-2222-4333-8444-555555555555'), false);
+  assert.equal(isTemporaryConversationUrl('https://chatgpt.com/'), false);
 });
 
 test('chatgpt-location: rejects foreign malformed alternate-port and ambiguous URLs', () => {
