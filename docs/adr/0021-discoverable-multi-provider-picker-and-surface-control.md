@@ -3,6 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-17
 - **Deciders:** Agentify Desktop maintainer (`2026-12-17-agentify-models-and-queryable-chat` mission; revised after Codex `gpt-6.3-astra` review `01a2830a-2d4b-7af3-a21b-cef49d9dc091`)
+- **Amended:** 2026-12-23: ChatGPT levels are selected by the name the page gives, not by position (see "Amendment")
 - **Supersedes:** ADR 0005 (Pin Only the ChatGPT Intelligence Axis)
 
 ## Context
@@ -57,6 +58,16 @@ Add a read-only discovery endpoint (`POST /provider-options`) and `core`-profile
   - **Gemini:** `model` and `effort` (`Thinking level`) verify from reopened Base UI menu + trigger `aria-label` (`status: 'composer_confirmed'`, `source: 'mode-picker-menu-after-answer'` / `'mode-picker-trigger-after-answer'`), ignoring quota notices in sublabels.
   - **Kimi:** Both `model` (`span.name`) and `effort` (`span.current-effort`) verify visibly after answer (`status: 'composer_confirmed'`, `source: 'composer_after_answer'`), reporting `degradedFrom` if either drifted.
   - Legacy top-level run fields (`modeUsed`, `modelUsed`, `modeVerification`, `degradedFrom`) are derived deterministically from `pickerVerification`.
+
+## Amendment: 2026-12-23
+
+ChatGPT now also serves a menu that is not merged with Work (`data-merged-picker="false"`): its slider's length depends on the model, Pro is the fifth of five levels, and every level answers on Chat. The positions in section 3 describe the merged six-level menu only.
+
+- A legacy mode or a named `effort` is confirmed only when the page's status line names that level for the thumb's own position. Where discovery cannot name the levels (it moves nothing, so it reads only the current one, and marks the rest `named: false`), selection moves the thumb until the name matches, and fails before Send when none does.
+- `extended-pro` and `thinking` no longer imply a surface; it comes from the confirmed level. A caller's `surface` pin is checked against the live menu.
+- `Latest` is this menu's entry that pins no model, as `Default` is on the merged one.
+
+[Evidence](../probes/2026-12-23-chat-only-model-menu.md).
 
 ## Rationale
 
