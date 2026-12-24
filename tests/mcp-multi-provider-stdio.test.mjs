@@ -143,6 +143,7 @@ test('a refused argument names the wrong field inside a union', async t => {
   const client = await connectMcp(t, { ...stub, profile: 'core' });
   for (const [name, args, field] of [
     ['agentify_query', { prompt: { replyToRunId: 'saved' } }, 'prompt.text'],
+    ['agentify_research', { prompt: {} }, 'Required at prompt.text and Required at prompt.contextSelections'],
     ['agentify_query', { prompt: { text: 'Read', contextSelections: [{ startLine: 3 }] } }, 'prompt.contextSelections.0.path'],
     ['agentify_get_run', { runId: 'saved', answerOnly: { search: 5 } }, 'answerOnly.search']
   ]) {
