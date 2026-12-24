@@ -40,6 +40,12 @@ class MockBrowserWindow {
         sendCommand: async () => ({})
       },
       session: {
+        setPermissionRequestHandler: (handler) => {
+          this.permissionRequestHandler = handler;
+        },
+        setPermissionCheckHandler: (handler) => {
+          this.permissionCheckHandler = handler;
+        },
         on: (event, handler) => {
           const list = this.sessionListeners.get(event) || [];
           list.push(handler);
@@ -340,6 +346,44 @@ test('electron-browser-backend: the windows a popup opens follow the same rule',
   }
   await backend.dispose();
   assert.equal(second.closed, true);
+});
+
+test('electron-browser-backend: a page is refused every permission but writing to the clipboard', async () => {
+  const { backend, win } = await openAppWindow();
+  const requested = (permission) => {
+    let granted = null;
+    win.permissionRequestHandler(win.webContents, permission, (answer) => { granted = answer; }, {});
+    return granted;
+  };
+  const checked = (permission) => win.permissionCheckHandler(win.webContents, permission, 'https://chatgpt.com/', {});
+  // The names in Electron 39.8.10's types, one its page asked for that they do
+  // not list (persistent-storage), and one that does not exist.
+  for (const permission of [
+    'media', 'display-capture', 'geolocation', 'notifications', 'clipboard-read', 'deprecated-sync-clipboard-read',
+    'fullscreen', 'pointerLock', 'keyboardLock', 'openExternal', 'fileSystem', 'hid', 'serial', 'usb', 'midi',
+    'midiSysex', 'mediaKeySystem', 'idle-detection', 'speaker-selection', 'storage-access', 'top-level-storage-access',
+    'window-management', 'persistent-storage', 'unknown', 'not-a-permission'
+  ]) {
+    assert.equal(requested(permission), false, permission);
+    assert.equal(checked(permission), false, permission);
+  }
+  assert.equal(requested('clipboard-sanitized-write'), true);
+  assert.equal(checked('clipboard-sanitized-write'), true);
+  await backend.dispose();
+});
+
+test('electron-browser-backend: permissions are limited before the first page loads', async () => {
+  let limitedAtLoad = null;
+  const backend = new ElectronBrowserBackend({
+    BrowserWindowClass: class extends MockBrowserWindow {
+      async loadURL() {
+        limitedAtLoad = !!this.permissionRequestHandler && !!this.permissionCheckHandler;
+      }
+    }
+  });
+  await backend.createSession({ url: 'https://chatgpt.com/' });
+  assert.equal(limitedAtLoad, true);
+  await backend.dispose();
 });
 
 test('electron-browser-backend: mouse input carries the pressed-button modifier through mouseDown', async () => {

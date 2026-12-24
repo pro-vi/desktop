@@ -18,6 +18,22 @@ const KEY_UP_SEEN = "window[Symbol.for('agentify.keyUpSeen')]";
 // Bounds the wait for a key the page never receives; delivered keys arrive in milliseconds.
 const KEY_UP_WAIT_MS = 1_000;
 
+// What a page in a signed-in window may ask for; every other permission is refused.
+const ALLOWED_PAGE_PERMISSIONS = new Set([
+  // Copy buttons on the provider's page, which a person clicks. The app itself
+  // reads and writes pages without the clipboard.
+  'clipboard-sanitized-write'
+]);
+
+function limitPagePermissions(session) {
+  // Without these handlers Electron 39.8.10 grants everything. It asks the check
+  // first for most page features, and a granted check never becomes a request.
+  session.setPermissionRequestHandler((_webContents, permission, answer) => {
+    answer(ALLOWED_PAGE_PERMISSIONS.has(permission));
+  });
+  session.setPermissionCheckHandler((_webContents, permission) => ALLOWED_PAGE_PERMISSIONS.has(permission));
+}
+
 function trackWindow(windows, win) {
   if (!win) return;
   windows.add(win);
@@ -755,6 +771,7 @@ export class ElectronBrowserBackend {
       }
     });
     trackWindow(this.windows, win);
+    limitPagePermissions(win.webContents.session);
     try {
       win.webContents.setBackgroundThrottling(false);
     } catch {}
