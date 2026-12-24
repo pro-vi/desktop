@@ -53,8 +53,9 @@ export const newServer = () => new Server(
 //   onRun(requestId, runId)   hears which run a call started or waits for
 //   onCall(tool)              hears that a call to a tool began. What it returns
 //                             is called when the call has ended, with the error
-//                             if it threw one. That can be long after its
-//                             client left
+//                             if it threw one, or { name: 'cancelled' } if it
+//                             ended because its client cancelled it or left. That
+//                             can be long after the client left
 export function createToolServer(client, { stop, onRun, onCall } = {}) {
   const { argv, env } = client;
   const enabledTools = new Set(resolveMcpToolProfile({ argv, env }).tools);
@@ -97,6 +98,7 @@ export function createToolServer(client, { stop, onRun, onCall } = {}) {
 
   server.setRequestHandler(CallToolRequestSchema, async ({ params: { name, arguments: given } }, { signal, requestId }) => {
     let ended;
+    let caller;
     try {
       const tool = enabledTools.has(name) && MCP_TOOLS.get(name);
       if (!tool) throw new McpError(ErrorCode.InvalidParams, `Tool ${name} not found`);
@@ -108,11 +110,12 @@ export function createToolServer(client, { stop, onRun, onCall } = {}) {
           `Input validation error: Invalid arguments for tool ${name}: ${getParseErrorMessage(input.error)}`
         );
       }
-      const result = await tool.handler(input.data, callerFor(signal, requestId, tool, input.data));
+      caller = callerFor(signal, requestId, tool, input.data);
+      const result = await tool.handler(input.data, caller);
       ended?.();
       return result;
     } catch (error) {
-      ended?.(error);
+      ended?.(caller?.signal.aborted && !stop?.aborted ? { name: 'cancelled' } : error);
       const minutes = silentMinutes(error);
       if (minutes) return errorResult(`Agentify Desktop did not answer within ${minutes} min. A tab may be hung, or busy with a run. The app may still finish this call.`);
       return errorResult(error instanceof Error ? error.message : String(error));

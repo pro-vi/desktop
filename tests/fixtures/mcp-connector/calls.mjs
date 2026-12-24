@@ -219,6 +219,20 @@ export const callChecks = [
     assert.equal(s.answers(cancelled).length, 0);
   }),
 
+  check('the log says that a call was cancelled, and not in the client\'s words', {
+    defects: [
+      ['the log names what the tool threw', [[TOOL_SERVER, "caller?.signal.aborted && !stop?.aborted ? { name: 'cancelled' } : error", 'error']], /did not match/],
+      ['the reason is logged', [[TOOL_SERVER, "? { name: 'cancelled' }", '? { name: signal.reason }']], /did not match/]
+    ]
+  }, async (p) => {
+    const s = await p.connect();
+    const id = s.call('wait', { gate: 'a' });
+    await waiting(p);
+    await s.notify('notifications/cancelled', { requestId: id, reason: 'private' });
+    const line = await until('the call to end', () => /^\S+ wait \d+ ms.*$/m.exec(p.text('server.log'))?.[0]);
+    assert.match(line, / ms cancelled$/);
+  }),
+
   check('request IDs of every form come back once', {
     defects: [['the server writes the ID as the client spelled it',
       [[LINK, '    lastWordsByCall.set(call.id, failedCall(call.id, lastWords(tools)));\n', '    lastWordsByCall.set(JSON.stringify(call.id), failedCall(call.id, lastWords(tools)));\n']], /deep-equal/]]
