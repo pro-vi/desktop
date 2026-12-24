@@ -153,6 +153,14 @@ test('a refused argument names the wrong field inside a union', async t => {
   assert.equal(stub.received.length, 0);
 });
 
+test('an oversized call is refused without ending the server', async t => {
+  const stub = await startStubDesktop(t, {});
+  const client = await connectMcp(t, { ...stub, profile: 'core' });
+  const call = args => client.callTool({ name: 'agentify_get_run', arguments: args });
+  assert.equal((await call({ runId: 5, extra: 'x'.repeat(11 * 1024 * 1024) })).isError, true);
+  assert.equal((await call({ runId: 5 })).isError, true);
+});
+
 test('MCP sends selected context only over routes that understand required selections', async t => {
   const ok = async () => ({ body: { ok: true, runId: 'record', result: { text: 'Done' } } });
   const stub = await startStubDesktop(t, {

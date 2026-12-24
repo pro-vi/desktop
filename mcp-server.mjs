@@ -3115,7 +3115,10 @@ registerTool(
 );
 
 async function main() {
-  const transport = new StdioServerTransport();
+  // Past its limit (10 MiB by default in SDK 1.32.3) the transport closes and ends
+  // this server. No limit is needed: the peer started this process, and the app
+  // refuses large bodies.
+  const transport = new StdioServerTransport(process.stdin, process.stdout, { maxBufferSize: Infinity });
   await server.connect(transport);
   console.error(`agentify-desktop MCP server running on stdio (profiles=${toolProfile.profiles.join(',')}; tools=${enabledTools.size})`);
 }
