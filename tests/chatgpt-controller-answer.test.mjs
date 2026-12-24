@@ -1282,6 +1282,14 @@ function stalledRenderPage({
 }
 
 test('chatgpt-controller: without overrides the polls and the served-turn wait keep their production length', async (t) => {
+  // A page that never serves a turn is watched for the whole wait.
+  const unserved = new ChatGPTController({ selectors: {}, page: { evaluate: async () => 0 } });
+  let route = null;
+  const watchedMs = await elapsedOnVirtualClock(t, async () => { route = await unserved.inspectConversationRoute(); });
+  assert.deepEqual(route, { status: 'unavailable', reason: 'not-found' });
+  assert.ok(watchedMs >= 1_500 && watchedMs < 1_520, `watched for ${watchedMs} ms`);
+  t.mock.timers.reset();
+
   const delays = [];
   const realSetTimeout = globalThis.setTimeout;
   t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
@@ -1298,7 +1306,6 @@ test('chatgpt-controller: without overrides the polls and the served-turn wait k
       return { generating: polls <= 3, txt: 'The answer', providerMessageId: 'msg-new' };
     }
   });
-  assert.equal(controller.timings.servedTurnsWaitMs, 1_500);
   await queryWithFakeClock({ controller });
   assert.ok(answerPolls > 1);
   assert.equal(delays.filter((ms) => ms === 400).length, answerPolls - 1);
