@@ -127,61 +127,63 @@ describe('the shared server with the shipped tools', { concurrency: 3, skip: pro
 
   it('two callers at once get what mcp-server.mjs answers each of them, for every profile', { timeout: 600_000 }, async (t) => {
     const checkout = checkoutFor(t);
-    let accepts = true;
-    const reply = async ({ body }) => (accepts
-      ? { body: { ok: true, runId: body?.runId, key: body?.key, result: { text: 'an answer' } } }
-      : { status: 409, body: { error: 'tab_busy', message: 'The tab is busy.' } });
-    const callers = await Promise.all(['a', 'b'].map(async (name) => {
-      const cwd = path.join(checkout.top, `folder-${name}`);
-      fs.mkdirSync(cwd);
-      return { name, cwd, app: await startApp(t, checkout, name, reply) };
-    }));
     const compared = { calls: 0, refused: 0, requests: 0, inFolder: 0 };
+    const accepting = async ({ body }) => ({ body: { ok: true, runId: body?.runId, key: body?.key, result: { text: 'an answer' } } });
+    const refusing = async () => ({ status: 409, body: { error: 'tab_busy', message: 'The tab is busy.' } });
 
-    // Every call of one client, one after the other, and the requests behind them.
-    const record = async (client, { app }, tools, each) => {
+    // What the client gets for its calls, and what they sent to its app. Calls to
+    // different tools run at the same time, so the requests have no fixed order.
+    const record = async (client, app, tools, each) => {
       app.requests.length = 0;
-      const replies = [];
-      for (const tool of tools) {
-        for (const input of inputsFor(tool, each)) replies.push([tool.name, input, await callTool(client, tool.name, input)]);
-      }
-      replies.push(['agentify_unknown', {}, await callTool(client, 'agentify_unknown', {})]);
-      const requests = app.requests.map(({ path: route, authorization, body }) => ({ route, authorization, body }));
-      return withoutIds({ replies, requests });
+      const replies = await Promise.all([...tools, { name: 'agentify_unknown', inputSchema: {} }].map(async (tool) => {
+        const got = [];
+        for (const input of inputsFor(tool, each)) got.push([tool.name, input, await callTool(client, tool.name, input)]);
+        return got;
+      }));
+      const requests = app.requests.map(({ path: route, authorization, body }) => JSON.stringify(withoutIds({ route, authorization, body })));
+      return { replies: withoutIds(replies.flat()), requests: requests.sort() };
     };
 
-    for (const profile of PROFILES) {
-      // The callers differ in every way a caller can: folder, app, token, options.
-      const options = callers.map(({ name, cwd, app }) => ({
-        cwd,
-        env: { ...app.env, ...(name === 'b' ? { AGENTIFY_MCP_TOOL_PROFILE: profile } : {}) },
-        args: name === 'a' ? ['--tool-profile', profile] : ['--show-tabs']
-      }));
+    const compare = async (profile, { each = false, reply = accepting } = {}) => {
       const tools = recordedList(profile);
-      const stdio = await Promise.all(options.map((option) => overStdio(t, checkout, option)));
-      const connected = await Promise.all(options.map((option) => shared(t, checkout, option)));
-      // The profile with every tool is tried with each argument, and with an app that refuses.
-      for (accepts of profile === 'full' ? [true, false] : [true]) {
-        const each = profile === 'full' && accepts;
-        const expected = await Promise.all(callers.map((caller, i) => record(stdio[i], caller, tools, each)));
-        const actual = await Promise.all(callers.map((caller, i) => record(connected[i], caller, tools, each)));
-        for (const [i, { name, cwd }] of callers.entries()) {
-          for (const part of ['replies', 'requests']) {
-            assert.equal(actual[i][part].length, expected[i][part].length, `${profile}, caller ${name}: ${part}`);
-            for (const [k, one] of actual[i][part].entries()) assert.deepEqual(one, expected[i][part][k], `${profile}, caller ${name}`);
-          }
-          assert.ok(actual[i].requests.every((request) => request.authorization === `Bearer token-of-${name}`));
-          const sent = JSON.stringify(actual[i].requests);
-          const other = callers[1 - i].cwd;
-          assert.ok(!sent.includes(other), `${profile}: caller ${name} got the other's folder`);
-          compared.calls += actual[i].replies.length;
-          compared.refused += actual[i].replies.filter(([, , result]) => result.isError).length;
-          compared.requests += actual[i].requests.length;
-          compared.inFolder += sent.split(path.join(cwd, 'notes/x.md')).length - 1;
+      const kind = `${profile}${each ? ', each argument' : ''}${reply === refusing ? ', refused' : ''}`;
+      // The callers differ in every way a caller can: folder, app, token, options.
+      const callers = await Promise.all(['a', 'b'].map(async (letter) => {
+        const name = `${letter}-${kind.replace(/\W+/g, '-')}`;
+        const cwd = path.join(checkout.top, `folder-${name}`);
+        fs.mkdirSync(cwd);
+        const app = await startApp(t, checkout, name, reply);
+        const options = {
+          cwd,
+          env: { ...app.env, ...(letter === 'b' ? { AGENTIFY_MCP_TOOL_PROFILE: profile } : {}) },
+          args: letter === 'a' ? ['--tool-profile', profile] : ['--show-tabs']
+        };
+        const [stdio, connected] = await Promise.all([overStdio(t, checkout, options), shared(t, checkout, options)]);
+        return { name, cwd, app, stdio, connected };
+      }));
+      const expected = await Promise.all(callers.map((caller) => record(caller.stdio, caller.app, tools, each)));
+      const actual = await Promise.all(callers.map((caller) => record(caller.connected, caller.app, tools, each)));
+      for (const [i, { name, cwd, stdio, connected }] of callers.entries()) {
+        for (const part of ['replies', 'requests']) {
+          assert.equal(actual[i][part].length, expected[i][part].length, `${name}: ${part}`);
+          for (const [k, one] of actual[i][part].entries()) assert.deepEqual(one, expected[i][part][k], name);
         }
+        const sent = actual[i].requests;
+        assert.ok(sent.every((request) => JSON.parse(request).authorization === `Bearer token-of-${name}`), name);
+        assert.ok(!sent.join('\n').includes(callers[1 - i].cwd), `${name} got the other's folder`);
+        compared.calls += actual[i].replies.length;
+        compared.refused += actual[i].replies.filter(([, , result]) => result.isError).length;
+        compared.requests += sent.length;
+        compared.inFolder += sent.join('\n').split(path.join(cwd, 'notes/x.md')).length - 1;
+        await Promise.all([stdio.close(), connected.close()]);
       }
-      await Promise.all([...stdio, ...connected].map((client) => client.close()));
-    }
+    };
+    // The profile with every tool is tried also with each argument, and with an app that refuses.
+    await Promise.all([
+      ...PROFILES.map((profile) => compare(profile)),
+      compare('full', { each: true }),
+      compare('full', { reply: refusing })
+    ]);
     t.diagnostic(JSON.stringify(compared));
     // So that the comparison cannot pass by comparing nothing.
     assert.ok(compared.calls > 2_000 && compared.requests > 1_000 && compared.inFolder > 50, JSON.stringify(compared));
@@ -225,7 +227,7 @@ describe('the shared server with the shipped tools', { concurrency: 3, skip: pro
       const cancel = new AbortController();
       const call = callTool(client, name, args, { signal: cancel.signal });
       call.catch(() => {});
-      t.after(() => cancel.abort());    // the client keeps a timer for a call until it ends
+      t.after(() => cancel.abort());    // the client of SDK 1.32.3 keeps a timer for a call until it ends
       await until('the request', () => app.requests.length > before);
       return { cancel, request: app.requests.at(-1) };
     };
@@ -299,6 +301,21 @@ describe('the shared server with the shipped tools', { concurrency: 3, skip: pro
     assert.deepEqual(app.requests.map((request) => request.path), ['/query']);
   });
 
+  it('a client that names no state folder reaches the app in its own home folder', async (t) => {
+    const checkout = checkoutFor(t);
+    await Promise.all(['a', 'b'].map(async (name) => {
+      const app = await startApp(t, checkout, name, async () => ({ body: { ok: true, tabs: [] } }));
+      const home = path.join(checkout.top, `home-${name}`);
+      fs.mkdirSync(home);
+      fs.renameSync(app.env.AGENTIFY_DESKTOP_STATE_DIR, path.join(home, '.agentify-desktop'));
+      const env = { HOME: home, AGENTIFY_DESKTOP_TOKEN: app.env.AGENTIFY_DESKTOP_TOKEN };
+      const client = await shared(t, checkout, { env });
+      await callTool(client, 'agentify_tabs', {});
+      assert.deepEqual(app.requests.map((request) => request.path), ['/tabs'], name);
+    }));
+    assert.equal(checkout.text('server.log').match(/listening$/gm).length, 1);
+  });
+
   it('start options that no server accepts reach the client as the reason, and no other client', async (t) => {
     const checkout = checkoutFor(t);
     const [wrong, right] = await Promise.all([
@@ -316,7 +333,8 @@ describe('the shared server with the shipped tools', { concurrency: 3, skip: pro
     // Stands in for Electron. It is the app of its state folder, and says how it was started.
     const electron = checkout.path('node_modules/.bin/electron');
     fs.mkdirSync(path.dirname(electron));
-    fs.writeFileSync(electron, `#!${process.execPath}
+    // Its first line is that of the real one, and no client has node on its PATH.
+    fs.writeFileSync(electron, `#!/usr/bin/env node
   const fs = require('node:fs');
   const path = require('node:path');
   const { env } = process;
@@ -333,7 +351,10 @@ describe('the shared server with the shipped tools', { concurrency: 3, skip: pro
     fs.writeFileSync(checkout.path('main.mjs'), '');
     const start = async (name, args, chrome) => {
       const stateDir = path.join(checkout.top, `state-${name}`);
-      const client = await shared(t, checkout, { args, env: { AGENTIFY_DESKTOP_STATE_DIR: stateDir, AGENTIFY_DESKTOP_TOKEN: name, AGENTIFY_DESKTOP_CHROME_BIN: chrome } });
+      const client = await shared(t, checkout, { args, env: {
+        PATH: '/usr/bin:/bin', AGENTIFY_MCP_NODE: process.execPath,
+        AGENTIFY_DESKTOP_STATE_DIR: stateDir, AGENTIFY_DESKTOP_TOKEN: name, AGENTIFY_DESKTOP_CHROME_BIN: chrome
+      } });
       assert.equal((await callTool(client, 'agentify_tabs', {})).isError, undefined, name);
       return { client, started: JSON.parse(fs.readFileSync(path.join(stateDir, 'started.json'), 'utf8')) };
     };
@@ -343,9 +364,12 @@ describe('the shared server with the shipped tools', { concurrency: 3, skip: pro
     const entry = checkout.path('main.mjs');
     assert.deepEqual(a.started, { showTabs: 'true', token: 'a', chrome: path.join(checkout.top, 'tools/chrome'), entry });
     assert.deepEqual(b.started, { token: 'b', chrome: 'chrome', entry });
-    // The app does not hold the lock of the server that started it.
+    // The app does not hold the lock of the server that started it, and stays.
+    const appOf = (name) => JSON.parse(fs.readFileSync(path.join(checkout.top, `state-${name}`, 'state.json'), 'utf8')).serverId;
+    const first = appOf('a');
     await checkout.kill();
     assert.equal((await callTool(a.client, 'agentify_tabs', {})).isError, undefined);
     assert.equal(checkout.text('server.log').match(/listening$/gm).length, 2);
+    assert.equal(appOf('a'), first);
   });
 });
