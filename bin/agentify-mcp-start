@@ -485,11 +485,14 @@ sub refuse {
 
 # To stderr, and only as much as it takes at once: a full pipe would keep this
 # script here. On macOS 26 and Linux 7 a pipe that select calls writable has room
-# for 512 bytes.
+# for 512 bytes, except while macOS is short of pipe memory. So the write gets a
+# second at most.
 sub complain {
+  my ($text) = @_;
   my $can_write = '';
   vec($can_write, 2, 1) = 1;
-  syswrite STDERR, "agentify-mcp: $_[0]\n", 512 if select(undef, $can_write, undef, 0) > 0;
+  return unless select(undef, $can_write, undef, 0) > 0;
+  within(1, sub { syswrite STDERR, "agentify-mcp: $text\n", 512 });
 }
 
 # Answers the client in the server's place. After an answer it leaves once the

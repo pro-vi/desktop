@@ -42,6 +42,7 @@ const WRITE = 'syswrite STDOUT, $out, 65536;';
 const refusedWhile = (condition) => [CONNECTOR, WRITE, `(${condition}) ? do { $! = ${REFUSED}; undef } : syswrite(STDOUT, $out, 65536);`];
 const MESSAGE = 'if select(undef, $w, undef, 0) > 0;';
 const STDERR_LOOKS_WRITABLE = [CONNECTOR, MESSAGE, MESSAGE.replace('> 0', '>= 0')];
+const COMPLAINT = 'unless select(undef, $can_write, undef, 0) > 0;';
 const ALARM = "  $SIG{ALRM} = 'DEFAULT'; alarm 1;";
 
 // A pipe that nobody reads: its end for a client's stderr, and what fills it.
@@ -455,6 +456,14 @@ export const connectorChecks = [
       await until('the connector to end', () => s.code !== undefined);
       assert.equal(s.code, 'SIGALRM');
     }));
+  }),
+
+  check('a complaint of the start script does not hold it up although select calls a full pipe writable', {
+    patches: [[START, 'setpgrp(0, 0);\n', "setpgrp(0, 0);\nwarn 'planted';\n"], [START, COMPLAINT, COMPLAINT.replace('> 0', '>= 0')]],
+    defects: [['nothing ends a write that waits', [[START, 'within(1, sub { syswrite STDERR, "agentify-mcp: $text\\n", 512 });', 'syswrite STDERR, "agentify-mcp: $text\\n", 512;']], /waited for the reply/]]
+  }, async (p) => {
+    const s = await p.connect({ stdio: ['pipe', 'pipe', fullPipe(p)] });
+    await s.status();
   }),
 
   // Perl prints one of its own before the script's first line, because the
