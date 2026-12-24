@@ -4467,7 +4467,7 @@ function buildModePickerDom({
   };
 }
 
-let modePickerNodes = [];
+const modePickerNodes = [];
 
 for (const operation of ['query', 'research', 'send']) {
   test(`chatgpt-controller: ${operation} rejects an existing Work conversation before preparing a send`, async () => {
@@ -4500,7 +4500,7 @@ for (const operation of ['query', 'research', 'send']) {
 }
 
 test('chatgpt-controller: no reasoning intent still switches a new Work page to Chat', async () => {
-  modePickerNodes = [];
+  modePickerNodes.length = 0;
   const dom = buildModePickerDom({ composerMode: 'work', surfaceSwitcher: true });
   const chat = modePickerNodes.find((node) => node.textContent === 'Chat');
   const work = modePickerNodes.find((node) => node.textContent === 'Work');
@@ -4535,7 +4535,7 @@ test('chatgpt-controller: no reasoning intent still switches a new Work page to 
 });
 
 test('chatgpt-controller: a surface changed to Work after prompt entry is rejected at the send decision', async () => {
-  modePickerNodes = [];
+  modePickerNodes.length = 0;
   const dom = buildModePickerDom({ composerMode: 'work' });
   const harness = freshTabPowerPage({ escapeRoute: 'drag' });
   const originalEvaluate = harness.page.evaluate;
@@ -4607,7 +4607,7 @@ test('chatgpt-controller: a project the provider served keeps the ordinary readi
 });
 
 async function surfaceSnapshot({ hostname = 'chatgpt.com', ...options }) {
-  modePickerNodes = [];
+  modePickerNodes.length = 0;
   const dom = buildModePickerDom(options);
   dom.location.hostname = hostname;
   const controller = new ChatGPTController({
@@ -4622,7 +4622,7 @@ for (const changedAt of ['choose_action', 'click_button', 'click_result', 'keypr
     const realNow = Date.now;
     let fakeNow = 12_000_000;
     Date.now = () => { fakeNow += 1_000; return fakeNow; };
-    modePickerNodes = [];
+    modePickerNodes.length = 0;
     const dom = buildModePickerDom({ composerMode: 'chat', surfaceSwitcher: true });
     const prompt = modePickerNodes.find((node) => node.tagName === 'textarea');
     const chat = modePickerNodes.find((node) => node.textContent === 'Chat');
@@ -4708,7 +4708,7 @@ test('chatgpt-controller: a send never acknowledged records what the page showed
   const realNow = Date.now;
   let fakeNow = 13_000_000;
   Date.now = () => { fakeNow += 1_000; return fakeNow; };
-  modePickerNodes = [];
+  modePickerNodes.length = 0;
   // Shaped like the 2026-12-14 project page: a ChatGPT header and a prompt
   // labelled "New chat in <project>", with Send enabled beside it.
   const dom = buildModePickerDom({ headerMode: 'ChatGPT', composerLabel: 'New chat in Agentify' });
@@ -4797,7 +4797,7 @@ test('chatgpt-controller: a send never acknowledged records what the page showed
 // `confirmSends` is false (the page changed under the dialog), and a click
 // outside it closes it and cancels the send.
 function proUsageWarningPage({ gotItLabel = 'Got it', confirmSends = true, leavesBeforeScript = null } = {}) {
-  modePickerNodes = [];
+  modePickerNodes.length = 0;
   const dom = buildModePickerDom({ headerMode: 'ChatGPT', composerLabel: 'New chat in Agentify' });
   dom.location.pathname = '/g/g-p-x/project';
   const prompt = modePickerNodes.find((node) => node.tagName === 'textarea');
@@ -5019,7 +5019,7 @@ test('chatgpt-controller: unified ChatGPT mode confirms Work threads even with a
 });
 
 test('chatgpt-controller: follow-up query sends on a Work with ChatGPT thread and confirms 6.3 Astra Pro without moving the slider', async () => {
-  modePickerNodes = [];
+  modePickerNodes.length = 0;
   const dom = buildModePickerDom({
     composerLabel: 'Work with ChatGPT',
     headerMode: 'ChatGPT',
@@ -5070,9 +5070,9 @@ test('chatgpt-controller: follow-up query sends on a Work with ChatGPT thread an
 
 test('chatgpt-controller: mode picker ignores a prompt holding a draft and selects the model button', async () => {
   const js = await modePickerEvalJs();
-  modePickerNodes = [];
+  modePickerNodes.length = 0;
   const dom = buildModePickerDom({ composerLabel: 'New chat in Agentify', headerMode: 'ChatGPT' });
-  modePickerNodes = modePickerNodes.filter((n) => n.attrs?.role !== 'menu');
+  modePickerNodes.splice(0, Infinity, ...modePickerNodes.filter((n) => n.attrs?.role !== 'menu'));
   const prompt = modePickerNodes.find((n) => n.tagName === 'textarea');
   const form = makeModePickerNode({ tag: 'form', rect: { x: 400, y: 130, w: 632, h: 52 }, parent: dom.document.body });
   prompt.parent = form;
@@ -5101,7 +5101,7 @@ test('chatgpt-controller: mode picker ignores a prompt holding a draft and selec
 
 test('chatgpt-controller: 6.3 Astra Fast checkbox is read separately from the Power slider and never confirms Instant', async () => {
   const js = await modePickerEvalJs();
-  modePickerNodes = [];
+  modePickerNodes.length = 0;
   const dom = buildModePickerDom({
     composerLabel: 'New chat in Agentify',
     headerMode: 'ChatGPT',
@@ -5124,9 +5124,9 @@ test('chatgpt-controller: 6.3 Astra Fast checkbox is read separately from the Po
 });
 
 test('chatgpt-controller: Deep Research on a Work-model tab switches to Instant so the + menu exposes Deep research', async () => {
-  modePickerNodes = [];
+  modePickerNodes.length = 0;
   const dom = buildModePickerDom({ composerLabel: 'New chat in Agentify', headerMode: 'ChatGPT' });
-  modePickerNodes = modePickerNodes.filter((n) => n.attrs?.role !== 'menu');
+  modePickerNodes.splice(0, Infinity, ...modePickerNodes.filter((n) => n.attrs?.role !== 'menu'));
   const prompt = modePickerNodes.find((n) => n.tagName === 'textarea');
   const form = makeModePickerNode({ tag: 'form', rect: { x: 400, y: 132, w: 632, h: 52 }, parent: dom.document.body });
   prompt.parent = form;
@@ -5285,7 +5285,7 @@ test('chatgpt-controller: a new project chat with no mode on the page stays unco
 });
 
 test('chatgpt-controller: a query sends on a new project chat whose header says ChatGPT', async () => {
-  modePickerNodes = [];
+  modePickerNodes.length = 0;
   const dom = buildModePickerDom({ composerLabel: 'New chat in Agentify', headerMode: 'ChatGPT' });
   const harness = freshTabPowerPage({ escapeRoute: 'drag' });
   const originalEvaluate = harness.page.evaluate;
@@ -5303,7 +5303,7 @@ test('chatgpt-controller: a query sends on a new project chat whose header says 
 
 test('chatgpt-controller: selected Chat still reads Pro on its five-position slider', async () => {
   const js = await modePickerEvalJs();
-  modePickerNodes = [];
+  modePickerNodes.length = 0;
   const snap = vm.runInNewContext(js, buildModePickerDom({
     composerMode: 'chat', surfaceSwitcher: true, slider: true
   }));
@@ -5319,7 +5319,7 @@ for (const scenario of ['ignored Chat click', 'inconsistent surface selection', 
     const realNow = Date.now;
     let fakeNow = 9_000_000;
     Date.now = () => { fakeNow += 1_000; return fakeNow; };
-    modePickerNodes = [];
+    modePickerNodes.length = 0;
     const dom = buildModePickerDom({
       composerMode: scenario === 'inconsistent surface selection' ? 'chat' : 'work',
       surfaceSwitcher: scenario !== 'existing Work conversation',
@@ -5363,7 +5363,7 @@ test('chatgpt-controller: two-view picker DOM reader reads slider bounds, status
   const js = await modePickerEvalJs();
 
   // 1. Six-level Power slider at Pro (step 5) reads bounds and status text.
-  modePickerNodes = [];
+  modePickerNodes.length = 0;
   const sixPro = vm.runInNewContext(js, buildModePickerDom({ slider: { max: 5, now: 5, status: 'Pro, 6 of 6. Consumes usage faster' } }));
   assert.equal(sixPro.slider?.min, 0);
   assert.equal(sixPro.slider?.max, 5);
@@ -5371,13 +5371,13 @@ test('chatgpt-controller: two-view picker DOM reader reads slider bounds, status
   assert.equal(sixPro.slider?.statusText, 'Pro, 6 of 6. Consumes usage faster');
 
   // 2. Six-level Power slider at Medium (step 1) reads value and Power row track rect.
-  modePickerNodes = [];
+  modePickerNodes.length = 0;
   const sixMedium = vm.runInNewContext(js, buildModePickerDom({ slider: { max: 5, now: 1, status: 'Medium, 2 of 6.' } }));
   assert.equal(sixMedium.slider?.value, 1);
   assert.equal(sixMedium.slider?.rect.w, 256);
 
   // 3. Closed composer selects the model button, never the sidebar header switch between ChatGPT and Codex.
-  modePickerNodes = [];
+  modePickerNodes.length = 0;
   const dom = buildModePickerDom({ promptRect: { x: 300, y: 200, w: 600, h: 48 } });
   modePickerNodes.splice(2);
   const body = modePickerNodes[0];
@@ -6208,7 +6208,7 @@ test('chatgpt-controller: mode-only View 1 menu without model list fails fast on
 
 test('chatgpt-controller: query ignores unrelated Pro-labeled UI and fails closed without sending', async () => {
   let sendAttempted = false;
-  modePickerNodes = [];
+  modePickerNodes.length = 0;
   const dom = buildModePickerDom({ composerLabel: 'Ask ChatGPT', headerMode: 'ChatGPT' });
   modePickerNodes.splice(2);
   const body = modePickerNodes[0];
@@ -6652,7 +6652,7 @@ async function nativeSubmitterFixture(t, { tag = 'button', type = 'submit', fore
   let now = 15_000_000;
   Date.now = () => now += 1_000;
   t.after(() => { Date.now = realNow; });
-  modePickerNodes = [];
+  modePickerNodes.length = 0;
   const dom = buildModePickerDom({ composerMode: 'chat', surfaceSwitcher: true });
   const prompt = modePickerNodes.find(node => node.tagName === 'textarea');
   const form = makeModePickerNode({ tag: 'form', parent: dom.document.body });
