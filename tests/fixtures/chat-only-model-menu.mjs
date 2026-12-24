@@ -42,6 +42,7 @@ function node(tag, options) {
     }
     return null;
   };
+  made.getAttributeNames = () => Object.keys(made.attrs);
   return made;
 }
 
@@ -57,13 +58,21 @@ export function createChatOnlyMenuPage({
   olderRow = false,
   slideIn = [],
   openLevels = null,
+  closedLevelDialog = false,
+  closesOnModel = false,
+  tooltip = false,
+  fast = null,
   statusFor = (name, step, count) => `${name}, ${step + 1} of ${count}.`
 } = {}) {
-  const state = { open: false, view: 'simple', closedAt: 0, model, step: levels[model].indexOf(level), history: [], creditsShown: creditsRow === true, creditsClicks: 0, hiddenModel: null, slid: 0 };
+  const state = { open: false, view: 'simple', closedAt: 0, model, step: levels[model].indexOf(level), history: [], creditsShown: creditsRow === true, creditsClicks: 0, hiddenModel: null, slid: 0, fast, dialog: false, dialogClicks: 0, composerText: '', composerClicks: 0, sends: 0 };
   const names = () => levels[state.model];
   const moveTo = (step) => {
     const next = Math.max(0, Math.min(names().length - 1, step));
-    if (openLevels && !openLevels.includes(names()[next])) return;
+    if (openLevels && !openLevels.includes(names()[next])) {
+      state.dialog = Boolean(closedLevelDialog);
+      if (closedLevelDialog === 'closes the menu') close();
+      return;
+    }
     state.step = next;
     state.history.push(names()[state.step]);
   };
@@ -88,7 +97,18 @@ export function createChatOnlyMenuPage({
       }
     });
     const header = node('button', { attrs: { 'aria-label': 'Switch mode, current mode: ChatGPT' }, rect: { x: 0, y: 0, w: 112, h: 32 } });
-    if (!state.open) return [header, trigger];
+    const composer = [
+      node('div', { attrs: { id: 'prompt-textarea', role: 'textbox', contenteditable: 'true' }, text: state.composerText, rect: { x: 300, y: 140, w: 540, h: 36 }, onClick: () => { state.composerClicks += 1; } }),
+      node('button', { attrs: { 'aria-label': 'Send prompt', 'data-testid': 'send-button' }, rect: { x: 944, y: 140, w: 36, h: 36 }, onClick: () => { state.sends += 1; } })
+    ];
+    // Over the whole page, so it takes every click until the page is loaded again.
+    const dialog = state.dialog ? [node('div', { attrs: { role: 'dialog' }, rect: { x: 0, y: 0, w: 1200, h: 800 }, onClick: () => { state.dialogClicks += 1; } })] : [];
+    // A dialog elsewhere on the page, and a hint over the slider that takes no click.
+    const hint = tooltip ? [
+      node('div', { attrs: { role: 'dialog' }, rect: { x: 0, y: 600, w: 200, h: 100 } }),
+      node('div', { attrs: { role: 'tooltip' }, text: 'Power', rect: { x: 780, y: 225, w: 70, h: 34 } })
+    ] : [];
+    if (!state.open) return [header, ...composer, trigger, ...dialog];
 
     const inView = (view, attrs, children) => node('div', {
       attrs: { 'aria-hidden': String(state.view !== view), 'data-active': String(state.view === view), ...(state.view === view ? {} : { inert: '' }), ...attrs },
@@ -120,7 +140,13 @@ export function createChatOnlyMenuPage({
           },
           rect: { x: track.x + Math.round((state.step / last) * (track.w - 28)), y: 228, w: 28, h: 28 }
         })]
-      })
+      }),
+      ...(state.fast === null || state.fastHidden ? [] : [node('div', {
+        attrs: { role: 'menuitemcheckbox', 'aria-label': 'Fast', 'aria-checked': String(state.fast) },
+        text: 'Fast',
+        rect: { x: 690, y: 270, w: 246, h: 32 },
+        onClick: only('simple', () => { state.fast = !state.fast; })
+      })])
     ]);
     const rowAt = (i) => ({ x: 690, y: 190 + i * 36 + (slideIn[state.slid] ?? 0), w: 246, h: 32 });
     const credits = state.creditsShown
@@ -141,24 +167,29 @@ export function createChatOnlyMenuPage({
       text: name === 'GPT-5.6' ? 'GPT-5.6 Leaving on December 23' : name,
       rect: rowAt(above.length + i),
       onClick: only('advanced', () => {
-        if (disabledModels.includes(name) || (ignoreModelClicks && name !== state.model)) return;
+        if (disabledModels.includes(name)) return;
+        if (ignoreModelClicks && name !== state.model) {
+          if (ignoreModelClicks === 'closes') Object.assign(state, { open: false, view: 'simple', closedAt: Date.now() });
+          return;
+        }
         const kept = names()[state.step];
         state.model = name;
         state.step = Math.max(0, names().indexOf(kept));
         state.view = 'simple';
+        if (closesOnModel) close();
       })
     }))]);
-    return [header, trigger, node('div', {
+    return [header, ...composer, trigger, node('div', {
       attrs: { role: 'menu', 'data-state': 'open' },
       rect: { x: 680, y: 180, w: 254, h: 170 },
       children: [node('div', {
         attrs: { role: 'group', 'data-model-picker-view': state.view, ...(mergedPicker === null ? {} : { 'data-merged-picker': mergedPicker }) },
         children: [power, list]
       })]
-    })];
+    }), ...hint, ...dialog];
   };
 
-  const page = createFakePage({ state, render, url });
+  const page = createFakePage({ state, render, url, hitTest: Boolean(closedLevelDialog) || tooltip });
   page.sendKey = async (key) => {
     page.keys.push(key);
     if (key === 'Escape' && state.open) close();

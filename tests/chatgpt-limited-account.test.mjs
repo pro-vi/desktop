@@ -170,6 +170,28 @@ test('a mode the limited menu does not offer is refused as a limited account, wi
   }
 });
 
+test('a dialog that a closed level opens is not pressed', async () => {
+  for (const closedLevelDialog of [true, 'closes the menu']) {
+    for (const request of [{ modeIntent: 'extended-pro' }, { effort: 2 }]) {
+      const page = createLimitedAccountMenuPage({ closedLevelDialog });
+      const error = await refusal(page, request);
+      assert.deepEqual([error.code, error.data.reason, error.data.supported], ['account_limited', 'dialog_opened', ['Instant']]);
+      assert.deepEqual([page.state.dialog, page.state.dialogClicks], [true, 0]);
+    }
+  }
+});
+
+test('a dialog over an account that is not limited does not make the level a missing one', async () => {
+  const page = createChatOnlyMenuPage({ level: 'Medium', openLevels: ['Instant', 'Medium'], closedLevelDialog: true });
+  const error = await refusal(page, { effort: 2 });
+  assert.deepEqual([error.code, error.data.reason, page.state.dialogClicks], ['picker_confirmation_failed', 'dialog_opened', 0]);
+});
+
+test('a dialog elsewhere and a hint over the slider do not stop a selection', async () => {
+  const page = createChatOnlyMenuPage({ level: 'Medium', tooltip: true });
+  assert.equal((await apply(page, { modeIntent: 'extended-pro' })).effort, 'Pro');
+});
+
 test('a closed level of the six-level slider is refused as a limited account', async () => {
   const page = createLimitedAccountMenuPage({
     model: 'Default',

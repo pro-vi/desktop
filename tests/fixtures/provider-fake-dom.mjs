@@ -61,7 +61,7 @@ export function el(tag, {
   node.querySelector = (selector) => node.querySelectorAll(selector)[0] || null;
   node.getBoundingClientRect = () => (node.hidden
     ? { x: 0, y: 0, width: 0, height: 0 }
-    : { x: node.rectBox.x, y: node.rectBox.y, width: node.rectBox.w, height: node.rectBox.h });
+    : { x: node.rectBox.x, y: node.rectBox.y, left: node.rectBox.x, top: node.rectBox.y, width: node.rectBox.w, height: node.rectBox.h });
   node.contains = (other) => {
     for (let current = other; current; current = current.parentElement) if (current === node) return true;
     return false;
@@ -85,7 +85,7 @@ function descendants(root) {
   return out;
 }
 
-export function createDocument({ url = 'https://site.example/', readyState = 'complete', visibilityState = 'visible', body = [] } = {}) {
+export function createDocument({ url = 'https://site.example/', readyState = 'complete', visibilityState = 'visible', body = [], hitTest = false } = {}) {
   const bodyNode = el('body', { children: body, rect: { x: 0, y: 0, w: 1200, h: 800 } });
   const focused = () => descendants(bodyNode).find((node) => node.focused) || bodyNode;
   return {
@@ -97,7 +97,12 @@ export function createDocument({ url = 'https://site.example/', readyState = 'co
     querySelectorAll: (selector) => bodyNode.querySelectorAll(selector),
     querySelector: (selector) => bodyNode.querySelector(selector),
     getElementById: (id) => descendants(bodyNode).find((node) => node.attrs.id === id) || null,
-    allNodes: () => descendants(bodyNode)
+    allNodes: () => descendants(bodyNode),
+    ...(hitTest ? { elementFromPoint: (x, y) => descendants(bodyNode).filter((node) => {
+      for (let current = node; current; current = current.parentElement) if (current.hidden || current.hasAttribute('inert')) return false;
+      const { x: left, y: top, w, h } = node.rectBox;
+      return x >= left && x <= left + w && y >= top && y <= top + h;
+    }).at(-1) || null } : {})
   };
 }
 
@@ -145,7 +150,7 @@ export async function runInDocument(js, document) {
 
 // A provider tab: render(state) builds the DOM for the current state, and
 // pointer clicks land on the topmost element whose rect holds the point.
-export function createFakePage({ state, render, url = 'https://site.example/', onNavigate = null, onEvaluate = null }) {
+export function createFakePage({ state, render, url = 'https://site.example/', onNavigate = null, onEvaluate = null, hitTest = false }) {
   const page = {
     state,
     url,
@@ -158,7 +163,7 @@ export function createFakePage({ state, render, url = 'https://site.example/', o
     async evaluate(js) {
       page.evaluations.push(js);
       onEvaluate?.(js, page);
-      const document = createDocument({ url: page.url, visibilityState: page.state.visibilityState, body: render(page.state, page) });
+      const document = createDocument({ url: page.url, visibilityState: page.state.visibilityState, body: render(page.state, page), hitTest });
       page.lastDocument = document;
       return await runInDocument(js, document);
     },

@@ -588,13 +588,18 @@ export function readChatGptTwoViewPickerDom(a, h) {
     const thumbRect = h.rectOf(slider);
     const trackRect = trackNode && h.visible(trackNode) ? h.rectOf(trackNode) : thumbRect;
     const effectiveRect = trackRect && trackRect.w >= thumbRect.w ? trackRect : thumbRect;
+    // Unlike the other controls, a covered slider is still returned, marked as
+    // covered: it can sit under a wrapper that takes no pointer events.
+    const menuRoot = slider.closest?.('[role="menu"]');
+    const onTop = document.elementFromPoint?.(effectiveRect.x + effectiveRect.w / 2, effectiveRect.y + effectiveRect.h / 2);
     sliderInfo = {
       min: Number.isFinite(min) ? min : 0,
       max: Number.isFinite(max) ? max : 5,
       value: Number.isFinite(now) ? now : null,
       statusText,
       rect: effectiveRect,
-      thumbRect
+      thumbRect,
+      covered: Boolean(menuRoot && onTop && !menuRoot.contains(onTop))
     };
   }
 
@@ -664,6 +669,7 @@ export function readChatGptTwoViewPickerDom(a, h) {
     mergedPicker: mergedAttr === 'true' ? true : mergedAttr === 'false' ? false : null,
     trigger: trigger ? { text: triggerText, reasoningAttr, rect: h.rectOf(trigger) } : null,
     menuOpen,
+    dialogs: Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"]')).filter((node) => h.visible(node) && !node.contains(slider)).length,
     slider: sliderInfo,
     fastToggle,
     viewToggle,
@@ -807,7 +813,14 @@ function focusActiveSlider(_a, h) {
   return document.activeElement === slider;
 }
 
-async function moveSliderToStep(page, read, slider, targetIndex) {
+// A press on a level the account lacks can open a dialog, whose buttons would
+// take the next press. One that was there before the press does not count.
+const dialogOpened = (before, now) => now?.dialogs > before.dialogs && (!now.slider || now.slider.covered);
+
+// Ends without another press once a dialog opened over the slider.
+async function moveSliderToStep(page, read, from, targetIndex) {
+  const { slider } = from;
+  const ended = (state) => state?.slider?.value === targetIndex || !state?.slider || dialogOpened(from, state);
   const min = slider.min ?? 0;
   const max = slider.max ?? 5;
   const steps = Math.max(1, max - min);
@@ -824,7 +837,7 @@ async function moveSliderToStep(page, read, slider, targetIndex) {
   await sleep(30);
   await page.mouseUp(targetX, targetY, { button: 'left', clickCount: 1 });
   let state = await waitForPickerState(read, (s) => s?.slider?.value === targetIndex, { timeoutMs: 400, pollMs: 50 });
-  if (state?.slider?.value === targetIndex || !state?.slider) return state;
+  if (ended(state)) return state;
 
   // Stage 2: Drag thumb from its current center to the target mark.
   if (state.slider.thumbRect && state.slider.thumbRect.w > 0 && state.slider.thumbRect.h > 0) {
@@ -838,7 +851,7 @@ async function moveSliderToStep(page, read, slider, targetIndex) {
     await sleep(40);
     await page.mouseUp(targetX, targetY, { button: 'left', clickCount: 1 });
     state = await waitForPickerState(read, (s) => s?.slider?.value === targetIndex, { timeoutMs: 400, pollMs: 50 });
-    if (state?.slider?.value === targetIndex || !state?.slider) return state;
+    if (ended(state)) return state;
   }
 
   // Stage 3: Focus `[role="slider"]` directly in-page (bypassing pointer-events: none
@@ -848,7 +861,7 @@ async function moveSliderToStep(page, read, slider, targetIndex) {
     await clickCenter(page, state.slider.thumbRect || state.slider.rect);
   }
   await sleep(80);
-  for (let i = 0; i < 8 && state?.slider && state.slider.value !== targetIndex; i += 1) {
+  for (let i = 0; i < 8 && !ended(state); i += 1) {
     const key = state.slider.value < targetIndex ? 'ArrowRight' : 'ArrowLeft';
     const before = state.slider.value;
     await page.sendKey(key);
@@ -872,15 +885,17 @@ async function showPowerView(page, read, state, { timeoutMs = 1_500 } = {}) {
 // Moves the thumb until the page names the requested level. Pro is looked for
 // from the top and the others from the bottom, which only saves moves: the name
 // decides. `complete` is false when some position's name could not be read.
-async function moveSliderToNamedLevel(page, read, state, name) {
+async function moveSliderToNamedLevel(page, read, before, name) {
+  let state = before;
   const { min = 0, max = 5, value: start } = state.slider;
   const positions = Array.from({ length: Math.max(0, max - min) + 1 }, (_, i) => min + i);
   if (name === 'pro') positions.reverse();
   const levels = [];
   let complete = true;
   for (const position of [start, ...positions.filter((p) => p !== start)]) {
+    if (dialogOpened(before, state)) return { state, levels, found: false, underDialog: true };
     if (!state?.slider) return { state, levels, found: false, complete: false };
-    if (state.slider.value !== position) state = await moveSliderToStep(page, read, state.slider, position);
+    if (state.slider.value !== position) state = await moveSliderToStep(page, read, state, position);
     state = await waitForPickerState(read, (s) => !s?.slider || powerLevelName(s.slider) !== null, { timeoutMs: 400, pollMs: 40 });
     const level = powerLevelName(state?.slider);
     if (level === null) {
@@ -890,7 +905,8 @@ async function moveSliderToNamedLevel(page, read, state, name) {
     if (normToken(level) === name) return { state, levels, found: true };
     if (!levels.includes(level)) levels.push(level);
   }
-  if (state?.slider && state.slider.value !== start) state = await moveSliderToStep(page, read, state.slider, start);
+  if (dialogOpened(before, state)) return { state, levels, found: false, underDialog: true };
+  if (state?.slider && state.slider.value !== start) state = await moveSliderToStep(page, read, state, start);
   return { state, levels, found: false, complete };
 }
 
@@ -1193,7 +1209,7 @@ export async function applyChatGptTwoViewPicker(page, {
           throw moved.levels.length > 0
             ? notOfferedError('effort_intent_unsupported', {
                 axis: 'effort',
-                reason: moved.complete ? 'level_not_on_slider' : 'level_name_unreadable',
+                reason: moved.underDialog ? 'dialog_opened' : moved.complete ? 'level_not_on_slider' : 'level_name_unreadable',
                 requested: plan.targetEffort.name,
                 supported: moved.levels,
                 model: plan.targetModel?.label || availableOptions.current.model,
@@ -1215,7 +1231,18 @@ export async function applyChatGptTwoViewPicker(page, {
           availableOptions
         });
       } else if (state.slider.value !== position) {
-        state = await moveSliderToStep(page, read, state.slider, position);
+        const before = state;
+        state = await moveSliderToStep(page, read, before, position);
+        if (state?.slider?.value !== position && dialogOpened(before, state)) {
+          throw notOfferedError('picker_confirmation_failed', {
+            axis: 'effort',
+            reason: 'dialog_opened',
+            requested: position,
+            expected: position,
+            observed: state.slider?.value ?? null,
+            availableOptions
+          });
+        }
       }
     }
 
