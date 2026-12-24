@@ -48,11 +48,11 @@ case "${CLIENT_MODE}" in
   *) die "Invalid --client value: ${CLIENT_MODE}" ;;
 esac
 
-command -v node >/dev/null 2>&1 || die "Node.js is required (install Node 20+)."
+command -v node >/dev/null 2>&1 || die "Node.js is required (install Node 22.12 or later)."
 
-NODE_MAJOR="$(node -p "process.versions.node.split('.')[0]" 2>/dev/null || echo 0)"
-if [[ "${NODE_MAJOR}" -lt 20 ]]; then
-  die "Node.js 20+ is required (found $(node -v))."
+# The electron package (45.8.2) needs this version to install its binary.
+if ! node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit(major > 22 || (major === 22 && minor >= 12) ? 0 : 1)'; then
+  die "Node.js 22.12 or later is required (found $(node -v))."
 fi
 
 if ! command -v npm >/dev/null 2>&1; then

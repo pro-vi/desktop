@@ -24,7 +24,8 @@ Agentify Desktop is a local-first control center for AI work: connect your real,
 Agentify Desktop does **not** attempt to bypass CAPTCHAs or use third-party solvers. If a human verification appears, the app pauses automation, brings the relevant window to the front, and waits for you to complete the check manually.
 
 ## Requirements
-- Node.js 20+ (22 recommended)
+- Node.js 22.12 or later
+- On a Mac, macOS 13 or later
 - MCP-capable CLI (optional, for MCP): Codex, Claude Code, or OpenCode
 
 ## Quickstart (macOS/Linux)

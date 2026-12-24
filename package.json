@@ -20,6 +20,7 @@
     "mcp:stop": "bin/agentify-mcp-start stop",
     "wait-run": "node wait-run.mjs",
     "check-modes": "node check-modes.mjs",
+    "prepare": "install-electron",
     "test": "node --import ./tests/fixtures/end-what-stays-open.mjs --test tests/*.test.mjs",
     "test:mcp-defects": "node --test tests/mcp-connector-defects.mjs",
     "dist": "electron-builder"
@@ -30,7 +31,7 @@
     "zod": "^3.22.3"
   },
   "devDependencies": {
-    "electron": "^39.8.10",
+    "electron": "^45.8.2",
     "electron-builder": "^26.18.1"
   },
   "build": {
