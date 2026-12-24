@@ -32,19 +32,29 @@ async function tryWindowRules() {
   };
   const answer = (promise) => promise.then(() => 'granted', (error) => error.name);
   const state = async (name) => (await navigator.permissions.query({ name })).state;
-  const signIn = window.open('', 'oauth_popup', 'width=400,height=600');
+  const blankFromForeignFrame = new Promise((resolve) => {
+    window.addEventListener('message', (event) => resolve(event.data), { once: true });
+  });
+  const frame = document.createElement('iframe');
+  frame.src = 'https://unlisted.example.net/frame';
+  document.body.append(frame);
+  const signIn = window.open('', 'auth0:authorize:popup', 'width=400,height=600');
   const fromSignIn = signIn?.open('https://unlisted.example.net/', 'second', 'width=300,height=300');
   const popupOfPopup = signIn ? !!fromSignIn : null;
   fromSignIn?.close();
+  const foreignFrameKeptPopup = await blankFromForeignFrame;
+  // By now the app has had the same second to close this one.
+  const blankSignIn = !!signIn && !signIn.closed;
   signIn?.close();
   return {
     popups: {
-      blankSignIn: opens('', 'auth0:authorize:popup', 'width=400,height=600'),
+      blankSignIn,
       signInAddress: opens('https://accounts.google.com/o/oauth2/auth', 'g_auth_code_window', 'width=500,height=600'),
       blankUnnamed: opens('about:blank'),
       blankSizedOtherName: opens('about:blank', 'preview', 'width=400,height=600'),
       unlistedAddress: opens('https://unlisted.example.net/', 'oauth_popup_2', 'width=400,height=600'),
-      popupOfPopup
+      popupOfPopup,
+      blankFromForeignFrame: foreignFrameKeptPopup
     },
     permissions: {
       camera: await answer(navigator.mediaDevices.getUserMedia({ video: true })),
@@ -57,6 +67,23 @@ async function tryWindowRules() {
   };
 }
 
+// Runs in a frame of another site. The app closes the window just after it opens,
+// so what counts is whether it is still there a second later.
+function openFromForeignFrame() {
+  const popup = window.open('', 'oauth_popup_3', 'width=300,height=300');
+  if (popup) popup.location = 'https://unlisted.example.net/';
+  setTimeout(() => {
+    parent.postMessage(!!popup && !popup.closed, '*');
+    popup?.close();
+  }, 1_000);
+}
+
+const PAGES = {
+  '/window-rules': `<!doctype html><body><script>(${tryWindowRules})().catch((error) => ({ error: String(error) }))
+    .then((result) => fetch('/report', { method: 'POST', body: JSON.stringify(result) }))</script>`,
+  '/frame': `<!doctype html><script>(${openFromForeignFrame})()</script>`
+};
+
 const EXPECTED = {
   popups: {
     blankSignIn: true,
@@ -64,7 +91,8 @@ const EXPECTED = {
     blankUnnamed: false,
     blankSizedOtherName: false,
     unlistedAddress: false,
-    popupOfPopup: false
+    popupOfPopup: false,
+    blankFromForeignFrame: false
   },
   permissions: {
     camera: 'NotAllowedError',
@@ -77,7 +105,7 @@ const EXPECTED = {
   refusedAddresses: {
     'file:///etc/hosts': 'address_not_allowed',
     'data:text/html,hello': 'address_not_allowed',
-    'http://127.0.0.1/': 'address_not_allowed',
+    'https://127.0.0.1/': 'address_not_allowed',
     'https://localhost/': 'address_not_allowed',
     'https://192.168.1.1/': 'address_not_allowed',
     'javascript:void(0)': 'address_not_allowed'
@@ -108,10 +136,7 @@ async function startPageServer(stateDir) {
       return res.end();
     }
     res.setHeader('content-type', 'text/html');
-    res.end(req.url === '/window-rules'
-      ? `<!doctype html><script>(${tryWindowRules})().catch((error) => ({ error: String(error) }))
-          .then((result) => fetch('/report', { method: 'POST', body: JSON.stringify(result) }))</script>`
-      : '<!doctype html>');
+    res.end(PAGES[req.url] ?? '<!doctype html>');
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   return { server, report, port: server.address().port };
@@ -130,25 +155,34 @@ async function waitForApp(stateDir, exited) {
 }
 
 const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-window-rules-'));
-const pages = await startPageServer(stateDir);
 const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('AGENTIFY_')));
-const app = spawn(electron, [
-  `--host-resolver-rules=MAP * 127.0.0.1:${pages.port}`,
-  '--ignore-certificate-errors',
-  // So the run uses neither the person's keychain nor their camera.
-  '--use-mock-keychain',
-  '--use-fake-device-for-media-stream',
-  repoDir, '--state-dir', stateDir, '--start-minimized'
-], { cwd: repoDir, env, stdio: 'ignore' });
-const exited = new Promise((resolve) => app.once('exit', resolve));
 const mcp = new Client({ name: 'window-rules', version: '1.0.0' });
+let pages;
+let app;
+let exited;
 let observed;
 try {
+  pages = await startPageServer(stateDir);
+  app = spawn(electron, [
+    `--host-resolver-rules=MAP * 127.0.0.1:${pages.port}`,
+    '--ignore-certificate-errors',
+    // So the run uses neither the person's keychain nor their camera.
+    '--use-mock-keychain',
+    '--use-fake-device-for-media-stream',
+    repoDir, '--state-dir', stateDir, '--start-minimized'
+  ], { cwd: repoDir, env, stdio: 'ignore' });
+  exited = new Promise((resolve) => {
+    app.once('exit', (code, signal) => resolve(signal ?? code));
+    app.once('error', (error) => resolve(error.code));
+  });
   await within(waitForApp(stateDir, exited), START_LIMIT_MS, 'app start');
   await mcp.connect(new StdioClientTransport({
     command: process.execPath,
     args: [path.join(repoDir, 'mcp-server.mjs'), '--tool-profile', 'full'],
-    env: { ...env, AGENTIFY_DESKTOP_STATE_DIR: stateDir }
+    // The MCP server starts an app when it finds none. That one would have no
+    // loopback rule and would reach the real sites, so it is pointed at a folder
+    // with no Electron in it (ELECTRON_OVERRIDE_DIST_PATH, electron 39.8.10).
+    env: { ...env, AGENTIFY_DESKTOP_STATE_DIR: stateDir, ELECTRON_OVERRIDE_DIST_PATH: path.join(stateDir, 'no-electron') }
   }));
   const navigate = (url) => mcp.callTool({ name: 'agentify_navigate', arguments: { url } }, undefined, { timeout: PAGE_LIMIT_MS });
   const pageUrl = 'https://chatgpt.com/window-rules';
@@ -159,16 +193,16 @@ try {
     observed.refusedAddresses[url] = result.isError ? result.content[0].text.split(':')[0] : 'opened';
   }
   await mcp.callTool({ name: 'agentify_shutdown', arguments: {} });
-  await within(exited, PAGE_LIMIT_MS, 'app exit');
+  assert.equal(await within(exited, PAGE_LIMIT_MS, 'app exit'), 0, 'app exit code');
 } finally {
   process.stdout.write(`${JSON.stringify(observed ?? null, null, 2)}\n`);
   await mcp.close();
-  if (app.exitCode === null && app.signalCode === null) {
+  if (app?.exitCode === null && app.signalCode === null) {
     app.kill('SIGKILL');
     await exited;
   }
-  pages.server.closeAllConnections();
-  pages.server.close();
+  pages?.server.closeAllConnections();
+  pages?.server.close();
   await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 }
 
