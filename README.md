@@ -807,7 +807,7 @@ Electron and the MCP server are separate long-lived processes and neither hot-re
 | What changed | Reload owner |
 |---|---|
 | Electron/library implementation, HTTP routes, controller, preload, or Control Center | Run `agentify_shutdown` so the next MCP call respawns Electron, or quit and restart Agentify Desktop. |
-| `mcp-*.mjs` (the MCP server, its tools and their schemas, and tool-profile membership), `run-waiter.mjs`, or `dot-message-waiter.mjs` | For the shared server, `npm run mcp:stop`; open sessions get the new code at their next call. For `mcp-server.mjs`, restart the Agentify MCP connection in the client. |
+| `mcp-*.mjs` (the MCP server, its tools and their schemas, and tool-profile membership), `run-waiter.mjs`, or `dot-message-waiter.mjs` | For the shared server, `npm run mcp:stop`; open sessions get the new code at their next call (Codex: [not new tools](#one-server-for-every-session-macos-and-linux)). For `mcp-server.mjs`, restart the Agentify MCP connection in the client. |
 | A tool schema and its Electron implementation, or a file both processes load, such as `providers/descriptors.mjs`, `run-failure.mjs` or `context-packer.mjs` | Do both reloads. |
 
 When the app runs from a git checkout, `agentify_status` and the reply about a failed run say when HEAD has since moved to a commit that changes a file the app loads. An uncommitted edit raises no notice.
@@ -884,27 +884,28 @@ If you already had your client open, restart it (or start a new session) so it r
 
 ### One server for every session (macOS and Linux)
 
-`mcp-server.mjs` takes about 34 MB for each session and keeps the code it started with. `bin/agentify-mcp` takes about 3 MB, and connects its session to one server that all sessions of this checkout share. The first call of any session starts that server, and the app if that is down too.
+`mcp-server.mjs` takes about 34 MB for each session and keeps the code it started with. `bin/agentify-mcp` takes about 3 MB, and connects its session to one server that all sessions of this checkout share. The first session that opens starts that server, and the first call starts the app if it is down.
 
-In the client's settings, only the command changes. Options such as `--tool-profile` and the environment stay as they are:
-
-| Client | Change |
-|---|---|
-| Claude Code, Codex, agy, OpenCode | The command is `/ABS/PATH/TO/desktop/bin/agentify-mcp` in place of `node`, and `mcp-server.mjs` is removed from the arguments. |
-| agy | Also set `"timeoutSeconds": 7200`. Without it agy 1.6.4 ends any call after 180 seconds, with `mcp-server.mjs` too. |
-| Codex | Keep [`tool_timeout_sec`](#codex). |
-
-For example:
+In the client's settings, the command is `/ABS/PATH/TO/desktop/bin/agentify-mcp` in place of `node`, and `mcp-server.mjs` is removed from the arguments. Options such as `--tool-profile` and the environment stay as they are. For example:
 
 ```bash
 claude mcp add --transport stdio agentify-desktop -- /ABS/PATH/TO/desktop/bin/agentify-mcp --tool-profile core
 codex mcp add agentify-desktop -- /ABS/PATH/TO/desktop/bin/agentify-mcp --tool-profile core
 ```
 
+Each client ends a call that takes too long, such as a wait. The run goes on. To allow two hours, add this to the server's entry in the client's settings file:
+
+| Client | Setting | Limit without it |
+|---|---|---|
+| Claude Code 2.1.358 | `"timeout": 7200000` | 30 minutes |
+| Codex 0.179.0 | [`tool_timeout_sec = 7200`](#codex) | 5 minutes |
+| agy 1.6.4 | `"timeoutSeconds": 7200` | 3 minutes |
+
 - **After every update of the checkout, run `npm run mcp:stop`.** The next call starts the new code, also in sessions that are already open. A call in progress ends with an error that says what to do next, with the run ID where it is known. The run itself goes on.
-- **When the server cannot start,** the client shows the connection as working, with one tool, `agentify_status`. Its description and its reply give the reason. Once the cause is repaired, calling it brings all the tools back in the same session. A wrong start option shows in the same way, and needs a new session.
+- **When the server cannot start,** the client shows the connection as working, with one tool, `agentify_status`. Its description and its reply give the reason. Once the cause is repaired, calling it brings all the tools back in the same session; Codex needs a new one. A wrong start option shows in the same way, and needs a new session.
+- **Codex keeps the tool list a session opened with,** as of 0.179.0. A new or changed tool needs a new session. `mcp_tool_list_changed = true` under `[features]` in its settings makes it follow the list, but Codex marks that feature as under development.
 - **When calls hang,** run `npm run mcp:stop`. It also ends a server that no longer answers.
-- **Files:** each checkout has a folder of its own in `~/.agentify-mcp`, or in `AGENTIFY_MCP_DIR`, which must be a full path. `npm run mcp:stop` needs the same value. `server.log` in it holds tool names, durations and error codes, and no prompts, paths or replies.
+- **Files:** each checkout has a folder of its own in `~/.agentify-mcp`, or in `AGENTIFY_MCP_DIR`, which must be a full path. `npm run mcp:stop` needs the same value. `server.log` in it holds tool names, durations and error codes, and no prompt, path or reply of a client. The server's own errors are there with paths of the checkout, in full if it could not start.
 - **Node.js** need not be on the client's `PATH`. The start script also looks in Homebrew's folder, `/usr/local/bin`, `/usr/bin` and `~/.nvm`. Set `AGENTIFY_MCP_NODE` to a full path to choose one. The file must be called `node`, or the app cannot be started with it.
 - **Linux** needs the full `perl` package, because the base images of Debian 12 and Ubuntu 24.04 lack `JSON::PP`. Without it everything works except the message of a server that cannot start: that reason is then only on stderr, and the client shows a failed connection.
 - **To go back,** restore the old command and start a new session.
