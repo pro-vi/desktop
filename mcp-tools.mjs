@@ -370,7 +370,7 @@ function desktopStatusSummaryText(summary) {
 //   folder     where the caller's relative paths start
 //   signal     aborts when the caller cancels or leaves
 //   connect()  finds or starts the caller's app and returns { request() }
-//   run(id)    says which run this call started or waits for, so that the caller
+//   run(id)    says which run this call started or waits for, so that the client
 //              can be told if the process that serves it ends first
 // A description can be a function of the set of tools the caller can use.
 // finishAfterCancel keeps a call going when its caller cancels or leaves after

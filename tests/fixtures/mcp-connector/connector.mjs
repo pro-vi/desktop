@@ -43,15 +43,17 @@ export const connectorChecks = [
   // --- replies in files ---
   check('a reply in a file arrives although the server died and another started', {
     defects: [
+      ['two servers can choose one name', [[LINK, '`reply-${crypto.randomUUID()}`', "'reply-1'"]], /strictly equal|waited for/],
       ['a start removes every reply file', [[START, '$name =~ /^reply-/ && -M "$dir/$name" > 1', '$name =~ /^reply-/']], /strictly equal/],
-      ['the limit counts characters, not bytes', [[LINK, "    if (line.length <= INLINE_BYTES)", "    if (line.toString('utf8').length <= INLINE_BYTES)"]], /waited for the reply file/]
+      ['the limit counts characters, not bytes', [[LINK, 'if (stopping || line.length <= INLINE_BYTES)', "if (line.toString('utf8').length <= INLINE_BYTES)"]], /waited for the reply file/]
     ]
   }, async (p) => {
     const s = await p.connect();
     const wait = s.call('wait', { gate: 'never' });
     const { id, other } = await replyInFile(p, s, { size: 40_000, of: '资' });
     await p.kill();
-    await other.status();
+    // The next server writes a file as well.
+    assert.equal((await other.result(other.call('big', { size: 100_000 }))).length, 100_000);
     s.child.kill('SIGCONT');
     assert.equal(await s.result(id), '资'.repeat(40_000));
     assert.match(await s.result(wait), STOPPED);
@@ -84,6 +86,16 @@ export const connectorChecks = [
     assert.match(s.stderr, /could not be read to its end/);
   }),
 
+  check('a reply file that can never be opened is given up on', {
+    skip: process.getuid?.() === 0 ? 'every file opens for this user' : false,
+    patches: [[LINK, 'mode: 0o600', 'mode: 0o000']],
+    defects: [['the connector tries for ever', [[CONNECTOR, 'for (1 .. 100) {', 'while (1) {']], /waited for the reply/]]
+  }, async (p) => {
+    const s = await p.connect();
+    assert.match(await s.result(s.call('big', { size: 100_000 })), /reply to this call was lost/);
+    await s.status();
+  }),
+
   check('a reply whose reading fails once goes on by itself, whole', {
     patches: [[CONNECTOR, 'sysread $file, $out, 65536;', '(++$main::reads == 2 ? do { $! = 12; undef } : sysread($file, $out, 65536));']],
     defects: [['it waits until someone else speaks',
@@ -103,7 +115,7 @@ export const connectorChecks = [
   }),
 
   check('a client that leaves leaves no reply file', {
-    defects: [['the server does not remove them', [[LINK, '    if (!stopping) for (const file of unfetched) fs.rmSync(file, { force: true });\n', '']], /waited for the file to go/]]
+    defects: [['the server does not remove them', [[LINK, '    if (!stopping) for (const file of unfetched) fs.rm(file, () => {});\n', '']], /waited for the file to go/]]
   }, async (p) => {
     const s = await p.connect();
     await replyInFile(p, s);
@@ -113,7 +125,7 @@ export const connectorChecks = [
 
   check('the connector is within 1.5 MB of its first size after a reply of 10 MB', {
     defects: [['large replies go in frames',
-      [[LINK, '    if (line.length <= INLINE_BYTES) return { out: line };\n', '    if (line) return { out: line };\n']], /waited for the connector to shrink/]]
+      [[LINK, '    if (stopping || line.length <= INLINE_BYTES) return { out: line };\n', '    if (line) return { out: line };\n']], /waited for the connector to shrink/]]
   }, async (p) => {
     const s = await p.connect();
     await s.status();
@@ -133,6 +145,17 @@ export const connectorChecks = [
     assert.deepEqual(s.broken, []);
   }),
 
+  check('a server that takes more than it was sent ends the connector, which says so', {
+    patches: [[LINK, '[`take=${take}`]', '[`take=${take + 1}`]']],
+    defects: [['the connector believes it', [[CONNECTOR, "quit('the server took more than it was sent') if $n > $sent;", '']], /waited for the connector to end/]]
+  }, async (p) => {
+    const s = p.session();
+    s.ask('ping');
+    await until('the connector to end', () => s.code !== undefined);
+    await s.closed;
+    assert.match(s.stderr, /took more than it was sent/);
+  }),
+
   check('a line the connector cannot read ends it, and it says so', {
     patches: [[LINK, "    const frame = Buffer.concat([Buffer.from(`${head", "    const frame = Buffer.concat([Buffer.from(`What?\\n${head"]],
     defects: [['the connector goes on', [[CONNECTOR, "or quit('the server sent something this helper cannot read');", 'or return 1;']], /waited for the connector to end/]]
@@ -145,7 +168,7 @@ export const connectorChecks = [
     assert.deepEqual(s.got, []);
   }),
 
-  // macOS writes a long string to a Unix socket in pieces of 64 KB and, when a
+  // macOS 26 writes a long string to a Unix socket in pieces of 64 KB and, when a
   // later piece finds no buffer space, reports only that error. That shortage
   // cannot be caused here, so this copy's first long write meets it.
   check('a long hello is sent once although buffer space runs out in the middle', {
@@ -166,7 +189,7 @@ export const connectorChecks = [
     const env = Object.fromEntries(['A', 'B', 'C'].map((name) => [`AGENTIFY_${name}`, name.repeat(100_000)]));
     const s = await p.connect({ env });
     await s.status();
-    assert.deepEqual(p.events('opened').map((row) => row.env.sort()), [['AGENTIFY_A', 'AGENTIFY_B', 'AGENTIFY_C', 'AGENTIFY_MCP_DIR']]);
+    assert.deepEqual(p.events('opened').map((row) => row.env.sort()), [['AGENTIFY_A', 'AGENTIFY_B', 'AGENTIFY_C', 'AGENTIFY_DESKTOP_STATE_DIR', 'AGENTIFY_MCP_DIR']]);
   }),
 
   // --- what it needs from the system ---
@@ -200,6 +223,39 @@ export const connectorChecks = [
     endLimit(p);
     assert.ok((await s.reply(id)).result);
     await until('the script to end', () => !alive(script));
+  }),
+
+  check('the limit of a start script does not count for a server', {
+    patches: [LIMIT_ON_REQUEST],
+    defects: [['the connector still counts after the script has answered', [[CONNECTOR, '  undef $script;\n', ''], [CONNECTOR, LIMIT, 'if (!length $out && time > $until)'], [CONNECTOR, '$script ? 1 : undef', '1']], /did not match|strictly equal/]]
+  }, async (p) => {
+    const s = await p.connect();
+    const id = s.call('wait', { gate: 'a' });
+    await until('the call', () => p.calls('wait') === 1);
+    endLimit(p);
+    await sleep(2_500);    // a connector that counts looks once a second
+    p.open('a');
+    assert.equal(await s.result(id), 'waited for a');
+  }),
+
+  check('restarts between calls never add up to a server that ends too soon', {
+    defects: [['a take does not start the count again', [[CONNECTOR, '$closed = $refused = $useless = 0 if $n;', '$refused = $useless = 0 if $n;']], /closed the connection 3 times/]]
+  }, async (p) => {
+    const s = await p.connect();
+    for (let i = 0; i < 4; i += 1) {
+      await p.kill();
+      assert.match(await s.result(s.call('agentify_status')), /^\{/);
+    }
+  }),
+
+  check('a link to the connector finds the start script beside the real file', {
+    defects: [['it looks beside the link', [[CONNECTOR, 'while (defined(my $to = readlink $self))', 'while (0 && defined(my $to = readlink $self))']], /ended with/]]
+  }, async (p) => {
+    const [near, far] = ['near', 'far'].map((name) => path.join(p.top, name));
+    fs.symlinkSync(path.join('co', CONNECTOR), near);
+    fs.symlinkSync(near, far);
+    await p.connect({ command: far });
+    assert.equal(p.boots, 1);
   }),
 
   // A process ID that is no longer the script's can belong to another program.
@@ -321,7 +377,7 @@ export const connectorChecks = [
     assert.equal(s.stderr.length, 512);
     assert.match(s.stderr, /^agentify-mcp: /);
     // As of macOS 26, select calls a pipe with 520 bytes left writable, and a
-    // longer write then waits. Linux wants a whole free page.
+    // longer write then waits. Linux 7 wants a whole free page.
     const t = p.session({ command, stdio: ['pipe', 'pipe', fullPipe(p, 520)] });
     t.ask('ping');
     await until('the connector to end', () => t.code !== undefined);

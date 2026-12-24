@@ -20,8 +20,9 @@ const DRAIN_MS = 5_000;
 
 const folder = process.argv[2];
 
-// The log holds no option, path, token or reply: the start script can show a
-// line of it to any client. A log that cannot be written must not end the server.
+// The log holds nothing of a client's, no option, path, token or reply: the
+// start script can show a line of it to any other. A log that cannot be written
+// must not end the server.
 function log(text) {
   try { fs.writeSync(2, `${new Date().toISOString()} ${text}\n`); } catch {}
 }
@@ -38,7 +39,7 @@ function holdsLock() {
 }
 
 if (!folder || !holdsLock()) {
-  console.error('Error: start this server through bin/agentify-mcp, which holds the lock that keeps it the only one.');
+  console.error('Error: start this server through bin/agentify-mcp. Its start script hands over the lock that keeps it the only one.');
   process.exit(1);
 }
 
@@ -102,8 +103,18 @@ function open(client, onRun) {
   }
 }
 
+// The start script gives up on a server that refuses its client only when the
+// time of the lock file says that it accepted nobody lately.
+function acceptedNow() {
+  const now = new Date();
+  try {
+    fs.futimesSync(LOCK, now, now);
+  } catch {}
+}
+
 const connections = new Set();
 const listener = net.createServer((socket) => {
+  acceptedNow();
   const connection = serveConnector(socket, { folder, open, log });
   connections.add(connection);
   void connection.ended.then(() => connections.delete(connection));
@@ -114,9 +125,14 @@ async function stop(why) {
   if (stopping) return;
   stopping = true;
   log(`stopping: ${why}, ${connections.size} connections`);
-  listener.close();
-  sayInLock(`stopping ${process.pid}`);    // nobody is sent here any more
   setTimeout(() => process.exit(0), DRAIN_MS);
+  listener.close();
+  // So that nobody is sent here any more. A full disk must not keep the server from ending.
+  try {
+    sayInLock(`stopping ${process.pid}`);
+  } catch (error) {
+    log(`its lock file could not be written: ${error.code}`);
+  }
   // In this order: once a connection sends nothing more, its connector reports
   // the calls that are open, and none of them may then reach the app.
   const ended = [...connections].map((connection) => connection.stop());

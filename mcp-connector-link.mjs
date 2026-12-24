@@ -14,16 +14,14 @@ import { InitializeRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 // earlier never acted, and one that dies later is never sent the call again. A
 // request that can be repeated is taken in the same frame as its answer.
 
-// Options and variables fit in 1 MB on macOS and 2 MB on Linux.
+// Options and variables fit in 1 MB on macOS 26, and in 2 MB on Linux 7 with its
+// usual stack size.
 const HELLO_LIMIT = 4_000_000;
 const HELLO_MS = 10_000;
-// A longer line goes through a file, because a connector never gives the memory
-// of a long string back.
+// A longer line goes through a file, because Perl 5.34 never gives the memory of a
+// long string back, and a connector lives as long as its session.
 const INLINE_BYTES = 65_536;
 const CAPABILITIES_LIMIT = 65_536;
-// A process ID can come back while an old reply file is still wanted.
-const BOOT = crypto.randomUUID().slice(0, 8);
-let filesWritten = 0;
 
 const REPLY_LOST = 'The reply to this call was lost: its file could not be opened. The call itself was finished.';
 
@@ -109,8 +107,9 @@ function readMessage(line) {
 // client received last.
 const NOTHING_KNOWN = { folder: '', initialize: null, initialized: false, tools: null };
 
-// A note can come from other code. The SDK gives no answer to an initialize it
-// cannot read, and waiting for one would hold up the session for ever.
+// A note can come from other code. SDK 1.32.3 gives no answer to an initialize
+// whose params are not an object, and waiting for one would hold up the session
+// for ever.
 function readNote(text) {
   const note = JSON.parse(text || '{}');
   if (note?.initialize) InitializeRequestSchema.parse({ method: 'initialize', params: note.initialize });
@@ -144,12 +143,12 @@ export function serveConnector(socket, { folder, open, log }) {
   let stopping = false;
 
   // Ends the SDK's hold on this client when the socket closes: the SDK then
-  // aborts the client's calls. Its own stdio transport ignores the end of its input.
+  // aborts the client's calls. The stdio transport of SDK 1.32.3 ignores the end of its input.
   const transport = { start: async () => {}, close: async () => { socket.destroy(); }, send };
   const ended = new Promise((resolve) => socket.on('close', resolve)).then(() => {
     transport.onclose?.();
     // A connector that is still there can want its reply after a stop.
-    if (!stopping) for (const file of unfetched) fs.rmSync(file, { force: true });
+    if (!stopping) for (const file of unfetched) fs.rm(file, () => {});
   });
   socket.on('error', () => {});    // it closes as well
 
@@ -169,13 +168,14 @@ export function serveConnector(socket, { folder, open, log }) {
   }
 
   // The part of a frame that prints a line. `lost` is printed if its file is gone.
+  // Once stopping, no frame is sent, so nobody would remove a file.
   function printed(line, lost) {
-    if (line.length <= INLINE_BYTES) return { out: line };
-    const file = path.join(folder, `reply-${BOOT}-${++filesWritten}`);
+    if (stopping || line.length <= INLINE_BYTES) return { out: line };
+    const file = path.join(folder, `reply-${crypto.randomUUID()}`);
     try {
       fs.writeFileSync(file, line, { mode: 0o600, flag: 'wx' });
     } catch (error) {
-      fs.rmSync(file, { force: true });
+      fs.rm(file, () => {});
       log(`a reply file could not be written: ${error.code}`);
       return { out: line };
     }
@@ -297,8 +297,9 @@ export function serveConnector(socket, { folder, open, log }) {
     log(`a connection ended: ${error.code ?? error.name}`);
   }).finally(async () => {
     if (!stopping) return socket.destroy();
-    // What this process has written still arrives, however slow the client. The
-    // connector keeps what is left of its input, and closes once that is read.
+    // What this process has written still arrives, however slow the client: the
+    // connector reads all of it, then closes. What it still sends is thrown away
+    // here, because it kept a copy for the next server.
     await source.return();
     socket.resume();
   });

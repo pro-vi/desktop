@@ -35,7 +35,7 @@ it('both Perl files can be run, and compile without a warning', { skip: process.
   assert.deepEqual(connector.match(/^\s*(use|require)\b.*$/gm), ['use strict;']);
 });
 
-// It names a version that the client then uses with the next server.
+// The stand-in names a version that the client then uses with the next server.
 it('the stand-in agrees only to protocol versions that servers know', () => {
   const source = fs.readFileSync(path.join(import.meta.dirname, '..', START), 'utf8');
   const versions = /=~ \/\^\((\d{4}[\d|-]+)\)\\z\//.exec(source)[1].split('|');

@@ -9,7 +9,7 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import { check } from './check.mjs';
-import { alive, environmentOf, groupOf, LINK, NO_NODE, patience, pause, SERVER, START, STOPPED, TOOLS, TOOL_SERVER, until } from './checkout.mjs';
+import { alive, CONNECTOR, environmentOf, groupOf, LINK, NO_NODE, patience, pause, SERVER, START, STOPPED, TOOLS, TOOL_SERVER, until } from './checkout.mjs';
 
 const BROKEN = 'const = 1;\n';
 const ALL_TOOLS = /no reason, but \d\d tools/;
@@ -24,9 +24,17 @@ function silentNode(p) {
   return { PATH: [dir, `${dir}/`, `${dir}/.`, `${dir}//`, process.env.PATH].join(':') };
 }
 
-// A process that holds the lock file. `code` runs in Perl once it does.
-async function holdLock(p, how, code, ...args) {
-  const holder = spawn('/usr/bin/perl', ['-e', `my $f = shift; open my $l, $ARGV[0] ? "+>>" : "<", $f; flock $l, ${how} or die; $| = 1; ${code}`, path.join(p.folder, 'lock'), ...args]);
+// A PATH whose first node is this script. The one that runs this check comes after it.
+function nodeThat(p, name, script) {
+  const dir = path.join(p.top, name);
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, 'node'), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+  return [dir, path.dirname(process.execPath), '/usr/bin', '/bin'].join(':');
+}
+
+// A process that holds one of the two lock files. `code` runs in Perl once it does.
+async function holdLock(p, name, how, code, ...args) {
+  const holder = spawn('/usr/bin/perl', ['-e', `my $f = shift; open my $l, $ARGV[0] ? "+>>" : "<", $f; flock $l, ${how} or die; $| = 1; ${code}`, path.join(p.folder, name), ...args]);
   p.others.add(holder.pid);
   await once(holder.stdout, 'data');
 }
@@ -109,6 +117,42 @@ export const startChecks = [
     assert.ok(alive(p.server));
   }),
 
+  check('the server is no part of its first client\'s terminal session', {
+    defects: [['it stays in the process group of the script that started it', [[START, '  POSIX::setsid();\n', '']], /strictly equal/]]
+  }, async (p) => {
+    await p.connect();
+    assert.equal(groupOf(p.server), String(p.server));
+  }),
+
+  // A server outlives an update of the checkout. The start script of the update
+  // finds it by these names.
+  check('the folder and the names in it are the ones a running server has', {
+    defects: [['the folder is named in another way', [[START, 'substr($name, 0, 30)', 'substr($name, 0, 1)']], /strictly equal/]]
+  }, async (p) => {
+    await p.connect();
+    // FNV-1a, 64 bits, of the path
+    const hash = [...Buffer.from(p.root)].reduce((h, byte) => BigInt.asUintN(64, (h ^ BigInt(byte)) * 0x100000001b3n), 0xcbf29ce484222325n);
+    const [folder] = fs.readdirSync(p.base);
+    assert.equal(folder, `co-${hash.toString(16).padStart(16, '0')}`);
+    const pid = fs.readFileSync(path.join(p.base, folder, 'lock'), 'utf8');
+    assert.match(pid, /^\d+$/);
+    assert.ok(fs.statSync(path.join(p.base, folder, `${pid}.sock`)).isSocket());
+  }),
+
+  check('a start removes reply files that are more than a day old', {
+    defects: [['they stay', [[START, 'if $name =~ /\\.sock\\z/ || $old_reply;', 'if $name =~ /\\.sock\\z/;']], /deep-equal/]]
+  }, async (p) => {
+    const s = await p.connect();
+    for (const [name, hours] of [['reply-old', 25], ['reply-new', 23]]) {
+      const then = new Date(Date.now() - hours * 3_600_000);
+      fs.writeFileSync(path.join(p.folder, name), '');
+      fs.utimesSync(path.join(p.folder, name), then, then);
+    }
+    await p.kill();
+    await s.status();
+    assert.deepEqual(p.replyFiles, ['reply-new']);
+  }),
+
   check('two checkouts of one name have two servers', {
     defects: [['the folder does not depend on the checkout', [[START, "return sprintf '%016x', $hash;", "return '0123456789abcdef';"]], /deep-equal|strictly/]]
   }, async (p, more) => {
@@ -182,10 +226,18 @@ export const startChecks = [
     await s.status();
   }),
 
+  check('a reply arrives although its file can be neither written nor removed', {
+    patches: [[LINK, '      fs.writeFileSync(file, line, {', '      fs.mkdirSync(file);\n      fs.writeFileSync(file, line, {']],
+    defects: [['the failed removal is an error', [[LINK, 'fs.rm(file, () => {});\n      log(', 'fs.rmSync(file);\n      log(']], /waited for the reply/]]
+  }, async (p) => {
+    const s = await p.connect();
+    assert.equal((await s.result(s.call('big', { size: 100_000 }))).length, 100_000);
+  }),
+
   check('a server whose log and reply files cannot be written goes on', {
     defects: [
       ['a failed log line is an error', [[SERVER, "  try { fs.writeSync(2, `${new Date().toISOString()} ${text}\\n`); } catch {}\n", "  fs.writeSync(2, `${new Date().toISOString()} ${text}\\n`);\n"]], /strictly equal|waited|not valid JSON|refused/],
-      ['a failed reply file is an error', [[LINK, "      fs.rmSync(file, { force: true });\n      log(`a reply file could not be written: ${error.code}`);\n      return { out: line };\n", '      throw error;\n']], /waited for the reply/]
+      ['a failed reply file is an error', [[LINK, "      fs.rm(file, () => {});\n      log(`a reply file could not be written: ${error.code}`);\n      return { out: line };\n", '      throw error;\n']], /waited for the reply/]
     ]
   }, async (p) => {
     // No file may grow past a limit, and the log is almost there. Shells differ
@@ -222,11 +274,47 @@ export const startChecks = [
     assert.deepEqual(sessions.flatMap((s) => s.broken), []);
   }),
 
+  check('the reason is that of the latest start', {
+    defects: [['the first error in the log counts', [[START, '      undef $error;\n', '']], /waited for the later reason/]]
+  }, async (p) => {
+    p.replace(SERVER, BROKEN);
+    const s = p.session();
+    await s.open();
+    assert.match(await s.reason(), /SyntaxError/);
+    p.replace(SERVER, "throw new RangeError('another fault');\n");
+    await until('the later reason', async () => (await sleep(1_100), /RangeError: another fault/.test(await s.reason())));
+  }),
+
+  check('those who wait for a start that hangs hear so', {
+    limits: { START_LIMIT: 8 },
+    defects: [['they wait for ever', [[START, 'within($until - time, ', 'within(3_600, ']], /waited for the reply/]]
+  }, async (p) => {
+    p.replace(SERVER, 'setInterval(() => {}, 1000);\n');
+    const first = p.session();
+    first.ask('ping');
+    await pause(Number(await until('the start script', () => p.folder && /^starting \d+$/.test(p.text('lock')) && p.text('starting'))));
+    const s = p.session();
+    await s.open();
+    assert.match(await s.reason(), /has been starting it for 8 seconds/);
+  }),
+
+  check('a lock on a start that is never let go is given up on', {
+    limits: { START_LIMIT: 2 },
+    defects: [['only a sleep that is too long counts', [[START, 'if (!$woken || time > $until) {', 'if (!$woken) {']], /waited for the reply/]]
+  }, async (p) => {
+    await p.stop();    // which makes the folder
+    // As a script does that was woken, then suspended.
+    await holdLock(p, 'starting', 1, 'print "held\\n"; sleep 600', 'make the file');
+    const s = p.session();
+    await s.open();
+    assert.match(await s.reason(), /has been starting it for 2 seconds/);
+  }),
+
   check('a script that talks to its client holds up nobody', {
     patches: [STAYS],
     limits: { START_LIMIT: 20 },
     defects: [['it keeps the lock while it talks',
-      [[START, '    close $starting;    # at once', '    # at once'], [START, '  for my $held ($lock, $starting) {\n    close $held if $held;\n  }\n', '']], /did not match|waited/]]
+      [[START, '    close $starting;    # the next', '    # the next'], [START, '  for my $held ($lock, $starting) {\n    close $held if $held;\n  }\n', '']], /did not match|waited/]]
   }, async (p) => {
     p.replace(SERVER, BROKEN);
     const [a, b] = [p.session(), p.session()];
@@ -261,6 +349,41 @@ export const startChecks = [
     assert.ok(fs.readFileSync(used, 'utf8').length > before, 'another node was used');
   }),
 
+  check('a node that is too old is passed over', {
+    defects: [['any version will do', [[START, 'use constant OLDEST_NODE => 20;', 'use constant OLDEST_NODE => 1;']], /did not match|ended with|no reason/]]
+  }, async (p) => {
+    const PATH = nodeThat(p, 'old', 'echo v19.9.0');
+    const s = p.session({ env: { PATH } });
+    await s.open();
+    await s.status();
+  }),
+
+  check('of the nodes that nvm installed the newest is taken', {
+    // The usual places may hold one here.
+    patches: [[START, "('/opt/homebrew/bin/node', '/usr/local/bin/node', '/usr/bin/node')", '()']],
+    defects: [['they are sorted as text', [[START, 'version->parse($b) <=> version->parse($a)', '$b cmp $a']], /strictly equal/]]
+  }, async (p) => {
+    for (const version of ['v9.11.2', 'v24.2.0', 'v24.14.0', 'system']) {
+      const bin = path.join(p.top, '.nvm/versions/node', version, 'bin');
+      fs.mkdirSync(bin, { recursive: true });
+      fs.writeFileSync(path.join(bin, 'node'), `#!/bin/sh\necho ${version} >> ${p.top}/used\nexec ${process.execPath} "$@"\n`, { mode: 0o755 });
+    }
+    await p.connect({ env: { HOME: p.top, PATH: '/usr/bin:/bin' } });
+    assert.equal(fs.readFileSync(path.join(p.top, 'used'), 'utf8').split('\n')[0], 'v24.14.0');
+  }),
+
+  check('a remembered node that no longer runs is asked again', {
+    defects: [['it is chosen for ever', [[START, 'unlink "$dir/node" if', '0 if']], /waited for the session to recover/]]
+  }, async (p) => {
+    // An update of a library can break a program whose own file stays the same.
+    const PATH = nodeThat(p, 'broken', `[ -e ${p.top}/break ] && kill -ABRT $$\nexec ${process.execPath} "$@"`);
+    const s = await p.connect({ env: { PATH } });
+    fs.writeFileSync(path.join(p.top, 'break'), '');
+    await p.kill();
+    assert.match(await s.result(s.call('agentify_status')), /ended with signal/);
+    await s.recovered();
+  }),
+
   check('a node that never answers holds up nobody else', {
     // The first client's search outlasts the check.
     limits: { NODE_ANSWER_LIMIT: 3_600, NODE_SEARCH_LIMIT: 3_600 },
@@ -277,7 +400,7 @@ export const startChecks = [
 
   check('four entries of a PATH with a node that never answers hold up their own client for a limited time', {
     limits: { NODE_ANSWER_LIMIT: 2, NODE_SEARCH_LIMIT: 4 },
-    defects: [['one is given for ever', [[START, 'my $until = time + NODE_ANSWER_LIMIT;', 'my $until = time + 3_600;']], /waited for the reply/]]
+    defects: [['one is given for ever', [[START, 'within(NODE_ANSWER_LIMIT, ', 'within(3_600, ']], /waited for the reply/]]
   }, async (p) => {
     const s = p.session({ env: silentNode(p) });
     await s.open();
@@ -324,6 +447,14 @@ export const startChecks = [
     }
   }),
 
+  check('a folder whose path is too long for a socket is a reason', {
+    defects: [['it is not looked at', [[START, 'if length $own > LONGEST_FOLDER;', 'if 0;']], /did not match|waited/]]
+  }, async (p) => {
+    const s = p.session({ env: { AGENTIFY_MCP_DIR: path.join(p.top, 'x'.repeat(80)) } });
+    await s.open();
+    assert.match(await s.reason(), /is too long for a socket/);
+  }),
+
   check('a server folder that is not a full path is a reason', {
     defects: [['it is not looked at', [[START, 'unless $base =~ m{^/};', 'if 0;']], /did not match/]]
   }, async (p) => {
@@ -356,8 +487,28 @@ export const startChecks = [
     assert.match(await s.reason(), /closed the connection 3 times before it took a message/);
   }),
 
+  // More clients at once than the system lets wait for a socket.
+  check('a server that accepts others is not given up on by a client that is refused', {
+    patches: [[CONNECTOR, 'if (connect($conn, $address))', 'if (!($ENV{REFUSED}-- > 0) && connect($conn, $address))']],
+    defects: [
+      ['refusals alone count', [[START, ' && time - $accepted > ACCEPT_LIMIT', '']], /accepts no connection|did not match/],
+      ['the server does not say when it accepted a client', [[SERVER, '    fs.futimesSync(LOCK, now, now);\n', '']], /accepts no connection|did not match/]
+    ]
+  }, async (p) => {
+    const s = await p.connect({ env: { REFUSED: '0' } });
+    // The time that the start of this server left in the file is long ago.
+    const long_ago = new Date(Date.now() - 3_600_000);
+    fs.utimesSync(path.join(p.folder, 'lock'), long_ago, long_ago);
+    await p.connect({ env: { REFUSED: '0' } });
+    const late = await p.connect({ env: { REFUSED: '12' } });
+    assert.match(await late.result(late.call('agentify_status')), /^\{/);
+    await s.status();
+    assert.equal(p.boots, 1);
+  }),
+
   check('a server that lost its socket file is reported, and keeps the clients it has', {
-    defects: [['refused is not looked at', [[START, 'if ($refused >= REFUSED_LIMIT) {', 'if (0) {']], /waited for the reply/]]
+    limits: { ACCEPT_LIMIT: 1 },
+    defects: [['refused is not looked at', [[START, 'if ($refused >= REFUSED_LIMIT && ', 'if (0 && ']], /waited for the reply/]]
   }, async (p) => {
     const s = await p.connect();
     fs.rmSync(path.join(p.folder, `${p.server}.sock`));
@@ -429,6 +580,29 @@ export const startChecks = [
     assert.equal(s.got.length, 3);
   }),
 
+  check('the stand-in accepts a client with a very long opening', {
+    defects: [['it takes any long line for a call', [[START, '^\\{"method":"tools\\/call",.*"jsonrpc"', '"jsonrpc"']], /strictly equal/]]
+  }, async (p) => {
+    const s = p.session({ env: NO_NODE });
+    const clientInfo = { name: 'check', version: '0', icons: [{ src: 'y'.repeat(300_000) }] };
+    const params = { protocolVersion: '2025-06-18', capabilities: {}, clientInfo };
+    // The order of the fields is that of the client in the SDK.
+    await s.send(`${JSON.stringify({ method: 'initialize', params, jsonrpc: '2.0', id: 1 })}\n`);
+    assert.equal((await s.reply(1)).result?.protocolVersion, '2025-06-18');
+  }),
+
+  check('a client without HOME gets the server folder of its user', {
+    // The user's real home folder is not touched here.
+    patches: [[START, '(getpwuid($>))[7]', '$ENV{HOME_OF_USER}']],
+    defects: [['the folder is looked for at the top of the disk', [[START, ' // $ENV{HOME_OF_USER}', '']], /waited|No such file|did not start/]]
+  }, async (p) => {
+    const home = path.join(p.top, 'home');
+    fs.mkdirSync(home);
+    const s = await p.connect({ env: { HOME: undefined, AGENTIFY_MCP_DIR: undefined, HOME_OF_USER: home } });
+    assert.equal((await s.tools()).length > 1, true, 'the shared server did not start');
+    assert.equal(fs.readdirSync(path.join(home, '.agentify-mcp')).length, 1);
+  }),
+
   check('a Perl without JSON::PP leaves the reason on stderr, and says what is missing', {
     patches: [[START, 'require JSON::PP;', 'require JSON::PP::NotInstalled;']],
     defects: [['it does not say it', [[START, ' This Perl has no JSON::PP, so its client cannot be told. Install the full perl package.', '']], /did not match/]]
@@ -490,7 +664,7 @@ export const startChecks = [
     await p.connect();
     await p.kill();
     const [old, next] = [sleeper(p), sleeper(p)];
-    await holdLock(p, 6, `my ($old, $next) = @ARGV; $SIG{TERM} = "IGNORE"; truncate $l, 0; syswrite $l, $old; print "held\\n";
+    await holdLock(p, 'lock', 6, `my ($old, $next) = @ARGV; $SIG{TERM} = "IGNORE"; truncate $l, 0; syswrite $l, $old; print "held\\n";
       select undef, undef, undef, 0.1 while kill 0, $old; truncate $l, 0; syswrite $l, $next; sleep 600`, String(old), String(next));
     assert.match(await p.stop(), new RegExp(`process ${old} with SIGTERM\\)`));
     assert.ok(alive(next));
@@ -498,15 +672,29 @@ export const startChecks = [
 
   check('stop signals nobody when no server holds the lock', {
     defects: [['it asks for the lock as a server would',
-      [[START, 'return if flock $look, LOCK_SH | LOCK_NB;\n  my $pid;', 'return if flock $look, LOCK_EX | LOCK_NB;\n  my $pid;']], /did not match/]]
+      [[START, '|| flock $look, LOCK_SH', '|| flock $look, LOCK_EX']], /did not match/]]
   }, async (p) => {
     await p.connect();
     await p.kill();
     const stranger = sleeper(p);
     fs.writeFileSync(path.join(p.folder, 'lock'), String(stranger));
-    await holdLock(p, 1, 'print "held\\n"; sleep 600');    // a look, as every session takes one
+    await holdLock(p, 'lock', 1, 'print "held\\n"; sleep 600');    // a look, as every session takes one
     assert.match(await p.stop(), /No shared Agentify MCP server is running/);
     assert.ok(alive(stranger));
+  }),
+
+  check('stop waits for a server that is ending and no longer names itself', {
+    limits: { STOP_LIMIT: 3 },
+    defects: [['it looks at the lock only after a signal', [[START, 'if ($replaced || flock $look', 'if ($sent && flock $look']], /did not match/]]
+  }, async (p) => {
+    await p.connect();
+    await p.kill();
+    const end = path.join(p.top, 'end');
+    await holdLock(p, 'lock', 6, 'truncate $l, 0; print "held\\n"; select undef, undef, undef, 0.1 until -e $ARGV[0]', end);
+    const said = p.stop();
+    await sleep(1_000);    // so that stop finds the lock held
+    fs.writeFileSync(end, '');
+    assert.match(await said, /No shared Agentify MCP server is running/);
   }),
 
   check('stop ends a server, also without a socket file', {

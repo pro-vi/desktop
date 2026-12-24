@@ -79,6 +79,10 @@ tool('stops_server', {}, () => {
 tool('throws', { text: z.string() }, (args) => new Promise(() => {
   setTimeout(() => { throw new TypeError(`bad ${args.text}`); }, 1);
 }));
+tool('rejects', {}, () => {
+  void Promise.reject(new TypeError('private words'));
+  return text('');
+});
 tool('memory', {}, () => {
   v8.setFlagsFromString('--expose-gc');
   vm.runInNewContext('gc')();

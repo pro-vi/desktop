@@ -81,7 +81,7 @@ export function createToolServer(client, { stop, onRun, onCall } = {}) {
         });
         return {
           request: async ({ signal: requestLimit, ...request }) => {
-            // The caller is being told that the call ended: it must send nothing more.
+            // The client is being told that the call ended, so nothing more may be sent.
             stop?.throwIfAborted();
             signal.throwIfAborted();
             if (tool.finishAfterCancel) signal = new AbortController().signal;

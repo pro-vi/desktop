@@ -307,8 +307,8 @@ export const callChecks = [
     const opened = (option) => p.events('opened').find((row) => row.argv[0] === option);
     assert.deepEqual(opened('--tool-profile').argv, ['--tool-profile', 'small']);
     assert.deepEqual(opened('--show-tabs').argv, ['--show-tabs', 'a\nb']);
-    assert.deepEqual(opened('--tool-profile').env.sort(), ['AGENTIFY_MCP_DIR', 'AGENTIFY_X']);
-    assert.deepEqual(opened('--show-tabs').env.sort(), ['AGENTIFY_MCP_DIR', 'AGENTIFY_Y']);
+    assert.deepEqual(opened('--tool-profile').env.sort(), ['AGENTIFY_DESKTOP_STATE_DIR', 'AGENTIFY_MCP_DIR', 'AGENTIFY_X']);
+    assert.deepEqual(opened('--show-tabs').env.sort(), ['AGENTIFY_DESKTOP_STATE_DIR', 'AGENTIFY_MCP_DIR', 'AGENTIFY_Y']);
     assert.equal(p.boots, 1);
   }),
 
@@ -401,7 +401,7 @@ export const callChecks = [
 
   check('a client that reads nothing holds up nobody, and its replies do not stay in the server', {
     defects: [['replies stay in frames, and the server does not wait for the take',
-      [[LINK, '    if (line.length <= INLINE_BYTES) return { out: line };\n', '    if (line) return { out: line };\n'], NOT_WAITING], /the server holds/]]
+      [[LINK, '    if (stopping || line.length <= INLINE_BYTES) return { out: line };\n', '    if (line) return { out: line };\n'], NOT_WAITING], /the server holds/]]
   }, async (p) => {
     const slow = await p.connect();
     const other = await p.connect();
@@ -417,7 +417,7 @@ export const callChecks = [
   }),
 
   check('interrupted reads and writes, and a passing lack of buffer space, lose nothing', {
-    // Signals without a handler interrupt nothing on macOS, so every third call
+    // Signals without a handler interrupt nothing on macOS 26, so every third call
     // here is made to report an interruption, or that there is no buffer space.
     patches: [
       'syswrite STDOUT, $out, 65536;', 'sysread STDIN, $queue, 65536, length $queue;', 'sysread $conn, $in, 65536, length $in;',
@@ -448,7 +448,7 @@ export const callChecks = [
     limits: { DRAIN_MS: 3_000 },
     defects: [
       ['a stop has no limit', [[SERVER, '  setTimeout(() => process.exit(0), DRAIN_MS);\n', '']], /waited for the server to end/],
-      ['the lock does not say that the server is stopping', [[SERVER, "  sayInLock(`stopping ${process.pid}`);    // nobody is sent here any more\n", '']], /strictly equal/]
+      ['the lock does not say that the server is stopping', [[SERVER, "    sayInLock(`stopping ${process.pid}`);\n", '']], /strictly equal/]
     ]
   }, async (p) => {
     const s = await p.connect();
@@ -458,6 +458,37 @@ export const callChecks = [
     s.output.resume();
     const texts = await Promise.all(ids.map((id) => s.result(id)));
     assert.ok(texts.some((text) => STOPPED.test(text)), 'nothing was left to wait for, so this check shows nothing');
+  }),
+
+  check('a stop ends the server also when its lock file cannot be written', {
+    patches: [[SERVER, '  fs.writeSync(LOCK, text);\n', "  if (text.startsWith('stopping')) throw Object.assign(new Error('full'), { code: 'ENOSPC' });\n  fs.writeSync(LOCK, text);\n"]],
+    defects: [['the failed write ends the stop instead', [[SERVER, '    log(`its lock file could not be written: ${error.code}`);\n', '    throw error;\n']], /waited for the server to end/]]
+  }, async (p) => {
+    const s = await p.connect();
+    await p.kill('SIGTERM');
+    assert.match(p.text('server.log'), /its lock file could not be written: ENOSPC/);
+    await s.status();
+    assert.equal(p.boots, 2);
+  }),
+
+  check('a large reply that gets ready during a stop leaves no file', {
+    defects: [['it is written all the same', [[LINK, 'if (stopping || line.length <= INLINE_BYTES)', 'if (line.length <= INLINE_BYTES)']], /deep-equal/]]
+  }, async (p) => {
+    const s = await p.connect();
+    const id = s.call('big', { size: 100_000, gate: 'late' });
+    await until('the call', () => p.calls('big') === 1);
+    // The server waits for a connector that is paused, so the reply is in time.
+    await pause(s.child.pid);
+    const pid = p.server;
+    process.kill(pid, 'SIGTERM');
+    await until('the lock to say so', () => p.text('lock') === `stopping ${pid}`);
+    p.open('late');
+    await until('the call to end', () => /^\S+ big \d+ ms$/m.test(p.text('server.log')));
+    assert.ok(alive(pid), 'the server did not wait, so this check shows nothing');
+    s.child.kill('SIGCONT');
+    assert.match(await s.result(id), STOPPED);
+    await until('the server to end', () => !alive(pid));
+    assert.deepEqual(p.replyFiles, []);
   }),
 
   check('a server that is stopping runs nothing more', {
@@ -509,6 +540,20 @@ export const callChecks = [
     const ids = Array.from({ length: 100 }, () => s.call('length', { text: 'y'.repeat(30_000) }));
     await until('the server to end', () => !alive(pid));
     assert.equal(await s.result(ids.at(-1)), '30000');
+  }),
+
+  check('a rejection that nobody handles ends no call', {
+    defects: [['it ends the server', [[SERVER, "process.on('unhandledRejection', (error) => log(`a rejection was not handled\\n${describe(error)}`));\n", '']], /did not match|strictly equal/]]
+  }, async (p) => {
+    const [s, other] = await Promise.all([p.connect(), p.connect()]);
+    const id = s.call('wait', { gate: 'a' });
+    await until('the call', () => p.calls('wait') === 1);
+    await other.result(other.call('rejects'));
+    await other.status();
+    p.open('a');
+    assert.equal(await s.result(id), 'waited for a');
+    assert.match(p.text('server.log'), /a rejection was not handled\nTypeError/);
+    assert.doesNotMatch(p.text('server.log'), /private words/);
   }),
 
   check('an exception ends the server, and the log does not quote it', {

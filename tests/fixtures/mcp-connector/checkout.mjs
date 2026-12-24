@@ -2,11 +2,12 @@
 // stand-in tools, and a folder of its own for the server. And a client that hides
 // nothing: it keeps every line it gets.
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { promisify } from 'node:util';
 
 const REPO = path.resolve(import.meta.dirname, '../../..');
 export const CONNECTOR = 'bin/agentify-mcp';
@@ -29,6 +30,7 @@ const LIMITS = {
   NODE_ANSWER_LIMIT: [START, '5', 60],
   NODE_SEARCH_LIMIT: [START, '10', 120],
   STOP_LIMIT: [START, '8', 60],
+  ACCEPT_LIMIT: [START, '10', 120],
   WATCH_MS: [SERVER, '5_000', 200],
   UNUSED_MS: [SERVER, '10 * 60_000', 600_000],
   DRAIN_MS: [SERVER, '5_000', 60_000],
@@ -149,13 +151,9 @@ export class Checkout {
   }
   // The next server that reaches the place a check has patched with DIE ends there.
   dieThere() { fs.writeFileSync(path.join(this.folder, 'die'), ''); }
-  stop() {
-    return new Promise((resolve) => {
-      const script = spawn(this.path(START), ['stop'], { env: this.env, stdio: ['ignore', 'pipe', 'pipe'] });
-      let said = '';
-      for (const stream of [script.stdout, script.stderr]) stream.on('data', (data) => { said += data; });
-      script.on('close', () => resolve(said));
-    });
+  async stop() {
+    const { stdout, stderr } = await promisify(execFile)(this.path(START), ['stop'], { env: this.env }).catch((error) => error);
+    return stdout + stderr;
   }
   // Puts code that cannot do the server's work in its place, and returns what undoes it.
   replace(file, source) {
@@ -177,8 +175,8 @@ export class Checkout {
     return session;
   }
 
-  // Ends everything that runs from this checkout, and nothing else: each process
-  // is one whose command names this checkout's own temporary folder.
+  // Ends everything that runs from this checkout, and nothing else: its sessions,
+  // each process whose command names its temporary folder, and those in `others`.
   end() {
     for (const { child } of this.sessions) child.kill('SIGKILL');
     for (const pid of [...processesNaming(this.top), ...this.others]) {
@@ -188,14 +186,15 @@ export class Checkout {
   }
 }
 
-// The client of an interrupted call hears this. And a client that has no Node.js.
+// What the client of an interrupted call hears, and the environment of a client
+// that has no Node.js.
 export const STOPPED = /server stopped during this call/;
 export const NO_NODE = { AGENTIFY_MCP_NODE: '/nowhere/node' };
 
 export const DIE = "if (fs.existsSync('die')) { fs.rmSync('die'); process.kill(process.pid, 'SIGKILL'); for (;;); }";
 
 export class Session {
-  // `fifo` gives the connector a real pipe for its output, where Node gives a socket.
+  // `fifo` gives the connector a real pipe for its output, where Node 24 gives a socket.
   constructor(checkout, { command = checkout.path(CONNECTOR), args = [], cwd = checkout.top, env = {}, stdio = ['pipe', 'pipe', 'pipe'], fifo } = {}) {
     this.got = [];
     this.broken = [];
@@ -280,7 +279,7 @@ export class Session {
   }
 }
 
-// Reads a pipe only while it is not paused. A Node stream reads ahead, which
+// Reads a pipe only while it is not paused. A stream of Node 24 reads ahead, which
 // hides a writer that blocks. One read is always under way.
 class PipeReader {
   #resume = Promise.withResolvers();
