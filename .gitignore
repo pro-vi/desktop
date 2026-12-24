@@ -16,3 +16,6 @@ yarn-error.log*
 TODO_*.md
 !TODO_fix-sso-popup-hardening.md
 private-workflows/
+
+# Local research notes and run output.
+.research/
