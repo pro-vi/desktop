@@ -1160,7 +1160,8 @@ registerTool(
     const resolvedContextPaths = resolveLocalPaths(contextPaths || []);
     if (replyToRunId !== undefined && (replyToRunId !== replyToRunId.trim() ||
       [key, model, tabId, chatUrl, projectUrl, liveSourceId].some(value => value !== undefined))) throw new Error('selector_conflict');
-    let effectiveKey = key || (fireAndForget && !chatUrl && !replyToRunId ? `async-${Date.now().toString(36)}` : undefined);
+    const runId = crypto.randomUUID();
+    let effectiveKey = key || (fireAndForget && !chatUrl && !replyToRunId ? `async-${runId}` : undefined);
     if (liveSourceId !== undefined) {
       try {
         effectiveKey = parseTranscriptSourceKey(key);
@@ -1169,7 +1170,6 @@ registerTool(
       }
     }
     const app = await caller.connect();
-    const runId = crypto.randomUUID();
     const data = await requestPrompt(app, {
       method: 'POST',
       path: '/query',

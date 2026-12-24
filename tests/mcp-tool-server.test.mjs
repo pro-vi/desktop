@@ -253,3 +253,13 @@ test('a session whose folder was deleted before it started still gets its tools'
   }));
   assert.equal((await listTools(client)).length, 2);
 });
+
+test('detached queries started in the same millisecond get tabs of their own', async (t) => {
+  t.mock.method(Date, 'now', () => 1_800_000_000_000);
+  const app = await startApp(t, { token: 'keys', reply: async ({ body }) => ({ body: { ok: true, async: true, runId: body.runId, key: body.key } }) });
+  const clients = [await connectCaller(t, { env: app.env }), await connectCaller(t, { env: app.env })];
+  await Promise.all(clients.map((client) => client.callTool({ name: 'agentify_query', arguments: { prompt: 'Hello', fireAndForget: true } })));
+  const keys = app.requests.map((request) => request.body.key);
+  assert.equal(new Set(keys).size, 2, keys.join());
+  for (const key of keys) assert.match(key, /^async-/);
+});
