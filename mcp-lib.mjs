@@ -95,14 +95,19 @@ export function isNoReply(error) {
   return [error, error?.cause].some((failure) => failure?.message === 'fetch failed');
 }
 
-// A poll asks the app to answer within 30 s. One that is silent for five minutes
-// has hung, and nothing else would end a wait that has no deadline.
-export async function poll(request, { signal, ...options }) {
-  const hung = AbortSignal.timeout(300_000);
+// Sends a request that a working app answers within 30 s. One silent for five
+// minutes has hung, and nothing else would end a wait that has no deadline. The
+// half minutes are counted, because one long timer also runs while a Mac sleeps.
+export async function requestUnlessHung(request, { signal, ...options }) {
+  const hung = new AbortController();
+  let silent = 0;
+  const timer = setInterval(() => { if (++silent === 10) hung.abort(); }, 30_000);
   try {
-    return await request({ ...options, signal: signal ? AbortSignal.any([signal, hung]) : hung });
+    return await request({ ...options, signal: signal ? AbortSignal.any([signal, hung.signal]) : hung.signal });
   } catch (error) {
-    throw hung.aborted && !signal?.aborted ? noReply(error) : error;
+    throw hung.signal.aborted && !signal?.aborted ? noReply(error) : error;
+  } finally {
+    clearInterval(timer);
   }
 }
 

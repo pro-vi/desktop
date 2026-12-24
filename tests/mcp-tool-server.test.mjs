@@ -286,8 +286,10 @@ test('an app that stops answering ends a status call and a wait, with or without
   const app = await startApp(t, { token: 'hung', reply: () => new Promise(() => {}) });
   const client = await connectCaller(t, { env: app.env });
   const timeout = AbortSignal.timeout.bind(AbortSignal);
+  const interval = globalThis.setInterval;
   // Seconds in place of the real half minute and five minutes.
-  t.mock.method(AbortSignal, 'timeout', (ms) => timeout(ms / (ms > 60_000 ? 300 : 10)));
+  t.mock.method(AbortSignal, 'timeout', (ms) => timeout(ms / 10));
+  t.mock.method(globalThis, 'setInterval', (tick, ms) => interval(tick, ms / 300));
   const texts = [];
   for (const [name, input] of [
     ['agentify_status', {}],
@@ -356,10 +358,26 @@ test('a query still looking for its app when the server stops is never sent', { 
   assert.deepEqual(app.requests.map((request) => request.path), ['/tabs']);
 });
 
+test('a wait ends when the app stops answering after the run has finished', { timeout: 20_000 }, async (t) => {
+  const receipt = { version: 1, kind: 'assistant-response', responsePath: '/r.md', responseSha256: 'a'.repeat(64), capturedAt: 1 };
+  const app = await startApp(t, { token: 'hung-late', reply: (request) => (request.path === '/runs/wait'
+    ? { body: { ok: true, run: { id: 'r1', kind: 'query', status: 'success', completionReceipt: receipt } } }
+    : new Promise(() => {})) });
+  const client = await connectCaller(t, { env: app.env });
+  const interval = globalThis.setInterval;
+  t.mock.method(globalThis, 'setInterval', (tick, ms) => interval(tick, ms / 300));
+  const result = await client.callTool({ name: 'agentify_wait_run', arguments: { runId: 'r1', answerOnly: true } });
+  assert.match(result.content[0].text, /^Agentify Desktop stopped during this call\. runId=r1\./);
+});
+
 test('a refused token is reported as that, not as a missing answer or list', async (t) => {
   const app = await startApp(t, { token: 'refused', reply: async () => ({ status: 401, body: { error: 'unauthorized' } }) });
   const client = await connectCaller(t, { env: app.env });
-  for (const [name, input] of [['agentify_get_run', { runId: 'r1', answerOnly: true }], ['agentify_list_runs', {}]]) {
+  for (const [name, input] of [
+    ['agentify_get_run', { runId: 'r1', answerOnly: true }],
+    ['agentify_list_runs', {}],
+    ['agentify_query_transcript', { scope: 'saved', search: 'word' }]
+  ]) {
     const result = await client.callTool({ name, arguments: input });
     assert.deepEqual(result, { content: [{ type: 'text', text: 'unauthorized' }], isError: true }, name);
   }

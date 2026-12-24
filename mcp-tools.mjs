@@ -45,7 +45,7 @@ import {
   parseTranscriptSourceTags
 } from './transcript-source-contract.mjs';
 import { EXPORT_GRANT_ID_PATTERN, parseExportGrantId } from './export-import-grants.mjs';
-import { isNoReply, normalizeDesktopStatus } from './mcp-lib.mjs';
+import { isNoReply, normalizeDesktopStatus, requestUnlessHung } from './mcp-lib.mjs';
 import { waitForRun } from './run-waiter.mjs';
 import { hiddenWindowNote } from './provider-errors.mjs';
 import { LIVE_RUN_STATUSES, RUN_STATUSES, isFailedRunStatus, matchesRunFilters, publishedAnswerId, withoutAnswerPreview } from './run-lifecycle.mjs';
@@ -721,7 +721,7 @@ function safeTranscriptHttpError(error) {
     typeof body === 'object' &&
     !Array.isArray(body) &&
     Object.keys(body).length === 1 &&
-    isSafeLibraryHttpErrorCode(body.error)
+    (isSafeLibraryHttpErrorCode(body.error) || body.error === 'unauthorized')
   ) {
     return body.error;
   }
@@ -2439,7 +2439,7 @@ function answerReadError(error) {
 
 async function getVerifiedAnswer(app, { runId, answerOnly, textStart = 0, maxOutputChars = TRANSCRIPT_SEARCH_PREVIEW_CHARS }, signal, expectedKind) {
   const selector = typeof answerOnly === 'object' ? answerOnly : null;
-  const data = await app.request({
+  const data = await requestUnlessHung(app.request, {
     method: 'POST', path: '/runs/get', signal,
     body: { runId, compact: true, maxOutputChars, ...(selector ? { view: 'answer-match', ...selector } : { view: 'answer', textStart }) }
   }).catch(error => { throw answerReadError(error); });
