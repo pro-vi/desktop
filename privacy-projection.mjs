@@ -7,13 +7,13 @@
 export const VISIBLE_CONTENT_TYPES = Object.freeze(['text', 'multimodal_text', 'code_visible']);
 
 // From a link's start to the first character that cannot be part of it. Links
-// joined without a space count as one.
+// with no such character between them count as one.
 const LINK = /https?:\/\/[^\s"'<>)]*/gi;
 
-// Each finds what matches `pattern` and, where a rule has one, contains `secret`.
-// Both in one expression would look through the rest of joined links again from
-// each "http://" in them: 200 KB of such links took 2.8 seconds, in which the
-// process did nothing else.
+// Each rule finds what matches its `pattern` and, where it has a `secret`,
+// contains that. Both in one expression would look through the rest of joined
+// links again from each "http://" in them: 200 KB of such links took 2.8 seconds,
+// in which the process did nothing else.
 const FORBIDDEN_RULES = Object.freeze([
   {
     reason: 'signed_provider_download_url',

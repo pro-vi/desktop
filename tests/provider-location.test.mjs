@@ -27,7 +27,7 @@ import {
   sameConversationIdentity
 } from '../conversation-identity.mjs';
 import { readProjects, writeProjects } from '../state.mjs';
-import { growsWithItsText } from './fixtures/cpu-time.mjs';
+import { growsOnlyAsItsText } from './fixtures/cpu-time.mjs';
 
 test('provider descriptors: an id finds its own descriptor and an unknown one is refused', () => {
   for (const id of SUPPORTED_PROVIDER_IDS) assert.equal(getProviderDescriptor(id).id, id);
@@ -41,7 +41,7 @@ test('provider location: slashes at the end are dropped, and a long row of them 
     assert.equal(locationFromConversationUrl(address + slashes).conversationUrl, address);
   }
   const read = (value) => assert.throws(() => locationFromConversationUrl(value));
-  assert.ok(growsWithItsText(read, (times) => `${address}${'/'.repeat(400 * times)}x`));
+  assert.ok(growsOnlyAsItsText(read, (times) => `${address}${'/'.repeat(400 * times)}x`));
 });
 
 test('provider location: ChatGPT, Gemini (/u/<digit>/), and Kimi (.ai/.com) round-trip cleanly', () => {

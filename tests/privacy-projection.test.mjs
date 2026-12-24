@@ -12,7 +12,7 @@ import {
   sanitizeErrorPayload
 } from '../privacy-projection.mjs';
 import { modeReadFailureDetail } from '../run-recipient-contract.mjs';
-import { growsWithItsText } from './fixtures/cpu-time.mjs';
+import { growsOnlyAsItsText } from './fixtures/cpu-time.mjs';
 
 test('privacy_projection_allows_benign_prose_and_filenames', () => {
   const benignSamples = [
@@ -189,15 +189,24 @@ test('privacy projection finds a secret anywhere in joined links, and masks from
     seed = (seed * 48_271) % 2_147_483_647;
     return seed % below;
   };
-  const found = { null: 0, signed_provider_download_url: 0, signed_url_query_parameter: 0 };
-  for (let i = 0; i < 20_000; i += 1) {
-    const text = Array.from({ length: 1 + next(16) }, () => pieces[next(pieces.length)]).join('');
+  const check = (text) => {
     const reason = Object.keys(LINK_RULES).find((name) => text.search(LINK_RULES[name]) >= 0) ?? null;
     // Twice, because a look must not depend on the one before it.
     for (let look = 0; look < 2; look += 1) assert.equal(detectForbiddenSecret(text).reason, reason, text);
     const masked = Object.values(LINK_RULES).reduce((rest, rule) => rest.replace(rule, '[redacted-secret]'), text);
     assert.equal(redactForbiddenSecrets(text), masked, text);
-    found[reason] += 1;
+    return reason;
+  };
+  // Every ASCII character and some other white space, before and after the secret.
+  for (const code of [...Array(128).keys(), 0xa0, 0x2028, 0x3000, 0xfeff]) {
+    const sign = String.fromCharCode(code);
+    check(`https://e.com/a${sign}b?sig=v${sign}c`);
+    check(`https://e.com/a${sign}b.oaiusercontent.com/${sign}c`);
+  }
+  const found = { null: 0, signed_provider_download_url: 0, signed_url_query_parameter: 0 };
+  for (let i = 0; i < 20_000; i += 1) {
+    const text = Array.from({ length: 1 + next(16) }, () => pieces[next(pieces.length)]).join('');
+    found[check(text)] += 1;
   }
   assert.ok(Object.values(found).every((count) => count > 3_000), JSON.stringify(found));
 });
@@ -207,12 +216,12 @@ test('privacy projection finds a secret anywhere in joined links, and masks from
 test('the time that masking takes grows only as its text does, also for text that is made to be slow', () => {
   const units = [
     'https://example.com/a/b,', 'https://e.com/?a=1&b=2,', 'https://e.com/?sig,', 'https://e.com&token', 'http://',
-    'Cookie:', 'Cookie: x ', 'Bearer ', 'cf_clearance='
+    'Cookie:', 'Cookie: x ', 'Bearer ', 'cf_clearance=ab '
   ];
   const texts = units.map((unit) => (times) => unit.repeat(Math.ceil(400 / unit.length) * times));
   for (const start of ['Cookie', 'Cookie:', 'Bearer']) texts.push((times) => `${start}${' '.repeat(400 * times)}!`);
   for (const textOf of texts) {
-    assert.ok(growsWithItsText(detectForbiddenSecret, textOf), `looking: ${textOf(1).slice(0, 40)}`);
-    assert.ok(growsWithItsText(redactForbiddenSecrets, textOf), `masking: ${textOf(1).slice(0, 40)}`);
+    assert.ok(growsOnlyAsItsText(detectForbiddenSecret, textOf), `looking: ${textOf(1).slice(0, 40)}`);
+    assert.ok(growsOnlyAsItsText(redactForbiddenSecrets, textOf), `masking: ${textOf(1).slice(0, 40)}`);
   }
 });
