@@ -87,6 +87,12 @@ function fetchWithoutTimeLimit(url, { method, headers, body, signal } = {}) {
   });
 }
 
+// The app went away before it replied. A caller that rewords an error keeps the
+// original as its cause.
+export function isNoReply(error) {
+  return [error, error?.cause].some((failure) => failure?.message === 'fetch failed');
+}
+
 export function normalizeDesktopStatus(data = {}) {
   return {
     ...(data && typeof data === 'object' && !Array.isArray(data) ? data : {}),

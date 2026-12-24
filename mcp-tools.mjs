@@ -45,7 +45,7 @@ import {
   parseTranscriptSourceTags
 } from './transcript-source-contract.mjs';
 import { EXPORT_GRANT_ID_PATTERN, parseExportGrantId } from './export-import-grants.mjs';
-import { normalizeDesktopStatus } from './mcp-lib.mjs';
+import { isNoReply, normalizeDesktopStatus } from './mcp-lib.mjs';
 import { waitForRun } from './run-waiter.mjs';
 import { hiddenWindowNote } from './provider-errors.mjs';
 import { LIVE_RUN_STATUSES, RUN_STATUSES, isFailedRunStatus, matchesRunFilters, publishedAnswerId, withoutAnswerPreview } from './run-lifecycle.mjs';
@@ -2424,7 +2424,7 @@ function answerReadError(error) {
   return new Error([
     'invalid_answer_range', 'run_not_found', 'run_status_unconfirmed', 'run_wait_unsupported',
     'run_answer_unavailable', 'run_answer_changed', 'privacy_projection_forbidden'
-  ].includes(code) ? code : 'run_answer_unavailable');
+  ].includes(code) ? code : 'run_answer_unavailable', { cause: error });
 }
 
 async function getVerifiedAnswer(app, { runId, answerOnly, textStart = 0, maxOutputChars = TRANSCRIPT_SEARCH_PREVIEW_CHARS }, signal, expectedKind) {
@@ -2542,6 +2542,9 @@ registerTool(
         return await getVerifiedAnswer(app, args, signal, data.run.kind);
       }
     } catch (error) {
+      if (isNoReply(error)) {
+        throw new Error(`Agentify Desktop stopped during this call. runId=${runId}. Call agentify_wait_run with this runId.`);
+      }
       if (answerOnly) {
         if (!deadline?.aborted) throw error?.data?.status ? answerReadError(error) : error;
         return {

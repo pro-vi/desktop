@@ -50,10 +50,11 @@ async function startApp(t, { token, reply = async () => ({ status: 404, body: { 
     res.writeHead(status).end(JSON.stringify(body));
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => { server.close(); server.closeAllConnections(); });
+  const stop = () => { server.close(); server.closeAllConnections(); };
+  t.after(stop);
   await writeState({ port: server.address().port, serverId: token }, stateDir);
   const env = { AGENTIFY_DESKTOP_STATE_DIR: stateDir, AGENTIFY_DESKTOP_TOKEN: token };
-  return { env, requests, baseUrl: `http://127.0.0.1:${server.address().port}`, token };
+  return { env, requests, baseUrl: `http://127.0.0.1:${server.address().port}`, token, stop };
 }
 
 async function connectInProcess(t, server) {
@@ -62,8 +63,8 @@ async function connectInProcess(t, server) {
   return connectClient(t, clientSide);
 }
 
-const connectCaller = (t, { folder = os.tmpdir(), argv = [], env }) =>
-  connectInProcess(t, createToolServer({ folder, argv, env }));
+const connectCaller = (t, { folder = os.tmpdir(), argv = [], env, stop }) =>
+  connectInProcess(t, createToolServer({ folder, argv, env }, { stop }));
 
 // ResultSchema keeps every field, where client.listTools() drops unknown ones.
 const listTools = async (client) => (await client.request({ method: 'tools/list' }, ResultSchema)).tools;
@@ -252,6 +253,58 @@ test('a session whose folder was deleted before it started still gets its tools'
     stderr: 'ignore'
   }));
   assert.equal((await listTools(client)).length, 2);
+});
+
+test('an app that stops during a wait leaves the caller the run to wait for again', async (t) => {
+  const receipt = { version: 1, kind: 'assistant-response', responsePath: '/r.md', responseSha256: 'a'.repeat(64), capturedAt: 1 };
+  for (const { name, args, stopsAt } of [
+    { name: 'while the run is going', args: {}, stopsAt: '/runs/wait' },
+    { name: 'while the run is going, before a verified answer', args: { answerOnly: true }, stopsAt: '/runs/wait' },
+    { name: 'before a deadline', args: { timeoutMs: 60_000 }, stopsAt: '/runs/wait' },
+    { name: 'while the finished answer is read', args: { answerOnly: true }, stopsAt: '/runs/get' }
+  ]) {
+    await t.test(name, async (t) => {
+      const app = await startApp(t, { token: 'stopping', reply: async (request) => {
+        if (request.path === stopsAt) { app.stop(); await request.closed; }
+        return { body: { ok: true, run: { id: 'r1', kind: 'query', status: 'success', completionReceipt: receipt } } };
+      } });
+      const client = await connectCaller(t, { env: app.env });
+      const result = await client.callTool({ name: 'agentify_wait_run', arguments: { runId: 'r1', ...args } });
+      assert.deepEqual(result, {
+        content: [{ type: 'text', text: 'Agentify Desktop stopped during this call. runId=r1. Call agentify_wait_run with this runId.' }],
+        isError: true
+      });
+    });
+  }
+});
+
+test('calls in progress when the server is told to stop say what to do next', async (t) => {
+  const stopText = 'The shared Agentify MCP server restarted during this call. A run it started goes on: find it with agentify_list_runs. Repeat a wait.';
+  const calls = [
+    ['agentify_query', { prompt: 'Hello' }],
+    ['agentify_list_runs', {}],
+    ['agentify_query_transcript', { chatUrl: 'https://chatgpt.com/c/6941a0b1-1111-4222-8333-444455557777' }],
+    ['agentify_wait_run', { runId: 'r1', answerOnly: true }]
+  ];
+  const allArrived = Promise.withResolvers();
+  const app = await startApp(t, { token: 'server-stop', reply: () => {
+    if (app.requests.length === calls.length) allArrived.resolve();
+    return new Promise(() => {});
+  } });
+  const stop = new AbortController();
+  const client = await connectCaller(t, { env: app.env, stop: stop.signal });
+  const call = ([name, input]) => client.callTool({ name, arguments: input });
+  const answers = Promise.all(calls.map(call));
+  await allArrived.promise;
+  stop.abort();
+  const expected = { content: [{ type: 'text', text: stopText }], isError: true };
+  assert.deepEqual(await answers, calls.map(() => expected));
+  // The calls were answered, not cancelled: a query's request stays open.
+  const query = app.requests.find((request) => request.path === '/query');
+  assert.equal(await Promise.race([query.closed, 'open']), 'open');
+  // A call that arrives after the stop never reaches the app.
+  assert.deepEqual(await call(calls[0]), expected);
+  assert.equal(app.requests.length, calls.length);
 });
 
 test('detached queries started in the same millisecond get tabs of their own', async (t) => {

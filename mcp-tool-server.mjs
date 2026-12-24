@@ -34,14 +34,32 @@ function toolList(enabledTools) {
 
 const errorResult = (text) => ({ content: [{ type: 'text', text }], isError: true });
 
+const SERVER_STOPPED = 'The shared Agentify MCP server restarted during this call. A run it started goes on: find it with agentify_list_runs. Repeat a wait.';
+
+// Answers a call that is still running when `stop` aborts. The call is raced,
+// not aborted, because a handler would put its own words on an aborted request.
+async function answerBeforeStop(stop, call) {
+  if (!stop) return call();
+  if (stop.aborted) return errorResult(SERVER_STOPPED);
+  let onStop;
+  const stopped = new Promise((resolve) => { onStop = () => resolve(errorResult(SERVER_STOPPED)); });
+  stop.addEventListener('abort', onStop, { once: true });
+  try {
+    return await Promise.race([call(), stopped]);
+  } finally {
+    stop.removeEventListener('abort', onStop);
+  }
+}
+
 // One client's view of the tools. client = { folder, argv, env }: where its
 // relative paths start, its start options and its environment. One process can
 // serve clients that differ in all three, so nothing behind this function may
-// read the process's own.
+// read the process's own. `stop` is an AbortSignal a shared process aborts
+// before it exits.
 //
 // The SDK's McpServer keeps its own copy of every tool, so this uses the Server
 // underneath it, and answers as McpServer does in SDK 1.32.3.
-export function createToolServer(client) {
+export function createToolServer(client, { stop } = {}) {
   const { argv, env } = client;
   const enabledTools = new Set(resolveMcpToolProfile({ argv, env }).tools);
   const server = new Server(
@@ -73,7 +91,7 @@ export function createToolServer(client) {
 
   server.setRequestHandler(ListToolsRequestSchema, () => toolList(enabledTools));
 
-  server.setRequestHandler(CallToolRequestSchema, async ({ params: { name, arguments: given } }, { signal }) => {
+  async function callTool({ name, arguments: given }, signal) {
     try {
       const tool = enabledTools.has(name) && MCP_TOOLS.get(name);
       if (!tool) throw new McpError(ErrorCode.InvalidParams, `Tool ${name} not found`);
@@ -88,7 +106,10 @@ export function createToolServer(client) {
     } catch (error) {
       return errorResult(error instanceof Error ? error.message : String(error));
     }
-  });
+  }
+
+  server.setRequestHandler(CallToolRequestSchema, ({ params }, { signal }) =>
+    answerBeforeStop(stop, () => callTool(params, signal)));
 
   return server;
 }
