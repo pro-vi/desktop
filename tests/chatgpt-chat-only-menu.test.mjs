@@ -47,6 +47,12 @@ test('discovery leaves the Chat-only menu on the slider and changes no selection
   assert.deepEqual(snapshot.surfaces.filter((s) => s.supported).map((s) => s.id), ['chat']);
 });
 
+test('discovery names the current level of the merged menu as the page does', async () => {
+  const levels = { Default: ['Instant', 'Medium', 'High', 'Low', 'Medium', 'Pro'] };
+  const { snapshot } = await discoverChatGptProviderOptions(createChatOnlyMenuPage({ mergedPicker: 'true', levels, model: 'Default', level: 'Low' }));
+  assert.deepEqual([snapshot.current.effort, snapshot.current.sliderIndex], ['Low', 3]);
+});
+
 test('Pro is the level named Pro, not the top level', async () => {
   const levels = { Latest: ['Instant', 'Medium', 'Pro', 'Max'] };
   const page = createChatOnlyMenuPage({ levels });

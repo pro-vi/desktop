@@ -1049,7 +1049,7 @@ export async function discoverChatGptProviderOptions(page, { tabId = null, waitM
         url: state?.url || '',
         current: {
           model: selectedModel,
-          effort: currentStepMeta?.label || statusEffortLabel || null,
+          effort: powerLevelName(view1Slider) || currentStepMeta?.label || null,
           sliderIndex: currentIndex,
           surface: currentSurface === 'chat' || currentSurface === 'work' ? currentSurface : null,
           fast: view1Fast ? view1Fast.checked : null,
