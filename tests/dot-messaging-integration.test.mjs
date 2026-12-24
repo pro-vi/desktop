@@ -93,15 +93,15 @@ test('Dot HTTP wait releases browser ownership so a sender can deliver', async (
   const reads = followDotReads(fixture);
   let open = true;
   const waiting = fixture.call('/dot/wait', { after: initial.data.cursor, timeoutMs: 30_000 }).finally(() => { open = false; });
-  // Send between two reads. Send again only if another read began meanwhile: a
-  // refusal without one means the wait kept the tab.
+  // Send between two reads. While the wait is open, send again only if another
+  // read began meanwhile: a refusal without one means the wait kept the tab.
   let talk;
   let begun;
   do {
     while (open && (reads.begun === 0 || reads.running)) await pause(5);
     begun = reads.begun;
     talk = await fixture.call('/dot/talk', { text: 'during wait' });
-  } while (talk.data.error === 'tab_busy' && reads.begun > begun);
+  } while (open && talk.data.error === 'tab_busy' && reads.begun > begun);
   assert.equal(talk.status, 200, JSON.stringify(talk.data));
   fixture.native.state.messages.push(fixture.native.incoming('update'));
   const batch = await waiting;
@@ -270,7 +270,7 @@ test('Dot wait without a deadline ends when the app stops answering', { timeout:
   await assert.rejects(waitForDotMessages({ body: { after: encodeDotCursor(binding) }, request }), { message: 'fetch failed' });
 });
 
-test('Dot canceled HTTP wait leaves send ownership available', async (t) => {
+test('Dot canceled HTTP wait leaves send ownership available', { timeout: 30_000 }, async (t) => {
   const fixture = await createDotServiceFixture(); t.after(() => fixture.close());
   const initial = await fixture.call('/dot/read', {});
   const reads = followDotReads(fixture);
@@ -279,7 +279,7 @@ test('Dot canceled HTTP wait leaves send ownership available', async (t) => {
   await pause(20); controller.abort();
   await assert.rejects(waiting, /abort/i);
   // A read still running when the wait was canceled ends by itself.
-  while (reads.running) await pause(5);
+  while (reads.running && !t.signal.aborted) await pause(5);
   assert.equal((await fixture.call('/dot/talk', { text: 'after cancellation' })).status, 200);
 });
 
