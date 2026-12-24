@@ -17,7 +17,7 @@ import { ResultSchema } from '@modelcontextprotocol/sdk/types.js';
 
 import { encodeDotCursor } from '../chatgpt-recipient.mjs';
 import { requestJson } from '../mcp-lib.mjs';
-import { MCP_TOOL_PROFILE_NAMES } from '../mcp-tool-profile.mjs';
+import { MCP_TOOL_PROFILE_NAMES, resolveMcpToolProfile } from '../mcp-tool-profile.mjs';
 import { createToolServer } from '../mcp-tool-server.mjs';
 import { MCP_TOOLS } from '../mcp-tools.mjs';
 import { writeState } from '../state.mjs';
@@ -570,4 +570,39 @@ test('a blocking query says when another model or mode answered', async (t) => {
     otherMode: ['Answer', 'mode_downgraded'],
     asAsked: ['Answer']
   });
+});
+
+test('an answer-only wait says where to read why a run failed, and shows no text the app sent', async (t) => {
+  const failure = { step: 'finalize', code: 'completion_evidence_missing', submission: 'submitted' };
+  const app = await startApp(t, { token: 'reasons', reply: async ({ body: { runId } }) => ({
+    body: { ok: true, run: { id: runId, kind: 'query', status: runId, revision: 2, failure, detail: 'Nothing was saved: unverified text' } }
+  }) });
+  const client = await connectCaller(t, { env: app.env });
+  const wait = (runId) => client.callTool({ name: 'agentify_wait_run', arguments: { runId, answerOnly: true } });
+  const { isError, content, structuredContent } = await wait('error');
+  const next = 'For the reason, call agentify_get_run with this runId.';
+  assert.equal(isError, true);
+  assert.deepEqual(content[0].text.split('\n').slice(1), ['failure=finalize/completion_evidence_missing submission=submitted', next]);
+  assert.equal(structuredContent.next, next);
+  assert.doesNotMatch(JSON.stringify(structuredContent), /unverified text/);
+  // This run did not fail, and agentify_get_run gives no reason for it.
+  assert.doesNotMatch(JSON.stringify(await wait('unverified')), /unverified text|For the reason/);
+  assert.match((await client.callTool({ name: 'agentify_get_run', arguments: { runId: 'error' } })).content[0].text, /detail=Nothing was saved/);
+  // Every caller that can wait can also follow that advice.
+  for (const { tools } of MCP_TOOL_PROFILE_NAMES.map((profile) => resolveMcpToolProfile({ argv: ['--tool-profile', profile], env: {} }))) {
+    if (tools.includes('agentify_wait_run')) assert.ok(tools.includes('agentify_get_run'));
+  }
+});
+
+test('a silent or stopped app is not reported as a lost answer', { timeout: 20_000 }, async (t) => {
+  const interval = globalThis.setInterval;
+  t.mock.method(globalThis, 'setInterval', (tick, ms) => interval(tick, ms / 300));
+  const read = async (reply) => {
+    const app = await startApp(t, { token: 'no-answer', reply: () => reply(app) });
+    const client = await connectCaller(t, { env: app.env });
+    return (await client.callTool({ name: 'agentify_get_run', arguments: { runId: 'r1', answerOnly: true } })).content[0].text;
+  };
+  assert.equal(await read(() => new Promise(() => {})), silentText(5));
+  assert.equal(await read((app) => { app.stop(); return new Promise(() => {}); }), 'fetch failed');
+  assert.equal(await read(async () => ({ status: 409, body: { error: 'run_answer_unavailable' } })), 'run_answer_unavailable');
 });

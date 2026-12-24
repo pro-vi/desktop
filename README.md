@@ -336,7 +336,8 @@ Use `agentify_wait_run({ runId })` for file paths, images, transcript status
 or diagnostics. It includes up to 2,000 units by default. Set `includeOutputText: false`
 to omit the answer body. Ordinary waits can also carry output with an **error**
 when the answering mode differed from the requested mode. A compact wait
-returns the failure and submission state for that case.
+returns the failure and submission state for that case. Its reason can quote
+the page, so read it with `agentify_get_run`.
 
 On the updated Desktop, successful reads check the entire saved file against
 its receipt before returning text. A changed, unavailable or withheld answer

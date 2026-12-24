@@ -45,7 +45,7 @@ import {
   parseTranscriptSourceTags
 } from './transcript-source-contract.mjs';
 import { EXPORT_GRANT_ID_PATTERN, parseExportGrantId } from './export-import-grants.mjs';
-import { isNoReply, normalizeDesktopStatus, requestUnlessHung } from './mcp-lib.mjs';
+import { isNoReply, normalizeDesktopStatus } from './mcp-lib.mjs';
 import { waitForRun } from './run-waiter.mjs';
 import { hiddenWindowNote } from './provider-errors.mjs';
 import { LIVE_RUN_STATUSES, RUN_STATUSES, isFailedRunStatus, matchesRunFilters, publishedAnswerId, withoutAnswerPreview } from './run-lifecycle.mjs';
@@ -2468,10 +2468,10 @@ function answerReadError(error) {
 
 async function getVerifiedAnswer(app, { runId, answerOnly, textStart = 0, maxOutputChars = TRANSCRIPT_SEARCH_PREVIEW_CHARS }, signal, expectedKind) {
   const selector = typeof answerOnly === 'object' ? answerOnly : null;
-  const data = await requestUnlessHung(app.request, {
+  const data = await app.request({
     method: 'POST', path: '/runs/get', signal,
     body: { runId, compact: true, maxOutputChars, ...(selector ? { view: 'answer-match', ...selector } : { view: 'answer', textStart }) }
-  }).catch(error => { throw answerReadError(error); });
+  }).catch(error => { throw isNoReply(error) ? error : answerReadError(error); });
   const schema = selector ? verifiedMatchSchema : verifiedAnswerSchema;
   if (!schema.safeParse(data).success || data.run.id !== runId || (expectedKind && data.run.kind !== expectedKind)) {
     throw new Error('run_answer_response_invalid');
@@ -2607,9 +2607,12 @@ registerTool(
         isError: true
       };
     }
+    // The reason can quote the page's text, which is no verified answer.
+    const next = answerOnly && isFailedRunStatus(data.run?.status)
+      ? 'For the reason, call agentify_get_run with this runId.' : null;
     return {
-      content: [{ type: 'text', text: runStatusText(data.run || null, data) }],
-      structuredContent: runMetadataContent(data),
+      content: [{ type: 'text', text: [runStatusText(data.run || null, data), next].filter(Boolean).join('\n') }],
+      structuredContent: { ...runMetadataContent(data), ...(next ? { next } : {}) },
       isError: data.run?.status !== 'success'
     };
   }
