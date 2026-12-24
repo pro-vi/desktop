@@ -769,7 +769,7 @@ A page from a tracked live source also returns `liveSourceId`, `sourceKey`, and 
 agentify_query({ liveSourceId: LIVE_SOURCE_ID, key: SOURCE_KEY, chatUrl: CONVERSATION_URL, prompt: "Continue from here." })
 ```
 
-When `liveSourceId` is present, use only that exact `liveSourceId` + `key` + canonical `chatUrl` binding. Do not also send `tabId`, `model`, `vendorId`, `projectUrl`, `imageGeneration`, or a `?tabId=` selector. After Agentify observes and records a completed reply, it waits for the same transcript sync before returning. A reply whose mode was degraded is not synced. Imported-only conversations do not return live continuation fields.
+When `liveSourceId` is present, use only that exact `liveSourceId` + `key` + canonical `chatUrl` binding. Do not also send `tabId`, `model`, `vendorId`, `projectUrl`, `imageGeneration`, or a `?tabId=` selector. After Agentify observes and records a completed reply, it waits for the same transcript sync before returning. A reply recorded as degraded (a mode, model or other picker setting differed from the request) is not synced. Imported-only conversations do not return live continuation fields.
 
 ### Import and direct route verification
 
