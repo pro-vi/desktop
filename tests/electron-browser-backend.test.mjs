@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 
+import { createBrowserBackend } from '../browser-backend.mjs';
 import { ElectronBrowserBackend } from '../electron-browser-backend.mjs';
 import { isRetryableModeReadFailure, readChatGptResponseMetadataFromPage } from '../providers/chatgpt/response-metadata.mjs';
 
@@ -58,7 +59,9 @@ class MockBrowserWindow {
         const list = this.webContentsListeners.get(event) || [];
         this.webContentsListeners.set(event, list.filter((item) => item !== handler));
       },
-      setWindowOpenHandler: () => {}
+      setWindowOpenHandler: (handler) => {
+        this.windowOpenHandler = handler;
+      }
     };
   }
 
@@ -272,6 +275,71 @@ test('electron-browser-backend: createSession keeps managed tabs responsive whil
   const backend = new ElectronBrowserBackend({ BrowserWindowClass: OkBrowserWindow });
   await backend.createSession({ url: 'https://chatgpt.com/', show: false });
   assert.equal(createdWindow?.backgroundThrottling, false);
+});
+
+// The backend as main.mjs creates it, with one open window. `opens` asks that
+// window's own handler, with the details Electron 39.8.10 gives for each popup.
+async function openAppWindow({ allowAuthPopups = () => true } = {}) {
+  const windows = [];
+  const backend = await createBrowserBackend({ kind: 'electron', allowAuthPopups });
+  backend.BrowserWindowClass = class extends MockBrowserWindow {
+    constructor(...args) {
+      super(...args);
+      windows.push(this);
+    }
+
+    async loadURL(url) {
+      this.currentUrl = url;
+    }
+  };
+  await backend.createSession({ url: 'https://chatgpt.com/', vendorId: 'chatgpt' });
+  return { backend, win: windows[0] };
+}
+
+function opens(win, { url = 'about:blank', frameName = '', disposition = 'new-window' } = {}) {
+  return win.windowOpenHandler({ url, frameName, disposition, features: '', referrer: { url: '', policy: '' } }).action === 'allow';
+}
+
+test('electron-browser-backend: a blank sign-in popup opens and an ordinary blank popup does not', async () => {
+  const { backend, win } = await openAppWindow();
+  assert.equal(opens(win, { frameName: 'auth0:authorize:popup' }), true);
+  assert.equal(opens(win, { frameName: 'preview' }), false);
+  assert.equal(opens(win, { disposition: 'foreground-tab' }), false);
+  assert.equal(opens(win, { disposition: 'background-tab' }), false);
+  assert.equal(opens(win), false);
+  await backend.dispose();
+});
+
+test('electron-browser-backend: a blank sign-in popup needs a page of a supported or sign-in site', async () => {
+  const { backend, win } = await openAppWindow();
+  win.currentUrl = 'https://unlisted.example.net/';
+  assert.equal(opens(win, { frameName: 'oauth_popup' }), false);
+  await backend.dispose();
+});
+
+test('electron-browser-backend: turning the sign-in popup setting off closes them in windows already open', async () => {
+  let allowed = true;
+  const { backend, win } = await openAppWindow({ allowAuthPopups: () => allowed });
+  const signIn = { url: 'https://accounts.google.com/o/oauth2/auth', frameName: 'oauth_popup' };
+  assert.equal(opens(win, signIn), true);
+  allowed = false;
+  assert.equal(opens(win, signIn), false);
+  assert.equal(opens(win, { frameName: 'oauth_popup' }), false);
+  await backend.dispose();
+});
+
+test('electron-browser-backend: the windows a popup opens follow the same rule', async () => {
+  const { backend, win } = await openAppWindow();
+  const popup = new MockBrowserWindow();
+  win.emitWebContents('did-create-window', popup);
+  const second = new MockBrowserWindow();
+  popup.emitWebContents('did-create-window', second);
+  for (const child of [popup, second]) {
+    assert.equal(opens(child, { url: 'https://unlisted.example.net/' }), false);
+    assert.equal(opens(child, { url: 'https://accounts.google.com/signin' }), true);
+  }
+  await backend.dispose();
+  assert.equal(second.closed, true);
 });
 
 test('electron-browser-backend: mouse input carries the pressed-button modifier through mouseDown', async () => {

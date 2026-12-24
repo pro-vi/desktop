@@ -44,7 +44,6 @@ import { createTranscriptStore } from './transcript-store.mjs';
 import { trackAppRevision } from './app-revision.mjs';
 import { defaultStateDir, ensureToken, readSettings, writeSettings, defaultSettings, writeState } from './state.mjs';
 import { createWatchFolderManager } from './watch-folder.mjs';
-import { shouldAllowPopup } from './popup-policy.mjs';
 import { cleanupRuntimeResources, createGracefulShutdown, registerShutdownSignals } from './shutdown.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -243,12 +242,7 @@ async function main() {
     windowDefaults: { width: 1100, height: 800, show: !startMinimized, title: 'Agentify Desktop' },
     userAgent: app.userAgentFallback,
     onChanged: emitTabsChanged,
-    popupPolicy: ({ url, vendorId }) =>
-      shouldAllowPopup({
-        url,
-        vendorId,
-        allowAuthPopups: settings?.allowAuthPopups !== false
-      }),
+    allowAuthPopups: () => settings?.allowAuthPopups !== false,
     chromeExecutablePath,
     chromeDebugPort,
     chromeProfileMode,

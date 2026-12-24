@@ -84,12 +84,18 @@ export function isAllowedAuthPopupUrl(url, { vendorId = 'chatgpt' } = {}) {
   return CHATGPT_AUTH_HOST_ALLOWLIST.some((pattern) => hostMatchesPattern(host, pattern));
 }
 
+// Sign-in code often opens a blank window first and sends it to the sign-in
+// address later. The name the page gives that window is the only sign of what it
+// is for: Auth0 uses "auth0:authorize:popup" (auth0-spa-js 2.32.0) and MSAL puts
+// the login host in it (msal-browser 5.32.0). The disposition is no sign, since
+// Electron 39.8.10 reports new-window for every sized popup and foreground-tab
+// for every other one. A page picks its own names, so this keeps ordinary blank
+// windows closed and is no barrier to a hostile page on an allowed site.
 function isAllowedBlankAuthPopup({
   url,
   vendorId = 'chatgpt',
   openerUrl = '',
-  frameName = '',
-  disposition = ''
+  frameName = ''
 } = {}) {
   const vendor = String(vendorId || 'chatgpt').trim().toLowerCase();
   if (!SUPPORTED_VENDOR_IDS.includes(vendor)) return false;
@@ -97,18 +103,8 @@ function isAllowedBlankAuthPopup({
   const popupUrl = String(url || '').trim().toLowerCase();
   if (popupUrl !== 'about:blank') return false;
 
-  const disp = String(disposition || '').trim().toLowerCase();
   const frame = String(frameName || '').trim().toLowerCase();
-  const looksLikeAuthPopup =
-    frame.includes('oauth') ||
-    frame.includes('auth') ||
-    frame.includes('signin') ||
-    frame.includes('login') ||
-    disp === 'new-window' ||
-    disp === 'foreground-tab' ||
-    disp === 'background-tab' ||
-    disp === '';
-  if (!looksLikeAuthPopup) return false;
+  if (!['auth', 'signin', 'login'].some((word) => frame.includes(word))) return false;
 
   let openerHost = '';
   try {
@@ -128,10 +124,9 @@ export function shouldAllowPopup({
   vendorId = 'chatgpt',
   allowAuthPopups = true,
   openerUrl = '',
-  frameName = '',
-  disposition = ''
+  frameName = ''
 } = {}) {
   if (!allowAuthPopups) return false;
   if (isAllowedAuthPopupUrl(url, { vendorId })) return true;
-  return isAllowedBlankAuthPopup({ url, vendorId, openerUrl, frameName, disposition });
+  return isAllowedBlankAuthPopup({ url, vendorId, openerUrl, frameName });
 }

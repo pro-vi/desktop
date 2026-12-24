@@ -61,6 +61,20 @@ test('popup-policy: allows about:blank popup for known vendor opener (OAuth pre-
   );
 });
 
+test('popup-policy: an about:blank popup counts as sign-in only by its name', () => {
+  const opened = (frameName) => shouldAllowPopup({
+    url: 'about:blank',
+    vendorId: 'chatgpt',
+    openerUrl: 'https://chatgpt.com/',
+    frameName
+  });
+  // Names that auth0-spa-js 2.32.0 and msal-browser 5.32.0 give their popups.
+  assert.equal(opened('auth0:authorize:popup'), true);
+  assert.equal(opened('msal.client-id.openid-profile.https://login.microsoftonline.com/common.correlation-id'), true);
+  assert.equal(opened(''), false);
+  assert.equal(opened('preview'), false);
+});
+
 test('popup-policy: blocks about:blank popup for unknown opener', () => {
   assert.equal(
     shouldAllowPopup({

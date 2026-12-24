@@ -125,7 +125,7 @@ export async function createBrowserBackend({
   stateDir,
   windowDefaults,
   userAgent,
-  popupPolicy,
+  allowAuthPopups,
   onChanged,
   chromeExecutablePath,
   chromeDebugPort,
@@ -149,7 +149,7 @@ export async function createBrowserBackend({
   return new ElectronBrowserBackend({
     windowDefaults,
     userAgent,
-    popupPolicy,
+    allowAuthPopups,
     onChanged
   });
 }

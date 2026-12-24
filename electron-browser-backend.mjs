@@ -4,6 +4,7 @@ import path from 'node:path';
 import electron from 'electron';
 import { rendererEvaluationError } from './browser-backend.mjs';
 import { captureNetworkJsonOverCdp } from './network-json-capture.mjs';
+import { shouldAllowPopup } from './popup-policy.mjs';
 
 import {
   DEEP_RESEARCH_IFRAME_SELECTOR,
@@ -659,10 +660,11 @@ class ElectronPresenter {
 const ELECTRON_KEY_NAMES = Object.freeze({ ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right' });
 
 export class ElectronBrowserBackend {
-  constructor({ windowDefaults, userAgent, popupPolicy, onChanged, BrowserWindowClass = BrowserWindow } = {}) {
+  constructor({ windowDefaults, userAgent, allowAuthPopups, onChanged, BrowserWindowClass = BrowserWindow } = {}) {
     this.windowDefaults = windowDefaults || { width: 1100, height: 800, show: false, title: 'Agentify Desktop' };
     this.userAgent = typeof userAgent === 'string' && userAgent.trim() ? userAgent.trim() : null;
-    this.popupPolicy = typeof popupPolicy === 'function' ? popupPolicy : (() => false);
+    // A function, because the person can change the setting while windows are open.
+    this.allowAuthPopups = typeof allowAuthPopups === 'function' ? allowAuthPopups : (() => false);
     this.onChanged = typeof onChanged === 'function' ? onChanged : null;
     this.BrowserWindowClass = BrowserWindowClass;
     this.quitting = false;
@@ -678,6 +680,59 @@ export class ElectronBrowserBackend {
 
   setQuitting(v = true) {
     this.quitting = !!v;
+  }
+
+  // A popup's own popups follow the same rule: Electron opens any address from a
+  // window that has no open handler (39.8.10).
+  #governPopups(win, { url = '', vendorId }) {
+    win.webContents.on('did-create-window', (childWin) => {
+      if (!childWin || childWin.isDestroyed?.()) return;
+      trackWindow(this.windows, childWin);
+      this.#governPopups(childWin, { vendorId });
+      try {
+        childWin.webContents.setBackgroundThrottling(false);
+      } catch {}
+      if (this.userAgent) {
+        try {
+          childWin.webContents.setUserAgent(this.userAgent);
+        } catch {}
+      }
+    });
+    win.webContents.setWindowOpenHandler((details) => {
+      let openerUrl = '';
+      try {
+        openerUrl =
+          String(details?.referrer?.url || '').trim() ||
+          String(win.webContents.getURL?.() || '').trim() ||
+          String(url || '').trim();
+      } catch {
+        openerUrl = String(url || '').trim();
+      }
+      const allow = shouldAllowPopup({
+        url: details?.url || '',
+        frameName: details?.frameName || '',
+        openerUrl,
+        vendorId: vendorId || 'chatgpt',
+        allowAuthPopups: this.allowAuthPopups()
+      });
+      if (!allow) return { action: 'deny' };
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          width: 520,
+          height: 760,
+          show: true,
+          title: 'Agentify Desktop — Sign in',
+          autoHideMenuBar: true,
+          webPreferences: {
+            sandbox: true,
+            contextIsolation: true,
+            nodeIntegration: false,
+            ...(this.windowDefaults.webPreferences || {})
+          }
+        }
+      };
+    });
   }
 
   async createSession({
@@ -708,53 +763,7 @@ export class ElectronBrowserBackend {
         win.webContents.setUserAgent(this.userAgent);
       } catch {}
     }
-    win.webContents.on('did-create-window', (childWin) => {
-      if (!childWin || childWin.isDestroyed?.()) return;
-      trackWindow(this.windows, childWin);
-      try {
-        childWin.webContents.setBackgroundThrottling(false);
-      } catch {}
-      if (this.userAgent) {
-        try {
-          childWin.webContents.setUserAgent(this.userAgent);
-        } catch {}
-      }
-    });
-    win.webContents.setWindowOpenHandler((details) => {
-      let openerUrl = '';
-      try {
-        openerUrl =
-          String(details?.referrer?.url || '').trim() ||
-          String(win.webContents.getURL?.() || '').trim() ||
-          String(url || '').trim();
-      } catch {
-        openerUrl = String(url || '').trim();
-      }
-      const allow = !!this.popupPolicy({
-        url: details?.url || '',
-        frameName: details?.frameName || '',
-        disposition: details?.disposition || '',
-        openerUrl,
-        vendorId: vendorId || 'chatgpt'
-      });
-      if (!allow) return { action: 'deny' };
-      return {
-        action: 'allow',
-        overrideBrowserWindowOptions: {
-          width: 520,
-          height: 760,
-          show: true,
-          title: 'Agentify Desktop — Sign in',
-          autoHideMenuBar: true,
-          webPreferences: {
-            sandbox: true,
-            contextIsolation: true,
-            nodeIntegration: false,
-            ...(this.windowDefaults.webPreferences || {})
-          }
-        }
-      };
-    });
+    this.#governPopups(win, { url, vendorId });
     const fixedTitle = `Agentify Desktop${vendorName ? ` — ${vendorName}` : ''}`;
     try {
       win.setTitle(fixedTitle);
