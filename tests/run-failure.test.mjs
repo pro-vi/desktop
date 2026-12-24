@@ -382,7 +382,6 @@ async function listProductionModules() {
   const nested = await Promise.all([
     listModulesIn('http'),
     listModulesIn('providers'),
-    listModulesIn('orchestrator'),
     listModulesIn('bin')
   ]);
   return [...new Set([...rootFiles, ...nested.flat()])].sort();

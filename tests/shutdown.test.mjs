@@ -24,7 +24,6 @@ test('shutdown: before-quit waits for async cleanup before quitting', async () =
       calls.push('disposeBrowserBackend');
       await cleanupGate;
     },
-    stopOrchestrators: () => calls.push('stopOrchestrators'),
     setTabsQuitting: () => calls.push('setTabsQuitting'),
     markQuitting: () => calls.push('markQuitting'),
     quitApp: () => calls.push('quitApp')
@@ -47,7 +46,7 @@ test('shutdown: before-quit waits for async cleanup before quitting', async () =
 
   assert.deepEqual(
     calls,
-    ['markQuitting', 'stopOrchestrators', 'setTabsQuitting', 'closeServer', 'stopWatchFolders', 'disposeBrowserBackend', 'quitApp']
+    ['markQuitting', 'setTabsQuitting', 'closeServer', 'stopWatchFolders', 'disposeBrowserBackend', 'quitApp']
   );
 });
 
@@ -67,7 +66,6 @@ test('shutdown: repeated quit requests do not rerun cleanup', async () => {
     disposeBrowserBackend: () => {
       disposeCalls += 1;
     },
-    stopOrchestrators: () => {},
     setTabsQuitting: () => {},
     markQuitting: () => {},
     quitApp: () => {

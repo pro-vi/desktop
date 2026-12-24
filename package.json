@@ -17,7 +17,6 @@
     "mcp": "node mcp-server.mjs",
     "mcp:bench": "AGENTIFY_DESKTOP_STATE_DIR=\"$HOME/.agentify-bench\" node mcp-server.mjs",
     "mcp:core": "node mcp-server.mjs --tool-profile core",
-    "orchestrator": "node orchestrator.mjs",
     "wait-run": "node wait-run.mjs",
     "test": "node --test tests/*.test.mjs",
     "dist": "electron-builder"
@@ -166,8 +165,6 @@
       "providers/kimi/location.mjs",
       "providers/kimi/picker.mjs",
       "providers/kimi/profile.json",
-      "orchestrator/logging.mjs",
-      "orchestrator/storage.mjs",
       "ui/control-center.html",
       "ui/control-center.css",
       "ui/control-center.js",

@@ -85,9 +85,7 @@ test('the loaded files are the modules Node resolves from the entry, and every f
 
   const main = await fs.readFile(path.join(repoDir, 'main.mjs'), 'utf8');
   const opened = [...main.matchAll(/path\.join\(__dirname, ([^)]+)\)/g)]
-    .map(([, names]) => names.split(',').map((name) => name.trim().slice(1, -1)).join('/'))
-    // Started as its own process, which reads its code when it starts.
-    .filter((file) => file !== 'orchestrator.mjs');
+    .map(([, names]) => names.split(',').map((name) => name.trim().slice(1, -1)).join('/'));
   const page = await fs.readFile(path.join(repoDir, 'ui/control-center.html'), 'utf8');
   const linked = [...page.matchAll(/(?:src|href)="\.\/([^"]+)"/g)].map(([, name]) => `ui/${name}`);
   assert.ok(opened.length >= 4 && linked.length >= 2);

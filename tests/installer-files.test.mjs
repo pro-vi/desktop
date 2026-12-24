@@ -19,9 +19,6 @@ const pkg = require('../package.json');
 
 const ENTRY_POINTS = ['main.mjs', 'mcp-server.mjs'];
 const LICENCE_FILES = ['LICENSE', 'TRADEMARKS.md'];
-// main.mjs names it only to start it as a child process, and a packaged app
-// does not run a script named on its command line (Electron 39.8.10).
-const NAMED_BUT_NOT_LOADED = new Set(['orchestrator.mjs']);
 
 // What must not ship: private folders, stray files, and source the app never
 // loads.
@@ -54,9 +51,7 @@ const DECOYS = [
   'providers/scratch.mjs',
   'providers/chatgpt/scratch.mjs',
   'providers/gemini/scratch.json',
-  'ui/scratch.js',
-  'orchestrator.mjs',
-  'orchestrator/codex.mjs'
+  'ui/scratch.js'
 ];
 
 const REFERENCES = [
@@ -89,7 +84,7 @@ async function scan() {
       found.push(path.join(path.dirname(file), ...parts));
     }
     for (const next of found) {
-      if (next.startsWith('node_modules') || NAMED_BUT_NOT_LOADED.has(next)) continue;
+      if (next.startsWith('node_modules')) continue;
       assert.ok(statSync(path.join(root, next), { throwIfNoEntry: false })?.isFile(), `${file} names ${next}, which is not a file`);
       queue.push(next);
     }

@@ -4,7 +4,6 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { spawn } from 'node:child_process';
 
 import {
   createBrowserBackend,
@@ -45,8 +44,6 @@ import { createTranscriptStore } from './transcript-store.mjs';
 import { trackAppRevision } from './app-revision.mjs';
 import { defaultStateDir, ensureToken, readSettings, writeSettings, defaultSettings, writeState } from './state.mjs';
 import { createWatchFolderManager } from './watch-folder.mjs';
-import { getWorkspace, setWorkspace } from './orchestrator/storage.mjs';
-import { logPath as orchestratorLogPath } from './orchestrator/logging.mjs';
 import { shouldAllowPopup } from './popup-policy.mjs';
 import { cleanupRuntimeResources, createGracefulShutdown, registerShutdownSignals } from './shutdown.mjs';
 
@@ -194,8 +191,6 @@ async function main() {
 
   let controlWin = null;
   let quitting = false;
-  const orchestrators = new Map(); // key -> { child, pid, startedAt }
-  const orchestratorHistory = new Map(); // key -> { pid, startedAt, exitedAt, exitCode, signal, logPath }
   const showControlCenter = async () => {
     if (controlWin && !controlWin.isDestroyed()) {
       if (controlWin.isMinimized()) controlWin.restore();
@@ -698,95 +693,6 @@ async function main() {
     return { ok: true, ...(result || {}) };
   });
 
-  ipcMain.handle('agentify:getOrchestrators', async () => {
-    const running = [];
-    for (const [k, v] of orchestrators.entries()) {
-      if (!v?.child) continue;
-      running.push({ key: k, pid: v.pid, startedAt: v.startedAt, logPath: orchestratorLogPath(stateDir, k) });
-    }
-    const recent = [];
-    for (const [k, v] of orchestratorHistory.entries()) {
-      recent.push({ key: k, ...v });
-    }
-    // show most recent first
-    recent.sort((a, b) => String(b.exitedAt || '').localeCompare(String(a.exitedAt || '')));
-    return { ok: true, running, recent: recent.slice(0, 10) };
-  });
-
-  ipcMain.handle('agentify:setWorkspaceForKey', async (_evt, args) => {
-    const key = String(args?.key || '').trim();
-    const workspace = String(args?.workspace || '').trim();
-    if (!key) throw new Error('missing_key');
-    if (!workspace) throw new Error('missing_workspace');
-    const resolved = path.resolve(workspace);
-    const st = await fs.stat(resolved);
-    if (!st.isDirectory()) throw new Error('workspace_not_directory');
-    if (resolved === path.parse(resolved).root) throw new Error('workspace_cannot_be_filesystem_root');
-    await setWorkspace(stateDir, { key, workspace: { root: resolved, allowRoots: [resolved] } });
-    return { ok: true };
-  });
-
-  ipcMain.handle('agentify:getWorkspaceForKey', async (_evt, args) => {
-    const key = String(args?.key || '').trim();
-    if (!key) throw new Error('missing_key');
-    const ws = await getWorkspace(stateDir, { key });
-    return { ok: true, workspace: ws };
-  });
-
-  ipcMain.handle('agentify:startOrchestrator', async (_evt, args) => {
-    const key = String(args?.key || '').trim();
-    if (!key) throw new Error('missing_key');
-    if (orchestrators.has(key)) return { ok: true, alreadyRunning: true };
-
-    const ws = await getWorkspace(stateDir, { key });
-    const cwd = path.resolve(ws?.root || process.cwd());
-    const entry = path.join(__dirname, 'orchestrator.mjs');
-    const child = spawn(process.execPath, [entry, '--state-dir', stateDir, '--key', key], {
-      cwd,
-      stdio: 'ignore',
-      env: { ...process.env, AGENTIFY_DESKTOP_STATE_DIR: stateDir }
-    });
-    const startedAt = new Date().toISOString();
-    orchestrators.set(key, { child, pid: child.pid, startedAt });
-    child.on('exit', (code, signal) => {
-      orchestrators.delete(key);
-      orchestratorHistory.set(key, {
-        pid: child.pid,
-        startedAt,
-        exitedAt: new Date().toISOString(),
-        exitCode: typeof code === 'number' ? code : null,
-        signal: signal || null,
-        logPath: orchestratorLogPath(stateDir, key)
-      });
-      try {
-        if (controlWin && !controlWin.isDestroyed()) controlWin.webContents.send('agentify:tabsChanged');
-      } catch {}
-    });
-    return { ok: true, pid: child.pid };
-  });
-
-  ipcMain.handle('agentify:stopOrchestrator', async (_evt, args) => {
-    const key = String(args?.key || '').trim();
-    if (!key) throw new Error('missing_key');
-    const cur = orchestrators.get(key);
-    if (!cur?.child) return { ok: true, notRunning: true };
-    try {
-      cur.child.kill('SIGTERM');
-    } catch {}
-    orchestrators.delete(key);
-    return { ok: true };
-  });
-
-  ipcMain.handle('agentify:stopAllOrchestrators', async () => {
-    for (const [k, v] of orchestrators.entries()) {
-      try {
-        v?.child?.kill?.('SIGTERM');
-      } catch {}
-      orchestrators.delete(k);
-    }
-    return { ok: true };
-  });
-
   // Launch control center only after IPC handlers are registered,
   // otherwise early renderer calls can race and fail with missing handlers.
   await showControlCenter().catch(() => {});
@@ -926,13 +832,6 @@ async function main() {
     },
     disposeBrowserBackend: async () => {
       await browserBackend.dispose?.();
-    },
-    stopOrchestrators: () => {
-      for (const v of orchestrators.values()) {
-        try {
-          v?.child?.kill?.('SIGTERM');
-        } catch {}
-      }
     },
     setTabsQuitting: () => tabs.setQuitting(true),
     markQuitting: () => {

@@ -37,7 +37,6 @@ export function createGracefulShutdown({
   closeServer,
   stopWatchFolders,
   disposeBrowserBackend,
-  stopOrchestrators,
   setTabsQuitting,
   markQuitting,
   quitApp
@@ -50,9 +49,6 @@ export function createGracefulShutdown({
     cleanupPromise = (async () => {
       try {
         markQuitting?.();
-      } catch {}
-      try {
-        stopOrchestrators?.();
       } catch {}
       try {
         setTabsQuitting?.();

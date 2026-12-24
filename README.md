@@ -166,14 +166,6 @@ Use `chatUrl` when a coding agent should continue an existing ChatGPT conversati
 
 `chatUrl` accepts an owned `https://chatgpt.com/c/...` conversation or a `https://chatgpt.com/share/...` snapshot. It is mutually exclusive with `projectUrl` and takes precedence over saved/default project routing. When replying to a shared snapshot, ChatGPT creates a private copy in the signed-in account; Agentify captures that new `/c/...` URL and binds follow-ups to it. If no key is supplied, Agentify derives an isolated stable key from the URL instead of reusing the default project tab.
 
-For the built-in coding orchestrator, pass the source thread separately from the local code workspace:
-
-```bash
-npm run orchestrator -- --key external-chat --chat-url https://chatgpt.com/share/CONVERSATION_ID
-```
-
-`--chat-url` changes only the browser conversation. Codex still runs in the workspace configured for that key (or the detected current workspace when none has been configured).
-
 #### Reply by run ID with selected files
 
 For a new message in a confirmed chat, put the text and run ID together inside `prompt`. This appends at the end of the chat, including any turns added since that run. Only the new prompt, context and uploads go out. A retry replays an earlier submission and can duplicate it.
@@ -1005,10 +997,6 @@ The observer is passive: it adds no prompt, navigation, export, retry, backgroun
 5. Keep repair manual. Never promote an observed selector automatically, and never use a compatibility check to bypass a login, challenge, rate limit, access restriction, or protective measure.
 
 Account-risk boundary: this project does not guarantee account safety or immunity from suspension. OpenAI's current Terms of Use prohibit automatically or programmatically extracting data or output and prohibit circumventing restrictions or protective measures; they also permit suspension or termination for policy breaches or risky use. Review the current [Terms of Use](https://openai.com/policies/terms-of-use/) and [account deactivation guidance](https://help.openai.com/en/articles/10562188) before operating browser automation. Passive compatibility observation reduces extra traffic; it does not make automation compliant or ban-safe.
-
-## Not Supported Right Now
-The experimental orchestrator / single-chat emulator is intentionally hidden from the desktop UI and is not supported right now.
-The supported product surface is the local browser-control + MCP workflow described above.
 
 ## Limitations / robustness notes
 - **ChatGPT UI changes:** follow the structured contract workflow above. `~/.agentify-desktop/selectors.override.json` remains a visible degraded legacy branch, not a silent repair or second authority.

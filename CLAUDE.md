@@ -89,9 +89,6 @@ Probes against the real ChatGPT surface need explicit scoped consent from the us
 - An unused non-default tab closes after 15 minutes (`closeIdleTabs()` in `http/active-queries.mjs`): a hidden Electron window renders at the display's refresh rate with or without background throttling, so idle tabs cost GPU until closed. The key's conversation URL is persisted and a later call on that key reopens it; a stale `tabId` returns `tab_not_found`.
 - `gh` in this fork resolves to the upstream `agentify-sh/desktop` by default; a bare `gh run watch <id>` 404s against it. Use `-R pro-vi/desktop` on every command, or `gh repo set-default pro-vi/desktop` once per clone (done on this machine; fresh clones are not).
 
-## Chat location vs coding workspace
+## Chat location
 
-- `chatUrl`, `projectUrl`, and the persisted keyed ChatGPT location control the browser thread only.
-- `orchestrator/workspaces.json` controls the filesystem directory where Codex runs.
-- Never derive or replace a coding workspace from a ChatGPT URL.
 - A `/share/...` URL is a source snapshot. Only the resulting validated `/c/...` URL becomes durable conversation affinity after the first successful reply.

@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-07-11
+- **Amended:** 2026-12-24 (the coding orchestrator was removed; see "Amendment")
 - **Deciders:** Agentify Desktop maintainers and Codex architecture/build session
 
 ## Context
@@ -41,6 +42,10 @@ Negative:
 - OpenAI provides a supported API for importing or continuing shared conversations.
 - Another provider needs the same location model and the ChatGPT-specific union prevents a clean shared abstraction.
 - Production evidence shows the materialization crash window creates meaningful duplicate conversations.
+
+## Amendment: 2026-12-24
+
+The coding orchestrator named under Consequences was removed. The route contract is unchanged for MCP queries, low-level sends and durable runs.
 
 ## References
 
