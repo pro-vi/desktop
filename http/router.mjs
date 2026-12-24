@@ -90,6 +90,9 @@ function mapErrorToHttp(error) {
   if (msg === 'privacy_projection_forbidden') {
     return { code: 500, body: { error: 'privacy_projection_forbidden' } };
   }
+  if (msg === 'address_not_allowed') {
+    return { code: 400, body: { error: msg, message: sanitizeErrorPayload(error).message, data: safeData } };
+  }
   if (msg === 'body_too_large') return { code: 413, body: { error: 'body_too_large' } };
   if (msg === 'invalid_json') return { code: 400, body: { error: 'invalid_json' } };
   if (msg === 'invalid_vendor') return { code: 400, body: { error: 'invalid_vendor', data: safeData } };

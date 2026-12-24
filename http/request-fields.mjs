@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import path from 'node:path';
 import { parseProfileScopeId } from '../conversation-identity.mjs';
 import {
@@ -84,6 +85,38 @@ export function retryModeIntentOverride(value, { vendorId = null } = {}) {
 
 export function trimOrNull(value) {
   return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+// Names for this machine or a private network: localhost (RFC 6761), home.arpa
+// (RFC 8375), local (RFC 6762), and the ones appendix G of RFC 6762 lists.
+const PRIVATE_HOST_NAME = /(?:^|\.)(?:localhost|home\.arpa|local|intranet|internal|private|corp|home|lan)$/;
+
+// Returns an address a caller may open in a signed-in window. It refuses kinds of
+// address and names no sites, because a sign-in can go through a company's own
+// host. Only the address is read: a public name that resolves to a private
+// address still opens, and so does whatever the page redirects to.
+export function parseWindowAddress(value, { field = 'url' } = {}) {
+  const refuse = (reason, detail) => {
+    const err = new Error(`address_not_allowed: ${detail}`);
+    err.code = 'address_not_allowed';
+    err.data = { field, reason };
+    throw err;
+  };
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    refuse('malformed_url', `${field} must be a full https address, such as https://chatgpt.com/`);
+  }
+  if (parsed.protocol !== 'https:') {
+    refuse('unsupported_scheme', `a signed-in window opens https addresses only, and ${field} is ${parsed.protocol}`);
+  }
+  // An IPv6 address has no dot, so it is refused with the single-word names.
+  const host = parsed.hostname.replace(/\.+$/, '');
+  if (isIP(host) || !host.includes('.') || PRIVATE_HOST_NAME.test(host)) {
+    refuse('private_host', `a signed-in window opens https addresses of public host names only, and ${field} names this machine, a private network or a bare IP address`);
+  }
+  return parsed.href;
 }
 
 export function resolveOptionalProfileScope(value) {

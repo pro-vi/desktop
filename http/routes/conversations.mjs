@@ -13,6 +13,7 @@ import { assertWithin } from '../../path-containment.mjs';
 import { atomicWriteFile } from '../../fs-utils.mjs';
 import {
   getTabIdFromUrl,
+  parseWindowAddress,
   positiveIntOr,
   requestSourceForBody,
   resolveOptionalProfileScope
@@ -180,8 +181,9 @@ export function createConversationRoutes({
     'POST /navigate': async ({ req, res, url, governor }) => {
       const body = await parseBody(req);
       await assertChatTarget(body, url);
-      const to = String(body.url || '').trim();
-      if (!to) return sendJson(res, 400, { error: 'missing_url' });
+      const requestedUrl = String(body.url || '').trim();
+      if (!requestedUrl) return sendJson(res, 400, { error: 'missing_url' });
+      const to = parseWindowAddress(requestedUrl);
       const { scope, scopes: initialScopes } = requestOperationScopes(body, { requestUrl: url });
       const op = {
         id: crypto.randomUUID(),
