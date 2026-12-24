@@ -258,7 +258,7 @@ test('Dot checkpoint disk failure prevents the native input through the service'
 
 test('Dot caller deadline wins over late received messages without advancing cursor', async () => {
   const cursor = encodeDotCursor(binding);
-  const result = await waitForDotMessages({ conn: {}, body: { after: cursor, timeoutMs: 5 }, request: async () => { await pause(20); return { binding, messages: [{ id: 'late', sender: 'dot', text: 'late', createdAt: '', hasAttachments: false, taskCardOnly: false }], cursor: encodeDotCursor(binding, 'late'), hasMore: false }; } });
+  const result = await waitForDotMessages({ body: { after: cursor, timeoutMs: 5 }, request: async () => { await pause(20); return { binding, messages: [{ id: 'late', sender: 'dot', text: 'late', createdAt: '', hasAttachments: false, taskCardOnly: false }], cursor: encodeDotCursor(binding, 'late'), hasMore: false }; } });
   assert.equal(result.timedOut, true);
   assert.equal(result.cursor, cursor);
 });
@@ -338,7 +338,7 @@ test('Dot HTTP wait rejects a capture that completes after its deadline', async 
 
 test('Dot caller deadline survives a response that blocks timer delivery', async () => {
   const cursor = encodeDotCursor(binding);
-  const result = await waitForDotMessages({ conn: {}, body: { after: cursor, timeoutMs: 5 }, request: async () => {
+  const result = await waitForDotMessages({ body: { after: cursor, timeoutMs: 5 }, request: async () => {
     const started = Date.now(); while (Date.now() - started < 15) {}
     return { binding, messages: [{ id: 'late', sender: 'dot', text: 'late', createdAt: '', hasAttachments: false, taskCardOnly: false }], cursor: encodeDotCursor(binding, 'late'), hasMore: false };
   } });

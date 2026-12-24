@@ -19,8 +19,8 @@ import {
 } from './provider-location.mjs';
 import { detectProviderFromUrl, isSupportedProviderId } from './providers/descriptors.mjs';
 
-export function defaultStateDir() {
-  return process.env.AGENTIFY_DESKTOP_STATE_DIR || path.join(os.homedir(), '.agentify-desktop');
+export function defaultStateDir(env = process.env) {
+  return env.AGENTIFY_DESKTOP_STATE_DIR || path.join(os.homedir(), '.agentify-desktop');
 }
 
 function tokenPath(stateDir = defaultStateDir()) {
@@ -112,8 +112,8 @@ export async function ensureStateDir(stateDir = defaultStateDir()) {
   await fs.mkdir(stateDir, { recursive: true });
 }
 
-export async function readToken(stateDir = defaultStateDir()) {
-  const tokenFromEnv = (process.env.AGENTIFY_DESKTOP_TOKEN || '').trim();
+export async function readToken(stateDir = defaultStateDir(), env = process.env) {
+  const tokenFromEnv = (env.AGENTIFY_DESKTOP_TOKEN || '').trim();
   if (tokenFromEnv) return tokenFromEnv;
   try {
     return (await fs.readFile(tokenPath(stateDir), 'utf8')).trim();

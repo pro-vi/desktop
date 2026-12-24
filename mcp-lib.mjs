@@ -24,17 +24,17 @@ async function fileExists(p) {
 // Windows starts node_modules/.bin/electron.cmd, which Node spawns only
 // through a shell, so there Electron's cli.js runs under this Node instead.
 // Other platforms run node_modules/.bin/electron directly.
-async function electronLaunch({ platform, allowFallback = false }) {
+async function electronLaunch({ platform, env, allowFallback = false }) {
   if (platform !== 'win32') {
     let command = path.resolve(__dirname, 'node_modules', '.bin', 'electron');
     if (!(await fileExists(command))) {
       if (!allowFallback) throw new Error('missing_electron_binary');
-      command = process.env.AGENTIFY_DESKTOP_ELECTRON_BIN || 'electron';
+      command = env.AGENTIFY_DESKTOP_ELECTRON_BIN || 'electron';
     }
     return { command, argsPrefix: [], shell: false };
   }
 
-  const override = String(process.env.AGENTIFY_DESKTOP_ELECTRON_BIN || '').trim();
+  const override = String(env.AGENTIFY_DESKTOP_ELECTRON_BIN || '').trim();
   if (override) {
     return {
       command: override,
@@ -55,9 +55,9 @@ async function electronLaunch({ platform, allowFallback = false }) {
   throw new Error('missing_electron_binary');
 }
 
-async function loadConnection({ stateDir }) {
+async function loadConnection({ stateDir, env }) {
   const state = await readState(stateDir);
-  const token = await readToken(stateDir);
+  const token = await readToken(stateDir, env);
   if (!state?.port || !state.serverId || !token) return null;
   return { baseUrl: `http://127.0.0.1:${state.port}`, token, serverId: state.serverId };
 }
@@ -113,8 +113,16 @@ export async function requestJson({ baseUrl, token, method, path: pth, body, fet
   return data;
 }
 
+// This process can serve callers whose AGENTIFY_* variables differ, so an app
+// started for one gets that caller's and never the process's own.
+function appEnvironment(env) {
+  const shared = Object.entries(process.env).filter(([name]) => !name.startsWith('AGENTIFY_'));
+  return { ...Object.fromEntries(shared), ...env };
+}
+
 export async function ensureDesktopRunning({
   stateDir,
+  env = process.env,
   signal: callerSignal,
   fetchImpl = fetchWithoutTimeLimit,
   spawnImpl = spawn,
@@ -127,7 +135,7 @@ export async function ensureDesktopRunning({
   const signal = callerSignal ? AbortSignal.any([callerSignal, startup]) : startup;
   callerSignal?.throwIfAborted();
   const findApp = async () => {
-    const conn = await loadConnection({ stateDir });
+    const conn = await loadConnection({ stateDir, env });
     const found = conn && await isRecordedApp({ conn, fetchImpl, signal }).catch(() => false);
     return found && !signal.aborted ? conn : null;
   };
@@ -136,7 +144,7 @@ export async function ensureDesktopRunning({
 
   callerSignal?.throwIfAborted();
   const entry = path.join(__dirname, 'main.mjs');
-  const launch = await electronLaunch({ platform, allowFallback: spawnImpl !== spawn });
+  const launch = await electronLaunch({ platform, env, allowFallback: spawnImpl !== spawn });
   if (!(await fileExists(entry))) throw new Error('missing_desktop_entry');
 
   let spawned = false;
@@ -153,7 +161,7 @@ export async function ensureDesktopRunning({
         detached: true,
         stdio: 'ignore',
         env: {
-          ...process.env,
+          ...appEnvironment(env),
           AGENTIFY_DESKTOP_STATE_DIR: stateDir,
           ...(showTabs ? { AGENTIFY_DESKTOP_SHOW_TABS: 'true' } : {})
         },

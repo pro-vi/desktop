@@ -7,8 +7,8 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-test('mcp-server registers agentify_* tools only', async () => {
-  const src = await fs.readFile(path.join(__dirname, '..', 'mcp-server.mjs'), 'utf8');
+test('mcp-tools registers agentify_* tools only', async () => {
+  const src = await fs.readFile(path.join(__dirname, '..', 'mcp-tools.mjs'), 'utf8');
   const queryBlock = src.match(/registerTool\(\s*'agentify_query'[\s\S]*?\n\);/);
   const researchBlock = src.match(/registerTool\(\s*'agentify_research'[\s\S]*?\n\);/);
   const imageGenBlock = src.match(/registerTool\(\s*'agentify_image_gen'[\s\S]*?\n\);/);
@@ -116,8 +116,8 @@ test('mcp-server registers agentify_* tools only', async () => {
   assert.ok(!src.includes('registerToolWithAliases'), 'should not contain alias helper');
 });
 
-test('mcp-server derives recovery-location ids from the shared local-id authority', async () => {
-  const src = await fs.readFile(path.join(__dirname, '..', 'mcp-server.mjs'), 'utf8');
+test('mcp-tools derives recovery-location ids from the shared local-id authority', async () => {
+  const src = await fs.readFile(path.join(__dirname, '..', 'mcp-tools.mjs'), 'utf8');
   assert.match(src, /value\.startsWith\('local-trash\/'\)/);
   assert.match(src, /LIBRARY_LOCAL_ID_PATTERN\.test\(value\.slice\('local-trash\/'\.length\)\)/);
   assert.doesNotMatch(src, /local-trash\\\/\[A-Za-z0-9\]/);

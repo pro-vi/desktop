@@ -74,6 +74,8 @@
       "mcp-lib.mjs",
       "mcp-server.mjs",
       "mcp-tool-profile.mjs",
+      "mcp-tool-server.mjs",
+      "mcp-tools.mjs",
       "network-json-capture.mjs",
       "page-script.mjs",
       "picker-contract.mjs",

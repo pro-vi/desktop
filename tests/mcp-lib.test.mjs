@@ -312,6 +312,36 @@ test('mcp-lib: connection validation shares the startup deadline', async (t) => 
   assert.equal(aborted, true);
 });
 
+test('mcp-lib: an app started for a caller gets that caller\'s AGENTIFY_* variables and no others', async (t) => {
+  const dir = await tempDir();
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const own = { AGENTIFY_DESKTOP_ELECTRON_BIN: '/process/electron', AGENTIFY_DESKTOP_MAX_TABS: '7', AGENTIFY_DESKTOP_TOKEN: 'process-token' };
+  const saved = Object.keys(own).map((name) => [name, process.env[name]]);
+  Object.assign(process.env, own);
+  t.after(() => {
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  let launch;
+  await assert.rejects(ensureDesktopRunning({
+    stateDir: dir,
+    env: { AGENTIFY_DESKTOP_ELECTRON_BIN: '/caller/electron', AGENTIFY_DESKTOP_BROWSER_BACKEND: 'chrome-cdp' },
+    platform: 'win32',
+    spawnImpl: (command, _args, { env }) => {
+      launch = { command, env };
+      throw new Error('launched');
+    }
+  }), { message: 'launched' });
+  assert.equal(launch.command, '/caller/electron');
+  assert.deepEqual(
+    Object.entries(launch.env).filter(([name]) => name.startsWith('AGENTIFY_')).sort(),
+    [['AGENTIFY_DESKTOP_BROWSER_BACKEND', 'chrome-cdp'], ['AGENTIFY_DESKTOP_ELECTRON_BIN', '/caller/electron'], ['AGENTIFY_DESKTOP_STATE_DIR', dir]]
+  );
+  assert.equal(launch.env.PATH, process.env.PATH);
+});
+
 async function startServer(t, handler) {
   const requests = [];
   const server = http.createServer((req, res) => {

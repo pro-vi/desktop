@@ -1,14 +1,24 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { json } from 'node:stream/consumers';
 import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'node:url';
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { ResultSchema } from '@modelcontextprotocol/sdk/types.js';
 
+import { requestJson } from '../mcp-lib.mjs';
 import { MCP_TOOL_PROFILE_NAMES } from '../mcp-tool-profile.mjs';
+import { createToolServer } from '../mcp-tool-server.mjs';
+import { MCP_TOOLS } from '../mcp-tools.mjs';
+import { writeState } from '../state.mjs';
 
 const serverPath = fileURLToPath(new URL('../mcp-server.mjs', import.meta.url));
 const recordedLists = new URL('./fixtures/mcp-tools-list.json', import.meta.url);
@@ -19,6 +29,41 @@ async function connectClient(t, transport) {
   await client.connect(transport);
   return client;
 }
+
+async function tempFolder(t) {
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-tool-server-'));
+  t.after(() => fs.rm(folder, { recursive: true, force: true }));
+  return folder;
+}
+
+// A stand-in for the app. It must answer /health as the app in its state.json,
+// or the call under test would start a real one. `reply` answers other routes.
+async function startApp(t, { token, reply = async () => ({ status: 404, body: { error: 'not_found' } }) }) {
+  const stateDir = await tempFolder(t);
+  const requests = [];
+  const server = http.createServer(async (req, res) => {
+    if (req.url === '/health') return res.end(JSON.stringify({ ok: true, serverId: token }));
+    const closed = new Promise((resolve) => res.once('close', () => resolve(!res.writableEnded)));
+    const request = { path: req.url, authorization: req.headers.authorization, body: await json(req).catch(() => null), closed };
+    requests.push(request);
+    const { status = 200, body } = await reply(request);
+    res.writeHead(status).end(JSON.stringify(body));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  await writeState({ port: server.address().port, serverId: token }, stateDir);
+  const env = { AGENTIFY_DESKTOP_STATE_DIR: stateDir, AGENTIFY_DESKTOP_TOKEN: token };
+  return { env, requests, baseUrl: `http://127.0.0.1:${server.address().port}`, token };
+}
+
+async function connectInProcess(t, server) {
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverSide);
+  return connectClient(t, clientSide);
+}
+
+const connectCaller = (t, { folder = os.tmpdir(), argv = [], env }) =>
+  connectInProcess(t, createToolServer({ folder, argv, env }));
 
 // ResultSchema keeps every field, where client.listTools() drops unknown ones.
 const listTools = async (client) => (await client.request({ method: 'tools/list' }, ResultSchema)).tools;
@@ -56,4 +101,155 @@ test('mcp-server.mjs lists the recorded tools for each profile and for mixed one
     await fs.writeFile(recordedLists, `{"definitions": ${oneEntryPerLine(compact.definitions)},\n"lists": ${oneEntryPerLine(compact.lists)}}\n`);
   }
   assert.deepEqual(compact, JSON.parse(await fs.readFile(recordedLists, 'utf8')));
+});
+
+test('the list is built once for a set of profiles, however the set is written', async () => {
+  const listed = async (...argv) => {
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await createToolServer({ folder: os.tmpdir(), argv, env: {} }).connect(serverSide);
+    const reply = Promise.withResolvers();
+    clientSide.onmessage = reply.resolve;
+    await clientSide.send({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    return (await reply.promise).result.tools;
+  };
+  const both = await listed('--tool-profile', 'core,library');
+  assert.equal(await listed('--tool-profile=library, core,core'), both);
+  assert.equal(await listed('--tool-profile', 'full'), await listed('--tool-profile', 'core,full'));
+  assert.notEqual(await listed('--tool-profile', 'core'), both);
+});
+
+test('a refused call reads as it does from the SDK\'s own McpServer', async (t) => {
+  const app = await startApp(t, { token: 'refusals' });
+  const reference = new McpServer({ name: 'reference', version: '1.0.0' });
+  for (const [name, { description, inputSchema, handler }] of MCP_TOOLS) {
+    reference.registerTool(name, { description: String(description), inputSchema }, (args, { signal }) => handler(args, {
+      folder: os.tmpdir(),
+      signal,
+      connect: async () => ({ request: (request) => requestJson({ baseUrl: app.baseUrl, token: app.token, ...request }) })
+    }));
+  }
+  const clients = await Promise.all([connectCaller(t, { env: app.env }), connectInProcess(t, reference)]);
+  const refused = { total: 0, byApp: 0 };
+  for (const name of [...MCP_TOOLS.keys(), 'agentify_unknown']) {
+    const fields = Object.keys(MCP_TOOLS.get(name)?.inputSchema.shape || {});
+    // Without arguments, with none, with an extra one, and with each of the
+    // wrong type. The app refuses what the schemas accept, so handlers throw.
+    for (const input of [undefined, {}, { extra: 1 }, ...fields.map((field) => ({ [field]: { wrong: true } }))]) {
+      const [ours, theirs] = await Promise.all(clients.map((client) => client.callTool({ name, arguments: input })));
+      assert.deepEqual(ours, theirs, `${name} ${JSON.stringify(input)}`);
+      if (ours.isError) refused.total += 1;
+      if (ours.content[0].text === 'not_found') refused.byApp += 1;
+    }
+  }
+  assert.ok(refused.total > 300 && refused.byApp > 30, JSON.stringify(refused));
+  const query = (prompt) => Promise.all(clients.map((client) => client.callTool({ name: 'agentify_query', arguments: { prompt } })));
+  const [ours, theirs] = await query({ text: 'neither a reply nor a selection' });
+  assert.match(ours.content[0].text, /^MCP error -32602: Input validation error: Invalid arguments for tool agentify_query: /);
+  assert.deepEqual(ours, theirs);
+});
+
+test('a tool outside the caller\'s profile is not found', async (t) => {
+  const client = await connectCaller(t, { argv: ['--tool-profile', 'library'], env: {} });
+  const result = await client.callTool({ name: 'agentify_query', arguments: { prompt: 'Hello' } });
+  assert.deepEqual(result, { content: [{ type: 'text', text: 'MCP error -32602: Tool agentify_query not found' }], isError: true });
+});
+
+test('two callers in different folders each get their own relative paths', async (t) => {
+  const app = await startApp(t, { token: 'folders', reply: async () => ({ body: { ok: true, result: { text: '' } } }) });
+  const folders = { a: await tempFolder(t), b: await tempFolder(t) };
+  const clients = {};
+  for (const name of ['a', 'b']) clients[name] = await connectCaller(t, { folder: folders[name], env: app.env });
+  const elsewhere = path.join(os.tmpdir(), 'elsewhere.md');
+  const files = { attachments: ['notes/x.png', elsewhere], contextPaths: [' ./x.md '] };
+  const contextSelections = [{ path: 'notes/../x.md', startLine: 1, endLine: 2 }, { path: elsewhere, section: 'One' }];
+  // Each call says which caller sent it in a field that comes back in the body.
+  const calls = [
+    ['agentify_query', (from) => ({ ...files, prompt: { text: from, contextSelections } }), '/query/compose'],
+    ['agentify_research', (from) => ({ ...files, prompt: { text: from, contextSelections } }), '/research/compose'],
+    ['agentify_image_gen', (from) => ({ prompt: from, attachments: files.attachments }), '/query'],
+    ['agentify_save_bundle', (from) => ({ name: from, ...files }), '/bundles/save'],
+    ['agentify_add_watch_folder', (from) => ({ name: from, folderPath: 'inbox' }), '/watch-folders/add']
+  ];
+  for (const [name, input, route] of calls) {
+    app.requests.length = 0;
+    await Promise.all(Object.entries(clients).map(([from, client]) => client.callTool({ name, arguments: input(from) })));
+    const bodies = app.requests.filter((request) => request.path === route).map((request) => request.body);
+    assert.equal(bodies.length, 2, name);
+    for (const body of bodies) {
+      const folder = folders[body.prompt ?? body.name];
+      const inFolder = (relative) => path.join(folder, relative);
+      if (body.attachments) assert.deepEqual(body.attachments, [inFolder('notes/x.png'), elsewhere], name);
+      if (body.contextPaths) assert.deepEqual(body.contextPaths, [inFolder('x.md')], name);
+      if (route.endsWith('/compose')) assert.deepEqual(body.contextSelections.map((item) => item.path), [inFolder('x.md'), elsewhere], name);
+      if (body.path) assert.equal(body.path, inFolder('inbox'));
+    }
+  }
+});
+
+test('absolute paths work without the caller\'s folder', async (t) => {
+  const app = await startApp(t, { token: 'absolute', reply: async () => ({ body: { ok: true, result: { text: '' } } }) });
+  const gone = { get folder() { throw new Error('folder_deleted'); }, argv: [], env: app.env };
+  const client = await connectInProcess(t, createToolServer(gone));
+  const file = path.join(os.tmpdir(), 'x.md');
+  const query = (item) => client.callTool({ name: 'agentify_query', arguments: {
+    prompt: { text: 'Read', contextSelections: [{ path: item, section: 'One' }] }, attachments: [file], contextPaths: [file]
+  } });
+  assert.equal((await query(file)).isError, undefined);
+  assert.equal((await client.callTool({ name: 'agentify_add_watch_folder', arguments: { folderPath: os.tmpdir() } })).isError, undefined);
+  assert.equal((await query('x.md')).content[0].text, 'folder_deleted');
+});
+
+test('two callers in one process reach the apps their environments name', async (t) => {
+  const reply = async () => ({ body: { ok: true, tabs: [] } });
+  const [first, second] = [await startApp(t, { token: 'app-one', reply }), await startApp(t, { token: 'app-two', reply })];
+  const { dir, base } = path.parse(second.env.AGENTIFY_DESKTOP_STATE_DIR);
+  const clients = await Promise.all([
+    connectCaller(t, { env: first.env }),
+    // A state folder can be relative too.
+    connectCaller(t, { folder: dir, env: { ...second.env, AGENTIFY_DESKTOP_STATE_DIR: base } })
+  ]);
+  await Promise.all(clients.map((client) => client.callTool({ name: 'agentify_tabs', arguments: {} })));
+  for (const app of [first, second]) {
+    assert.deepEqual(app.requests.map((request) => [request.path, request.authorization]), [['/tabs', `Bearer ${app.token}`]]);
+  }
+});
+
+test('a call that is cancelled, or whose client leaves, closes its own request and no other', { timeout: 20_000 }, async (t) => {
+  let onArrival;
+  const app = await startApp(t, {
+    token: 'cancel',
+    reply: (request) => new Promise(() => { onArrival(request); })
+  });
+  const start = async (client, name, input) => {
+    const arrived = new Promise((resolve) => { onArrival = resolve; });
+    const cancel = new AbortController();
+    const call = client.callTool({ name, arguments: input }, undefined, { signal: cancel.signal });
+    call.catch(() => {});
+    // The SDK's client keeps a 60 s timer for each call until it is cancelled.
+    t.after(() => cancel.abort());
+    return { call, cancel, request: await arrived };
+  };
+  const patient = await connectCaller(t, { env: app.env });
+  const other = await start(patient, 'agentify_wait_run', { runId: 'other' });
+  for (const [name, input] of [['agentify_query', { prompt: 'Hello' }], ['agentify_wait_run', { runId: 'mine' }]]) {
+    const caller = await connectCaller(t, { env: app.env });
+    const cancelled = await start(caller, name, input);
+    cancelled.cancel.abort();
+    await assert.rejects(cancelled.call);
+    assert.equal(await cancelled.request.closed, true, name);
+    const left = await start(caller, name, input);
+    await caller.close();
+    assert.equal(await left.request.closed, true, name);
+  }
+  assert.equal(await Promise.race([other.request.closed, 'open']), 'open');
+});
+
+test('a session whose folder was deleted before it started still gets its tools', { skip: process.platform === 'win32' }, async (t) => {
+  const folder = await tempFolder(t);
+  const client = await connectClient(t, new StdioClientTransport({
+    command: '/bin/sh',
+    args: ['-c', 'cd "$0" && rmdir "$0" && exec "$@"', folder, process.execPath, serverPath, '--tool-profile', 'admin'],
+    stderr: 'ignore'
+  }));
+  assert.equal((await listTools(client)).length, 2);
 });
