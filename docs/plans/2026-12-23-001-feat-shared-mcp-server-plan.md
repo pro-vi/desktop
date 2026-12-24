@@ -18,12 +18,12 @@ Today each agent session starts one `mcp-server.mjs` per app. The decision, its 
 - **R2.** A session needs nothing to be running first: its first call starts the shared server, and the app if that is down.
 - **R3.** Two callers in different folders each get their own relative paths.
 - **R4.** Each client keeps its own tool profile, app and `--show-tabs` choice.
-- **R5.** A restart of the app or of the shared server needs no action in any client, and new tools reach open sessions.
+- **R5.** A restart of the app or of the shared server needs no action in any client, and new tools reach open sessions. (Codex 0.179.0 ignores a changed tool list by default, so there they need a new session.)
 - **R6.** A cancelled call stops its own wait and no other; one caller's failed call stays its own.
 - **R7.** A tool call reads no provider page to check the connection.
 - **R8.** Clients that still start `mcp-server.mjs` keep working, with the same tools and replies.
 - **R9.** No tool call is ever sent twice.
-- **R10.** When the server cannot start, every caller learns the reason, however many ask: within a few seconds when the start fails, after 20 s when it hangs. A session that opened meanwhile recovers without a restart.
+- **R10.** When the server cannot start, every caller learns the reason, however many ask: within a few seconds when the start fails, after 20 s when it hangs. A session that opened meanwhile recovers without a restart, except in Codex 0.179.0.
 - **R11.** A session uses the server of the checkout its client names. No other checkout can serve it.
 
 Baseline at `cac6799`:
@@ -103,7 +103,7 @@ The server gives the SDK a transport of its own for each connection, in `mcp-con
 - A connection ends when reading it ends. A failed write does not end it, because frames sent earlier may still be waiting to be read. An interruption, "not ready", and a passing lack of memory or buffer space (`ENOMEM`, `ENOBUFS`) end nothing: the read or write is tried again.
 - It gives up on a start script that sends no frame for 60 s, and ends it. It looks for a waiting frame first, because its own process may have been paused while the script answered and ended. That repeats nothing, because the script never runs a tool. It never gives up on a server.
 - When a connection ends, the connector prints the last words once and forgets them.
-- It skips the bytes of a name it does not know. A line it cannot read, or a `take` of more than it sent, ends it with a message on stderr and a non-zero code. So do a reply file that breaks off, and eight attempts in a row to run the start script that gave neither `take` nor `next`, about 4 s. A failed `fork` or socket pair is such an attempt.
+- It skips the bytes of a name it does not know. A line it cannot read, or a `take` of more than it sent, ends it with a message on stderr and a non-zero code. So do a reply file that breaks off, and eight attempts in a row to run the start script that gave neither `take` nor `next`, about 4 s. The one exception: when stderr is full although `select` calls it writable, as happens while macOS is short of pipe memory, it ends by SIGALRM after a second, without the message. A failed `fork` or socket pair is such an attempt.
 - It exits when its client closes its input: a client that does that has left, and its open calls end. So `printf … | bin/agentify-mcp` prints nothing.
 - It writes to stderr only as it ends, and only if stderr takes it at once. It has no warnings on, because an unread, full stderr would block it.
 
@@ -166,7 +166,7 @@ An unhandled rejection is logged and the server goes on. An uncaught exception i
 - **`starting`** is held by the one script that deals with a missing server, and holds its process ID. The others sleep on it. That script leaves the client's process group, so that Ctrl-Z in one terminal does not hold up everyone. A failed start writes its reason to `failed` before it lets go, and everyone who was asleep uses that reason. A script that failed lets go of `starting` before it tells its client.
 - **How a start fails:** the process ended (its exit code and the first error line it logged since that start), a folder or log that cannot be used, or no answer after 20 s, which is below the 30 s Codex gives a server to open (its source of 2026-10-28). `closed` at 3 means that the server ends or closes before it takes this message, and `refused` at 10 that it lives and accepts nothing, but only when the time of `lock` is more than ten seconds away from now, on either side, since a clock can be set back. Both are reasons too. The count alone is not enough: macOS lets only 128 connections wait, so a healthy server refuses some of 270 sessions more than ten times. After a refused connection the script waits a random part of a growing time.
 - **`node`** is the first of these that says version 20 or later within 5 s, asked in the server's own folder and environment, 10 s for the whole search: `AGENTIFY_MCP_NODE` alone if it is set; else `node` on the client's `PATH`; the one that worked last, kept in the file `node` with its size and date, and not asked again while they are the same; Homebrew's, `/usr/local/bin`, `/usr/bin`; the newest under `~/.nvm`. The search depends on the client's own settings, so it comes before any lock, and its failure is told to that client only, after one more look for a server.
-- **The server** runs in its own session, in its folder, with the client's file mode, without `AGENTIFY_*` or `NODE_*` variables and with no file open but its log and the lock, with `--max-old-space-size=512 --max-semi-space-size=2`. It exits 1 if file 3 is not the lock of its folder, so it cannot be started by hand.
+- **The server** runs in its own session, in its folder, with the client's file mode, without `AGENTIFY_*`, `NODE_*` or `ELECTRON_*` variables and with no file open but its log and the lock, with `--max-old-space-size=512 --max-semi-space-size=2`. It exits 1 if file 3 is not the lock of its folder, so it cannot be started by hand.
 - **It stops as on SIGTERM** when the lock file at its path is no longer the one it holds, looked at every 5 s, and when it has had no connection and no running call for 10 minutes.
 - **`npm run mcp:stop`** runs `bin/agentify-mcp-start stop`. It ends the process that `starting` names, then the one that `lock` names, each only while the file is held and still names that process: SIGTERM, then SIGKILL after 8 s. A server that starts meanwhile is left alone. It needs no socket.
 - **The client's Perl settings** (`PERL5LIB`, `PERL5OPT`, `PERLLIB`, `PERL_UNICODE`) are for its own Perl. The start script drops them and starts itself again before it loads a module. It ignores `SIGTTOU`, because in a process group of its own a write to some terminals would stop it.
@@ -294,6 +294,7 @@ U2 comes first, then U1, U3, U4. **U2 and U1 are needed whichever way sessions r
 | Claude Code, Codex, agy | the command is `<checkout>/bin/agentify-mcp`, in place of `node`, and `mcp-server.mjs` leaves the arguments. Options and environment stay as they are. |
 | agy | also `"timeoutSeconds": 7200`: agy 1.6.4 ends any call at 180 s without it, today too |
 | Codex | keep `tool_timeout_sec` |
+| Claude Code | also `"timeout": 7200000`: Claude Code 2.1.358 ends a silent call at 30 minutes without it |
 
 ## Running old and new side by side
 
@@ -306,7 +307,7 @@ U2 comes first, then U1, U3, U4. **U2 and U1 are needed whichever way sessions r
 
 **Going back:** restore the client's command and start a new session. Open sessions go on with their connectors, which need the files of U3, so revert U3 only when no `bin/agentify-mcp` process is left, and run `npm run mcp:stop` first. A connector whose files are gone ends at its next call and says so. A fault in U1 or U2 is also in `mcp-server.mjs` and needs those commits reverted.
 
-**After each update of the checkout:** `npm run mcp:stop`. It ends waits in progress with C4's text; runs go on. Open sessions learn of new tools at their next call.
+**After each update of the checkout:** `npm run mcp:stop`. It ends waits in progress with C4's text; runs go on. Open sessions learn of new tools at their next call, except in Codex 0.179.0, which needs a new session.
 
 ## Scope Boundaries & Deferred Work
 
