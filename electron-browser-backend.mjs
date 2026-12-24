@@ -26,8 +26,9 @@ const ALLOWED_PAGE_PERMISSIONS = new Set([
 ]);
 
 function limitPagePermissions(session) {
-  // Without these handlers Electron 39.8.10 grants everything. It asks the check
-  // first for most page features, and a granted check never becomes a request.
+  // Without these handlers Electron 45.8.2 grants everything. Both are needed:
+  // the check alone decides local fonts, and the request alone decides the
+  // camera and notifications.
   session.setPermissionRequestHandler((_webContents, permission, answer) => {
     answer(ALLOWED_PAGE_PERMISSIONS.has(permission));
   });
@@ -699,13 +700,14 @@ export class ElectronBrowserBackend {
   }
 
   // A popup's own popups follow the same rule: Electron opens any address from a
-  // window that has no open handler (39.8.10).
+  // window that has no open handler (45.8.2).
   #governPopups(win, { url = '', vendorId }) {
     win.webContents.on('did-create-window', (childWin, details) => {
       if (!childWin || childWin.isDestroyed?.()) return;
-      // The open handler learns the address of the window's page and not of the
-      // frame that asked (Electron 39.8.10). The new window's opener is that
-      // frame, so a blank popup that a frame of an unlisted site opened is closed.
+      // The open handler often cannot tell which frame asked for a blank popup: an
+      // https page with the default policy sends no referrer (Electron 45.8.2). The
+      // new window's opener is that frame, so a blank popup that a frame of an
+      // unlisted site opened is closed.
       if (details?.url === 'about:blank' && !mayOpenBlankSignInPopup(childWin.webContents.opener?.origin)) {
         childWin.destroy();
         return;

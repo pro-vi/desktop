@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-09-23
+- **Amended:** 2026-12-24 (frame rates measured again on Electron 45.8.2; see "Amendment")
 - **Deciders:** the maintainer, who selected "Close idle tabs, build now" from four options on 2026-09-23, and the 2026-09-23 session
 - **References:** `726df2e`; `closeIdleTabs()` in `http/active-queries.mjs`; `TabManager.idleTabIds()` and `TabManager.touchTab()` in `tab-manager.mjs`; ADR 0009 (leases)
 
@@ -54,3 +55,18 @@ Negative:
 
 - Tests: "idle sweep closes unused tabs but not the default tab or one whose key is leased" and "a finished query marks its tab used" (`tests/http-api.test.mjs`); "idleTabIds lists only unused tabs that nobody is looking at" (`tests/tab-manager.test.mjs`).
 - `CLAUDE.md`, Ops gotchas: the idle-close bullet.
+
+## Amendment: 2026-12-24
+
+The second revisit trigger above asks for the frame-rate test on an Electron upgrade. The app moved from Electron 39.8.10 to 45.8.2, so the test ran twice on each version, on a 120 Hz display. Both gave the same rates:
+
+| Window state | Background throttling | `visibilityState` | frames/s |
+|---|---|---|---|
+| never shown | off | visible | 120 |
+| never shown | on | visible | 120 |
+| shown, then `hide()` | off | visible | 120 |
+| shown, then `hide()` | on | hidden | 0 (timers 1–2/s) |
+| shown, then `minimize()` | off | visible | 120 |
+| shown, then `minimize()` | on | hidden | 0 (timers 1/s) |
+
+The decision stands: throttling still does not reach a window that was never shown, which is what a new key opens. The fourth row differs from the first table, where such a window kept drawing. The app does not depend on it, because it keeps throttling off and its hide action minimizes.

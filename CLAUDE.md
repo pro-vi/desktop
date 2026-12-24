@@ -10,8 +10,19 @@ The app and the MCP server are long-lived processes, and neither hot-reloads. Kn
 | MCP server (`mcp-*.mjs`; the tools are in `mcp-tools.mjs`) and its waiters (`run-waiter.mjs`, `dot-message-waiter.mjs`) | Shared server: `npm run mcp:stop` — the next call in any session starts the new code. A client that runs `mcp-server.mjs`: `/mcp` in Claude Code → restart the agentify-desktop server |
 | Start script (`bin/agentify-mcp-start`) | Nothing: it is read afresh for every connection |
 | Connector (`bin/agentify-mcp`) | Only new sessions load it. A fault in it cannot be repaired in open ones, so it must know as little as it does now (ADR 0023) |
+| Installed packages (`package-lock.json`) | Never in place: see "Packages of a checkout in use" |
 
 **After every update of a checkout that sessions use, run `npm run mcp:stop` in it.** It ends every call in progress with an error that says what to do next; runs go on. It also ends a server that hangs.
+
+### Packages of a checkout in use
+
+When an update changes `package-lock.json`, `npm install` in place is not safe. A session can start the app or a server in the middle of it. An app whose Electron files were replaced can open no new window (39.6.0 with 45.8.2 put in its place). Two installs at once can leave an Electron that never starts and that the installer takes for complete; then delete `dist` and `path.txt` in `node_modules/electron` and run `npm run prepare`. Instead, with no run active:
+
+1. Make a complete `node_modules` with `npm ci`, in another checkout of the new commit on the same disk.
+2. Move `node_modules/.bin/electron` away. Every MCP server starts the app through this link, so no session can start one now.
+3. End the app of each state folder that uses this checkout, and wait until its process is gone. If Electron's major version changes, copy `electron-user-data` now (see "Ops gotchas").
+4. Update the checkout, then rename the old `node_modules` away and the new one in.
+5. `npm run mcp:stop`, and `/mcp` for a client that runs `mcp-server.mjs`. The next call starts the app.
 
 ### Why
 
@@ -100,7 +111,8 @@ Probes against the real ChatGPT surface need explicit scoped consent from the us
 
 - Raw HTTP `/runs/wait` waits until the run's revision passes the body's `afterRevision`, the run ends, or `waitTimeoutMs` runs out (not `timeoutMs`; default 25 s, at most 30 s). Pass back the `run.revision` from the last response as `afterRevision`: without it, or with an older one, the call returns at once and a loop around it spins. Loop until the run is terminal, as `run-waiter.mjs` does.
 - For long queries, use `fireAndForget` and call `agentify_wait_run({ runId, answerOnly: true })` once for a verified excerpt. Omit `answerOnly` for paths and the full status. If the client times out, resume the same ID or use `npm run wait-run -- <runId>`. A caller timeout leaves the run alone. If you need the rest of a long answer, request it with `agentify_get_run({ runId, answerOnly: true, textStart: end, maxOutputChars: 1_000_000 })`. Each read checks the entire file.
-- An unused non-default tab closes after 15 minutes (`closeIdleTabs()` in `http/active-queries.mjs`): a hidden Electron window renders at the display's refresh rate with or without background throttling, so idle tabs cost GPU until closed. The key's conversation URL is persisted and the next `agentify_query` on that key reopens it (for Gemini or Kimi pass `model` too). `agentify_read_conversation` does not, so give it `chatUrl`; a stale `tabId` returns `tab_not_found`.
+- An unused non-default tab closes after 15 minutes (`closeIdleTabs()` in `http/active-queries.mjs`), because a hidden tab keeps drawing at the display's refresh rate and costs GPU time until it is closed (ADR 0013). The key's conversation URL is persisted and the next `agentify_query` on that key reopens it (for Gemini or Kimi pass `model` too). `agentify_read_conversation` does not, so give it `chatUrl`; a stale `tabId` returns `tab_not_found`.
+- Electron 39 deletes a site's IndexedDB in a profile that 45 has used; cookies and local storage survive (39.8.10, 45.8.2). Never start the app of a checkout that still has 39 installed on a state folder that 45 has used. Going back to 39 needs a copy of `electron-user-data` made before the move.
 - `gh` in this fork resolves to the upstream `agentify-sh/desktop` by default; a bare `gh run watch <id>` 404s against it. Use `-R pro-vi/desktop` on every command, or `gh repo set-default pro-vi/desktop` once per clone (done on this machine; fresh clones are not).
 
 ## Chat location

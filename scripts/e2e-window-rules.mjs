@@ -181,7 +181,7 @@ try {
     args: [path.join(repoDir, 'mcp-server.mjs'), '--tool-profile', 'full'],
     // The MCP server starts an app when it finds none. That one would have no
     // loopback rule and would reach the real sites, so it is pointed at a folder
-    // with no Electron in it (ELECTRON_OVERRIDE_DIST_PATH, electron 39.8.10).
+    // with no Electron in it (ELECTRON_OVERRIDE_DIST_PATH, electron 45.8.2).
     env: { ...env, AGENTIFY_DESKTOP_STATE_DIR: stateDir, ELECTRON_OVERRIDE_DIST_PATH: path.join(stateDir, 'no-electron') }
   }));
   const navigate = (url) => mcp.callTool({ name: 'agentify_navigate', arguments: { url } }, undefined, { timeout: PAGE_LIMIT_MS });

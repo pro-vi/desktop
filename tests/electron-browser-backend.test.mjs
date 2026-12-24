@@ -284,7 +284,7 @@ test('electron-browser-backend: createSession keeps managed tabs responsive whil
 });
 
 // The backend as main.mjs creates it, with one open window. `opens` asks that
-// window's own handler, with the details Electron 39.8.10 gives for each popup.
+// window's own handler, with the details Electron 45.8.2 gives for each popup.
 async function openAppWindow({ allowAuthPopups = () => true } = {}) {
   const windows = [];
   const backend = await createBrowserBackend({ kind: 'electron', allowAuthPopups });
@@ -373,13 +373,16 @@ test('electron-browser-backend: a page is refused every permission but writing t
     return granted;
   };
   const checked = (permission) => win.permissionCheckHandler(win.webContents, permission, 'https://chatgpt.com/', {});
-  // The names in Electron 39.8.10's types, persistent-storage (a page asked for
-  // it there, though the types do not list it), and one that does not exist.
+  // The names in Electron 45.8.2's types, and one that does not exist.
   for (const permission of [
-    'media', 'display-capture', 'geolocation', 'notifications', 'clipboard-read', 'deprecated-sync-clipboard-read',
-    'fullscreen', 'pointerLock', 'keyboardLock', 'openExternal', 'fileSystem', 'hid', 'serial', 'usb', 'midi',
-    'midiSysex', 'mediaKeySystem', 'idle-detection', 'speaker-selection', 'storage-access', 'top-level-storage-access',
-    'window-management', 'persistent-storage', 'unknown', 'not-a-permission'
+    'ar', 'automatic-fullscreen', 'background-fetch', 'background-sync', 'captured-surface-control',
+    'clipboard-read', 'deprecated-sync-clipboard-read', 'display-capture', 'fileSystem', 'fullscreen', 'geolocation',
+    'geolocation-approximate', 'hand-tracking', 'hid', 'idle-detection', 'keyboardLock', 'local-fonts',
+    'local-network', 'local-network-access', 'loopback-network', 'media', 'mediaKeySystem', 'midi', 'midiSysex',
+    'nfc', 'notifications', 'openExternal', 'payment-handler', 'periodic-background-sync', 'persistent-storage',
+    'pointerLock', 'screen-wake-lock', 'sensors', 'serial', 'smart-card', 'speaker-selection', 'storage-access',
+    'system-wake-lock', 'top-level-storage-access', 'usb', 'vr', 'web-app-installation', 'web-printing',
+    'window-management', 'unknown', 'not-a-permission'
   ]) {
     assert.equal(requested(permission), false, permission);
     assert.equal(checked(permission), false, permission);

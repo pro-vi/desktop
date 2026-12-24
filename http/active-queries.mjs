@@ -230,10 +230,11 @@ export function createActiveQueries({
     throw err;
   };
 
-  // A hidden provider window keeps rendering at the display's refresh rate
-  // whether or not background throttling is on, so an unused tab costs GPU
-  // time until it is closed. The key's conversation URL is persisted, and the
-  // next request for that key opens a new tab on the same conversation.
+  // A provider window that was never shown keeps rendering at the display's
+  // refresh rate whether or not background throttling is on (Electron 45.8.2),
+  // so an unused tab costs GPU time until it is closed. The key's conversation
+  // URL is persisted, and the next query for that key opens a new tab on the
+  // same conversation.
   const closeIdleTabs = async () => {
     for (const tabId of tabs.idleTabIds?.({ idleMs: idleTabCloseMs }) || []) {
       if (tabId === defaultTabId || activeQueries.has(tabId)) continue;

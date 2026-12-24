@@ -88,7 +88,7 @@ export function isAllowedAuthPopupUrl(url, { vendorId = 'chatgpt' } = {}) {
 // address later. The name the page gives that window is the only sign of what it
 // is for: Auth0 uses "auth0:authorize:popup" (auth0-spa-js 2.32.0) and MSAL puts
 // the login host in it (msal-browser 5.32.0). The disposition is no sign, since
-// Electron 39.8.10 reports new-window for every sized popup and foreground-tab
+// Electron 45.8.2 reports new-window for every sized popup and foreground-tab
 // for every other one. A page picks its own names, so this keeps ordinary blank
 // windows closed and is no barrier to a hostile page on an allowed site.
 function isAllowedBlankAuthPopup({
