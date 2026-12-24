@@ -6,7 +6,7 @@ import { resolveTab } from '../tab-targets.mjs';
 import { parseBody, sendJson } from '../router.mjs';
 
 export function createAdminRoutes({
-  stateDir, tabs, defaultTabId, vendors, tokenRef, onHide, onShutdown, getStatus, getCompatibilityStatus,
+  appRevision, stateDir, tabs, defaultTabId, vendors, tokenRef, onHide, onShutdown, getStatus, getCompatibilityStatus,
   runStore, toolUsage, runsReady, activeQueries, runtimeSnapshot, pendingToolUsageWrites
 }) {
   return {
@@ -48,6 +48,7 @@ export function createAdminRoutes({
         ...st,
         maxTabs: tabs.maxTabs ?? null,
         compatibility,
+        appRevision,
         activeQuery: activeQueries.get(tabId) || null,
         runtime: runtimeSnapshot()
       });

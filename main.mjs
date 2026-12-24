@@ -42,6 +42,7 @@ import {
   createTranscriptSyncService
 } from './transcript-sync.mjs';
 import { createTranscriptStore } from './transcript-store.mjs';
+import { trackAppRevision } from './app-revision.mjs';
 import { defaultStateDir, ensureToken, readSettings, writeSettings, defaultSettings, writeState } from './state.mjs';
 import { createWatchFolderManager } from './watch-folder.mjs';
 import { getWorkspace, setWorkspace } from './orchestrator/storage.mjs';
@@ -145,6 +146,7 @@ async function main() {
     app.quit();
     return;
   }
+  const appRevision = trackAppRevision({ root: __dirname });
 
   let pendingSecondInstanceFocus = false;
   let focusDefaultTab = null;
@@ -824,6 +826,7 @@ async function main() {
         defaultTabId,
         vendors,
         serverId,
+        appRevision,
         stateDir,
         transcriptSync,
         transcriptRead,

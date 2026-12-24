@@ -29,6 +29,10 @@ export function startHttpApi({
   defaultTabId,
   vendors = [],
   serverId,
+  // The commit the app loaded, and a sentence while HEAD is at a commit with
+  // other code that a restart would load. The caller keeps both current
+  // (app-revision.mjs).
+  appRevision = { commit: null, notice: null },
   stateDir,
   onShow,
   onHide,
@@ -69,7 +73,7 @@ export function startHttpApi({
   // Each factory takes what it needs from `services` and adds what it
   // provides, so this order is their dependency order.
   const services = {
-    stateDir, tabs, defaultTabId, vendors, tokenRef, onShow, onHide, onShutdown, onOpenArtifactsFolder,
+    appRevision, stateDir, tabs, defaultTabId, vendors, tokenRef, onShow, onHide, onShutdown, onOpenArtifactsFolder,
     onWatchFoldersList, onAddWatchFolder, onRemoveWatchFolder, onOpenWatchFolder, onScanWatchFolder,
     getStatus, getCompatibilityStatus, getSettings, onRuntimeChanged, onRunsChanged, transcriptSync,
     transcriptRead, transcriptQuery, localArtifactIndex, catalogSync, requestExportGrant, idleTabCloseMs,

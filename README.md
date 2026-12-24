@@ -818,6 +818,8 @@ Electron and the MCP server are separate long-lived processes and neither hot-re
 | `mcp-server.mjs`, MCP tool schemas, or tool-profile membership | Restart the Agentify MCP connection in the client. |
 | A tool schema and its Electron implementation | Do both reloads. |
 
+When the app runs from a git checkout, `agentify_status` and the reply about a failed run say when HEAD has since moved to a commit that changes a file the app loads. An uncommitted edit raises no notice.
+
 ### V0 boundary and account risk
 
 V0 is manual and agent-led: exact live tracking and sync, immutable paginated retrieval with citations, continuation into an existing live-bound thread, human-selected export import and recovery, direct route verification, and confirmed local source forgetting happen through coding-agent tools. The native picker still requires the human to choose the ZIP. The Control Center remains a supported optional fallback.

@@ -212,6 +212,7 @@ function runStatusText(run = {}, data = {}) {
   // which decides whether sending again can duplicate it. A run written
   // before the record existed, or by an older app, says so.
   if (isFailedRunStatus(run.status)) lines.push(runFailureLine(run.failure));
+  if (data.appRevisionNotice) lines.push(data.appRevisionNotice);
   if (run.label) lines.push(`label=${run.label}`);
   if (run.detail) lines.push(`detail=${run.detail}`);
   // Diagnostics ride only non-success results; on success they stay in the
@@ -258,12 +259,13 @@ function rethrowQueryTransport(error, { tool, runId, next = 'call agentify_wait_
 // same lines a run record's status text uses.
 function rethrowRunError(error) {
   const body = error?.data?.body;
-  if (!body?.failure && body?.error !== 'prompt_staging_failed') throw error;
+  if (!body?.failure && !body?.appRevisionNotice && body?.error !== 'prompt_staging_failed') throw error;
   throw new Error([
     error.message,
     body.runId ? `runId=${body.runId}` : null,
     body.retryOf ? `retryOf=${body.retryOf}` : null,
     body.failure ? runFailureLine(body.failure) : null,
+    body.appRevisionNotice,
     body.detail ? `detail=${body.detail}` : null,
     body.promptStaging ? `promptStaging=${JSON.stringify(body.promptStaging)}` : null
   ].filter(Boolean).join('\n'));
@@ -322,8 +324,10 @@ function conversationReadText(data = {}) {
 // back. The summary keeps what a caller acts on: the tab /status checked (the
 // named tab, or the default tab when none is named) and whether it can take a
 // prompt, how many tabs are open against the limit, the compatibility
-// verdict, and which runs are in flight. `status` has been through
-// normalizeDesktopStatus, so `compatibility` is always a parsed status.
+// verdict, which runs are in flight, and the notice that the
+// checkout is at a commit with other code that a restart would load. `status`
+// has been through normalizeDesktopStatus, so `compatibility` is always a
+// parsed status.
 function desktopStatusSummary(status) {
   const tabs = Array.isArray(status.tabs) ? status.tabs : [];
   const activeQueries = Array.isArray(status.runtime?.activeQueries) ? status.runtime.activeQueries : [];
@@ -343,7 +347,8 @@ function desktopStatusSummary(status) {
     tabCount: tabs.length,
     maxTabs: status.maxTabs ?? null,
     compatibility: status.compatibility.verdict,
-    runningRunIds: activeQueries.map((item) => item?.id).filter(Boolean)
+    runningRunIds: activeQueries.map((item) => item?.id).filter(Boolean),
+    ...(status.appRevision?.notice ? { appRevisionNotice: status.appRevision.notice } : {})
   };
 }
 
@@ -361,7 +366,8 @@ function desktopStatusSummaryText(summary) {
       `compatibility=${summary.compatibility}`
     ].filter(Boolean).join(' '),
     tabLine,
-    `running=${summary.runningRunIds.join(',') || 'none'}`
+    `running=${summary.runningRunIds.join(',') || 'none'}`,
+    summary.appRevisionNotice
   ].filter(Boolean).join('\n');
 }
 
@@ -1079,7 +1085,8 @@ for (const [operation, description] of [
       }
       const dot = parseDotRunFields(data);
       const status = dot.dotSubmission.state === 'submitted' ? (code === 'run_status_unconfirmed' ? 'Dot message delivered; final run status unconfirmed.' : `Dot message delivered; operation failed (${code}).`) : dot.dotSubmission.state === 'unknown' ? 'Dot message delivery unconfirmed.' : 'Dot message not submitted.';
-      return { content: [{ type: 'text', text: `${status}${bindingFailure}${readinessFailure} runId=${data.runId} state=${dot.dotSubmission.state}. Keep the recorded checkpoint; never resend automatically.` }], structuredContent: { runId: data.runId, ...dot, error: code, ...(bindingFailure ? { mismatchedFields } : {}), ...(reason ? { reason } : {}) }, isError: true };
+      const { appRevisionNotice } = error?.data?.body || {};
+      return { content: [{ type: 'text', text: `${status}${bindingFailure}${readinessFailure} runId=${data.runId} state=${dot.dotSubmission.state}. Keep the recorded checkpoint; never resend automatically.${appRevisionNotice ? `\n${appRevisionNotice}` : ''}` }], structuredContent: { runId: data.runId, ...dot, error: code, ...(bindingFailure ? { mismatchedFields } : {}), ...(reason ? { reason } : {}), ...(appRevisionNotice ? { appRevisionNotice } : {}) }, isError: true };
     }
   });
 }
@@ -2041,7 +2048,7 @@ registerTool(
 registerTool(
   'agentify_status',
   {
-    description: 'Get the checked tab\'s state (ready, blocked or not_ready) with its id, key, URL and running run, plus the open tab count and tab limit, the ChatGPT compatibility verdict, and the ids of running runs. The checked tab is the one named by tabId, key, vendorId or model, or the default tab when none is named; state describes that tab, not the whole app. detail: true returns the full status payload instead.',
+    description: 'Get the checked tab\'s state (ready, blocked or not_ready) with its id, key, URL and running run, plus the open tab count and tab limit, the ChatGPT compatibility verdict, the ids of running runs, and a notice when the checkout is at a commit with other code that a restart would load. The checked tab is the one named by tabId, key, vendorId or model, or the default tab when none is named; state describes that tab, not the whole app. detail: true returns the full status payload instead.',
     inputSchema: {
       model: z.string().optional().describe('Target vendor hint for tab selection (e.g., "chatgpt" or "claude"); does not switch the provider UI model picker.'),
       tabId: z.string().optional().describe('Tab/session id to inspect.'),
@@ -2488,7 +2495,10 @@ registerTool(
     if (!full) data.run = withoutAnswerPreview(data.run);
     if (full && !includeOutputText) {
       return {
-        content: [{ type: 'text', text: JSON.stringify(data.run || null, null, 2) }],
+        content: [
+          { type: 'text', text: JSON.stringify(data.run || null, null, 2) },
+          ...(data.appRevisionNotice ? [{ type: 'text', text: data.appRevisionNotice }] : [])
+        ],
         structuredContent: runMetadataContent(data)
       };
     }

@@ -35,7 +35,7 @@ export function createActiveQueries({
   tabs, defaultTabId, onRuntimeChanged, idleTabCloseMs, runStore, persistKeyLocation, unconfirmedRunTerminals,
   terminalFailureWaiters, emitRunsChanged, patchRunRecord, finalizeRunRecord, providerSlots, getGovernor,
   checkAndConsumePacingBudget, scopesForListedTab, reserveOperationScopes, releaseOperationScopes,
-  runRecordForId
+  runRecordForId, currentRevisionNotice
 }) {
   const activeQueries = new Map(); // tabId -> runtime status
   const lastOutcomes = new Map(); // tabId -> last finished outcome
@@ -130,7 +130,7 @@ export function createActiveQueries({
   // the prompt reached the provider. The error is new per request because a
   // provider error (a dropped browser connection) can be shared by several.
   const throwRunFailure = async (error, runId, outcome, extra = {}) => {
-    const runFailure = { runId, ...extra, failure: outcome.failure };
+    const runFailure = { runId, ...extra, failure: outcome.failure, ...currentRevisionNotice() };
     let thrown = error;
     try { await durableRunFinalizeFromOutcome(runId, outcome); }
     catch (finalizeError) { thrown = finalizeError; }

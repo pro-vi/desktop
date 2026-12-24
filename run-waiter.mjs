@@ -113,7 +113,10 @@ export async function waitForRun({
         }
       }
       // A running older Desktop can return the whole summary instead.
-      if (progressOnly) return { ok: true, run: runProgress({ ...run, failure: parseRunFailure(run.failure) }) };
+      if (progressOnly) {
+        const { appRevisionNotice } = data;
+        return { ok: true, run: runProgress({ ...run, failure: parseRunFailure(run.failure) }), appRevisionNotice };
+      }
       return { ...data, run: withoutAnswerPreview(run) };
     }
     // A quiet wait may return the same revision. Reusing zero on a live

@@ -40,7 +40,7 @@ const outputManifestForRun = (run) => {
 
 export function createSavedRuns({
   stateDir, onShow, runStore, emitRunsChanged, runsReady, getRunRecordOrThrow, getRunSummaryOrThrow,
-  withDotTarget, withRunLocation, getPersistedKeyMeta
+  revisionNoticeFor, withDotTarget, withRunLocation, getPersistedKeyMeta
 }) {
   // Resolves a saved artifact file and refuses one outside the artifacts root.
   const artifactFileInsideRoot = async (filePath) => {
@@ -152,7 +152,7 @@ export function createSavedRuns({
     const run = compactRunViewRequested(body)
       ? withoutAnswerPreview(getRunSummaryOrThrow(body.runId))
       : fullRun;
-    const payload = { ok: true, run };
+    const payload = { ok: true, run, ...revisionNoticeFor(fullRun) };
     if (body.includeOutputText === true) {
       Object.assign(payload, await readRunOutputText(fullRun, { maxOutputChars: body.maxOutputChars }));
     }

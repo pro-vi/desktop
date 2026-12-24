@@ -35,6 +35,7 @@
     "appId": "com.agentify.desktop",
     "productName": "Agentify Desktop",
     "files": [
+      "app-revision.mjs",
       "artifact-store.mjs",
       "browser-backend.mjs",
       "bundle-store.mjs",

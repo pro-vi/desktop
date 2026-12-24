@@ -1,4 +1,4 @@
-import { isTerminalRunStatus } from '../run-lifecycle.mjs';
+import { isFailedRunStatus, isTerminalRunStatus } from '../run-lifecycle.mjs';
 import { positiveIntOr } from './request-fields.mjs';
 
 // Writes, reads and waits on run records. At startup it ends the runs a restart
@@ -53,7 +53,7 @@ export function cloneResearchMeta(researchMeta, { tabId = null, outputDir = null
 }
 
 export function createRunRecords({
-  onRunsChanged, runStore, WAIT_QUIET_MS, waitAskedKind, recordWaitRequest, noteWaitersOnOneRun,
+  appRevision, onRunsChanged, runStore, WAIT_QUIET_MS, waitAskedKind, recordWaitRequest, noteWaitersOnOneRun,
   reconcilePendingTranscripts
 }) {
   // Runs whose final status could not be saved. The code that ends a run adds it
@@ -61,6 +61,16 @@ export function createRunRecords({
   // send has none, because it cannot be waited on.
   const unconfirmedRunTerminals = new Set();
   const terminalFailureWaiters = new Map();
+
+  // What a reply about a failed run adds while HEAD is at a commit with other
+  // code that a restart would load: the first for a run failing now, the second
+  // for a saved one. A run from before this start says nothing about the code
+  // running now.
+  const startedAt = Date.now();
+  const currentRevisionNotice = () => (appRevision.notice ? { appRevisionNotice: appRevision.notice } : {});
+  const revisionNoticeFor = (run) => (
+    isFailedRunStatus(run.status) && run.startedAt >= startedAt ? currentRevisionNotice() : {}
+  );
 
   const withTerminalWarning = (run) => (
     unconfirmedRunTerminals.has(run.id)
@@ -219,7 +229,8 @@ export function createRunRecords({
   };
 
   return {
-    unconfirmedRunTerminals, terminalFailureWaiters, emitRunsChanged, runsReady, createRunRecord,
+    unconfirmedRunTerminals, terminalFailureWaiters, currentRevisionNotice, revisionNoticeFor, emitRunsChanged, runsReady,
+    createRunRecord,
     patchRunRecord, runSubmissionRecorder, finalizeRunRecord, archiveRunRecord, runRecordForId,
     getRunRecordOrThrow, getRunSummaryOrThrow, waitForRunTransition, listRunsAction, listRunPage
   };

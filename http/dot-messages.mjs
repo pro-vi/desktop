@@ -22,7 +22,8 @@ export function createDotMessages({
   tabs, runStore, projectsReady, persistKeyMeta, getPersistedKeyMeta, unconfirmedRunTerminals,
   createRunRecord, patchRunRecord, outcomeFromError, durableRunFinalizeFromOutcome, setActiveQuery,
   scopesForListedTab, reserveOperationScopes, releaseOperationScopes, assertTabNotBusy, setLastOutcome,
-  clearActiveQuery, assertProviderSendAllowed, withProviderSlot, getRunRecordOrThrow, hasPersistedKeyMeta
+  clearActiveQuery, assertProviderSendAllowed, withProviderSlot, getRunRecordOrThrow, hasPersistedKeyMeta,
+  currentRevisionNotice
 }) {
   const withDotTarget = async (body, operation, callback, { expectedBinding = null } = {}) => {
     await projectsReady;
@@ -84,6 +85,7 @@ export function createDotMessages({
         }
         setLastOutcome(tabId, outcome);
         error.data = { ...(error.data || {}), runId: op.id, ...parseDotRunFields(runStore.get(op.id)) };
+        error.runFailure = currentRevisionNotice();
       }
       throw error;
     } finally {

@@ -26,7 +26,7 @@ Changes to an MCP tool schema (for example, adding `chatUrl` to `agentify_query`
 
 One Electron app serves every MCP client, and `agentify_shutdown` ends all of their in-flight runs as `interrupted`. Before a reload, check `runtime.activeQueries` in `/status` and all active runs via `agentify_list_runs({ status: "active", includeArchived: true })`. Check `activeCount` even if the page is short. On an older app, check `/runs/list` for queued, running or blocked runs. Treat an entry in either place as ongoing work and wait for it before reloading.
 
-The app never reloads on its own, so it can run for days on code older than the checkout. Before reading its behavior as the current code's, compare `startedAt` in `~/.agentify-desktop/state.json` with the last Electron-side commit.
+The app never reloads on its own, so it can run for days on code older than the checkout. `agentify_status` and the reply about a failed run, though not the run list, say so within about 10 seconds of HEAD moving to a commit that changes a file the app loads. An uncommitted edit or a changed dependency raises no notice: reload for those yourself. `appRevision.commit` in `agentify_status({ detail: true })` is the commit the running app loaded. No `appRevision` means the app started before this check existed, so it needs a reload. A null `commit` means the app cannot tell.
 
 ### Cold-start capture after `agentify_shutdown`
 

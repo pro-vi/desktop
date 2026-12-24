@@ -3,7 +3,7 @@ import { positiveIntOr, requestSourceForBody } from '../request-fields.mjs';
 import { parseBody, sendJson } from '../router.mjs';
 
 export function createRunRoutes({
-  awaitRunTranscriptTerminal, runsReady, archiveRunRecord, getRunPayload, waitForRunTransition,
+  awaitRunTranscriptTerminal, runsReady, revisionNoticeFor, archiveRunRecord, getRunPayload, waitForRunTransition,
   listRunsAction, listRunPage, verifiedAnswerText, openRunAction, recheckRunModeAction, retryRunAction
 }) {
   const listRuns = async ({ req, res, url }) => {
@@ -75,7 +75,7 @@ export function createRunRoutes({
       // The verified reader only needs a receipt before requesting its slice.
       // A transcript can still be publishing, independently of the saved answer.
       if (body.view === 'progress') {
-        return sendJson(res, statusCode, { ok: true, run: runProgress(waited) });
+        return sendJson(res, statusCode, { ok: true, run: runProgress(waited), ...revisionNoticeFor(waited) });
       }
       if (waited.status === 'success') {
         await awaitRunTranscriptTerminal(waited.id);
