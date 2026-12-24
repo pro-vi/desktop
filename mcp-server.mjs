@@ -127,6 +127,9 @@ function rethrowComposeError(error) {
   if (error?.data?.status === 404 && body?.error === 'not_found') {
     throw new Error('Desktop lacks this query route. Check active runs before restarting Desktop and reconnecting MCP.');
   }
+  if (body?.error === 'context_path_is_folder') {
+    throw new Error(`context_path_is_folder ${body.data?.path}: ${body.data?.detail}`);
+  }
   if (body?.error === 'invalid_context_selection') {
     const { reason, index } = body.data || {};
     const field = Number.isSafeInteger(index) ? 'contextSelections[' + index + ']' : 'contextSelections';
@@ -1094,9 +1097,9 @@ registerTool(
       prompt: queryPrompt,
       promptPrefix: z.string().optional().describe('Before context and prompt.'),
       attachments: z.array(z.string()).optional().describe('Local files to upload.'),
-      contextPaths: z.array(z.string()).optional().describe('Pack files or folders. May include binary uploads.'),
+      contextPaths: z.array(z.string()).optional().describe('Files to pack, not folders. May include binary uploads.'),
       maxContextChars: z.number().optional().describe(`Inline budget, cap ${CONTEXT_LIMIT_CAPS.maxContextChars}.`),
-      maxContextFiles: z.number().optional().describe(`Scan limit, cap ${CONTEXT_LIMIT_CAPS.maxContextFiles}.`),
+      maxContextFiles: z.number().optional().describe(`Files and excerpts packed, cap ${CONTEXT_LIMIT_CAPS.maxContextFiles}.`),
       maxContextFileChars: z.number().optional().describe(`Per file, cap ${CONTEXT_LIMIT_CAPS.maxContextFileChars}. Raises default chunk count to fit.`),
       maxContextChunkChars: z.number().optional().describe(`Cap ${CONTEXT_LIMIT_CAPS.maxContextChunkChars}.`),
       maxContextChunksPerFile: z.number().optional().describe(`Cap ${CONTEXT_LIMIT_CAPS.maxContextChunksPerFile}.`),
@@ -1245,7 +1248,7 @@ registerTool(
       bundleName: z.string().optional().describe('Saved context bundle.'),
       prompt: researchPrompt,
       attachments: z.array(z.string()).optional().describe('Local files to upload.'),
-      contextPaths: z.array(z.string()).optional().describe('Pack files or folders. May include binary uploads.'),
+      contextPaths: z.array(z.string()).optional().describe('Files to pack, not folders. May include binary uploads.'),
       timeoutMs: z.number().optional().describe('Soft deadline. Work can continue.')
     }).strict()
   },
@@ -2890,7 +2893,7 @@ registerTool(
       name: z.string().describe('Stable bundle name, e.g. repo-review.'),
       promptPrefix: z.string().optional().describe('Reusable instruction prefix.'),
       attachments: z.array(z.string()).optional().describe('Local files to always attach with this bundle.'),
-      contextPaths: z.array(z.string()).optional().describe('Local files/folders to pack when this bundle is used.')
+      contextPaths: z.array(z.string()).optional().describe('Local files to pack when this bundle is used. Folders are refused then.')
     }
   },
   async ({ name, promptPrefix, attachments, contextPaths }) => {

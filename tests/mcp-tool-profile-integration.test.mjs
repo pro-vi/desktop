@@ -2472,3 +2472,38 @@ test('mcp agentify_query reports a blocking run failure with its run id and fail
     'failure=send/send_not_triggered submission=unknown'
   ]);
 });
+
+test('mcp query and research name the refused folder and what to pass instead', async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-folder-'));
+  const token = 'mcp-folder-token';
+  const serverId = 'mcp-folder-server';
+  const api = await startHttpApi({
+    providerTabOperations: createProviderTabOperationLeases(),
+    port: 0,
+    token,
+    tabs: { listTabs: () => [], closeTab: async () => true },
+    defaultTabId: 't0',
+    serverId,
+    stateDir,
+    getStatus: async () => ({ ok: true, url: 'https://chatgpt.com/' })
+  });
+  t.after(() => closeStubApiAndRemoveDirs(api, [stateDir]));
+  await writeToken(token, stateDir);
+  await writeState({ ok: true, port: api.address().port, serverId }, stateDir);
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [serverPath, '--tool-profile', 'core'],
+    env: { ...process.env, AGENTIFY_DESKTOP_STATE_DIR: stateDir, AGENTIFY_DESKTOP_TOKEN: token },
+    stderr: 'pipe'
+  });
+  const client = new Client({ name: 'agentify-folder-test', version: '1.0.0' }, { capabilities: {} });
+  t.after(() => client.close());
+  await client.connect(transport);
+
+  for (const name of ['agentify_query', 'agentify_research']) {
+    const result = await client.callTool({ name, arguments: { prompt: 'P', contextPaths: [stateDir] } });
+    assert.equal(result.isError, true, name);
+    assert.ok(result.content[0].text.startsWith(`context_path_is_folder ${stateDir}: `), result.content[0].text);
+    assert.match(result.content[0].text, /prompt\.contextSelections.*attachments/);
+  }
+});

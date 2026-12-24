@@ -12552,3 +12552,79 @@ test('http-api: conversation-artifacts/download rolls back fresh downloads and r
   await assert.doesNotReject(() => fs.access(priorPath));
   await assert.rejects(() => fs.access(writtenPaths[2]), /ENOENT/);
 });
+
+test('http-api: a folder in context paths is refused before a tab opens or a run is recorded', async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-folder-'));
+  const folder = path.join(stateDir, 'project');
+  await fs.mkdir(folder);
+  await fs.writeFile(path.join(folder, '.env'), 'fixture\n');
+  const touched = [];
+  const touch = (name) => async () => { touched.push(name); throw new Error(`unexpected_${name}`); };
+  const server = await startHttpApi({
+    providerTabOperations: createProviderTabOperationLeases(),
+    port: 0,
+    token: 'secret',
+    tabs: {
+      listTabs: () => [],
+      ensureTab: touch('ensureTab'),
+      createTab: touch('createTab'),
+      closeTab: async () => true,
+      getControllerById: () => { touched.push('controller'); return null; }
+    },
+    defaultTabId: 't0',
+    serverId: 'sid-test',
+    stateDir,
+    getStatus: async () => ({ ok: true })
+  });
+  t.after(() => closeServerAndRemoveState(server, stateDir));
+  const port = server.address().port;
+  const post = (pth, body) => req({ port, token: 'secret', method: 'POST', pth, body });
+  // A bundle saved before folders were refused still names one.
+  assert.equal((await post('/bundles/save', { name: 'old', contextPaths: [folder] })).res.status, 200);
+
+  for (const [pth, extra] of [
+    ['/query', { contextPaths: [folder] }],
+    ['/query', { contextPaths: [folder], fireAndForget: true, key: 'folder' }],
+    ['/query', { bundleName: 'old' }],
+    ['/research', { contextPaths: [folder] }],
+    ['/research', { bundleName: 'old' }]
+  ]) {
+    const refused = await post(pth, { prompt: 'Summarize.', ...extra });
+    assert.equal(refused.res.status, 400, pth);
+    assert.equal(refused.data.error, 'context_path_is_folder', pth);
+    assert.equal(refused.data.data.path, folder);
+    assert.match(refused.data.data.detail, /Name the files/);
+  }
+  assert.deepEqual(touched, []);
+  assert.deepEqual((await post('/runs/list', { includeArchived: true })).data.runs, []);
+});
+
+test('http-api: retrying a run that packed a folder sends the saved prompt and files unchanged', async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-folder-retry-'));
+  const folder = path.join(stateDir, 'project');
+  const picture = path.join(folder, 'map.png');
+  await fs.mkdir(folder);
+  await fs.writeFile(picture, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00]));
+  const prompt = '## Packed File Contents\n### File: project/a.js\n\nSummarize.';
+  const store = createRunStore(stateDir);
+  await store.create({
+    id: 'folder-run', kind: 'query', status: 'running', key: 'wait-kinds', vendorId: 'chatgpt',
+    logicalRequest: { prompt: 'Summarize.', contextPaths: [folder] },
+    materializedReplay: { kind: 'query', prompt, attachments: [picture], timeoutMs: 60_000 }
+  });
+  await store.finalize('folder-run', { status: 'error', failure: { step: 'send', code: 'send_not_triggered', submission: 'not-submitted' } });
+  const sent = [];
+  const api = await startWaitKindsServer({ stateDir, controller: {
+    query: async (args) => {
+      sent.push(args);
+      return { text: 'ok', meta: { completionEvidence: { source: 'assistant-node', observedAt: 1 } } };
+    }
+  } });
+  t.after(() => closeServerAndRemoveState(api.server, stateDir));
+
+  const retried = await req({ port: api.port, token: 'secret', method: 'POST', pth: '/runs/retry', body: { runId: 'folder-run' } });
+  assert.equal(retried.res.status, 200);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].prompt, prompt);
+  assert.deepEqual(sent[0].attachments, [picture]);
+});

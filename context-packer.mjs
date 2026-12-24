@@ -4,23 +4,6 @@ import path from 'node:path';
 import { assertPublicPath, parseContextSelections, readContextSelection, selectionError } from './context-selections.mjs';
 import { endOffset } from './transcript-query.mjs';
 
-const IGNORE_DIRS = new Set([
-  '.git',
-  'node_modules',
-  'dist',
-  'build',
-  '.next',
-  '.nuxt',
-  'coverage',
-  '.turbo',
-  '.cache',
-  '.venv',
-  'venv',
-  '__pycache__',
-  'target',
-  'out'
-]);
-
 const BINARY_EXTS = new Set([
   '.png',
   '.jpg',
@@ -202,33 +185,22 @@ function sampleLooksText(buf) {
   return weird / buf.length < 0.08;
 }
 
-async function walkPath(absPath, out, { maxFiles }) {
-  if (out.length >= maxFiles) return;
-  let st = null;
-  try {
-    st = await fs.lstat(absPath);
-  } catch (error) {
-    if (isMissingPathError(error)) return;
-    throw error;
+// A folder would put every file below it into the prompt, a project's .env
+// included, so contextPaths takes files only. stat() follows a link, so a link
+// to a folder is refused too.
+export async function assertNoContextFolders(inputs, { cwd = process.cwd() } = {}) {
+  for (const input of inputs) {
+    const abs = path.resolve(cwd, input);
+    const stat = await fs.stat(abs).catch(() => null);
+    if (!stat?.isDirectory()) continue;
+    const err = new Error('context_path_is_folder');
+    err.data = {
+      path: abs,
+      input,
+      detail: 'contextPaths takes files, not folders. Name the files, use prompt.contextSelections for excerpts, or attachments for whole uploads.'
+    };
+    throw err;
   }
-  if (st.isSymbolicLink()) return;
-  if (st.isDirectory()) {
-    let entries = [];
-    try {
-      entries = await fs.readdir(absPath, { withFileTypes: true });
-    } catch (error) {
-      if (isMissingPathError(error)) return;
-      throw error;
-    }
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-    for (const entry of entries) {
-      if (out.length >= maxFiles) break;
-      if ((entry.isDirectory() || entry.isSymbolicLink()) && IGNORE_DIRS.has(entry.name)) continue;
-      await walkPath(path.join(absPath, entry.name), out, { maxFiles });
-    }
-    return;
-  }
-  if (st.isFile()) out.push({ absPath, size: st.size, id: fileId(st) });
 }
 
 // Hard ceiling for each caller-supplied context limit, keyed by request field.
@@ -348,12 +320,13 @@ export async function prepareQueryContext({
 
   const roots = [];
   const files = [];
+  await assertNoContextFolders(inputs, { cwd });
   for (const item of inputs) {
     const abs = path.resolve(cwd, item);
     roots.push({ input: item, path: abs });
+    let stat;
     try {
-      await fs.lstat(abs);
-      await walkPath(abs, files, { maxFiles: maxFiles - selections.length });
+      stat = await fs.lstat(abs);
     } catch (error) {
       if (error && error.code === 'ENOENT') {
         const err = new Error('missing_context_path');
@@ -361,6 +334,10 @@ export async function prepareQueryContext({
         throw err;
       }
       throw error;
+    }
+    // A symbolic link is not followed: the file it names is not packed.
+    if (stat.isFile() && files.length < maxFiles - selections.length) {
+      files.push({ absPath: abs, size: stat.size, id: fileId(stat) });
     }
   }
   files.sort((a, b) => {

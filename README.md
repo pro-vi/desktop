@@ -204,7 +204,7 @@ Use plain `prompt: "…"` for ordinary requests. To send excerpts to a new chat 
 | `section` | Exact, case-sensitive Markdown heading text. Includes the heading and nested sections up to the next heading at the same or a higher level. The document must fit in 2,000,000 bytes. |
 | `diff` | A single tracked file’s patch. `unstaged` compares the working tree with the index, `staged` compares the index with HEAD, and `head` combines both. Requires Git. Files with Git filter attributes are refused. |
 
-Missing, ambiguous, empty or over-budget selections stop the request before a tab opens. Excerpts are inline text. Use `attachments` for full uploads, and avoid also including an excerpted file through a folder, bundle or upload. A reply by run ID or a request with selections records upload hashes. A retry reuses saved excerpts and refuses changed uploads. When the browser cannot inject verified bytes, it cannot fall back to reopening the upload by pathname.
+Missing, ambiguous, empty or over-budget selections stop the request before a tab opens. Excerpts are inline text. Use `attachments` for full uploads, and avoid also including an excerpted file through `contextPaths`, a bundle or an upload. A reply by run ID or a request with selections records upload hashes. A retry reuses saved excerpts and refuses changed uploads. When the browser cannot inject verified bytes, it cannot fall back to reopening the upload by pathname.
 
 For MCP, relative paths resolve from the MCP server’s working directory. Reconnect existing MCP clients after updating. Keep `replyToRunId` and `contextSelections` inside `prompt` so an older MCP server rejects the request. The MCP server at `8aa6898` silently dropped unfamiliar top-level fields and could send the string prompt to a different chat.
 
@@ -368,35 +368,39 @@ The waiter exits `0` only for receipt-backed success, after the response artifac
 
 The response observation timeout is soft for service-owned queries: the run remains `running` in `reconciling_response` while Agentify continues listening in the original provider tab. Completed query responses are persisted under the run's `outputManifest` and proven by `completionReceipt`. Electron restart does not yet reattach that browser observer; live survivors are marked `interrupted` rather than falsely failed or successful.
 
-### First codebase stuffing workflow
-Use this when you want to hand a repo or folder tree to the model without manually copy/pasting files.
+### First codebase review workflow
+Use this when you want the model to read particular files without copy/pasting them.
 
-1. Ask Agentify to pack a folder into the next query:
+1. Name the files to pack into the next query:
 
 ```json
 {
   "tool": "agentify_query",
   "arguments": {
     "key": "repo-review",
-    "prompt": "Summarize this codebase in 8 bullets and list the top 3 risky files to change first.",
+    "prompt": "Summarize these modules in 8 bullets and list the top 3 risky changes.",
     "contextPaths": [
-      "/ABS/PATH/TO/YOUR/REPO"
+      "/ABS/PATH/TO/repo/package.json",
+      "/ABS/PATH/TO/repo/src/render.ts",
+      "/ABS/PATH/TO/repo/src/state.ts"
     ]
   }
 }
 ```
 
+`contextPaths` takes files only. A folder, or a symbolic link to one, is refused with `context_path_is_folder` before a tab opens, so a folder cannot bring files you did not name (a project's `.env`, say) into the prompt. A symbolic link to a file is not followed and packs nothing. To send part of a file, use `prompt.contextSelections`; to upload a file whole, use `attachments`.
+
 2. Inspect the returned `packedContextSummary` in the tool result.
 
 It tells you, at a glance:
-- which roots were scanned
-- how many files were scanned
+- which paths were named
+- how many files were packed
 - which text files were inlined, and which of them were cut to fit (`truncatedFiles`)
 - which requested limits were held to their caps (`clampedLimits`)
 - which files were auto-attached
-- which files were skipped and why
+- which files were left out and why
 
-3. If the first pass is too large or too small, tighten the budget explicitly:
+3. If the first pass is too large or too small, set the budget explicitly:
 
 ```json
 {
@@ -405,7 +409,8 @@ It tells you, at a glance:
     "key": "repo-review",
     "prompt": "Focus only on the rendering pipeline and state management.",
     "contextPaths": [
-      "/ABS/PATH/TO/YOUR/REPO"
+      "/ABS/PATH/TO/repo/src/render.ts",
+      "/ABS/PATH/TO/repo/src/state.ts"
     ],
     "maxContextChars": 60000,
     "maxContextFiles": 40,
@@ -432,9 +437,9 @@ It tells you, at a glance:
 A tab nobody has used for 15 minutes is closed, because a hidden window keeps rendering until it is. The key keeps its conversation: the next call with it opens a new tab on the same thread. A `tabId` from an earlier result stops resolving once its tab closes, so address follow-ups by `key`.
 
 That proves the codebase loop:
-- point Agentify at a folder
-- let it inline text files and auto-attach binaries/images
-- inspect what it included vs skipped
+- name the files
+- let Agentify inline the text files and auto-attach binaries/images
+- inspect what it included vs left out
 - keep the same live session for follow-up questions
 
 ### Watch-folder ingestion workflow
@@ -506,7 +511,7 @@ Remove one later:
 ```
 
 ### Reusable context bundle workflow
-Use this when you keep sending the same codebase roots, screenshots, and instruction prefix.
+Use this when you keep sending the same files, screenshots, and instruction prefix.
 
 1. Save a bundle once:
 
@@ -517,7 +522,7 @@ Use this when you keep sending the same codebase roots, screenshots, and instruc
     "name": "repo-review",
     "promptPrefix": "You are reviewing this repository for safe incremental changes. Be concrete and concise.",
     "contextPaths": [
-      "/ABS/PATH/TO/repo/src",
+      "/ABS/PATH/TO/repo/src/auth.ts",
       "/ABS/PATH/TO/repo/package.json"
     ],
     "attachments": [
@@ -550,7 +555,7 @@ Use this when you keep sending the same codebase roots, screenshots, and instruc
     "bundleName": "repo-review",
     "promptPrefix": "Prioritize fixes we can ship today.",
     "contextPaths": [
-      "/ABS/PATH/TO/repo/new-module"
+      "/ABS/PATH/TO/repo/src/new-module.ts"
     ],
     "prompt": "Update the plan with the new module included."
   }
@@ -943,9 +948,9 @@ ChatGPT query, image, research, and direct-send requests require a **ChatGPT sur
 - **Generate/save/reuse artifacts:** use `agentify_image_gen` with optional reference attachments to generate and save images in one call. For general prompts, call `agentify_query`, then `agentify_save_artifacts` or `agentify_download_images`; reuse returned paths in the next `attachments` array.
 - **Open the artifact folder quickly:** call `agentify_open_artifacts_folder` or click `Artifacts` in the Control Center.
 - **Use local inbox/watch folders:** call `agentify_open_watch_folder`, `agentify_add_watch_folder`, or manage them in the Control Center. Each watched folder has a one-click open button in the UI.
-- **Stuff folder context into a prompt:** pass `contextPaths` to `agentify_query`. Agentify will inline chunked text files into the prompt and auto-attach small binary/image files when useful.
+- **Pack files into a prompt:** pass files (not folders) as `contextPaths` to `agentify_query`. Agentify will inline chunked text files into the prompt and auto-attach small binary/image files when useful.
 - **Tune large-context packing when needed:** `agentify_query` also accepts `maxContextChars`, `maxContextFiles`, `maxContextFileChars`, `maxContextChunkChars`, `maxContextChunksPerFile`, `maxContextInlineFiles`, and `maxContextAttachments`.
-- **Vendor-aware context budgets:** packed context defaults are tuned by the target vendor/tab so large folder stuffing is less aggressive on narrower UIs and more generous where it makes sense.
+- **Vendor-aware context budgets:** packed context defaults are tuned by the target vendor/tab so large file packing is less aggressive on narrower UIs and more generous where it makes sense.
 - **Long and stuck runs:** a caller's `agentify_wait_run.timeoutMs`, or cancelling the call, only stops that wait. It does not stop the run. Agentify may continue through `reconciling_response`, but the service now has its own hard deadline; terminal reconciliation errors include content-free `responseDebug` and release the provider slot. A caller wait timeout returns the latest run snapshot with `waitTimedOut: true`. For manual break-glass control, `agentify_status` lists the ids of running runs (with `detail: true`, the full `activeQuery` / `runtime.activeQueries`), `agentify_stop_query` requests a stop, and the Control Center shows a `Stop` button on tabs with a running job.
 - **Legacy run proof:** query and research records written before receipt-backed completion load as `unverified`, not `success`, when their receipt is missing, invalid, or belongs to the wrong run kind. List, get, wait, archive, the CLI, MCP, and the Control Center preserve the row while refusing to treat it as verified output. `npm run wait-run` exits 5 for this state.
 - **Reuse project context without rebuilding it every time:** save a named bundle with `agentify_save_bundle`, then pass `bundleName` to `agentify_query`.
@@ -962,7 +967,7 @@ Example `agentify_query` input:
     "./incident/dashboard.png"
   ],
   "contextPaths": [
-    "./src",
+    "./src/server.ts",
     "./package.json"
   ],
   "timeoutMs": 600000

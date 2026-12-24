@@ -111,6 +111,7 @@ function mapErrorToHttp(error) {
   if (msg === 'run_id_conflict') return { code: 409, body: { error: 'run_id_conflict' } };
   if (msg === 'missing_attachment_path') return { code: 400, body: { error: 'missing_attachment_path', data: safeData } };
   if (msg === 'missing_context_path') return { code: 400, body: { error: 'missing_context_path', data: safeData } };
+  if (msg === 'context_path_is_folder') return { code: 400, body: { error: msg, data: safeData } };
   if (msg === 'missing_bundle_name') return { code: 400, body: { error: 'missing_bundle_name' } };
   if (msg === 'bundle_name_too_large') return { code: 400, body: { error: 'bundle_name_too_large' } };
   if (msg === 'bundle_not_found') return { code: 404, body: { error: 'bundle_not_found', data: safeData } };

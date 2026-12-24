@@ -41,6 +41,7 @@ import {
   logicalResearchRequest,
   packRunContext,
   prepareRunContext,
+  refuseContextFolders,
   researchTimeoutMs,
   withSubmissionMutationTracking
 } from '../query-run.mjs';
@@ -167,6 +168,7 @@ export function createQueryRoutes({
       let detachedResearchStarted = false;
       try {
         const inputs = { body, prompt, attachments, contextPaths, bundleName, timeoutMs };
+        await refuseContextFolders({ stateDir, ...inputs });
         const prepared = body.contextSelections === undefined ? null : await prepareRunContext({ stateDir, ...inputs });
         const researchPersistPatch = chatGptTabMetaPatch({
           projectUrl: trimOrNull(body.projectUrl),
@@ -482,6 +484,7 @@ export function createQueryRoutes({
         // Required selections must be complete before opening a provider tab.
         // Keep those exact bytes through queueing and replay.
         const inputs = { body, prompt, promptPrefix, attachments, contextPaths, bundleName, timeoutMs };
+        await refuseContextFolders({ stateDir, ...inputs });
         const prepared = body.contextSelections === undefined && !body.replyToRunId ? null : await prepareRunContext({
           stateDir, ...inputs, vendorId: effectiveVendorId
         });

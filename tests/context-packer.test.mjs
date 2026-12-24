@@ -360,3 +360,29 @@ test('context-packer: reports a file whose later chunks did not fit the context 
   assert.equal(packed.context.summary.truncatedCount, 1);
   assert.deepEqual(packed.context.summary.truncatedFiles, [{ path: 'doc.md', inlinedChars: 3_000, fileBytes: 9_000 }]);
 });
+
+test('context-packer: refuses a folder in context paths, named directly or through a link', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-context-folder-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const project = path.join(dir, 'project');
+  const file = path.join(dir, 'notes.md');
+  await fs.mkdir(project);
+  await fs.writeFile(path.join(project, '.env'), 'fixture\n');
+  await fs.writeFile(file, 'notes\n');
+  await fs.symlink(project, path.join(dir, 'project-link'), 'dir');
+  await fs.symlink(path.join(dir, 'gone'), path.join(dir, 'dangling-link'));
+
+  for (const input of [project, 'project', 'project/', 'project-link', '.']) {
+    await assert.rejects(
+      prepareQueryContext({ prompt: 'Read', contextPaths: [file, input], cwd: dir }),
+      (error) => error.message === 'context_path_is_folder' && error.data.input === input &&
+        error.data.path === path.resolve(dir, input) && /contextSelections.*attachments/.test(error.data.detail),
+      input
+    );
+  }
+  // A folder past the file limit is refused too, not dropped with the rest.
+  await assert.rejects(prepareQueryContext({ prompt: 'Read', contextPaths: [file, project], maxFiles: 1 }), /context_path_is_folder/);
+  // A link that names no folder stays unpacked and unrefused.
+  const packed = await prepareQueryContext({ prompt: 'Read', contextPaths: [file, path.join(dir, 'dangling-link')] });
+  assert.deepEqual(packed.context.summary.inlineFiles, ['notes.md']);
+});

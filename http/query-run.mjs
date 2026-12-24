@@ -1,10 +1,11 @@
 import crypto from 'node:crypto';
+import path from 'node:path';
 import { parseDotOperationRequest, parseDotRunFields } from '../chatgpt-recipient.mjs';
 import { normalizeChatGptModeIntent } from '../chatgpt-mode-intent.mjs';
 import { hasExplicitPickerRequest, parsePickerRequest } from '../picker-contract.mjs';
 import { ensureRunArtifactsDir } from '../artifact-store.mjs';
 import { getBundle } from '../bundle-store.mjs';
-import { CONTEXT_LIMIT_CAPS, prepareQueryContext } from '../context-packer.mjs';
+import { CONTEXT_LIMIT_CAPS, assertNoContextFolders, prepareQueryContext } from '../context-packer.mjs';
 import { identityFromOwnedLocation } from '../conversation-identity.mjs';
 import { locationFromConversationUrl } from '../provider-location.mjs';
 import { getProviderDescriptor } from '../providers/descriptors.mjs';
@@ -258,6 +259,14 @@ export const materializedReplay = ({ packed, timeoutMs, kind = 'query' }) => ({
 });
 
 export const researchTimeoutMs = (value, fallback = 45 * 60_000) => positiveIntOr(value, fallback, 90 * 60_000);
+
+// Packing waits for a tab, so a route asks this first: a folder named by the
+// request or its bundle is refused with nothing opened or recorded. Other
+// faults in these inputs are left for packing to report.
+export async function refuseContextFolders({ stateDir, contextPaths = [], bundleName = null }) {
+  const bundle = bundleName ? await getBundle(stateDir, bundleName) : null;
+  await assertNoContextFolders([...(bundle?.contextPaths || []), ...contextPaths].filter((item) => path.isAbsolute(item)));
+}
 
 export async function prepareRunContext({
   stateDir,

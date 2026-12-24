@@ -70,6 +70,7 @@ export const RUN_FAILURE_CODES = Object.freeze({
   query_aborted: code('admission', 'Stopped'),
   bundle_not_found: code('admission', 'Bundle not found'),
   missing_context_path: code('admission', 'Context path missing'),
+  context_path_is_folder: code('admission', 'Context path is a folder'),
   missing_attachment_path: code('admission', 'Attachment path missing'),
   relative_path_not_allowed: code('admission', 'Relative path refused'),
   compatibility_operation_required: code('admission', 'Internal error'),
