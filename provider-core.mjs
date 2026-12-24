@@ -803,8 +803,10 @@ export class ProviderCore {
     }
   }
 
-  async #prepareAndDispatch(ctx, {
-    prompt,
+  // Everything a query does before attachments and the prompt: opens the target,
+  // waits for the page and confirms the picker. It takes no prompt and makes no
+  // gesture that can send, so a caller that stops here has sent nothing.
+  async #enterAndSelect(ctx, {
     timeoutMs,
     chatUrl = null,
     projectUrl = null,
@@ -813,10 +815,9 @@ export class ProviderCore {
     pickerIntent,
     applyPicker = false,
     research = false,
-    imageGeneration = false,
-    attachments = []
+    imageGeneration = false
   }) {
-    const { submission, assertAttemptActive } = ctx;
+    const { submission } = ctx;
     const profileScope = expectedProfileScopeId || this.profileNamespace;
     // Only resuming the current chat or choosing a fallback navigation
     // target needs a separate URL read. An adapter can prepare its own entry.
@@ -900,6 +901,14 @@ export class ProviderCore {
       await this.adapter.picker.reportSelection?.(ctx, pickerIntent, confirmedPicker);
     }
     submission.confirmedPicker = confirmedPicker;
+    return confirmedPicker;
+  }
+
+  async #prepareAndDispatch(ctx, { prompt, attachments = [], ...entry }) {
+    const { submission, assertAttemptActive } = ctx;
+    const { pickerIntent, research = false, imageGeneration = false } = entry;
+    const replyUrl = ctx.options.expectedConversationUrl;
+    const confirmedPicker = await this.#enterAndSelect(ctx, entry);
 
     let imageTool = null;
     if (imageGeneration && this.adapter.capabilities.imageGen.enableTool) {
@@ -1047,6 +1056,15 @@ export class ProviderCore {
     });
   }
 
+  // Parses the unified picker request (preserving effort: 0 and fast: false).
+  #pickerIntentFor(options) {
+    const parsedPicker = parsePickerRequest(options);
+    const aliasPatch = typeof this.adapter.picker.resolveLegacyAliases === 'function'
+      ? this.adapter.picker.resolveLegacyAliases(parsedPicker, options)
+      : null;
+    return mergeResolvedLegacyAliases(parsedPicker, aliasPatch);
+  }
+
   async query(options = {}) {
     const {
       prompt,
@@ -1078,12 +1096,7 @@ export class ProviderCore {
     }
     if (previousAttempt) verifyRetryAllowed(previousAttempt);
 
-    // Parse unified picker request (preserving effort: 0 and fast: false).
-    const parsedPicker = parsePickerRequest(options);
-    const aliasPatch = typeof this.adapter.picker.resolveLegacyAliases === 'function'
-      ? this.adapter.picker.resolveLegacyAliases(parsedPicker, options)
-      : null;
-    const pickerIntent = mergeResolvedLegacyAliases(parsedPicker, aliasPatch);
+    const pickerIntent = this.#pickerIntentFor(options);
 
     this.#assertNotQuarantined();
 
