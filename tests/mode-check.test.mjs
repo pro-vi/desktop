@@ -15,7 +15,9 @@ import { startModeCheckApp } from './fixtures/mode-check-app.mjs';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const HOME_URL = 'https://chatgpt.com/';
 const PROJECT_URL = 'https://chatgpt.com/g/g-p-00000000000000000000000000000000/project';
-// Few levels, because each selection takes seconds of real waiting.
+// DEFAULT_TIMINGS.stepMs in http/mode-check.mjs.
+const STEP_LIMIT_MS = 120_000;
+// Few levels, because each selection reads the page dozens of times.
 const LEVELS = { Latest: ['Instant', 'Medium', 'High', 'Pro'], 'GPT-6.2': ['Instant', 'Medium'] };
 
 // One hook for everything a test opens: node:test skips the hooks added after one
@@ -23,6 +25,7 @@ const LEVELS = { Latest: ['Instant', 'Medium', 'High', 'Pro'], 'GPT-6.2': ['Inst
 async function setup(t, account = null) {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mode-check-'));
   const closers = [];
+  let clock = null;
   t.after(async () => {
     for (const close of closers) await close();
     await fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
@@ -41,6 +44,7 @@ async function setup(t, account = null) {
     levelNow: async () => (await readJson('account.json').catch(() => ({}))).level,
     startApp: async (options) => {
       const app = await startModeCheckApp({ stateDir, ...options });
+      ({ clock } = app);
       closers.push(async () => {
         app.server.closeAllConnections();
         await new Promise((resolve) => app.server.close(resolve));
@@ -48,7 +52,9 @@ async function setup(t, account = null) {
       });
       app.request = async (method, route, body) => {
         const res = await fetch(`http://127.0.0.1:${app.port}${route}`, {
-          method, headers: { authorization: 'Bearer secret', 'content-type': 'application/json' }, body: body && JSON.stringify(body)
+          method, headers: { authorization: 'Bearer secret', 'content-type': 'application/json' }, body: body && JSON.stringify(body),
+          // A run that wrongly starts while the pages are held would never answer.
+          signal: AbortSignal.timeout(60_000)
         });
         return { status: res.status, data: await res.json() };
       };
@@ -64,7 +70,7 @@ async function setup(t, account = null) {
       const done = Promise.all([text(child.stdout), text(child.stderr), new Promise((resolve) => child.once('close', resolve))])
         .then(([out, err, code]) => {
           clearTimeout(limit);
-          if (late) throw new Error(`the command did not end: ${out}${err}`);
+          if (late) throw new Error(`the command did not end in 180 s; ${clock ?? 'no app runs in this process'}; it printed: ${out}${err}`);
           return { out, err, code };
         });
       return { child, done };
@@ -81,6 +87,11 @@ async function until(condition, what) {
   throw new Error(`never happened: ${what}`);
 }
 
+async function killAndTell(app, child) {
+  child.kill('SIGKILL');
+  await until(() => app.checkResponse.closed, 'the app has seen the connection close');
+}
+
 function assertNothingTypedOrSent(app) {
   for (const page of app.pages) {
     assert.deepEqual([page.state.composerText, page.state.composerClicks, page.state.sends], ['', 0, 0]);
@@ -93,16 +104,37 @@ function assertOwnTabsClosed(app) {
   assert.deepEqual(app.tabs.listTabs().map((tab) => tab.key), ['default']);
 }
 
+async function assertNothingHeld(app) {
+  const { runtime } = (await app.request('GET', '/status')).data;
+  assert.deepEqual([runtime.inflightQueries, runtime.activeQueries], [0, []]);
+  assertOwnTabsClosed(app);
+}
+
 const line = (status, asked) => new RegExp(`^  ${status} +${asked} `, 'm');
 
-// Several at once, because they mostly wait.
+// Several at once: each has an app of its own, with its own clock.
 describe('check-modes', { concurrency: 8 }, () => {
   test('selects everything the menu offers on both pages, sends nothing, and puts the setting back', async (t) => {
     const account = { model: 'GPT-6.2', level: 'Medium', fast: true };
     const state = await setup(t, account);
-    const app = await state.startApp({ menu: { levels: LEVELS } });
+    let moved = false;
+    const app = await state.startApp({
+      menu: { levels: LEVELS },
+      onPage: (page) => {
+        const { evaluate } = page;
+        page.evaluate = (js) => {
+          // As if a press had led from the project page to one of its chats.
+          if (!moved && page.url === PROJECT_URL && page.state.history.length) {
+            moved = true;
+            page.url = PROJECT_URL.replace('/project', '/c/a-private-chat');
+          }
+          return evaluate(js);
+        };
+      }
+    });
+    const release = app.hold({ level: 'Pro' });
     const command = state.run('--project', PROJECT_URL);
-    await until(() => app.pages.length > 2, 'the modes are being checked');
+    await until(async () => await state.levelNow() === 'Pro', 'the modes are being checked');
 
     // The provider slots are held, so no run starts on a level the check selected.
     const run = await app.request('POST', '/query', { key: 'other', prompt: 'A private question' });
@@ -112,22 +144,21 @@ describe('check-modes', { concurrency: 8 }, () => {
     assert.match(second.err, /mode-check chatgpt running/);
     assert.doesNotMatch(second.err, /earlier check/);
 
-    const onProject = () => app.pages.find((page) => page.url === PROJECT_URL && page.state.history.length);
-    await until(onProject, 'a mode is being selected on the project page');
-    const projectPage = onProject();
-    // As if a press had led from the project page to one of its chats.
-    projectPage.url = PROJECT_URL.replace('/project', '/c/a-private-chat');
-
+    const before = app.clock.now();
+    release();
     const { out, code } = await command.done;
     assert.equal(code, 0, out);
+    // What the code waits for by itself, on two pages: about 45 s.
+    assert.ok(app.clock.now() - before < 120_000, `the check waited ${app.clock.now() - before} ms`);
     for (const asked of [
       'extended-pro', 'thinking', 'instant', 'level 3', 'surface chat', 'Fast off', 'model GPT-6.2', 'model Latest'
     ]) assert.equal(out.match(new RegExp(line('works', asked), 'gm'))?.length, 2, asked);
     assert.match(out, /16 work, 0 broken, 0 turned off, 0 refused/);
     assert.match(out, /The setting is back, read from a newly loaded page: GPT-6\.2, Medium \(level 2\), Fast on\./);
     assert.doesNotMatch(out, /g-p-|private|secret|https?:/);
-    assert.deepEqual([projectPage.url, projectPage.navigations], [PROJECT_URL, [PROJECT_URL, PROJECT_URL]]);
-    assert.deepEqual(app.pages.filter((page) => page !== projectPage).every((page) => page.url === HOME_URL), true);
+    const [projectPage, ...others] = app.pages.filter((page) => page.navigations.includes(PROJECT_URL));
+    assert.deepEqual([moved, others, projectPage?.url, projectPage?.navigations], [true, [], PROJECT_URL, [PROJECT_URL, PROJECT_URL]]);
+    assert.equal(app.pages.filter((page) => page !== projectPage).every((page) => page.url === HOME_URL), true);
     assert.deepEqual(await state.account(), account);
     assert.equal(await state.hasNote(), false);
     assertNothingTypedOrSent(app);
@@ -195,7 +226,7 @@ describe('check-modes', { concurrency: 8 }, () => {
   test('an app killed between two modes leaves a note, and the next check puts that setting back', async (t) => {
     const state = await setup(t);
     const app = spawn(process.execPath, [
-      path.join(root, 'tests/fixtures/mode-check-app.mjs'), JSON.stringify({ stateDir: state.stateDir, menu: { levels: LEVELS } })
+      path.join(root, 'tests/fixtures/mode-check-app.mjs'), JSON.stringify({ stateDir: state.stateDir, menu: { levels: LEVELS }, hold: { level: 'Pro' } })
     ], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
     state.closers.push(() => app.kill('SIGKILL'));
     await until(async () => (await state.readJson('state.json').catch(() => null))?.port, 'the app is up');
@@ -219,9 +250,11 @@ describe('check-modes', { concurrency: 8 }, () => {
   test('a killed command, and a stop, end the check early with the setting back', async (t) => {
     const state = await setup(t);
     const app = await state.startApp({ menu: { levels: LEVELS } });
+    let release = app.hold({ level: 'Pro' });
     const killed = state.run();
     await until(async () => await state.levelNow() === 'Pro', 'the first mode is saved to the account');
-    killed.child.kill('SIGKILL');
+    await killAndTell(app, killed.child);
+    release();
     await until(async () => !(await state.hasNote()), 'the note is gone');
     assert.equal(await state.levelNow(), 'Medium');
     assert.equal(app.pages.some((page) => page.state.history.includes('High')), false);
@@ -231,11 +264,15 @@ describe('check-modes', { concurrency: 8 }, () => {
 
     // The tab that notes the setting is stopped, and the check goes on in other tabs.
     const tabsBefore = app.pages.length;
+    release = app.hold({ level: 'Medium' });
     const stopped = state.run('--project', PROJECT_URL);
     await until(async () => (await runtime()).activeQueries.length, 'the check is listed');
     const [{ tabId, kind }] = (await runtime()).activeQueries;
     assert.equal(kind, 'mode-check');
-    await app.request('POST', '/query/stop', { tabId });
+    const stopping = app.request('POST', '/query/stop', { tabId });
+    await until(async () => (await runtime()).activeQueries[0].stopRequested, 'the stop has arrived');
+    release();
+    await stopping;
     const { out, code } = await stopped.done;
     assert.equal(code, 2);
     assert.equal(out.match(/Ended early: query_aborted/g).length, 2);
@@ -248,49 +285,60 @@ describe('check-modes', { concurrency: 8 }, () => {
   // As chrome-cdp-backend.mjs raises a protocol error: with data, and no code of its own.
   const closedPage = Object.assign(new Error('Inspected target navigated or closed'), { data: { code: -32000 } });
   for (const [how, fail, reason] of [
-    ['stops answering', () => new Promise(() => {}), 'page_not_answering'],
+    ['stops answering', (app) => { app.clock.passLimits(STEP_LIMIT_MS); return new Promise(() => {}); }, 'page_not_answering'],
     ['closes', () => Promise.reject(closedPage), 'unexpected_error']
   ]) {
     test(`a page that ${how} ends its part, breaks no mode, and the setting is put back in a new tab`, async (t) => {
       const state = await setup(t);
       const app = await state.startApp({
         menu: { levels: LEVELS },
-        modeCheckTimings: { saveMs: 300, stepMs: 10_000 },
         onPage: (page, count) => {
           if (count !== 3) return;
           const { evaluate } = page;
-          page.evaluate = (js) => (page.state.history.length ? fail() : evaluate(js));
+          page.evaluate = (js) => (page.state.history.length ? fail(app) : evaluate(js));
         }
       });
       const { out, code } = await state.run().done;
       assert.equal(code, 2, out);
       assert.match(out, new RegExp(`Ended early: ${reason}`));
       assert.match(out, /The setting is back/);
-      const { data } = await app.request('GET', '/status');
-      assert.deepEqual([data.runtime.inflightQueries, data.runtime.activeQueries], [0, []]);
-      assertOwnTabsClosed(app);
+      await assertNothingHeld(app);
     });
   }
 
-  test('a tab that opens too late is closed, and one that does not close holds no slot', async (t) => {
+  test('a tab that opens too late is closed', async (t) => {
     const state = await setup(t);
-    const never = new Promise(() => {});
-    let onHomePage = () => sleep(13_000);
     const app = await state.startApp({
       menu: { levels: LEVELS },
-      modeCheckTimings: { saveMs: 300, stepMs: 10_000 },
-      onPage: (page, count) => (count === 3 ? onHomePage(page) : null)
+      onPage: async (_page, count) => {
+        if (count !== 3) return;
+        app.clock.passLimits(STEP_LIMIT_MS);
+        // On the app's clock, like all it does for the check.
+        await sleep(50);
+      }
     });
-    const late = await state.run().done;
-    assert.equal(late.code, 2, late.out);
-    assert.match(late.out, /Ended early: page_not_answering/);
-    assertOwnTabsClosed(app);
+    const { out, code } = await state.run().done;
+    assert.equal(code, 2, out);
+    assert.match(out, /Ended early: page_not_answering/);
+    await assertNothingHeld(app);
+  });
 
-    app.pages.length = 1;
-    onHomePage = (page) => { page.beforeClose = never; };
-    const stuck = await state.run().done;
-    assert.equal(stuck.code, 3, stuck.out);
-    assert.match(stuck.out, /THE SETTING IS NOT BACK\. .+ Reason: page_not_answering\./);
+  test('a tab that does not close holds no slot', async (t) => {
+    const state = await setup(t);
+    const app = await state.startApp({
+      menu: { levels: LEVELS },
+      onPage: (page, count) => {
+        if (count !== 3) return;
+        // No other tab can open while this one is closing, so each later try runs into its limit too.
+        page.beforeClose = () => {
+          app.clock.passLimits(STEP_LIMIT_MS, { later: true });
+          return new Promise(() => {});
+        };
+      }
+    });
+    const { out, code } = await state.run().done;
+    assert.equal(code, 3, out);
+    assert.match(out, /THE SETTING IS NOT BACK\. .+ Reason: page_not_answering\./);
     assert.equal((await app.request('GET', '/status')).data.runtime.inflightQueries, 0);
     assert.equal(await state.hasNote(), true);
   });
@@ -357,16 +405,18 @@ describe('check-modes', { concurrency: 8 }, () => {
     assert.equal(await state.levelNow(), 'Medium');
   });
 
-  test('an earlier setting comes back first, across models whose sliders differ', async (t) => {
+  test('an earlier setting comes back first, across models whose sliders differ, on a page slow to save', async (t) => {
     // GPT-6 is part of the name GPT-6.2, whose slider has no third level.
     const state = await setup(t, { model: 'GPT-6.2', level: 'Medium' });
     await state.writeNote(JSON.stringify({ startedAt: 1, setting: { model: 'GPT-6', level: 'Pro', position: 2, fast: null } }));
-    await state.startApp({ menu: { levels: { Latest: ['Instant', 'Medium', 'Pro'], 'GPT-6.2': ['Instant', 'Medium'], 'GPT-6': ['Instant', 'Medium', 'Pro'] } } });
+    const app = await state.startApp({ saveDelayMs: 1_500, menu: { levels: { Latest: ['Instant', 'Medium', 'Pro'], 'GPT-6.2': ['Instant', 'Medium'], 'GPT-6': ['Instant', 'Medium', 'Pro'] } } });
     const { out, code } = await state.run().done;
     assert.equal(code, 0, out);
     assert.match(out, /This one has, before anything else: GPT-6, Pro \(level 3\)\. The menu showed GPT-6\.2, Medium \(level 2\) until then\./);
     assert.deepEqual(await state.account(), { model: 'GPT-6', level: 'Pro' });
     assert.equal(await state.hasNote(), false);
+    // The default tab, one that reads the note's menu, and four more: no put-back needed its second try.
+    assert.equal(app.pages.length, 6);
   });
 
   test('a model with its own slider comes back on the menu merged with Work', async (t) => {
@@ -406,9 +456,11 @@ describe('check-modes', { concurrency: 8 }, () => {
     const state = await setup(t, account);
     await state.writeNote(JSON.stringify({ startedAt: 1, setting: { model: 'Latest', level: 'Light', position: 1, fast: null } }));
     const app = await state.startApp({ menu: { levels: LEVELS } });
+    const release = app.hold({ model: 'Latest' });
     const killed = state.run();
-    await until(async () => (await state.account()).model === 'Latest', 'the noted model is selected');
-    killed.child.kill('SIGKILL');
+    await until(async () => (await state.account().catch(() => ({}))).model === 'Latest', 'the noted model is selected');
+    await killAndTell(app, killed.child);
+    release();
     await until(async () => (await app.request('GET', '/status')).data.runtime.inflightQueries === 0, 'the check has ended');
     assert.deepEqual(await state.account(), account);
     assert.equal(await state.hasNote(), true);
@@ -419,8 +471,8 @@ describe('check-modes', { concurrency: 8 }, () => {
     assert.equal(await state.hasNote(), false);
   });
 
-  test('a model without a slider, or with levels that have no name, does not keep the setting from coming back', async (t) => {
-    for (const gap of [{ noSlider: ['GPT-6.2'] }, { nameless: ['GPT-6.2'] }]) {
+  for (const [what, gap] of [['without a slider', { noSlider: ['GPT-6.2'] }], ['with levels that have no name', { nameless: ['GPT-6.2'] }]]) {
+    test(`a model ${what} does not keep the setting from coming back`, async (t) => {
       const state = await setup(t);
       const app = await state.startApp({ menu: { levels: { Latest: ['Instant', 'Medium', 'Pro'], 'GPT-6.2': ['Instant', 'Medium'] }, ...gap } });
       const { out, code } = await state.run().done;
@@ -434,8 +486,8 @@ describe('check-modes', { concurrency: 8 }, () => {
       const next = await state.run().done;
       assert.equal(next.code, 0, next.out);
       assert.match(next.out, /This one has, before anything else: Latest, Pro \(level 3\)\. The menu showed GPT-6\.2, no level named/);
-    }
-  });
+    });
+  }
 
   test('a setting that is given up leaves Fast as it was, also where its switch is not shown', async (t) => {
     const account = { model: 'Default', level: 'Instant', fast: false };
