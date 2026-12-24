@@ -26,3 +26,14 @@ test('preload surface: preload.cjs and preload.mjs expose the same desktop API k
 
   assert.deepEqual(extractKeys(mjs), extractKeys(cjs));
 });
+
+test('preload surface: the channels each preload script invokes are the ones main.mjs handles', async () => {
+  const channels = async (file, call) => {
+    const source = await fs.readFile(path.join(__dirname, '..', file), 'utf8');
+    return [...source.matchAll(call)].map(([, channel]) => channel).sort();
+  };
+  const handled = await channels('main.mjs', /^\s*ipcMain\.handle\(\s*'([^']+)'/gm);
+  for (const preloadFile of ['preload.cjs', 'preload.mjs']) {
+    assert.deepEqual(await channels(`ui/${preloadFile}`, /\bipcRenderer\.invoke\(\s*'([^']+)'/g), handled, preloadFile);
+  }
+});
