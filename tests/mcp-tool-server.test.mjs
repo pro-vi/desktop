@@ -437,6 +437,37 @@ test('a call is counted from its start until its work has ended, also after its 
   assert.deepEqual(errors.map((error) => error.code), [-32602]);
 });
 
+test('a call counts as cancelled only when the cancel ended it', { timeout: 20_000 }, async (t) => {
+  // One cancelled call after the app has its request. What the shared server hears when it ends.
+  const endOf = async (name, input, { answer, stop }) => {
+    const asked = Promise.withResolvers();
+    const cancelled = Promise.withResolvers();
+    const ended = Promise.withResolvers();
+    const app = await startApp(t, { token: `cancel-${name}`, reply: async () => {
+      asked.resolve();
+      await cancelled.promise;
+      return answer ?? await new Promise(() => {});
+    } });
+    const client = await connectCaller(t, { env: app.env, stop: stop?.signal, onCall: () => ended.resolve });
+    const cancel = new AbortController();
+    const call = client.callTool({ name, arguments: input }, undefined, { signal: cancel.signal });
+    await asked.promise;
+    stop?.abort();
+    cancel.abort('private');
+    await assert.rejects(call);
+    cancelled.resolve();
+    return ended.promise;
+  };
+  // This tool wraps the client's reason in an error of its own.
+  assert.deepEqual(await endOf('agentify_query', { prompt: 'Hello' }, {}), { name: 'cancelled' });
+  // This one goes on after a cancel, so another fault can end it.
+  const failed = await endOf('agentify_image_gen', { prompt: 'A red bicycle' }, { answer: { status: 500, body: { error: 'disk_full' } } });
+  assert.equal(failed.data?.body?.error, 'disk_full');
+  // A server that stops closes its connections, and that cancels their calls too.
+  const stopped = await endOf('agentify_query', { prompt: 'Hello' }, { stop: new AbortController() });
+  assert.notEqual(stopped.name, 'cancelled');
+});
+
 test('a query still looking for its app when the server stops is never sent', { timeout: 20_000 }, async (t) => {
   const checked = Promise.withResolvers();
   const release = Promise.withResolvers();
