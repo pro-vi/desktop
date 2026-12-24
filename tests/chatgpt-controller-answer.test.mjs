@@ -1038,7 +1038,7 @@ test('chatgpt-controller: the wait loop cannot complete on the previous assistan
   let waitForAssistantPolls = 0;
   const raceSnapshot = () => ({
     stop: waitForAssistantPolls <= 2,
-    stopCount: 0,
+    stopCount: waitForAssistantPolls <= 2 ? 1 : 0,
     sendEnabled: waitForAssistantPolls > 2,
     sendFound: true,
     txt: '4',
@@ -1138,7 +1138,7 @@ test('chatgpt-controller: a previous reply that is never replaced times out inst
         waitForAssistantPolls += 1;
         return {
           stop: waitForAssistantPolls <= 2,
-          stopCount: 0,
+          stopCount: waitForAssistantPolls <= 2 ? 1 : 0,
           sendEnabled: waitForAssistantPolls > 2,
           sendFound: true,
           txt: '4',
