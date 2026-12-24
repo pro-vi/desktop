@@ -8064,6 +8064,43 @@ function refuseRunRecordWrites(t, stateDir, runId) {
   });
 }
 
+test('http-api: a query whose caller closes the request finishes its run', { timeout: 20_000 }, async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-closed-query-'));
+  const working = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const api = await startWaitKindsServer({ stateDir, controller: {
+    query: async () => {
+      working.resolve();
+      await finish.promise;
+      return { text: 'answered after the caller left', codeBlocks: [], meta: { completionEvidence: { source: 'assistant-node', observedAt: Date.now() } } };
+    },
+    getUrl: async () => 'https://chatgpt.com/c/closed-query'
+  } });
+  t.after(() => closeServerAndRemoveState(api.server, stateDir));
+  const runId = crypto.randomUUID();
+  const caller = new AbortController();
+  const closed = new Promise((resolve) => api.server.once('connection', (socket) => socket.once('close', resolve)));
+  const call = fetch(`http://127.0.0.1:${api.port}/query`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer secret' },
+    body: JSON.stringify({ key: 'wait-kinds', prompt: 'carry on without me', runId }),
+    signal: caller.signal
+  });
+  call.catch(() => {});
+  await working.promise;
+  caller.abort();
+  await assert.rejects(call);
+  await closed;
+  const { data } = await req({ port: api.port, token: 'secret', method: 'GET', pth: '/status' });
+  assert.deepEqual(data.runtime.activeQueries.map(({ id, status, stopRequested }) => ({ id, status, stopRequested })), [
+    { id: runId, status: 'running', stopRequested: false }
+  ]);
+  finish.resolve();
+  const run = await readFinishedRun(t, api.port, runId);
+  assert.equal(run.status, 'success');
+  assert.equal(run.completionReceipt?.kind, 'assistant-response');
+});
+
 test('http-api: wait request kinds count each /runs/wait request under what it asked, how it ended and how recently the run changed', { timeout: 20_000 }, async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-wait-kinds-'));
   let releaseFirst;
