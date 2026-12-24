@@ -644,6 +644,18 @@ test('compact waits reject unusable revisions and keep private errors out of the
   }
 });
 
+test('a tool answers while the default tab hangs', { timeout: 10_000 }, async t => {
+  // The app answers /status by running a script in the default tab.
+  const stub = await startStubDesktop(t, {
+    'GET /status': () => new Promise(() => {}),
+    'POST /runs/get': async ({ body }) => ({ body: { ok: true, run: { id: body.runId, kind: 'query', status: 'success' } } })
+  });
+  const client = await connectMcp(t, { ...stub, profile: 'core' });
+  const result = await client.callTool({ name: 'agentify_get_run', arguments: { runId: 'saved' } });
+  assert.equal(result.isError || false, false);
+  assert.equal(result.structuredContent.run.id, 'saved');
+});
+
 test('an answer-only deadline also cancels the connection check', { timeout: 10_000 }, async t => {
   const closed = Promise.withResolvers();
   const handlers = {};

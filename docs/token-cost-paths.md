@@ -526,5 +526,8 @@ output distribution against this baseline before/after the change date.
 
 L6 shrinks only the MCP result: `/status` over HTTP still returns the full
 payload, so `/usage`'s `/status` bytes fall only from pruning closed tabs'
-outcomes. Measure L6's effect on agents from transcripts, by the size of
-`agentify_status` results before and after the change date.
+outcomes. Until 2026-12-23 the MCP server also requested `/status` before every
+tool call to check its connection; it now uses `/health`, which is not counted,
+so the drop in `/status` calls after that date is not L6. Measure L6's effect
+on agents from transcripts, by the size of `agentify_status` results before and
+after the change date.

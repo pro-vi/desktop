@@ -1,6 +1,8 @@
 import { spawn } from 'node:child_process';
+import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs/promises';
+import { text } from 'node:stream/consumers';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
@@ -56,24 +58,33 @@ async function electronLaunch({ platform, allowFallback = false }) {
 async function loadConnection({ stateDir }) {
   const state = await readState(stateDir);
   const token = await readToken(stateDir);
-  if (!state?.port || !token) return null;
-  return { baseUrl: `http://127.0.0.1:${state.port}`, token, serverId: state.serverId || null };
+  if (!state?.port || !state.serverId || !token) return null;
+  return { baseUrl: `http://127.0.0.1:${state.port}`, token, serverId: state.serverId };
 }
 
-async function validateConn({ conn, fetchImpl, signal }) {
-  // 1) Health: ensures something is listening, and optionally matches serverId.
+// Another program can hold the recorded port after the app quits, so the token
+// is sent only once the reply names the app that wrote state.json. /health
+// reads no provider page, so a hung tab cannot delay it.
+async function isRecordedApp({ conn, fetchImpl, signal }) {
   const health = await fetchImpl(`${conn.baseUrl}/health`, { signal });
-  const healthData = await health.json().catch(() => ({}));
-  if (!health.ok) return { ok: false, reason: 'health_not_ok' };
-  if (conn.serverId && healthData?.serverId && conn.serverId !== healthData.serverId) return { ok: false, reason: 'server_id_mismatch' };
+  const data = await health.json().catch(() => null);
+  return health.status === 200 && data?.ok === true && data.serverId === conn.serverId;
+}
 
-  // 2) Authenticated status: ensures token matches and the server is ours.
-  const status = await fetchImpl(`${conn.baseUrl}/status`, { headers: { authorization: `Bearer ${conn.token}` }, signal });
-  const statusData = await status.json().catch(() => ({}));
-  if (!status.ok) return { ok: false, reason: 'status_not_ok', status: status.status };
-  if (statusData?.error === 'unauthorized') return { ok: false, reason: 'unauthorized' };
-  if (statusData?.ok !== true) return { ok: false, reason: 'unexpected_status_payload' };
-  return { ok: true, serverId: healthData?.serverId || null };
+// Stands in for fetch, which gives up when a reply has not begun after 300 s
+// (Node 24.14). A blocking /query replies only when its run ends. Failures keep
+// fetch's shape, because callers report its message and cause. The whole reply
+// is read before this resolves, so one cut off midway is a failure too.
+function fetchWithoutTimeLimit(url, { method, headers, body, signal } = {}) {
+  return new Promise((resolve, reject) => {
+    const fail = (cause) => reject(signal?.aborted ? signal.reason : new TypeError('fetch failed', { cause }));
+    // A connection of its own: a kept one can close just as it is reused.
+    const request = http.request(url, { method, headers, signal, agent: false }, (res) => {
+      text(res).then((reply) => resolve(new Response(reply || null, { status: res.statusCode }))).catch(fail);
+    });
+    request.on('error', fail);
+    request.end(body);
+  });
 }
 
 export function normalizeDesktopStatus(data = {}) {
@@ -83,7 +94,7 @@ export function normalizeDesktopStatus(data = {}) {
   };
 }
 
-export async function requestJson({ baseUrl, token, method, path: pth, body, fetchImpl = fetch, signal }) {
+export async function requestJson({ baseUrl, token, method, path: pth, body, fetchImpl = fetchWithoutTimeLimit, signal }) {
   const res = await fetchImpl(`${baseUrl}${pth}`, {
     method,
     headers: {
@@ -105,7 +116,7 @@ export async function requestJson({ baseUrl, token, method, path: pth, body, fet
 export async function ensureDesktopRunning({
   stateDir,
   signal: callerSignal,
-  fetchImpl = fetch,
+  fetchImpl = fetchWithoutTimeLimit,
   spawnImpl = spawn,
   timeoutMs = 30_000,
   showTabs = false,
@@ -115,15 +126,13 @@ export async function ensureDesktopRunning({
   const startup = AbortSignal.timeout(timeoutMs);
   const signal = callerSignal ? AbortSignal.any([callerSignal, startup]) : startup;
   callerSignal?.throwIfAborted();
-  const conn = await loadConnection({ stateDir });
-  if (conn) {
-    try {
-      const v = await validateConn({ conn, fetchImpl, signal });
-      if (v.ok && !signal.aborted) return conn;
-    } catch {
-      // fallthrough to spawn
-    }
-  }
+  const findApp = async () => {
+    const conn = await loadConnection({ stateDir });
+    const found = conn && await isRecordedApp({ conn, fetchImpl, signal }).catch(() => false);
+    return found && !signal.aborted ? conn : null;
+  };
+  const running = await findApp();
+  if (running) return running;
 
   callerSignal?.throwIfAborted();
   const entry = path.join(__dirname, 'main.mjs');
@@ -133,13 +142,8 @@ export async function ensureDesktopRunning({
   let spawned = false;
   let launcher;
   while (Date.now() < deadline) {
-    const c = await loadConnection({ stateDir });
-    if (c) {
-      try {
-        const v = await validateConn({ conn: c, fetchImpl, signal });
-        if (v.ok && !signal.aborted) return c;
-      } catch {}
-    }
+    const conn = await findApp();
+    if (conn) return conn;
     callerSignal?.throwIfAborted();
     if (signal.aborted || Date.now() >= deadline) break;
     // Lock denial exits normally. Retry after that launcher exits, since

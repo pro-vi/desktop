@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs/promises';
@@ -320,4 +321,106 @@ test('mcp-lib: connection validation shares the startup deadline', async (t) => 
     spawnImpl: () => { throw new Error('must_not_spawn'); }
   }), { message: 'desktop_start_timeout' });
   assert.equal(aborted, true);
+});
+
+async function startServer(t, handler) {
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    requests.push({ path: req.url, authorization: req.headers.authorization });
+    return handler(req, res);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  const { port } = server.address();
+  return { port, requests, baseUrl: `http://127.0.0.1:${port}` };
+}
+
+test('mcp-lib: only the app that wrote state.json is accepted, and the check sends no token', async (t) => {
+  const healthy = JSON.stringify({ ok: true, serverId: 'sid-a' });
+  for (const { name, state = { serverId: 'sid-a' }, status = 200, reply = healthy, accepted = false } of [
+    { name: 'the recorded app', accepted: true },
+    { name: 'a web page', reply: '<!doctype html><title>Other program</title>' },
+    { name: 'an empty object', reply: '{}' },
+    { name: 'null', reply: 'null' },
+    { name: 'ok is false', reply: JSON.stringify({ ok: false, serverId: 'sid-a' }) },
+    { name: 'ok is only truthy', reply: JSON.stringify({ ok: 1, serverId: 'sid-a' }) },
+    { name: 'another serverId', reply: JSON.stringify({ ok: true, serverId: 'sid-b' }) },
+    { name: 'no serverId in the reply', reply: '{"ok":true}' },
+    { name: 'no serverId in state.json', state: {} },
+    { name: 'no serverId on either side', state: {}, reply: '{"ok":true}' },
+    { name: 'a null serverId on both sides', state: { serverId: null }, reply: '{"ok":true,"serverId":null}' },
+    { name: 'an empty serverId on both sides', state: { serverId: '' }, reply: '{"ok":true,"serverId":""}' },
+    { name: 'a status other than 200', status: 203 }
+  ]) {
+    await t.test(name, async (t) => {
+      const dir = await tempDir();
+      t.after(() => fs.rm(dir, { recursive: true, force: true }));
+      const app = await startServer(t, (_req, res) => res.writeHead(status).end(reply));
+      await fs.writeFile(path.join(dir, 'token.txt'), 't\n');
+      await writeState({ port: app.port, ...state }, dir);
+      const connecting = ensureDesktopRunning({
+        stateDir: dir,
+        timeoutMs: 5000,
+        spawnImpl: () => { throw new Error('not_accepted'); }
+      });
+      if (accepted) assert.equal((await connecting).serverId, 'sid-a');
+      else await assert.rejects(connecting, { message: 'not_accepted' });
+      assert.deepEqual(app.requests.filter(({ path: p, authorization }) => p !== '/health' || authorization), []);
+    });
+  }
+});
+
+test('mcp-lib: aborting a request closes it and rejects with the given reason', { timeout: 10_000 }, async (t) => {
+  const entered = Promise.withResolvers();
+  const closed = Promise.withResolvers();
+  const app = await startServer(t, (_req, res) => {
+    res.once('close', () => closed.resolve(res.writableEnded));
+    entered.resolve();
+  });
+  const cancel = new AbortController();
+  const reason = new Error('caller_left');
+  const call = requestJson({ baseUrl: app.baseUrl, token: 't', method: 'POST', path: '/query', body: {}, signal: cancel.signal });
+  call.catch(() => {});
+  await entered.promise;
+  cancel.abort(reason);
+  await assert.rejects(call, (error) => error === reason);
+  assert.equal(await closed.promise, false);
+});
+
+test('mcp-lib: a reply that starts after fetch would give up is still received', { timeout: 15_000 }, async (t) => {
+  const fetchGaveUp = Promise.withResolvers();
+  const app = await startServer(t, async (_req, res) => {
+    await fetchGaveUp.promise;
+    res.end(JSON.stringify({ ok: true, runId: 'late' }));
+  });
+  // Node's fetch waits 300 s for a reply to begin. Shorten that limit, and
+  // show that it is in force, so that the request below outlasts it.
+  const dispatcher = Symbol.for('undici.globalDispatcher.1');
+  await fetch('data:,');
+  const original = globalThis[dispatcher];
+  const impatient = new original.constructor({ headersTimeout: 500 });
+  globalThis[dispatcher] = impatient;
+  t.after(async () => {
+    globalThis[dispatcher] = original;
+    await impatient.destroy();
+  });
+  const late = requestJson({ baseUrl: app.baseUrl, token: 't', method: 'POST', path: '/query', body: {} });
+  late.catch(() => {});
+  await assert.rejects(fetch(app.baseUrl), (error) => error.cause?.code === 'UND_ERR_HEADERS_TIMEOUT');
+  fetchGaveUp.resolve();
+  assert.deepEqual(await late, { ok: true, runId: 'late' });
+});
+
+test('mcp-lib: a reply cut off midway is an error, not an empty result', { timeout: 10_000 }, async (t) => {
+  const app = await startServer(t, (_req, res) => {
+    res.writeHead(200, { 'content-length': 100 });
+    res.write('{"ok":true,', () => res.destroy());
+  });
+  await assert.rejects(
+    requestJson({ baseUrl: app.baseUrl, token: 't', method: 'GET', path: '/tabs' }),
+    { message: 'fetch failed' }
+  );
 });

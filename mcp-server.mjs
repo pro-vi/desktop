@@ -239,10 +239,8 @@ function runStatusText(run = {}, data = {}) {
   return lines.join('\n');
 }
 
-// A failure with no HTTP response (fetch failed) leaves the run to finish on
-// its own. As of Node 24.14, fetch fails this way after 300 s without response
-// headers (301 s measured), and a blocking /query sends headers only when the
-// run finishes. The error carries the run id so the caller can wait on it.
+// A failure with no HTTP response (fetch failed) can leave the run to finish on
+// its own. The error carries the run id so the caller can wait on it.
 function rethrowQueryTransport(error, { tool, runId, next = 'call agentify_wait_run with this runId' }) {
   if (error?.data) throw error;
   const cause = error?.cause?.code || error?.cause?.message || null;
