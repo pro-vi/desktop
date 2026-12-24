@@ -14,7 +14,7 @@ Downloading a file is also different from reading a transcript. It mutates the l
 
 Keep conversation artifacts in an exact sidecar inventory produced during the same virtualized conversation walk. Transcript completeness continues to describe only transcript text; artifact-inventory completeness is reported separately.
 
-Download selected artifacts through a separate command. The browser owns authenticated download capture, the controller identifies and clicks the exact provider message and file card, and the HTTP service validates and registers the resulting local file. *(Amended 2026-12-24: on ChatGPT that is the path of a `ca1_` key. A file with a `ca2_` key (ADR 0022) is fetched by a script inside the page, without a click, and only its bytes leave the page.)* Do not return or persist signed provider URLs.
+Download selected artifacts through a separate command. The browser owns authenticated download capture, the controller identifies and clicks the exact provider message and file card, and the HTTP service validates and registers the resulting local file. *(Amended 2026-12-24: on ChatGPT this now applies only to files with a `ca1_` key. A file with a `ca2_` key (ADR 0022) is fetched by a script inside the page, without a click. Its bytes, type and sometimes its name leave the page, never its address.)* Do not return or persist signed provider URLs.
 
 The first contract supports ChatGPT file cards only. Canvas documents remain unsupported until a live public Canvas surface supplies evidence for a separate contract.
 

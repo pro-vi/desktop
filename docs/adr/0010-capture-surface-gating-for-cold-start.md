@@ -11,7 +11,7 @@ The first read or query after an Electron spawn could capture a still-hydrating 
 
 ## Decision
 
-Captures are gated at the capture surfaces, using the provider-contract machinery already in place. The wait loop's poll and pre-send evals expose a role-qualified node set (matches carrying `data-message-author-role="assistant"`, the same authority the structured capture narrows by); completion prefers it, strict-waits on chatgpt-contract pages when only containers are present, and degrades to verbatim behavior for vendors or unresolved selectors, with the active basis recorded in `meta.nodeBasis`. *(Amended 2026-12-24: only the unresolved selector is left. This wait serves ChatGPT alone: Gemini and Kimi have their own (ADR 0020), and no other site takes a prompt.)* On canonical conversations the capture bundle polls (bounded, default 10s) for the first role-bearing message with text (the text condition added 2026-12-13, after mounted message nodes were seen before their text) before declaring the conversation empty. No completion channel fires while a stop control is visible.
+Captures are gated at the capture surfaces, using the provider-contract machinery already in place. The wait loop's poll and pre-send evals expose a role-qualified node set (matches carrying `data-message-author-role="assistant"`, the same authority the structured capture narrows by); completion prefers it, strict-waits on chatgpt-contract pages when only containers are present, and degrades to verbatim behavior for vendors or unresolved selectors, with the active basis recorded in `meta.nodeBasis`. *(Amended 2026-12-24: the fallback now applies only to unresolved selectors. Only ChatGPT uses this wait: Gemini and Kimi have their own (ADR 0020), and no other site takes a prompt.)* On canonical conversations the capture bundle polls (bounded, default 10s) for the first role-bearing message with text (the text condition added 2026-12-13, after mounted message nodes were seen before their text) before declaring the conversation empty. No completion channel fires while a stop control is visible.
 
 ## Rationale
 
@@ -35,6 +35,6 @@ Negative:
 
 ## References
 
-- `providers/chatgpt/message-identity.mjs` — `applyAssistantNodeBasis`; `providers/chatgpt/capture.mjs` — the first-message probe in `captureConversationBundle`; `providers/chatgpt/wait.mjs` — the stop-visibility clauses in `waitForAssistantStable`
+- `providers/chatgpt/message-identity.mjs` — `applyAssistantNodeBasis`; `providers/chatgpt/capture.mjs` — the first-message probe in `captureConversationBundle`; `providers/chatgpt/wait.mjs` — the stop-visibility clauses in `waitForAssistantStableImpl`
 - `tests/chatgpt-controller-answer.test.mjs` — the container and stop-visibility oracles
 - `tests/chatgpt-controller-capture.test.mjs` — the first-message oracle

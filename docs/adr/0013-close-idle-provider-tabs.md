@@ -30,7 +30,7 @@ Close any unprotected, non-default tab after 15 minutes unused, unless it has an
 - **Throttle while idle:** rejected. The table shows throttling has no effect on a hidden window.
 - **Pool windows per provider under a lease:** not taken. It moves conversation continuity from per-key tabs to leases, which is a larger change.
 - **Quit when idle:** not taken, because every call after a quiet period would pay a cold start. It is the fallback, recorded in `BACKLOG.md`.
-- **Closing keeps continuity.** A key's conversation URL is persisted (`persistKeyMeta()`), so the next request for that key opens a new tab on the same thread, as it does after a restart.
+- **Closing keeps continuity.** A key's conversation URL is persisted (`persistKeyMeta()`), so the next request for that key opens a new tab on the same thread, as it does after a restart. *(Amended 2026-12-24: this holds for `agentify_query`, with `model` for a Gemini or Kimi key, and on a ChatGPT key for `agentify_research` and `agentify_read_page`. `agentify_read_conversation` needs the thread's `chatUrl`.)*
 
 ## Consequences
 

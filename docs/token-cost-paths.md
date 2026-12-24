@@ -34,16 +34,16 @@ print('outputs n/median/p90/max:', len(ol), ol[len(ol)//2], ol[int(len(ol)*.9)],
 
 ## Cost paths
 
-The rows describe the code of 2026-09-15, and P-STATUS that of 2026-12-15.
-The improvement paths marked shipped have since changed P-INLINE-OUTPUT,
-P-SYNC-DUP, P-READ-PAGE, P-WAIT-NOISE and P-STATUS. On 2026-12-24 the full
-set is 53 tools and the core profile is 16.
+Each row describes the code of 2026-09-15 (P-STATUS: 2026-12-15). Shipped
+improvement paths have since changed P-INLINE-OUTPUT, P-SYNC-DUP, P-READ-PAGE,
+P-WAIT-NOISE and P-STATUS. On 2026-12-24 there are 53 tools, 16 of them in the
+core profile.
 
 | Path | Mechanism | Est. cost |
 |---|---|---|
-| P-SESSION | 49 MCP tool schemas + descriptions load into every session before any call (~29k description chars alone) | ~7–15k tokens/session |
+| P-SESSION | 47 MCP tool schemas + descriptions load into every session before any call (~29k description chars alone) | ~7–15k tokens/session |
 | P-PROMPT | Caller-packed context sent through `agentify_query` | ~0.7k median, ~15k p90 per query |
-| P-INLINE-OUTPUT | `agentify_wait_run`/`agentify_get_run` return saved response text by default (`includeOutputText` true, `maxOutputChars` 200,000) | ~1.5k median, ~6k p90, up to ~50k per call |
+| P-INLINE-OUTPUT | `agentify_wait_run` returns saved response text by default (`includeOutputText` true, `maxOutputChars` 200,000) | ~1.5k median, ~6k p90, up to ~50k per call |
 | P-SYNC-DUP | Sync `agentify_query` ships full text in `content[0].text` and `structuredContent.text`, plus `codeBlocks` repeating code already in the text | 0–1 extra copy per sync query (client-dependent; unverified for Claude Code) |
 | P-READ-PAGE | `agentify_read_page` default `maxChars` 200,000 — full page text inline | up to ~50k per call |
 | P-WAIT-NOISE | `runStatusText` embeds `responseDebug` and `recovery` JSON on every wait result | ~0.1k per call |
@@ -84,7 +84,7 @@ is the tracker; implementation commits reference their L-id.
 ### L3 — Run sessions on the core tool profile
 
 - Change: attach agent sessions with `--tool-profile core` (11 tools) instead of
-  the full set (49).
+  the full set (47 then).
 - Addresses: P-SESSION. Saves ~5–10k tokens per session.
 - Risk: sessions needing library/context/operations tools must switch profiles
   explicitly. Owner: bootstrap MCP wiring, not this repo.
@@ -483,7 +483,7 @@ protocol framing, reasoning and setup. The core tool list grew from
 - Recorded from the first app start on a build with the counter (`since`
   gives the time): `waitRequestKinds` in `tool-usage.json`, also returned by
   `/usage`. Each request adds one to the key `<asked>/<ended>/<runState>`,
-  whose parts and values the comment above `WAIT_ASKED` in `http-api.mjs`
+  whose parts and values the comment above `WAIT_ASKED` in `http/tool-usage.mjs`
   defines; `maxWaitersOnOneRun` keeps the most requests seen waiting on one
   run at once. A request the client closes is counted here but not in the
   route's `count`, which counts responses; a request refused before it waits

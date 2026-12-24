@@ -10,7 +10,7 @@
 These hold for the default `electron` backend; the address rule also holds for `chrome-cdp`.
 - A page may open a popup only for a sign-in site listed in `popup-policy.mjs` or, from a supported or listed site, a blank one whose name says it is for signing in. An open popup can then go to any address. The popup's own popups follow the same rule.
 - A page may write to the clipboard, for its Copy buttons. Camera, microphone, location, notifications, fullscreen and every other permission are refused.
-- `agentify_navigate`, an image request's project address (its `projectUrl` or the default from settings), and a saved run that is opened, rechecked or retried, open `https` addresses of public host names only. The app does not look up where a name leads or check what the page redirects to.
+- The app opens only `https` addresses of public host names for `agentify_navigate`, for an image request's project (its `projectUrl` or the default from settings), and for a saved run that is opened, rechecked or retried. The app does not look up where a name leads or check what the page redirects to.
 
 ## CAPTCHA policy
 - Agentify Desktop does **not** automate CAPTCHA solving.

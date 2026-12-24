@@ -2652,7 +2652,7 @@ registerTool(
   'agentify_retry_run',
   {
     limitMs: null,
-    description: 'Retry a durable run by replaying its stored packed prompt and resolved attachments, optionally at another mode, for example after the run failed before Send with "ChatGPT mode unavailable". Read the original\'s submission first: after unknown a retry is refused with retry_submission_uncertain, and after submitted it sends the prompt again.',
+    description: 'Retry a durable run by replaying its stored packed prompt and resolved attachments, optionally at another mode, for example after the run failed before Send with "Picker selection not confirmed". Read the original\'s submission first: if submitted, a retry sends the prompt again (never a Dot message); if unknown, it is refused.',
     inputSchema: {
       runId: z.string().describe('Durable run id.'),
       timeoutMs: z.number().optional().describe('Maximum time to wait for the retried run.'),
@@ -3117,7 +3117,7 @@ registerTool(
 registerTool(
   'agentify_tab_create',
   {
-    description: `Create (or ensure) a tab/session for a given key. Prompts go only to ${QUERYABLE_SITE_IDS}; a tab on another site can be read. For a tab that is not on chatgpt, later calls need its tabId, or its key and model.`,
+    description: `Create (or ensure) a tab/session for a given key. Prompts go only to ${QUERYABLE_SITE_IDS}; a tab on another site can be read. Later calls to a tab not on chatgpt need tabId, or key and model.`,
     inputSchema: {
       model: z.string().optional().describe('Target vendor hint for tab selection (e.g., "chatgpt" or "claude"); does not switch the provider UI model picker.'),
       key: z.string().optional(),

@@ -35,5 +35,5 @@ Negative:
 
 ## References
 
-- `providers/chatgpt/wait.mjs` — `turnIdentitySatisfied` in `waitForAssistantStable`, `readLastAssistantState`
+- `providers/chatgpt/wait.mjs` — `turnIdentitySatisfied` in `waitForAssistantStableImpl`, `readLastAssistantState`
 - `tests/chatgpt-controller-answer.test.mjs` — oracle pair (witnessed red pre-fix) and the non-firing table
