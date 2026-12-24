@@ -32,6 +32,18 @@ const LIMIT = 'if ($script && !length $out && time > $until)';
 const LIMIT_ON_REQUEST = [CONNECTOR, LIMIT, `$until = 0 if unlink "$self-start.late";\n  ${LIMIT}`];
 const endLimit = (p) => fs.writeFileSync(p.path(`${START}.late`), '');
 
+// While macOS 26 is short of pipe memory, a new pipe holds 512 bytes, select calls
+// it writable although it is full, and a write to it is refused, or waits. A check
+// cannot cause that shortage without taking the memory from every other program. So
+// in these copies select's "no" about stderr counts as "yes", and a write to the
+// client is refused as long as a condition holds.
+const REFUSED = process.platform === 'linux' ? 11 : 35;
+const WRITE = 'syswrite STDOUT, $out, 65536;';
+const refusedWhile = (condition) => [CONNECTOR, WRITE, `(${condition}) ? do { $! = ${REFUSED}; undef } : syswrite(STDOUT, $out, 65536);`];
+const MESSAGE = 'if select(undef, $w, undef, 0) > 0;';
+const STDERR_LOOKS_WRITABLE = [CONNECTOR, MESSAGE, MESSAGE.replace('> 0', '>= 0')];
+const ALARM = "  $SIG{ALRM} = 'DEFAULT'; alarm 1;";
+
 // A pipe that nobody reads: its end for a client's stderr, and what fills it.
 function unreadPipe(p) {
   const pipe = fs.mkdtempSync(path.join(p.top, 'full-')) + '/pipe';
@@ -122,7 +134,7 @@ export const connectorChecks = [
 
   check('a reply file that cannot be opened just then is not lost', {
     patches: [[CONNECTOR, "open $file, '<', $_[0];", "$main::opens++ ? open($file, '<', $_[0]) : do { $! = 23; 0 };"]],
-    defects: [['any failure to open means that the file is gone', [[CONNECTOR, 'return 0 if $! + 0 == 2;', 'return 0;']], /strictly equal/]]
+    defects: [['any failure to open means that the file is gone', [[CONNECTOR, 'return 0 if failure() == 2;', 'return 0;']], /strictly equal/]]
   }, async (p) => {
     const s = await p.connect();
     assert.equal((await s.result(s.call('big', { size: 100_000 }))).length, 100_000);
@@ -347,7 +359,7 @@ export const connectorChecks = [
   check('a client that never reads its stderr gets the reason, and an end', {
     defects: [
       ['the start script prints the reason first', [[START, '  stand_in($why);\n', '  print STDERR "$why\\n";\n  stand_in($why);\n']], /waited for the reply/],
-      ['the connector prints before it ends', [[CONNECTOR, 'if select(undef, $w, undef, 0) > 0;', ';']], /waited for the connector to end/],
+      ['the connector prints before it ends', [[CONNECTOR, MESSAGE, ';'], [CONNECTOR, ALARM, '']], /waited for the connector to end/],
       ['the connector has warnings on', [[CONNECTOR, '#!/usr/bin/perl\n', '#!/usr/bin/perl -w\n'], [CONNECTOR, SILENT, '']], /waited for the connector to end/]
     ]
   }, async (p) => {
@@ -375,7 +387,7 @@ export const connectorChecks = [
     }));
   }),
 
-  check('the connector\'s last message is at most 512 bytes, which a pipe that select calls writable has room for', {
+  check('the connector\'s last message is at most 512 bytes, which most pipes that select calls writable have room for', {
     defects: [['it is written whole', [[CONNECTOR, '"agentify-mcp: $_[0]\\n", 512 if', '"agentify-mcp: $_[0]\\n" if']], /strictly equal|waited for the connector to end/]]
   }, async (p) => {
     fs.rmSync(p.path(START));
@@ -395,6 +407,54 @@ export const connectorChecks = [
     const t = p.session({ command, stdio: ['pipe', 'pipe', fullPipe(p, 520)] });
     t.ask('ping');
     await until('the connector to end', () => t.code !== undefined);
+    assert.equal(t.code, 1);    // the write did not wait
+  }),
+
+  // --- a pipe that select calls writable and that has no room ---
+  check('a client that cannot be written to although select says so is tried again at most once in a millisecond', {
+    patches: [refusedWhile('!-e "$self-start.room" && ++$main::refused'), [CONNECTOR, "if ($n) { substr $out, 0, $n, '' }", "if ($n) { substr $out, 0, $n, ''; syswrite STDERR, \"$main::refused\\n\" }"]],
+    defects: [['it is tried again at once', [[CONNECTOR, 'else { select undef, undef, undef, 0.001 }', '']], /tries in/]]
+  }, async (p) => {
+    const s = p.session();
+    const began = performance.now();
+    const id = s.ask('ping');
+    await until('the server', () => p.boots === 1);
+    await sleep(2_000);
+    fs.writeFileSync(p.path(`${START}.room`), '');
+    assert.ok((await s.reply(id)).result);
+    const tries = Number(await until('the count', () => /^(\d+)\n/.exec(s.stderr)?.[1]));
+    const ms = Math.round(performance.now() - began);
+    assert.ok(tries > 0 && tries <= ms, `${tries} tries in ${ms} ms`);
+  }),
+
+  // The defect costs 3 KB each time, and only where the client's locale is not C.
+  check('20,000 refused writes cost the connector no memory', {
+    skip: process.platform === 'darwin' ? false : 'only macOS\'s Perl 5.34 is known to lose memory here',
+    patches: [refusedWhile('$main::refused++ < 20_000'), [CONNECTOR, 'undef, 0.001 }', 'undef, 0 }']],
+    defects: [['each look at the error number changes the locale', [[CONNECTOR, 'BEGIN { $^H |= 4 } ', '']], /KB after/]]
+  }, async (p) => {
+    for (const env of [{ LC_ALL: undefined, LANG: 'en_US.UTF-8' }, { LC_ALL: 'de_DE.UTF-8' }]) {
+      const s = await p.connect({ env });
+      const size = footprint(s.child.pid);
+      assert.ok(size < 10_000, `${size} KB after 20,000 refused writes`);
+    }
+  }),
+
+  check('the connector ends although the pipe for its last message has no room and select says so', {
+    patches: [STDERR_LOOKS_WRITABLE],
+    defects: [
+      ['nothing ends a write that waits', [[CONNECTOR, ALARM, '']], /waited for the connector to end/],
+      ['the client\'s way with SIGALRM counts', [[CONNECTOR, "$SIG{ALRM} = 'DEFAULT'; ", '']], /waited for the connector to end/]
+    ]
+  }, async (p) => {
+    fs.rmSync(p.path(START));
+    const ignoring = { command: '/bin/sh', args: ['-c', 'trap "" ALRM; exec "$0"', p.path(CONNECTOR)] };
+    await Promise.all([{}, ignoring].map(async (command) => {
+      const s = p.session({ ...command, stdio: ['pipe', 'pipe', fullPipe(p)] });
+      s.ask('ping');
+      await until('the connector to end', () => s.code !== undefined);
+      assert.equal(s.code, 'SIGALRM');
+    }));
   }),
 
   // Perl prints one of its own before the script's first line, because the

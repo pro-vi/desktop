@@ -58,13 +58,15 @@ while (1) {
     # SIGCHLD is ignored here, so the system frees an ended script's number: it can be another program's by now.
     if (!select $v, undef, undef, 0) { kill 9, $script unless waitpid $script, 1; gone(); next }
   }
-  if ($ready < 0 && $! + 0 != 4) { select undef, undef, undef, 0.01 }
+  if ($ready < 0 && failure() != 4) { select undef, undef, undef, 0.01 }
   next if $ready <= 0;
 
   if (vec($w, 1, 1)) {
     my $n = syswrite STDOUT, $out, 65536;
     if ($n) { substr $out, 0, $n, '' }
     elsif (!later()) { exit 0 }
+    # Without this pause the loop would spin: when macOS 26 is short of pipe memory, a pipe may hold only 512 bytes, and select calls it writable while it is full.
+    else { select undef, undef, undef, 0.001 }
   }
   if (vec($r, 0, 1)) {
     my $n = sysread STDIN, $queue, 65536, length $queue;
@@ -86,18 +88,22 @@ while (1) {
 
 # Whether a failed read or write will do later. The numbers are those of Linux and macOS.
 sub later {
-  my $why = $! + 0;
+  my $why = failure();
   return 1 if $why == 4 || $why == 11 || $why == 35;    # interrupted; not ready
   return 0 unless $why == 12 || $why == 55 || $why == 105;    # no memory or no buffer space just now
   select undef, undef, undef, 0.01;
   1;
 }
+# The number of the last error. $^H |= 4 is "use locale", here only. Without it, and in any locale but C, each look makes
+# macOS's Perl 5.34 change the locale and back, for an English text that nobody asked for. That costs 3 KB, never freed.
+sub failure { BEGIN { $^H |= 4 } $! + 0 }
 sub nonblocking { fcntl($_[0], 4, $^O eq 'linux' ? 2048 : 4) or quit("fcntl: $!") }    # F_SETFL, O_NONBLOCK
 
 # The client may never read what this says, and a full pipe must not keep it from ending.
 sub quit {
   my $w = ''; vec($w, 2, 1) = 1;
-  syswrite STDERR, "agentify-mcp: $_[0]\n", 512 if select(undef, $w, undef, 0) > 0;    # macOS 26, Linux 7: a writable pipe has room for that
+  $SIG{ALRM} = 'DEFAULT'; alarm 1;    # a client may have it ignored. It ends this process when the pipe is full although select calls it writable, as above
+  syswrite STDERR, "agentify-mcp: $_[0]\n", 512 if select(undef, $w, undef, 0) > 0;    # macOS 26, Linux 7: any other writable pipe has room for that
   exit 1;
 }
 
@@ -168,7 +174,7 @@ sub frame {
 sub opened {
   for (1 .. 100) {
     return 1 if open $file, '<', $_[0];
-    return 0 if $! + 0 == 2;
+    return 0 if failure() == 2;
     select undef, undef, undef, 0.05;
   }
   0;
