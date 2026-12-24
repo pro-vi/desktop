@@ -1,0 +1,639 @@
+#!/usr/bin/perl
+# Finds the shared Agentify MCP server of this checkout, or starts it. The
+# connector (bin/agentify-mcp) runs this file afresh for every connection, so a
+# fix here reaches sessions that are already open.
+#
+#   agentify-mcp-start connect <the client's options>   for the connector, over stdin and stdout
+#   agentify-mcp-start stop                             npm run mcp:stop
+#
+# When there is no server to be had, this stands in for one. It accepts the
+# client, because a client whose opening is refused has no tools for the rest of
+# its session (Claude Code 2.1.358, Codex 0.179.0), and offers one tool that says
+# what is wrong. Calling that tool tries again.
+
+# A client's Perl settings are for its own Perl. Modules built for another one
+# would stop this script at its first "use".
+BEGIN {
+  my @set = grep { defined $ENV{$_} } qw(PERL5LIB PERL5OPT PERLLIB PERL_UNICODE);
+  if (@set) {
+    delete @ENV{@set};
+    exec { $0 } $0, @ARGV;
+  }
+}
+use strict;
+use warnings;
+use Cwd ();
+use Fcntl qw(:flock :seek);
+use Socket;
+# POSIX and JSON::PP are loaded where they are needed: a session that finds its
+# server running needs neither.
+
+# How long a server may take to get ready, in seconds. It is below the 30 that
+# Codex gives a server to open (its source of 2026-10-28).
+use constant START_LIMIT => 20;
+# The search for Node.js, in seconds: one program's answer, and all of them.
+use constant NODE_ANSWER_LIMIT => 5;
+use constant NODE_SEARCH_LIMIT => 10;
+use constant OLDEST_NODE => 20;
+# Connections in a row that brought nothing: made and closed, or refused.
+use constant CLOSED_LIMIT => 3;
+use constant REFUSED_LIMIT => 10;
+# A server is asked to end, and after this many seconds it is made to.
+use constant STOP_LIMIT => 8;
+# A socket's address holds 104 bytes on macOS. This leaves room for its name.
+use constant LONGEST_FOLDER => 88;
+use constant LONGEST_LOG => 1_000_000;
+
+$SIG{CHLD} = 'DEFAULT';    # the connector ignores it, and this script waits for its children
+$SIG{PIPE} = 'IGNORE';
+$SIG{TTOU} = 'IGNORE';     # in a process group of its own, writing to some terminals would stop it
+my $client_umask = umask 0077;
+binmode $_ for *STDIN, *STDOUT;
+
+my $verb = shift // '';
+my $checkout = path_on_disk(Cwd::abs_path($0) =~ s{/bin/[^/]*\z}{}r);
+my $dir;            # the folder of this checkout's server
+my $note = '';      # what an earlier server left for the next one
+my ($starting, $lock);    # the open lock files, while this script holds them
+
+if ($verb eq 'stop') {
+  $dir = server_folder();
+  stop_server();
+  exit 0;
+}
+die "agentify-mcp-start: run agentify-mcp instead\n" unless $verb eq 'connect';
+
+# Ctrl-Z in the client's terminal must not suspend a script that others wait for.
+setpgrp(0, 0);
+
+my $opening = read_line();
+my %said = $opening =~ /([^\s=]+)=(\d+)/g;    # a newer connector may say more
+defined $said{note} or die "agentify-mcp-start: unknown opening\n";
+$note = read_bytes($said{note});
+
+$dir = server_folder();
+give_up_after($said{closed} // 0, $said{refused} // 0);
+my $address = find_server();
+name_server($address);
+exit 0;
+
+# --- the connector -------------------------------------------------------------
+
+sub read_line {
+  my $line = '';
+  while ($line !~ /\n/) {
+    sysread(STDIN, $line, 1, length $line) or exit 0;
+  }
+  chomp $line;
+  return $line;
+}
+
+sub read_bytes {
+  my ($size) = @_;
+  my $bytes = '';
+  while (length $bytes < $size) {
+    sysread(STDIN, $bytes, $size - length $bytes, length $bytes) or exit 0;
+  }
+  return $bytes;
+}
+
+# A server that ends or closes before it takes a message, or that lives and
+# accepts nothing, would be tried for ever.
+sub give_up_after {
+  my ($closed, $refused) = @_;
+  if ($closed >= CLOSED_LIMIT) {
+    refuse("it ended or closed the connection $closed times before it took a message." . first_error());
+  }
+  if ($refused >= REFUSED_LIMIT) {
+    my $holder = slurp("$dir/lock");
+    refuse("process $holder holds $dir/lock and accepts no connection. Run npm run mcp:stop in $checkout.");
+  }
+  # macOS lets 128 connections wait. A crowd comes back at different times.
+  pause(rand(0.2 * $refused)) if $refused;
+}
+
+# Tells the connector where the server is, and what to send it first.
+sub name_server {
+  my ($address) = @_;
+  my $folder = Cwd::getcwd() // '';
+  my @fields = ("folder=$folder");
+  push @fields, "arg=$_" for @ARGV;
+  push @fields, "env=$_=$ENV{$_}" for grep { /^AGENTIFY_/ } sort keys %ENV;
+  push @fields, "opening=$opening";
+  push @fields, "note=$note";
+  my $hello = join "\0", @fields;
+  send_frame(next => $address, hello => length($hello) . "\n" . $hello);
+}
+
+# One frame, in the form that bin/agentify-mcp describes.
+sub send_frame {
+  my @pairs = @_;
+  my @head;
+  my $body = '';
+  while (my ($name, $value) = splice @pairs, 0, 2) {
+    if ($name eq 'take') {
+      push @head, "take=$value";
+      next;
+    }
+    push @head, "$name=" . length $value;
+    $body .= $value;
+  }
+  my $frame = join(' ', @head) . "\n" . $body;
+  while (length $frame) {
+    my $written = syswrite(STDOUT, $frame) or exit 0;
+    substr $frame, 0, $written, '';
+  }
+}
+
+# --- where the server of this checkout lives -------------------------------------
+
+# One folder for each checkout, so a session that uses another checkout can never
+# become this one's server. A running server outlives an update of this file:
+# change the folder's name, the lock's texts or the socket's name only together
+# with a look for a server in the old place.
+sub server_folder {
+  my $base = $ENV{AGENTIFY_MCP_DIR} || ($ENV{HOME} // '') . '/.agentify-mcp';
+  # A relative one would mean another folder to each client, and to the server.
+  refuse("AGENTIFY_MCP_DIR is $base, which is not a full path.") unless $base =~ m{^/};
+  my $name = $checkout =~ s{.*/}{}r;
+  $name =~ s/[^\w.-]/_/g;
+  my $own = "$base/" . substr($name, 0, 30) . '-' . hash_of($checkout);
+  refuse("the path $own is too long for a socket.") if length $own > LONGEST_FOLDER;
+  make_private($_) for $base, $own;
+  return $own;
+}
+
+sub make_private {
+  my ($folder) = @_;
+  mkdir $folder, 0700 or $!{EEXIST} or refuse("$folder could not be made: $!.");
+  my ($mode, $owner) = (lstat $folder)[2, 4];
+  my $private = -d _ && $owner == $> && !($mode & 0077);
+  refuse("$folder is not a folder that only you can enter.") if !$private;
+}
+
+# FNV-1a, 64 bits.
+sub hash_of {
+  my ($text) = @_;
+  use integer;
+  my $hash = -3750763034362895579;
+  $hash = ($hash ^ $_) * 1099511628211 for unpack 'C*', $text;
+  return sprintf '%016x', $hash;
+}
+
+# The path as the disk spells it: on macOS /a/CO and /a/co can be one folder.
+sub path_on_disk {
+  my ($path) = @_;
+  return $path unless $^O eq 'darwin';
+  open(my $folder, '<', $path) or return $path;
+  my $spelled = "\0" x 1024;
+  fcntl($folder, 50, $spelled) or return $path;    # F_GETPATH
+  return $spelled =~ s/\0.*//sr;
+}
+
+# The address of the running server, if there is one and it is ready. The file
+# "lock" says "starting ID", then the bare process ID once the server listens,
+# then "stopping ID". The ID names the socket.
+sub running_server {
+  open(my $look, '<', "$dir/lock") or return;
+  return if flock $look, LOCK_SH | LOCK_NB;    # nobody holds it
+  my $pid = slurp("$dir/lock");
+  return unless $pid =~ /^\d+\z/;
+  return pack_sockaddr_un("$dir/$pid.sock");
+}
+
+# --- one server at a time --------------------------------------------------------
+
+# Two locks. "lock" is held by the server for as long as it runs: the server
+# inherits the open file, so the system frees it when the server ends, however it
+# ends. "starting" is held by the one script that deals with a missing server.
+# The others sleep on it, however many they are, and share what comes of it.
+sub find_server {
+  my $address = running_server();
+  return $address if $address;
+
+  # Before any lock, and never shared: the search depends on this client's own
+  # settings and may take a while.
+  my $node = find_node();
+  $address = running_server();    # another client may have started one meanwhile
+  return $address if $address;
+  if (!$node) {
+    refuse('no Node.js ' . OLDEST_NODE . ' or later was found.'
+      . ' Set AGENTIFY_MCP_NODE to its full path, or put node on the PATH of this client.');
+  }
+
+  my $failed_before = slurp("$dir/failed");
+  my $until = time + START_LIMIT;
+  while (1) {
+    $address = running_server();
+    return $address if $address;
+    open($starting, '>>', "$dir/starting") or refuse("$dir/starting could not be opened: $!.");
+    if (flock $starting, LOCK_EX | LOCK_NB) {
+      truncate $starting, 0;
+      syswrite $starting, $$;
+      return running_server() || start_server($node, $until);
+    }
+    my $woken = sleep_on($starting, $until);
+    close $starting;    # at once, or those still asleep wait for this one's whole goodbye
+    my $failed = slurp("$dir/failed");
+    refuse($failed =~ s/^\S* //r) if $failed ne $failed_before;
+    if (!$woken) {
+      my $holder = slurp("$dir/starting");
+      refuse("process $holder has been starting it for " . START_LIMIT . " seconds. Its log is $dir/server.log.");
+    }
+  }
+}
+
+# Sleeps until whoever holds this lock file lets go. False when that takes too long.
+sub sleep_on {
+  my ($file, $until) = @_;
+  my $left = $until - time;
+  return eval {
+    local $SIG{ALRM} = sub { die "late\n" };
+    alarm($left > 0 ? $left : 1);
+    my $free = flock $file, LOCK_SH;
+    alarm 0;
+    $free;
+  };
+}
+
+# Starts a server and returns its address once it listens. Called with "starting" held.
+sub start_server {
+  my ($node, $until) = @_;
+  open($lock, '+>>', "$dir/lock") or start_failed("$dir/lock could not be opened: $!.");
+  until (flock $lock, LOCK_EX | LOCK_NB) {    # a server is stopping
+    my $address = running_server();
+    return $address if $address;
+    if (time > $until) {
+      my $text = slurp("$dir/lock");
+      start_failed("a server holds $dir/lock but is not ready ($text). Run npm run mcp:stop in $checkout.");
+    }
+    pause(0.05);
+  }
+  truncate $lock, 0;
+  remove_leftovers();
+  my $log = open_log();
+
+  my $pid = fork;
+  start_failed("no process could be started: $!.") unless defined $pid;
+  if (!$pid) {
+    syswrite $lock, "starting $$";
+    become_server($log, $log, $lock);
+    # Small heaps: what is large here goes through files.
+    my @limits = ('--max-old-space-size=512', '--max-semi-space-size=2');
+    exec { $node } $node, @limits, "$checkout/mcp-shared-server.mjs", $dir or POSIX::_exit(127);
+  }
+  close $lock;    # from here on only the server holds it
+
+  while (1) {
+    my $address = running_server();
+    return $address if $address;
+    if (waitpid($pid, POSIX::WNOHANG()) == $pid) {
+      my $signal = $? & 127;
+      my $how = $signal ? "signal $signal" : 'exit code ' . ($? >> 8);
+      start_failed("it ended with $how while starting." . first_error());
+    }
+    if (time > $until) {
+      start_failed('it is still starting after ' . START_LIMIT . " seconds. Its log is $dir/server.log.");
+    }
+    pause(0.02);
+  }
+}
+
+# Leaves the reason for the scripts that sleep on "starting", then tells this one's client.
+sub start_failed {
+  my ($why) = @_;
+  if (open my $file, '>', "$dir/failed.new") {
+    my $written = syswrite $file, "$$-" . time . " $why";
+    rename "$dir/failed.new", "$dir/failed" if $written;
+  }
+  refuse($why);
+}
+
+# What an earlier server left. A connector that was suspended may still want a
+# recent reply.
+sub remove_leftovers {
+  for my $name (entries($dir)) {
+    my $old_reply = $name =~ /^reply-/ && -M "$dir/$name" > 1;
+    unlink "$dir/$name" if $name =~ /\.sock\z/ || $old_reply;
+  }
+}
+
+sub open_log {
+  my $path = "$dir/server.log";
+  rename $path, "$path.old" if (-s $path || 0) > LONGEST_LOG;
+  open(my $log, '>>', $path) or start_failed("$path could not be opened: $!.");
+  my $now = POSIX::strftime('%Y-%m-%dT%H:%M:%SZ', gmtime);
+  defined syswrite $log, "$now starting\n" or start_failed("$path could not be written: $!.");
+  return $log;
+}
+
+# The surroundings of the server, in a child about to become it. Nothing of the
+# client's may stay open: its stdout carries MCP, and an open copy of the
+# connector's socket would hide this script's end from the connector.
+sub become_server {
+  my ($out, $err, $held) = @_;
+  POSIX::setsid();
+  chdir $dir;
+  umask $client_umask;
+  delete @ENV{grep { /^(AGENTIFY_|NODE_)/ } keys %ENV};
+  open(STDIN, '<', '/dev/null') or POSIX::_exit(126);
+  open(STDOUT, '>&', $out) or POSIX::_exit(126);
+  open(STDERR, '>&', $err) or POSIX::_exit(126);
+  my $first_unused = 3;
+  if ($held) {    # the server finds its lock as file 3
+    my $spare = POSIX::dup(fileno $held);
+    POSIX::dup2($spare, 3);
+    $first_unused = 4;
+  }
+  POSIX::close($_) for $first_unused .. 1023;
+}
+
+# --- Node.js -------------------------------------------------------------------
+
+# The first program that says it is recent enough, or nothing.
+sub find_node {
+  require POSIX;
+  my $known = slurp("$dir/node");    # "path size date" of the one that worked last
+  my $until = time + NODE_SEARCH_LIMIT;
+  my %seen;
+  for my $node (node_places($known)) {
+    next unless $node =~ m{^/} && !$seen{$node}++;
+    next unless -x $node && !-d _;
+    my $this = join ' ', $node, (stat $node)[7, 9];
+    return $node if $this eq $known;    # the same file is not asked again
+    next unless time < $until && node_version($node) >= OLDEST_NODE;
+    if (open my $file, '>', "$dir/node") {    # also for a client whose PATH lacks it
+      syswrite $file, $this;
+    }
+    return $node;
+  }
+  return;
+}
+
+sub node_places {
+  my ($known) = @_;
+  return $ENV{AGENTIFY_MCP_NODE} if $ENV{AGENTIFY_MCP_NODE};
+  my @on_path = map { "$_/node" } split /:/, $ENV{PATH} // '';
+  my @last = $known =~ /^(.*) \d+ \d+\z/s;
+  my @usual = ('/opt/homebrew/bin/node', '/usr/local/bin/node', '/usr/bin/node');
+  return (@on_path, @last, @usual, nvm_nodes());
+}
+
+# Those that nvm installed, the newest first.
+sub nvm_nodes {
+  my $versions = ($ENV{HOME} // '') . '/.nvm/versions/node';
+  my %rank;
+  for my $name (entries($versions)) {
+    $rank{$name} = $1 * 1e6 + $2 * 1e3 + $3 if $name =~ /^v(\d+)\.(\d+)\.(\d+)\z/;
+  }
+  my @newest_first = sort { $rank{$b} <=> $rank{$a} } keys %rank;
+  return map { "$versions/$_/bin/node" } @newest_first;
+}
+
+# The major version a program gives where the server will run. One that stays
+# silent is no Node.js.
+sub node_version {
+  my ($node) = @_;
+  pipe(my $from, my $to) or return 0;
+  open(my $nowhere, '>', '/dev/null');
+  my $pid = fork;
+  return 0 unless defined $pid;
+  if (!$pid) {
+    become_server($to, $nowhere);
+    exec { $node } $node, '--version' or POSIX::_exit(127);
+  }
+  close $to;
+  my $answer = '';
+  my $until = time + NODE_ANSWER_LIMIT;
+  while (time < $until) {
+    next unless ready_to_read($from, 0.5);
+    sysread($from, $answer, 100, length $answer) or last;
+  }
+  kill 'KILL', $pid;
+  waitpid $pid, 0;
+  return $answer =~ /^v(\d+)/ ? $1 : 0;
+}
+
+# --- stopping ------------------------------------------------------------------
+
+# A stuck start first, then the server. In this order a start that begins after
+# the server ended is left alone.
+sub stop_server {
+  my @ended = (end_holder('starting'), end_holder('lock'));
+  if (@ended) {
+    my $which = join ', ', @ended;
+    print "Stopped the shared Agentify MCP server ($which). The next call in any session starts a new one.\n";
+  } else {
+    print "No shared Agentify MCP server is running for $checkout in $dir.\n";
+  }
+}
+
+# Ends the process that holds this lock file, and says how. Nothing when nobody
+# holds it. It looks with a shared lock, so that another look does not count as a
+# holder.
+sub end_holder {
+  my ($name) = @_;
+  my $path = "$dir/$name";
+  open(my $look, '<', $path) or return;
+  return if flock $look, LOCK_SH | LOCK_NB;
+  my $pid;
+  for my $signal ('TERM', 'KILL') {
+    my $sent;
+    for (1 .. STOP_LIMIT / 0.05) {
+      my ($now) = slurp($path) =~ /(\d+)\z/;
+      $pid //= $now;
+      if ($sent) {
+        my $replaced = ($now // $pid) != $pid;    # a new server, which is to live
+        return "process $pid with SIG$signal" if $replaced || flock $look, LOCK_SH | LOCK_NB;
+      } elsif ($pid) {
+        kill $signal, $pid;
+        $sent = 1;
+      }
+      pause(0.05);
+    }
+  }
+  my $text = slurp($path);
+  die "The process that holds $path did not end: $text\n";
+}
+
+# --- telling the client why ------------------------------------------------------
+
+sub refuse {
+  my $why = "The shared Agentify MCP server did not start: $_[0]";
+  die "$why\n" if $verb ne 'connect';
+  # The others can have the reason now, before this one talks to its client.
+  for my $held ($lock, $starting) {
+    close $held if $held;
+  }
+  if (!eval { require JSON::PP; require Encode; 1 }) {
+    complain("$why This Perl has no JSON::PP, so its client cannot be told. Install the full perl package.");
+    exit 1;
+  }
+  stand_in($why);
+  complain($why);
+  exit 0;
+}
+
+# To stderr, last, and only if it is read: a full pipe would keep this script here.
+sub complain {
+  my $can_write = '';
+  vec($can_write, 2, 1) = 1;
+  syswrite STDERR, "agentify-mcp: $_[0]\n" if select(undef, $can_write, undef, 0) > 0;
+}
+
+# Answers the client in the server's place. It leaves once the client has said
+# nothing for a second, or after three when nothing is waiting: the next message
+# gets a new attempt.
+sub stand_in {
+  my $why = Encode::decode('UTF-8', $_[0]);
+  my $known = read_note();
+  my $born = time;
+  my $answered = 0;
+  my $in = '';
+  while (1) {
+    my $end = index $in, "\n";
+    if ($end < 0) {
+      if ($answered && !length $in) {
+        last if time > $born + 3 || !ready_to_read(\*STDIN, 1);
+      }
+      sysread(STDIN, $in, 65536, length $in) or last;
+      next;
+    }
+    my $line = substr $in, 0, $end + 1, '';
+    my $reply = answer(decode_message($line), length $line, $known, $why);
+    my @told = $reply ? (out => encode_json($reply) . "\n", note => encode_json($known)) : ();
+    send_frame(take => length $line, @told);
+    $answered = 1;
+  }
+}
+
+# The reply to one message, or nothing if it wants none. What the next server
+# must know of this client goes into $known.
+sub answer {
+  my ($message, $size, $known, $why) = @_;
+  return unless ref $message eq 'HASH';
+  my ($id, $method) = @$message{qw(id method)};
+  return unless defined $id && !ref $id && defined $method;
+  my $reply = { jsonrpc => '2.0', id => $id };
+
+  if ($method eq 'initialize') {
+    my $params = ref $message->{params} eq 'HASH' ? $message->{params} : {};
+    my $client = client_opening($params, $size);
+    $known->{folder} //= Encode::decode('UTF-8', Cwd::getcwd() // '');
+    $known->{initialize} = $client;
+    $known->{initialized} = JSON::PP::true();
+    $known->{tools} = 'none';
+    $reply->{result} = {
+      protocolVersion => $client->{protocolVersion},
+      capabilities => { tools => { listChanged => JSON::PP::true() } },
+      serverInfo => { name => 'agentify-desktop', version => '0' },
+    };
+  } elsif ($method eq 'tools/list') {
+    $known->{tools} = 'none';    # an ID no server has, so the next one announces its tools
+    $reply->{result} = { tools => [{
+      name => 'agentify_status',
+      description => "$why The other Agentify tools are missing until it does. Call this to try again.",
+      inputSchema => { type => 'object' },
+    }] };
+  } elsif ($method eq 'tools/call') {
+    $reply->{result} = { isError => JSON::PP::true(), content => [{ type => 'text', text => $why }] };
+  } elsif ($method eq 'ping') {
+    $reply->{result} = {};
+  } else {
+    $reply->{error} = { code => -32000, message => $why };
+  }
+  return $reply;
+}
+
+# What the next server needs of a client's opening. An unknown protocol version is
+# answered with one that every server of this project speaks, and the next server
+# is told of that one.
+sub client_opening {
+  my ($params, $size) = @_;
+  my ($version) = ($params->{protocolVersion} // '') =~ /^(2024-11-05|2025-03-26|2025-06-18|2025-11-25)\z/;
+  my $capabilities = $params->{capabilities};
+  my $client = ref $params->{clientInfo} eq 'HASH' ? $params->{clientInfo} : {};
+  return {
+    protocolVersion => $version // '2025-06-18',
+    capabilities => ref $capabilities eq 'HASH' && $size < 65_536 ? $capabilities : {},
+    clientInfo => { name => $client->{name} // 'unknown', version => $client->{version} // '0' },
+  };
+}
+
+# The note has the fields that mcp-connector-link.mjs gives it. One that cannot be
+# read is no note.
+sub read_note {
+  my $known = eval { decode_json($note) };
+  return ref $known eq 'HASH' ? $known : {};
+}
+
+sub decode_message {
+  my ($line) = @_;
+  # Decoding a call of 12 MB took a minute. In a very long line these two places
+  # can only be the call's own ID.
+  if (length $line > 200_000) {
+    my $id = qr/\d+|"[^"\\]*"/;
+    if ($line =~ /^\{"jsonrpc":"2\.0","id":($id),"method":"tools\/call"|"jsonrpc":"2\.0","id":($id)\}\s*\z/) {
+      $line = '{"jsonrpc":"2.0","id":' . ($1 // $2) . ',"method":"tools/call"}';
+    }
+  }
+  # JSON::PP refuses half an emoji, which JSON.stringify writes for a cut one.
+  my $whole = qr/\\(?:u[dD][89abAB]\w\w\\u[dD][c-fC-F]\w\w|u(?![dD][89a-fA-F])|[^u])/;
+  $line =~ s/($whole)|\\u\w{4}/$1 \/\/ '\\ufffd'/ge;
+  return eval { decode_json($line) };
+}
+
+# Without JSON::PP's own depth limit, which refuses what a server accepts.
+sub json {
+  return JSON::PP->new->allow_nonref->canonical->max_depth(10_000);
+}
+
+sub decode_json {
+  no warnings 'recursion';
+  return json()->decode(Encode::decode('UTF-8', $_[0]));
+}
+
+sub encode_json {
+  no warnings 'recursion';
+  return Encode::encode('UTF-8', json()->encode($_[0]));
+}
+
+# The first error line the server wrote since it was last started.
+sub first_error {
+  my $path = "$dir/server.log";
+  open(my $log, '<', $path) or return '';
+  seek $log, -200_000, SEEK_END;
+  my $error;
+  while (my $line = <$log>) {
+    if ($line =~ / starting$/) {
+      undef $error;
+    } elsif (!defined $error && $line =~ /^\w*Error\b|^FATAL|denied|No space/) {
+      $error = substr $line =~ s/\s+\z//r, 0, 300;
+    }
+  }
+  return (defined $error ? " It said: $error." : '') . " Its log is $path.";
+}
+
+# --- small things ----------------------------------------------------------------
+
+sub ready_to_read {
+  my ($file, $seconds) = @_;
+  my $waiting = '';
+  vec($waiting, fileno $file, 1) = 1;
+  return select($waiting, undef, undef, $seconds) > 0;
+}
+
+sub slurp {
+  open(my $file, '<', $_[0]) or return '';
+  local $/;
+  return <$file> // '';
+}
+
+sub entries {
+  opendir(my $folder, $_[0]) or return;
+  return readdir $folder;
+}
+
+sub pause {
+  select undef, undef, undef, $_[0];
+}

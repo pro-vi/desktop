@@ -17,7 +17,8 @@ const { walk } = builderRequire('builder-util');
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const pkg = require('../package.json');
 
-const ENTRY_POINTS = ['main.mjs', 'mcp-server.mjs'];
+// The connector runs its start script, which starts the shared server.
+const ENTRY_POINTS = ['main.mjs', 'mcp-server.mjs', 'bin/agentify-mcp', 'bin/agentify-mcp-start', 'mcp-shared-server.mjs'];
 const LICENCE_FILES = ['LICENSE', 'TRADEMARKS.md'];
 
 // What must not ship: private folders, stray files, and source the app never
@@ -42,6 +43,7 @@ const DECOYS = [
   'ui/notes.md',
   'http/notes.md',
   'http/.claude/x.mjs',
+  'bin/scratch',
   'providers/.env',
   'providers/.claude/x.mjs',
   'providers/chatgpt/notes.md',

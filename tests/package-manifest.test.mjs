@@ -16,6 +16,14 @@ test('package manifest exposes the desktop bin under its gui and mcp command nam
   assert.equal(manifest.bin?.['agentify-desktop-mcp'], 'bin/agentify-desktop.mjs');
 });
 
+test('npm run mcp:stop runs the start script that the connector runs', async () => {
+  const manifest = JSON.parse(await fs.readFile(path.join(root, 'package.json'), 'utf8'));
+  const connector = await fs.readFile(path.join(root, 'bin', 'agentify-mcp'), 'utf8');
+
+  assert.equal(manifest.scripts['mcp:stop'], 'bin/agentify-mcp-start stop');
+  assert.ok(connector.includes('exec "$self-start"'));
+});
+
 test('desktop bin dispatches gui and mcp modes', async () => {
   const bin = await fs.readFile(path.join(root, 'bin', 'agentify-desktop.mjs'), 'utf8');
 

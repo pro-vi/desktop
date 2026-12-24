@@ -32,7 +32,15 @@ function toolList(enabledTools) {
   return listReplies.get(key);
 }
 
-const errorResult = (text) => ({ content: [{ type: 'text', text }], isError: true });
+export const errorResult = (text) => ({ content: [{ type: 'text', text }], isError: true });
+
+// The SDK object that answers one client. McpServer keeps its own copy of every
+// tool, so this is the Server underneath it, and the handlers below answer as
+// McpServer does in SDK 1.32.3.
+export const newServer = () => new Server(
+  { name: 'agentify-desktop', version: '0.1.0' },
+  { capabilities: { tools: { listChanged: true } } }
+);
 
 // One client's view of the tools. client = { folder, argv, env }: where its
 // relative paths start, its start options and its environment. One process can
@@ -47,16 +55,10 @@ const errorResult = (text) => ({ content: [{ type: 'text', text }], isError: tru
 //                             is called when the call has ended, with the error
 //                             if it threw one. That can be long after its
 //                             client left
-//
-// The SDK's McpServer keeps its own copy of every tool, so this uses the Server
-// underneath it, and answers as McpServer does in SDK 1.32.3.
 export function createToolServer(client, { stop, onRun, onCall } = {}) {
   const { argv, env } = client;
   const enabledTools = new Set(resolveMcpToolProfile({ argv, env }).tools);
-  const server = new Server(
-    { name: 'agentify-desktop', version: '0.1.0' },
-    { capabilities: { tools: { listChanged: true } } }
-  );
+  const server = newServer();
 
   function callerFor(cancelled, requestId, tool, args) {
     const limitMs = tool.limitMs(args);

@@ -1,0 +1,180 @@
+#!/usr/bin/perl
+# Carries bytes between one MCP client (stdin, stdout) and the shared Agentify
+# server. It runs unchanged for as long as its session, so it knows nothing it
+# could be wrong about later: no JSON, no tool, no option, no folder, no lock.
+# "<this file>-start", read fresh from disk each time, says where the server is.
+#
+# The other side sends frames: "name=number ...\n", then that many bytes for each
+# name but take, in that order. A frame counts only once all of it has arrived.
+#   take   this many of the client's bytes are dealt with: forget them
+#   out    print this now
+#   file   print what this file holds, then forget it; the helper removes it. For
+#          large replies: Perl never gives the memory of a long string back
+#   else   print this if that file could not be opened
+#   will   print this if the connection ends (replaces the last will)
+#   note   hand this to the next start script (replaces the last note)
+#   next   connect to this address next, and send it hello first
+# It skips the bytes of a name it does not know. When it cannot go on, it says so
+# and ends, because a client notices a process that ended and not one that waits.
+# It loads no module but strict: Socket, Fcntl and Errno would more than double
+# its memory. It has no warnings on: where nobody reads stderr, one would block it.
+use strict;
+
+my $self = $0;
+while (defined(my $to = readlink $self)) { $self = $to =~ m{^/} ? $to : $self =~ s{[^/]*$}{}r . $to }
+
+my $queue = '';    # the client's bytes that nobody has taken yet
+my $sent = 0;      # how many of them went into this connection
+my ($will, $note, $next, $hello, $head, $out, $in) = ('') x 7;
+my ($conn, $deaf, $file, @pieces);
+my $need = 0;
+my ($script, $until);    # the start script at the other end, and when its silence has lasted too long
+my ($closed, $refused, $useless) = (0, 0, 0);    # since the last take: connections made, connections refused, start scripts that gave neither
+
+$SIG{PIPE} = $SIG{CHLD} = 'IGNORE';
+binmode $_ for *STDIN, *STDOUT, *STDERR;
+nonblocking(\*STDOUT);
+
+while (1) {
+  if ($file && !length $out) {
+    my $n = sysread $file, $out, 65536;
+    quit("a reply could not be read to its end: $!") if !defined $n && !later();
+    next if !defined $n;    # the rest of this reply comes before anything else
+    undef $file if !$n;
+  }
+  next if !length $out && !$file && frame();    # one at a time, each printed before the next is looked at
+  if (!$conn && length $queue && !length $out) { reach(); next if !$conn }
+  my ($r, $w) = ('', '');
+  vec($r, 0, 1) = 1;
+  vec($r, fileno $conn, 1) = 1 if $conn && !length $out;
+  vec($w, fileno $conn, 1) = 1 if $conn && !$deaf && (length $head || $sent < length $queue);
+  vec($w, 1, 1) = 1 if length $out;
+  my $ready = select $r, $w, undef, $script ? 1 : undef;
+  # The start script never runs a tool, so nothing can be repeated by giving up on it. A server is never given up on.
+  # Looked at afresh: after a pause of this process the clock has run on, and the script may have answered and ended.
+  if ($script && !length $out && time > $until) {
+    my $v = ''; vec($v, fileno $conn, 1) = 1;
+    if (!select $v, undef, undef, 0) { kill 9, $script; gone(); next }
+  }
+  if ($ready < 0 && $! + 0 != 4) { select undef, undef, undef, 0.01 }
+  next if $ready <= 0;
+
+  if (vec($w, 1, 1)) {
+    my $n = syswrite STDOUT, $out, 65536;
+    if ($n) { substr $out, 0, $n, '' }
+    elsif (!later()) { exit 0 }
+  }
+  if (vec($r, 0, 1)) {
+    my $n = sysread STDIN, $queue, 65536, length $queue;
+    exit 0 if defined $n ? !$n : !later();
+  }
+  if ($conn && vec($w, fileno $conn, 1)) {
+    my $n = length $head ? syswrite $conn, $head : syswrite $conn, $queue, 65536, $sent;
+    # A failed write is not the end: frames sent before the other side died are still to be read.
+    if (!$n) { $deaf = 1 unless later() }
+    elsif (length $head) { substr($head, 0, $n, '') }
+    else { $sent += $n }
+  }
+  if ($conn && vec($r, fileno $conn, 1)) {
+    my $n = sysread $conn, $in, 65536, length $in;
+    gone() if defined $n ? !$n : !later();
+  }
+}
+
+# Whether a failed read or write will do later. The numbers are those of Linux and macOS.
+sub later {
+  my $why = $! + 0;
+  return 1 if $why == 4 || $why == 11 || $why == 35;    # interrupted; not ready
+  return 0 unless $why == 12 || $why == 55 || $why == 105;    # no memory or no buffer space just now
+  select undef, undef, undef, 0.01;
+  1;
+}
+sub nonblocking { fcntl($_[0], 4, $^O eq 'linux' ? 2048 : 4) or quit("fcntl: $!") }    # F_SETFL, O_NONBLOCK
+
+# The client may never read what this says, and a full pipe must not keep it from ending.
+sub quit {
+  my $w = ''; vec($w, 2, 1) = 1;
+  syswrite STDERR, "agentify-mcp: $_[0]\n" if select(undef, $w, undef, 0) > 0;
+  exit 1;
+}
+
+sub reach {
+  ($sent, $deaf) = (0, 0);
+  if (length $next) {
+    (my $address, $next) = ($next, '');
+    $refused++;
+    socket($conn, 1, 1, 0) or do { undef $conn; return };    # AF_UNIX, SOCK_STREAM; too many open files just now
+    binmode $conn;    # PERL_UNICODE would make it a text stream, which syswrite refuses
+    nonblocking($conn);
+    $head = $hello;
+    if (connect($conn, $address)) { $refused--; $closed++; return }
+    undef $conn;
+  }
+  quit("$self-start did not do its work in $useless attempts") if $useless >= 8;
+  select undef, undef, undef, $useless < 5 ? 0.05 * 2**$useless : 1 if $useless;
+  $useless++;
+  socketpair($conn, my $far, 1, 1, 0) or do { undef $conn; return };    # as useless as a start script that failed
+  binmode $conn;
+  my $pid = fork;
+  if (!defined $pid) { undef $conn; return }    # too many processes just now
+  if (!$pid) {
+    open(STDIN, '<&', $far) && open(STDOUT, '>&', $far) && exec "$self-start", 'connect', @ARGV;
+    kill 9, $$;
+  }
+  nonblocking($conn);
+  ($script, $until) = ($pid, time + 60);
+  $head = "closed=$closed refused=$refused note=" . length($note) . "\n$note";
+}
+
+# Acts on the next frame. False when it has not all arrived.
+sub frame {
+  if (!@pieces) {
+    my $end = index $in, "\n";
+    return 0 if $end < 0 && length $in < 1000;
+    my $line = $end < 0 ? '' : substr $in, 0, $end + 1, '';
+    $line =~ /^[^\s=]+=[0-9]+(?: [^\s=]+=[0-9]+)*\n\z/ or quit('the server sent something this helper cannot read');
+    @pieces = map { [split /=/] } split ' ', $line;
+    $need = 0;
+    $_->[0] eq 'take' or $need += $_->[1] for @pieces;
+  }
+  return 0 if length $in < $need;
+  $until = time + 60;
+  my $missing = 0;
+  for (splice @pieces) {
+    my ($name, $n) = @$_;
+    if ($name eq 'take') {
+      quit('the server took more than it was sent') if $n > $sent;
+      substr $queue, 0, $n, '';
+      $sent -= $n;
+      $closed = $refused = $useless = 0 if $n;
+      next;
+    }
+    my $bytes = substr $in, 0, $n, '';
+    if    ($name eq 'out')   { $out .= $bytes }
+    elsif ($name eq 'file')  { if (opened($bytes)) { binmode $file; unlink $bytes } else { undef $file; $missing = 1 } }
+    elsif ($name eq 'else')  { $out .= $bytes if $missing }
+    elsif ($name eq 'will')  { $will = $bytes }
+    elsif ($name eq 'note')  { $note = $bytes }
+    elsif ($name eq 'next')  { $next = $bytes; $useless = 0 }
+    elsif ($name eq 'hello') { $hello = $bytes }
+  }
+  1;
+}
+
+# Opens a reply file. Only "no such file" means that it is gone; anything else may pass, and is tried for five seconds.
+sub opened {
+  for (1 .. 100) {
+    return 1 if open $file, '<', $_[0];
+    return 0 if $! + 0 == 2;
+    select undef, undef, undef, 0.05;
+  }
+  0;
+}
+
+sub gone {
+  close $conn;
+  undef $conn;
+  undef $script;
+  @pieces = (); $in = '';
+  $out .= $will; $will = '';
+}
