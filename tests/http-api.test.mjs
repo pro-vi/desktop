@@ -10330,7 +10330,6 @@ test('http-api: non-positive timeoutMs values fall back to safe defaults', async
 test('http-api: oversized numeric overrides are clamped to bounded ceilings', async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-ceiling-clamp-'));
   await fs.writeFile(path.join(dir, 'repo.txt'), 'hello from repo\n', 'utf8');
-  await fs.writeFile(path.join(dir, 'repo.txt'), 'hello from repo\n', 'utf8');
   const seen = { query: [], read: [], images: [], files: [] };
   const controller = {
     runExclusive: async (fn) => await fn(),
@@ -12579,13 +12578,15 @@ test('http-api: a folder in context paths is refused before a tab opens or a run
   t.after(() => closeServerAndRemoveState(server, stateDir));
   const port = server.address().port;
   const post = (pth, body) => req({ port, token: 'secret', method: 'POST', pth, body });
-  // A bundle saved before folders were refused still names one.
+  // Saving does not look at the paths, so a bundle can name a folder.
   assert.equal((await post('/bundles/save', { name: 'old', contextPaths: [folder] })).res.status, 200);
 
   for (const [pth, extra] of [
     ['/query', { contextPaths: [folder] }],
     ['/query', { contextPaths: [folder], fireAndForget: true, key: 'folder' }],
     ['/query', { bundleName: 'old' }],
+    ['/query', { contextPaths: [` ${folder} `] }],
+    ['/research', { contextPaths: [` ${folder}`] }],
     ['/research', { contextPaths: [folder] }],
     ['/research', { bundleName: 'old' }]
   ]) {
@@ -12594,6 +12595,7 @@ test('http-api: a folder in context paths is refused before a tab opens or a run
     assert.equal(refused.data.error, 'context_path_is_folder', pth);
     assert.equal(refused.data.data.path, folder);
     assert.match(refused.data.data.detail, /Name the files/);
+    assert.equal(/Saved bundle "old"/.test(refused.data.data.detail), extra.bundleName === 'old', pth);
   }
   assert.deepEqual(touched, []);
   assert.deepEqual((await post('/runs/list', { includeArchived: true })).data.runs, []);

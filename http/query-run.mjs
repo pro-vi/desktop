@@ -261,11 +261,18 @@ export const materializedReplay = ({ packed, timeoutMs, kind = 'query' }) => ({
 export const researchTimeoutMs = (value, fallback = 45 * 60_000) => positiveIntOr(value, fallback, 90 * 60_000);
 
 // Packing waits for a tab, so a route asks this first: a folder named by the
-// request or its bundle is refused with nothing opened or recorded. Other
-// faults in these inputs are left for packing to report.
+// request or its bundle is refused with nothing opened or recorded. The bundle
+// is read here, so a bundle that cannot be read now fails this early too. A
+// missing bundle or a relative path is left for packing to report.
 export async function refuseContextFolders({ stateDir, contextPaths = [], bundleName = null }) {
   const bundle = bundleName ? await getBundle(stateDir, bundleName) : null;
-  await assertNoContextFolders([...(bundle?.contextPaths || []), ...contextPaths].filter((item) => path.isAbsolute(item)));
+  await assertNoContextFolders(bundle?.contextPaths || []).catch((error) => {
+    // The caller typed the bundle's name, not this path.
+    error.data.detail += ` Saved bundle "${bundle.name}" names this folder: save it again with files.`;
+    throw error;
+  });
+  // Trimmed as packing trims them, so padding cannot slip a folder past.
+  await assertNoContextFolders(contextPaths.map((item) => item.trim()).filter((item) => path.isAbsolute(item)));
 }
 
 export async function prepareRunContext({

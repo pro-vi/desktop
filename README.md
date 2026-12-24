@@ -394,11 +394,11 @@ Use this when you want the model to read particular files without copy/pasting t
 
 It tells you, at a glance:
 - which paths were named
-- how many files were packed
+- how many files were scanned, left-out ones included
 - which text files were inlined, and which of them were cut to fit (`truncatedFiles`)
 - which requested limits were held to their caps (`clampedLimits`)
 - which files were auto-attached
-- which files were left out and why
+- which files were left out and why (files past `maxContextFiles` are not read and not listed)
 
 3. If the first pass is too large or too small, set the budget explicitly:
 
