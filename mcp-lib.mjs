@@ -97,7 +97,8 @@ export function isNoReply(error) {
 
 // Sends a request that a working app answers within 30 s. One silent for five
 // minutes has hung, and nothing else would end a wait that has no deadline. The
-// half minutes are counted, because one long timer also runs while a Mac sleeps.
+// half minutes are counted, because in Node 24.14 one long timer also runs while
+// a Mac sleeps.
 export async function requestUnlessHung(request, { signal, ...options }) {
   const hung = new AbortController();
   let silent = 0;

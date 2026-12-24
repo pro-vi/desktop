@@ -48,23 +48,24 @@ test('a quiet wait can return the same revision before the next change', async (
   assert.deepEqual(revisions, [0, 5, 5]);
 });
 
-test('a computer that slept does not end a wait', async (t) => {
-  // On waking, Node runs an overdue interval once, however long the sleep was.
-  let wake;
-  t.mock.method(globalThis, 'setInterval', (tick) => { wake = tick; });
-  const reply = Promise.withResolvers();
+test('a wait ends after ten silent half minutes, of which a sleep counts as one', async (t) => {
+  // On waking, Node 24.14 runs an overdue interval once, however long the sleep was.
+  let tick;
+  t.mock.method(globalThis, 'setInterval', (callback, ms) => {
+    assert.equal(ms, 30_000);
+    tick = callback;
+  });
   const asked = Promise.withResolvers();
-  let signal;
-  const waiting = waitForRun({ runId: 'slept', progressOnly: true, request: (options) => {
-    signal = options.signal;
-    asked.resolve();
-    return reply.promise;
-  } });
-  await asked.promise;
-  wake();
+  const waiting = waitForRun({ runId: 'silent', progressOnly: true, request: ({ signal }) => new Promise((_, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    asked.resolve(signal);
+  }) });
+  const signal = await asked.promise;
+  for (let i = 0; i < 9; i += 1) tick();
   assert.equal(signal.aborted, false);
-  reply.resolve({ ok: true, run: { id: 'slept', kind: 'query', status: 'stopped', revision: 1 } });
-  assert.equal((await waiting).run.status, 'stopped');
+  tick();
+  assert.equal(signal.aborted, true);
+  await assert.rejects(waiting, { message: 'fetch failed' });
 });
 
 test('a missing or backwards live revision cannot cause an immediate retry loop', async () => {
