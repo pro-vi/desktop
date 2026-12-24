@@ -12020,7 +12020,7 @@ test('http-api: a query result that reports a missing prompt line keeps it on th
 
 test('http-api: a mode recheck verifies a finished unverified run from its saved answer identity', async (t) => {
   const conversationUrl = 'https://chatgpt.com/c/recheck-conversation';
-  const seedRun = async (stateDir, id, { modeIntent = 'extended-pro', modeVerification = 'unverified', preSendProviderMessageId = 'prompt-before', readFailures = null, transcript = null } = {}) => {
+  const seedRun = async (stateDir, id, { modeIntent = 'extended-pro', modeVerification = 'unverified', preSendProviderMessageId = 'prompt-before', readFailures = null, transcript = null, savedUrl = conversationUrl } = {}) => {
     const dir = path.join(stateDir, 'artifacts', 'runs', id);
     await fs.mkdir(dir, { recursive: true });
     const responsePath = path.join(dir, 'assistant_response.md');
@@ -12043,7 +12043,7 @@ test('http-api: a mode recheck verifies a finished unverified run from its saved
       label: 'Response received (mode unverified)',
       key: 'recheck-key',
       vendorId: 'chatgpt',
-      conversationUrl,
+      conversationUrl: savedUrl,
       modeIntent,
       startedAt: Date.now() - 2000,
       finishedAt: Date.now() - 1000,
@@ -12112,6 +12112,15 @@ test('http-api: a mode recheck verifies a finished unverified run from its saved
     assert.equal(response.res.status, 409);
     assert.equal(response.data.error, 'run_answer_identity_missing');
     assert.deepEqual(api.reads, []);
+  });
+
+  await t.test('a saved conversation at a refused address is not opened', async (t) => {
+    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-mode-recheck-'));
+    await seedRun(stateDir, 'old-address', { savedUrl: 'http://chatgpt.com/c/recheck-conversation' });
+    const api = await startWith(t, stateDir, async () => evidence('gpt-5-6-pro'));
+    const response = await api.recheck('old-address');
+    assert.deepEqual([response.res.status, response.data.error], [400, 'address_not_allowed']);
+    assert.deepEqual([api.navigations, api.reads], [[], []]);
   });
 
   await t.test('a recheck keeps the failed reads the run recorded when it completed', async (t) => {

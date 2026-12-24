@@ -8,13 +8,15 @@ import { startHttpApi } from '../http-api.mjs';
 import { createProviderTabOperationLeases } from '../provider-tab-operation-leases.mjs';
 import { createRunStore } from '../run-store.mjs';
 
-// `opened` holds every address the signed-in window was sent to.
-async function startWithWindow(t, settings = {}, savedRuns = []) {
+// `opened` holds every address the signed-in window was sent to, and `queriedAt`
+// the address it showed at each query.
+async function startWithWindow(t, settings = {}, savedRuns = [], vendorId = 'chatgpt') {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-navigate-'));
   const store = createRunStore(stateDir);
   for (const run of savedRuns) await store.create(run);
   const opened = [];
-  const tab = { id: 't1', key: 'default', vendorId: 'chatgpt', vendorName: 'ChatGPT' };
+  const queriedAt = [];
+  const tab = { id: 't1', key: 'default', vendorId };
   let tabsMade = 0;
   let currentUrl = 'https://chatgpt.com/';
   const controller = {
@@ -25,7 +27,10 @@ async function startWithWindow(t, settings = {}, savedRuns = []) {
     },
     ensureReady: async () => ({ ok: true }),
     getUrl: async () => currentUrl,
-    query: async () => { throw new Error('query_reached'); }
+    query: async () => {
+      queriedAt.push(currentUrl);
+      throw new Error('query_reached');
+    }
   };
   const makeTab = async () => {
     tabsMade += 1;
@@ -61,7 +66,7 @@ async function startWithWindow(t, settings = {}, savedRuns = []) {
     });
     return { status: res.status, data: await res.json() };
   };
-  return { post, opened, tabsMade: () => tabsMade };
+  return { server, post, opened, queriedAt, tabsMade: () => tabsMade };
 }
 
 const REFUSED = [
@@ -152,7 +157,7 @@ test('an image request cannot open a refused address as its project, named or de
 const PROJECT = 'http://chatgpt.com/g/g-p-0123456789abcdef0123456789abcdef/project';
 const CONVERSATION = 'https://chatgpt.com/c/01234567-89ab-cdef-0123-456789abcdef';
 
-// A record can be older than the rule, or than the parsing of a query's own project.
+// Written straight to the store, like a record from before addresses were checked.
 const savedRun = (id, { kind = 'query', imageGeneration = false, ...fields }) => ({
   id,
   kind,
@@ -171,7 +176,7 @@ test('a saved run cannot be retried or opened at a refused address', async (t) =
     savedRun('research', { kind: 'research', projectUrl: PROJECT }),
     savedRun('conversation', { conversationUrl: CONVERSATION.replace('https:', 'http:') })
   ];
-  const { post, opened, tabsMade } = await startWithWindow(t, {}, runs);
+  const { server, post, opened, tabsMade } = await startWithWindow(t, {}, runs);
   for (const { id: runId, conversationUrl } of runs) {
     for (const route of ['/runs/retry', '/runs/open']) {
       const { status, data } = await post(route, { runId, confirmResend: true });
@@ -183,6 +188,9 @@ test('a saved run cannot be retried or opened at a refused address', async (t) =
   }
   assert.equal(tabsMade(), 0);
   assert.equal((await post('/runs/list', {})).data.runs.length, runs.length, 'no run was recorded');
+  // The Control Center shows a code only if it ends the message and is on its list.
+  await assert.rejects(server.openRun({ runId: 'image' }), { message: 'address_not_allowed' });
+  assert.match(await fs.readFile(new URL('../ui/control-center.js', import.meta.url), 'utf8'), /'address_not_allowed'/);
 });
 
 test('a saved run with a conversation opens it, and leaves no refused project for the next request', async (t) => {
@@ -194,4 +202,14 @@ test('a saved run with a conversation opens it, and leaves no refused project fo
     await post('/query', { tabId: 't1', prompt: 'draw a square', imageGeneration: true });
     assert.deepEqual(opened, [CONVERSATION], route);
   }
+});
+
+test('a saved Gemini run ignores its project, since only ChatGPT has projects', async (t) => {
+  const { post, opened, queriedAt } = await startWithWindow(t, {}, [
+    savedRun('gemini', { vendorId: 'gemini', projectUrl: PROJECT })
+  ], 'gemini');
+  assert.equal((await post('/runs/open', { runId: 'gemini' })).status, 200);
+  await post('/runs/retry', { runId: 'gemini', confirmResend: true });
+  assert.equal(queriedAt.length, 1);
+  assert.deepEqual(opened, []);
 });

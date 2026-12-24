@@ -113,12 +113,14 @@ export function chatGptTabMetaPatch({ projectUrl, modeIntent } = {}) {
   return patch;
 }
 
-// Where a saved run goes back to: its conversation, or else its project. The record
-// can be older than the rule for addresses, so call this before a tab opens: it
-// throws when the rule refuses the address the run would open. A refused project
-// behind a conversation is left out, so the tab does not keep it for a later request.
-export function savedRunLocation({ conversationUrl, projectUrl }) {
+// Returns where a saved run goes back to: its conversation, or else its project. Its
+// record can hold an address from before parseWindowAddress, so this throws when the
+// run would open one that is refused; call it before a tab opens. A refused project
+// behind a conversation becomes null, or the tab would keep it and open it for a
+// later request. So does a project on any site but ChatGPT, where there are none.
+export function parseSavedRunLocation({ vendorId, conversationUrl, projectUrl }) {
   if (conversationUrl) parseWindowAddress(conversationUrl, { field: 'conversationUrl' });
+  if (normalizeVendorToken(vendorId || 'chatgpt') !== 'chatgpt') return { conversationUrl, projectUrl: null };
   try {
     if (projectUrl) parseWindowAddress(projectUrl, { field: 'projectUrl' });
     return { conversationUrl, projectUrl };
@@ -350,7 +352,8 @@ export function createTabTargets({
     const imageGeneration = !!run?.logicalRequest?.imageGeneration;
     const resolvedRun = {
       ...run,
-      ...savedRunLocation({
+      ...parseSavedRunLocation({
+        vendorId: run.vendorId,
         projectUrl: run.projectUrl || savedMeta?.projectUrl || null,
         conversationUrl: run.conversationUrl || (imageGeneration ? null : savedMeta?.conversationUrl || null)
       }),

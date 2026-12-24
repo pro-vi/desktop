@@ -29,8 +29,8 @@ import {
   chatGptTabMetaPatch,
   finalizeCompatibilityTerminal,
   getTabMeta,
-  runExclusive,
-  savedRunLocation
+  parseSavedRunLocation,
+  runExclusive
 } from './tab-targets.mjs';
 import {
   assertLiveContinuationServedRoute,
@@ -787,7 +787,8 @@ export function createQueryRun({
       initialTabUrl = location.freshChatUrl(null, retryProfileScopeId);
       retryConversationUrl = null;
     }
-    const { projectUrl: originalProjectUrl } = savedRunLocation({
+    const { projectUrl: originalProjectUrl } = parseSavedRunLocation({
+      vendorId: original.vendorId,
       projectUrl: original.projectUrl || savedMeta?.projectUrl || null,
       conversationUrl: retryConversationUrl
     });

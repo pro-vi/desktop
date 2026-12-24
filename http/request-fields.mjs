@@ -103,9 +103,10 @@ const PRIVATE_HOST_NAME = /(?:^|\.)(?:localhost|localdomain|home\.arpa|local|int
 // address still opens, and so does whatever the page redirects to.
 export function parseWindowAddress(value, { field = 'url' } = {}) {
   const refuse = (reason, detail) => {
-    const err = new Error(`address_not_allowed: ${detail}`);
+    const err = new Error('address_not_allowed');
     err.code = 'address_not_allowed';
     err.data = { field, reason };
+    err.detail = detail;
     throw err;
   };
   let parsed;

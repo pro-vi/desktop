@@ -146,6 +146,7 @@ const SAFE_CONTROL_CENTER_ERROR_CODES = new Set([
   'max_tabs_reached',
   'key_vendor_mismatch',
   'site_not_queryable',
+  'address_not_allowed',
   'missing_watch_folder_name',
   'missing_watch_folder_path',
   'watch_folder_cannot_be_filesystem_root',
