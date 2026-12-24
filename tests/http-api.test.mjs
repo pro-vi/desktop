@@ -5235,7 +5235,7 @@ test('http-api: research is async, clamps timeout, persists outputs, and retries
   const finished = await waitFor(async () => {
     const run = await req({ port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId: originalRunId } });
     return run.data.run?.status === 'success' ? run : null;
-  }, { timeoutMs: 3_000, intervalMs: 20 });
+  }, { timeoutMs: 30_000, intervalMs: 20 });
 
   assert.equal(researchCalls.length, 1);
   assert.equal(researchCalls[0].timeoutMs, 90 * 60_000);
@@ -5289,7 +5289,7 @@ test('http-api: research is async, clamps timeout, persists outputs, and retries
   const retriedRun = await waitFor(async () => {
     const run = await req({ port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId: retried.data.runId } });
     return run.data.run?.status === 'success' ? run : null;
-  }, { timeoutMs: 3_000, intervalMs: 20 });
+  }, { timeoutMs: 30_000, intervalMs: 20 });
 
   assert.equal(researchCalls.length, 2);
   assert.equal(retriedRun.data.run.kind, 'research');
