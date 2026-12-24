@@ -15,7 +15,8 @@ import { connectorChecks } from './fixtures/mcp-connector/connector.mjs';
 import { startChecks } from './fixtures/mcp-connector/start.mjs';
 
 // Most checks fail by waiting in vain. So each must first pass with this limit,
-// or a slow machine would look like a defect that was caught.
+// or a slow machine would look like a defect that was caught. It stays under the
+// 60 s after which a connector gives up on a start script by itself.
 patience.ms = Number(process.env.PATIENCE_MS || 30_000);
 
 describe('a planted defect fails its check', { concurrency: 5 }, () => {

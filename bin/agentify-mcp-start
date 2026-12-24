@@ -104,8 +104,9 @@ sub give_up_after {
   if ($closed >= CLOSED_LIMIT) {
     refuse("it ended or closed the connection $closed times before it took a message." . first_error());
   }
-  my $accepted = (stat "$dir/lock")[9] // 0;    # the server sets this time
-  if ($refused >= REFUSED_LIMIT && time - $accepted > ACCEPT_LIMIT) {
+  # The server sets this time. It lies ahead once the clock was set back.
+  my $accepted = (stat "$dir/lock")[9] // 0;
+  if ($refused >= REFUSED_LIMIT && abs(time - $accepted) > ACCEPT_LIMIT) {
     my $holder = slurp("$dir/lock");
     refuse("process $holder holds $dir/lock and accepts no connection. Run npm run mcp:stop in $checkout.");
   }
@@ -152,8 +153,8 @@ sub send_frame {
 
 # One folder for each checkout, so a session that uses another checkout can never
 # become this one's server. A running server outlives an update of this file:
-# change the folder's name, the lock's texts or the socket's name only together
-# with a look for a server in the old place.
+# change the folder's name, the lock's texts, the meaning of its time or the
+# socket's name only together with a look for a server of the old kind.
 sub server_folder {
   my $base = $ENV{AGENTIFY_MCP_DIR} || "$home/.agentify-mcp";
   # A relative one would mean another folder to each client, and to the server.
@@ -239,7 +240,10 @@ sub find_server {
     close $starting;    # the next attempt, by any script, needs it free
     my $failed = slurp("$dir/failed");
     refuse($failed =~ s/^\S* //r) if $failed ne $failed_before;
-    if (!$woken || time > $until) {
+    if ($woken && time > $until) {
+      refuse("something holds $dir/starting. This command finds it: lsof $dir/starting");
+    }
+    if (!$woken) {
       my $holder = slurp("$dir/starting");
       refuse("process $holder has been starting it for " . START_LIMIT . " seconds. Its log is $dir/server.log.");
     }
@@ -294,7 +298,9 @@ sub start_server {
     return $address if $address;
     if (waitpid($pid, POSIX::WNOHANG()) == $pid) {
       my ($signal, $code) = ($? & 127, $? >> 8);
-      unlink "$dir/node" if $signal || $code > 125;    # it may no longer run at all: ask again
+      if ($signal || $code > 125) {    # it may no longer run at all: ask it again before the next use
+        if (open my $file, '>', "$dir/node") { syswrite $file, "$node 0 0"; }
+      }
       my $how = $signal ? "signal $signal" : "exit code $code";
       start_failed("it ended with $how while starting." . first_error());
     }

@@ -9,7 +9,7 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import { check } from './check.mjs';
-import { alive, CONNECTOR, environmentOf, groupOf, LINK, NO_NODE, patience, pause, SERVER, START, STOPPED, TOOLS, TOOL_SERVER, until } from './checkout.mjs';
+import { alive, CONNECTOR, environmentOf, groupOf, LINK, NO_NODE, OPENING, patience, pause, SERVER, START, STOPPED, TOOLS, TOOL_SERVER, until } from './checkout.mjs';
 
 const BROKEN = 'const = 1;\n';
 const ALL_TOOLS = /no reason, but \d\d tools/;
@@ -23,6 +23,9 @@ function silentNode(p) {
   fs.writeFileSync(path.join(dir, 'node'), '#!/bin/sh\nwhile [ -e "$0" ]; do sleep 1; done\n', { mode: 0o755 });
   return { PATH: [dir, `${dir}/`, `${dir}/.`, `${dir}//`, process.env.PATH].join(':') };
 }
+
+// The machine that runs this check may have one there.
+const NO_USUAL_NODE = [START, "('/opt/homebrew/bin/node', '/usr/local/bin/node', '/usr/bin/node')", '()'];
 
 // A PATH whose first node is this script. The one that runs this check comes after it.
 function nodeThat(p, name, script) {
@@ -258,14 +261,21 @@ export const startChecks = [
   }),
 
   // --- when there is no server to be had ---
-  check('thirty sessions learn why a server cannot start from at most three attempts, and the first gets its tools after the repair', {
-    defects: [['the failure is not shared', [[START, 'refuse($failed =~ s/^\\S* //r) if $failed ne $failed_before;', '']], /attempts|waited/]]
+  check('thirty sessions learn why a server cannot start from one attempt, and the first gets its tools after the repair', {
+    // Each script that waits for another's start leaves a file.
+    patches: [[START, '    my $woken = within(', '    open(my $waits, \'>\', "$dir/waits-$$");\n    my $woken = within(']],
+    defects: [['the failure is not shared', [[START, 'refuse($failed =~ s/^\\S* //r) if $failed ne $failed_before;', '']], /strictly equal|waited/]]
   }, async (p) => {
-    const repair = p.replace(SERVER, BROKEN);
+    const repair = p.replace(SERVER, `import fs from 'node:fs';\nwhile (!fs.existsSync('may-fail')) await new Promise((resolve) => setTimeout(resolve, 20));\nJSON.parse('{');\n`);
     const sessions = Array.from({ length: 30 }, () => p.session());
-    const said = await Promise.all(sessions.map(async (s) => { await s.open(); return s.reason(); }));
-    for (const reason of said) assert.match(reason, /did not start: it ended with exit code 1 while starting\. It said: SyntaxError/);
-    assert.ok(p.attempts <= 3, `${p.attempts} attempts`);
+    const opened = sessions.map((s) => s.reply(s.ask('initialize', OPENING)));
+    await until('29 scripts to wait', () => p.folder && fs.readdirSync(p.folder).filter((name) => name.startsWith('waits-')).length === 29);
+    fs.writeFileSync(path.join(p.folder, 'may-fail'), '');
+    await Promise.all(opened);
+    assert.equal(p.attempts, 1);
+    for (const reason of await Promise.all(sessions.map((s) => s.reason()))) {
+      assert.match(reason, /did not start: it ended with exit code 1 while starting\. It said: SyntaxError/);
+    }
     repair();
     const [first] = sessions;
     await first.recovered();
@@ -300,14 +310,14 @@ export const startChecks = [
 
   check('a lock on a start that is never let go is given up on', {
     limits: { START_LIMIT: 2 },
-    defects: [['only a sleep that is too long counts', [[START, 'if (!$woken || time > $until) {', 'if (!$woken) {']], /waited for the reply/]]
+    defects: [['only a sleep that is too long counts', [[START, 'if ($woken && time > $until) {', 'if (0) {']], /waited for the reply/]]
   }, async (p) => {
     await p.stop();    // which makes the folder
     // As a script does that was woken, then suspended.
     await holdLock(p, 'starting', 1, 'print "held\\n"; sleep 600', 'make the file');
     const s = p.session();
     await s.open();
-    assert.match(await s.reason(), /has been starting it for 2 seconds/);
+    assert.match(await s.reason(), /something holds \/.*\/starting\. This command finds it: lsof/);
   }),
 
   check('a script that talks to its client holds up nobody', {
@@ -350,7 +360,7 @@ export const startChecks = [
   }),
 
   check('a node that is too old is passed over', {
-    defects: [['any version will do', [[START, 'use constant OLDEST_NODE => 20;', 'use constant OLDEST_NODE => 1;']], /did not match|ended with|no reason/]]
+    defects: [['any version will do', [[START, 'use constant OLDEST_NODE => 20;', 'use constant OLDEST_NODE => 1;']], /is not valid JSON/]]
   }, async (p) => {
     const PATH = nodeThat(p, 'old', 'echo v19.9.0');
     const s = p.session({ env: { PATH } });
@@ -359,8 +369,7 @@ export const startChecks = [
   }),
 
   check('of the nodes that nvm installed the newest is taken', {
-    // The usual places may hold one here.
-    patches: [[START, "('/opt/homebrew/bin/node', '/usr/local/bin/node', '/usr/bin/node')", '()']],
+    patches: [NO_USUAL_NODE],
     defects: [['they are sorted as text', [[START, 'version->parse($b) <=> version->parse($a)', '$b cmp $a']], /strictly equal/]]
   }, async (p) => {
     for (const version of ['v9.11.2', 'v24.2.0', 'v24.14.0', 'system']) {
@@ -368,12 +377,27 @@ export const startChecks = [
       fs.mkdirSync(bin, { recursive: true });
       fs.writeFileSync(path.join(bin, 'node'), `#!/bin/sh\necho ${version} >> ${p.top}/used\nexec ${process.execPath} "$@"\n`, { mode: 0o755 });
     }
-    await p.connect({ env: { HOME: p.top, PATH: '/usr/bin:/bin' } });
+    await p.connect({ env: { HOME: p.top, PATH: '/nowhere' } });
     assert.equal(fs.readFileSync(path.join(p.top, 'used'), 'utf8').split('\n')[0], 'v24.14.0');
   }),
 
+  check('a server that is killed while it starts does not make its node forgotten', {
+    patches: [NO_USUAL_NODE],
+    defects: [['only its path is known to this client, and it is dropped', [[START, 'syswrite $file, "$node 0 0";', '1;']], /waited for the session to recover/]]
+  }, async (p) => {
+    const PATH = nodeThat(p, 'nodes', `exec ${process.execPath} "$@"`);
+    await p.connect({ env: { PATH } });
+    await p.kill();
+    const repair = p.replace(SERVER, "process.kill(process.pid, 'SIGKILL');\n");
+    const s = p.session({ env: { PATH: '/nowhere', HOME: '/nowhere' } });
+    await s.open();
+    assert.match(await s.reason(), /ended with signal 9/);
+    repair();
+    await s.recovered();
+  }),
+
   check('a remembered node that no longer runs is asked again', {
-    defects: [['it is chosen for ever', [[START, 'unlink "$dir/node" if', '0 if']], /waited for the session to recover/]]
+    defects: [['it is chosen for ever', [[START, 'if ($signal || $code > 125) {', 'if (0) {']], /waited for the session to recover/]]
   }, async (p) => {
     // An update of a library can break a program whose own file stays the same.
     const PATH = nodeThat(p, 'broken', `[ -e ${p.top}/break ] && kill -ABRT $$\nexec ${process.execPath} "$@"`);
@@ -491,8 +515,8 @@ export const startChecks = [
   check('a server that accepts others is not given up on by a client that is refused', {
     patches: [[CONNECTOR, 'if (connect($conn, $address))', 'if (!($ENV{REFUSED}-- > 0) && connect($conn, $address))']],
     defects: [
-      ['refusals alone count', [[START, ' && time - $accepted > ACCEPT_LIMIT', '']], /accepts no connection|did not match/],
-      ['the server does not say when it accepted a client', [[SERVER, '    fs.futimesSync(LOCK, now, now);\n', '']], /accepts no connection|did not match/]
+      ['refusals alone count', [[START, ' && abs(time - $accepted) > ACCEPT_LIMIT', '']], /a stand-in answered it/],
+      ['the server does not say when it accepted a client', [[SERVER, '    fs.futimesSync(LOCK, now, now);\n', '']], /a stand-in answered it/]
     ]
   }, async (p) => {
     const s = await p.connect({ env: { REFUSED: '0' } });
@@ -500,21 +524,31 @@ export const startChecks = [
     const long_ago = new Date(Date.now() - 3_600_000);
     fs.utimesSync(path.join(p.folder, 'lock'), long_ago, long_ago);
     await p.connect({ env: { REFUSED: '0' } });
-    const late = await p.connect({ env: { REFUSED: '12' } });
-    assert.match(await late.result(late.call('agentify_status')), /^\{/);
+    const late = p.session({ env: { REFUSED: '12' } });
+    const { serverInfo } = await late.open();
+    assert.equal(serverInfo.version, '0.1.0', 'a stand-in answered it');
     await s.status();
     assert.equal(p.boots, 1);
   }),
 
   check('a server that lost its socket file is reported, and keeps the clients it has', {
     limits: { ACCEPT_LIMIT: 1 },
-    defects: [['refused is not looked at', [[START, 'if ($refused >= REFUSED_LIMIT && ', 'if (0 && ']], /waited for the reply/]]
+    defects: [
+      ['refused is not looked at', [[START, 'if ($refused >= REFUSED_LIMIT && ', 'if (0 && ']], /waited for the reply/],
+      ['a time that lies ahead counts as recent', [[START, 'abs(time - $accepted)', '(time - $accepted)']], /waited for the reply/]
+    ]
   }, async (p) => {
     const s = await p.connect();
     fs.rmSync(path.join(p.folder, `${p.server}.sock`));
     const late = p.session();
     await late.open();
     assert.match(await late.reason(), /accepts no connection\. Run npm run mcp:stop/);
+    // The same after the clock was set back.
+    const ahead = new Date(Date.now() + 3_600_000);
+    fs.utimesSync(path.join(p.folder, 'lock'), ahead, ahead);
+    const later = p.session();
+    await later.open();
+    assert.match(await later.reason(), /accepts no connection/);
     await s.status();
   }),
 

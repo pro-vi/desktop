@@ -462,7 +462,7 @@ export const callChecks = [
 
   check('a stop ends the server also when its lock file cannot be written', {
     patches: [[SERVER, '  fs.writeSync(LOCK, text);\n', "  if (text.startsWith('stopping')) throw Object.assign(new Error('full'), { code: 'ENOSPC' });\n  fs.writeSync(LOCK, text);\n"]],
-    defects: [['the failed write ends the stop instead', [[SERVER, '    log(`its lock file could not be written: ${error.code}`);\n', '    throw error;\n']], /waited for the server to end/]]
+    defects: [['the failed write ends the stop before it has a limit', [[SERVER, '  setTimeout(() => process.exit(0), DRAIN_MS);\n', ''], [SERVER, '    log(`its lock file could not be written: ${error.code}`);\n', '    throw error;\n']], /waited for the server to end/]]
   }, async (p) => {
     const s = await p.connect();
     await p.kill('SIGTERM');

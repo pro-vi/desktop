@@ -905,8 +905,8 @@ codex mcp add agentify-desktop -- /ABS/PATH/TO/desktop/bin/agentify-mcp --tool-p
 - **When the server cannot start,** the client shows the connection as working, with one tool, `agentify_status`. Its description and its reply give the reason. Once the cause is repaired, calling it brings all the tools back in the same session. A wrong start option shows in the same way, and needs a new session.
 - **When calls hang,** run `npm run mcp:stop`. It also ends a server that no longer answers.
 - **Files:** each checkout has a folder of its own in `~/.agentify-mcp`, or in `AGENTIFY_MCP_DIR`, which must be a full path. `npm run mcp:stop` needs the same value. `server.log` in it holds tool names, durations and error codes, and no prompts, paths or replies.
-- **Node.js** need not be on the client's `PATH`. The start script also looks in Homebrew's folder, `/usr/local/bin`, `/usr/bin` and `~/.nvm`. Set `AGENTIFY_MCP_NODE` to a full path to choose one.
-- **Linux** needs the full `perl` package, because the base image of Debian 12 lacks `JSON::PP`. Without it everything works except the message of a server that cannot start: that reason is then only on stderr, and the client shows a failed connection.
+- **Node.js** need not be on the client's `PATH`. The start script also looks in Homebrew's folder, `/usr/local/bin`, `/usr/bin` and `~/.nvm`. Set `AGENTIFY_MCP_NODE` to a full path to choose one. The file must be called `node`, or the app cannot be started with it.
+- **Linux** needs the full `perl` package, because the base images of Debian 12 and Ubuntu 24.04 lack `JSON::PP`. Without it everything works except the message of a server that cannot start: that reason is then only on stderr, and the client shows a failed connection.
 - **To go back,** restore the old command and start a new session.
 
 ### MCP tool profiles

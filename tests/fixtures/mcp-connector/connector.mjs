@@ -37,7 +37,9 @@ function fullPipe(p, room = 0) {
   const pipe = fs.mkdtempSync(path.join(p.top, 'full-')) + '/pipe';
   execFileSync('mkfifo', [pipe]);
   const fill = fs.openSync(pipe, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
-  assert.throws(() => { for (;;) fs.writeSync(fill, 'x'); }, { code: 'EAGAIN' });
+  for (const size of [4096, 512, 1]) {
+    assert.throws(() => { for (;;) fs.writeSync(fill, Buffer.alloc(size)); }, { code: 'EAGAIN' });
+  }
   if (room) assert.equal(fs.readSync(fill, Buffer.alloc(room)), room);
   return fs.openSync(pipe, 'r+');
 }
@@ -150,7 +152,7 @@ export const connectorChecks = [
 
   check('a server that takes more than it was sent ends the connector, which says so', {
     patches: [[LINK, '[`take=${take}`]', '[`take=${take + 1}`]']],
-    defects: [['the connector believes it', [[CONNECTOR, "quit('the server took more than it was sent') if $n > $sent;", '']], /waited for the connector to end/]]
+    defects: [['the connector believes it', [[CONNECTOR, "quit('the server took more than it was sent') if $n > $sent;", '']], /did not match/]]
   }, async (p) => {
     const s = p.session();
     s.ask('ping');
@@ -230,7 +232,7 @@ export const connectorChecks = [
 
   check('the limit of a start script does not count for a server', {
     patches: [LIMIT_ON_REQUEST],
-    defects: [['the connector still counts after the script has answered', [[CONNECTOR, '  undef $script;\n', ''], [CONNECTOR, LIMIT, 'if (!length $out && time > $until)'], [CONNECTOR, '$script ? 1 : undef', '1']], /did not match|strictly equal/]]
+    defects: [['the connector still counts after the script has answered', [[CONNECTOR, '  undef $script;\n', ''], [CONNECTOR, LIMIT, 'if (!length $out && time > $until)'], [CONNECTOR, '$script ? 1 : undef', '1']], /the connector ended with/]]
   }, async (p) => {
     const s = await p.connect();
     const id = s.call('wait', { gate: 'a' });

@@ -193,6 +193,8 @@ export const NO_NODE = { AGENTIFY_MCP_NODE: '/nowhere/node' };
 
 export const DIE = "if (fs.existsSync('die')) { fs.rmSync('die'); process.kill(process.pid, 'SIGKILL'); for (;;); }";
 
+export const OPENING = { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'check', version: '0' } };
+
 export class Session {
   // `fifo` gives the connector a real pipe for its output, where Node 24 gives a socket.
   constructor(checkout, { command = checkout.path(CONNECTOR), args = [], cwd = checkout.top, env = {}, stdio = ['pipe', 'pipe', 'pipe'], fifo } = {}) {
@@ -254,7 +256,7 @@ export class Session {
     const { result, error } = await this.reply(id);
     return result?.content?.[0]?.text ?? error?.message;
   }
-  async open(params = { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'check', version: '0' } }) {
+  async open(params = OPENING) {
     const answer = await this.reply(this.ask('initialize', params));
     assert.ok(answer.result, 'the opening was refused');
     await this.notify('notifications/initialized');

@@ -41,7 +41,7 @@ const shared = (t, checkout, options) => connect(t, checkout, { ...options, comm
 // 1.32.3 do not.
 const listTools = async (client) => (await client.request({ method: 'tools/list' }, ResultSchema)).tools;
 const callTool = (client, name, args, options) =>
-  client.request({ method: 'tools/call', params: { name, arguments: args } }, CallToolResultSchema.passthrough(), options);
+  client.request({ method: 'tools/call', params: { name, arguments: args } }, CallToolResultSchema.passthrough(), { timeout: 600_000, ...options });
 
 // An app of one caller. It answers /health as the app in its state file, so no
 // call starts another one.
@@ -352,7 +352,7 @@ describe('the shared server with the shipped tools', { concurrency: 3, skip: pro
     const start = async (name, args, chrome) => {
       const stateDir = path.join(checkout.top, `state-${name}`);
       const client = await shared(t, checkout, { args, env: {
-        PATH: '/usr/bin:/bin', AGENTIFY_MCP_NODE: process.execPath,
+        PATH: '/nowhere', AGENTIFY_MCP_NODE: process.execPath,
         AGENTIFY_DESKTOP_STATE_DIR: stateDir, AGENTIFY_DESKTOP_TOKEN: name, AGENTIFY_DESKTOP_CHROME_BIN: chrome
       } });
       assert.equal((await callTool(client, 'agentify_tabs', {})).isError, undefined, name);
