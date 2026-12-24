@@ -121,3 +121,14 @@ test('/navigate opens supported sites, their sign-in pages, and a company sign-i
   }
   assert.deepEqual(opened, allowed);
 });
+
+test('an image request cannot open a refused address as its project', async (t) => {
+  const { post, opened } = await startWithWindow(t);
+  const { status, data } = await post('/query', {
+    prompt: 'draw a circle', imageGeneration: true, projectUrl: 'file:///etc/hosts'
+  });
+  assert.deepEqual(opened, []);
+  assert.equal(status, 400);
+  assert.equal(data.error, 'address_not_allowed');
+  assert.deepEqual(data.data, { field: 'projectUrl', reason: 'unsupported_scheme' });
+});

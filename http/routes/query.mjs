@@ -13,6 +13,7 @@ import {
   normalizeQueryModelIntent,
   normalizeVendorToken,
   parseRequestedRunId,
+  parseWindowAddress,
   positiveIntOr,
   requestSourceForBody,
   resolveOptionalProfileScope,
@@ -387,6 +388,8 @@ export function createQueryRoutes({
         error.data = { vendorId: effectiveVendorId, field: 'projectUrl' };
         throw error;
       }
+      // The chat profile parses its project address; the image profile opens it as given.
+      if (imageGeneration && suppliedProjectUrl) parseWindowAddress(suppliedProjectUrl, { field: 'projectUrl' });
       let nonChatGptEntryTarget = null;
       if (!isChatGpt && suppliedChatUrl) {
         nonChatGptEntryTarget = parseEntryTarget(suppliedChatUrl);
