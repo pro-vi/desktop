@@ -1,6 +1,6 @@
 ---
 title: One MCP server for every agent session
-objective: Agent sessions use one Agentify MCP server, so memory stops growing with sessions and a fixed tool reaches sessions that are already open.
+objective: Agent sessions use one Agentify MCP server, so memory stops growing by 34 MB with each session and a fixed tool reaches sessions that are already open.
 type: feat
 status: active
 builder: cold
@@ -14,228 +14,225 @@ origin: docs/adr/0023-share-one-mcp-server-between-agent-sessions.md
 
 Today each agent session starts one `mcp-server.mjs` per app. The decision, its evidence and the rejected forms are in [ADR 0023](../adr/0023-share-one-mcp-server-between-agent-sessions.md). This plan builds it.
 
-- **R1.** One process serves every session and every app, at a fixed loopback address with its own token.
-- **R2.** The app is still started by the first call that needs it.
+- **R1.** One process holds the tools for every session and every app.
+- **R2.** A session needs nothing to be running first: its first call starts the shared server, and the app if that is down.
 - **R3.** Two callers in different folders each get their own relative paths.
-- **R4.** Each client keeps its own tool profile and `--show-tabs` choice.
-- **R5.** An app restart or a shared-server restart needs no action in any client.
-- **R6.** A cancelled call stops its own wait and no other; one caller's failure stays its own.
+- **R4.** Each client keeps its own tool profile, app and `--show-tabs` choice.
+- **R5.** A restart of the app or of the shared server needs no action in any client, and new tools reach open sessions.
+- **R6.** A cancelled call stops its own wait and no other; one caller's failed call stays its own.
 - **R7.** A tool call reads no provider page to check the connection.
 - **R8.** Clients that still start `mcp-server.mjs` keep working, with the same tools and replies.
+- **R9.** No tool call is ever sent twice.
 
 Baseline at `cac6799`:
 
-- `mcp-server.mjs` (3,115 lines) builds one `McpServer` at module level and registers tools into it through `registerTool` (line 357). Process-wide values it reads: `stateDir`, `showTabs`, the profile (66–69), and the working folder in `resolveLocalPaths` (97), `resolveSelections` (116) and `agentify_add_watch_folder` (2807).
+- `mcp-server.mjs` (3,115 lines) builds one `McpServer` at module level and registers tools through `registerTool` (line 357). Process-wide values it reads: `stateDir`, `showTabs`, the profile (66–69), and the working folder in `resolveLocalPaths` (97), `resolveSelections` (116) and `agentify_add_watch_folder` (2807). The description of `agentify_list_runs` depends on the profile (2313–2315).
 - 40 handlers call `getConn()`; 37 pass no cancel signal.
-- `ensureDesktopRunning` (`mcp-lib.mjs:105`) checks the connection on every call with `/health`, then `/status`. `/status` runs a script in the default tab (`main.mjs`, `getStatus`), so a hung page delays every tool.
-- `readToken` (`state.mjs`) prefers `AGENTIFY_DESKTOP_TOKEN` over the state folder's file.
+- `ensureDesktopRunning` (`mcp-lib.mjs:105`) checks the connection on every call with `/health`, then `/status`. `/status` runs a script in the default tab, so a hung page delays every tool. `/health` alone proves little today: a reply without a `serverId` is accepted (line 69).
+- `requestJson` uses Node's `fetch`, which gives up when a reply has not begun after 300 s.
 
-Blast radius: high for the address, the headers and the token, because client configurations outside this repo depend on them; ordinary for the rest. Nothing stored by the app changes, and no HTTP route of the app changes.
+Blast radius: high for the greeting between connector and server, because a connector runs unchanged for as long as its session; ordinary for the rest. The app's HTTP routes and stored data do not change.
 
 ## Architecture Decision
 
-- **Approach:** `mcp-http-server.mjs`, a separate process that keeps no record of clients, beside the existing stdio entry. Both serve one set of tool definitions built once.
+- **Approach:** a Perl connector per session, a Unix socket, and one Node process that serves the tools. `mcp-server.mjs` stays, over the same definitions.
 - **Alternatives and why they lost:** ADR 0023, "Alternatives".
-- **Approval criteria:** a reviewer agrees that (1) someone must be able to start the app while it is down, which rules out serving from inside it; (2) a request must be answerable without stored client state, because Claude Code's first call after a restart was refused when state was stored; (3) refusing a relative path beats resolving it in the wrong folder.
+- **Approval criteria:** a reviewer agrees that (1) a session must get its tools when nothing is running, without a login service; (2) about 60 lines of Perl cost less than a build step or an HTTP address with a token; (3) losing every call in progress to one fault is acceptable when the next call recovers.
 
 ## Concept & Naming Ledger
 
 | Meaning | Existing term | Name | Owner | Status |
 |---|---|---|---|---|
-| The tool definitions, built once | `registerTool` calls in `mcp-server.mjs` | `mcp-tools.mjs` | itself | new file; used by both entries |
-| A protocol object that lists and runs those tools for one request or one stdio client | `McpServer` instance | `createToolServer()` in `mcp-tool-server.mjs` | itself | new; used by both entries |
-| The process every session shares | none | shared MCP server, `mcp-http-server.mjs` | itself | new |
-| The stdio entry | `mcp-server.mjs` | unchanged | itself | reuse; installed configurations name this path |
-| What a handler knows about who called | process-wide variables | `caller`: `{ folder, signal, connect() }` | the entry that received the call | new |
-| The command that prints a client's headers | none | `mcp-client-headers.mjs` | itself | new |
-| Tool selection | `--tool-profile` | `tool-profile` in the address | `mcp-tool-profile.mjs` | reuse the word and the parser |
+| The tool definitions, built once | `registerTool` calls in `mcp-server.mjs` | `mcp-tools.mjs` | itself | new file, used by both entries |
+| A protocol object that lists and runs those tools for one client | `McpServer` instance | `createToolServer()` in `mcp-tool-server.mjs` | itself | new, used by both entries |
+| The process every session shares | none | shared MCP server, `mcp-shared-server.mjs` | itself | new |
+| The small process each session starts | none | connector, `mcp-connect.pl` | itself | new |
+| The connector's first message | none | greeting | C1 | new |
+| What a handler knows about who called | process-wide variables | `caller` | the entry that received the call | new |
+| The stdio entry | `mcp-server.mjs` | unchanged | itself | reuse; published install steps name this path |
 
 ## High-Level Technical Design
 
 ```
-Claude Code ─┐  POST /mcp/<app>?tool-profile=…      ┌─ app 1 (state folder 1)
-Codex ───────┼─► mcp-http-server.mjs ──HTTP API──►──┤
-agy ─────────┘        │                             └─ app 2 (state folder 2)
-                      ├─ createToolServer(profile, caller)   new object per request
-older session ─► mcp-server.mjs (stdio) ─┘                   │
-                                                     mcp-tools.mjs, built once
+Claude Code ─ mcp-connect.pl ─┐
+Codex ─────── mcp-connect.pl ─┼─ mcp.sock ─ mcp-shared-server.mjs ─ HTTP API ─┬─ app 1
+agy ───────── mcp-connect.pl ─┘             one createToolServer(caller)     └─ app 2
+                                            per connection
+older session, Windows ─ mcp-server.mjs ─ createToolServer(caller)
+                                                    │
+                                              mcp-tools.mjs
 ```
 
-The SDK refuses to connect one protocol object to two transports, so each request gets its own. The trial measured 20 ms and 634 MB when each request also rebuilt the tool definitions, and 0.7 ms when it used the SDK's low-level `Server` with two handlers over shared definitions. That is the shape to build.
+The SDK's `StdioServerTransport` accepts any pair of streams, so the server runs one per socket. Cancelling, request IDs and ordering are then the SDK's, as they are over stdio today.
 
 ## Program Obligations
 
-- **O1:** No module under the shared server reads `process.cwd()`, `process.argv` or a state folder for a caller. Handlers get these only from `caller`. → U1
-- **O2:** Tool definitions and the converted `tools/list` reply are built at most once per process and profile. → U1
-- **O3:** Nothing the shared server keeps between requests is needed to answer the next one. In-flight cancels and app starts are the only things held in memory. → U3
+- **O1:** Code behind `createToolServer` never reads `process.cwd()`, `process.argv`, `process.env.AGENTIFY_*` or a default state folder. It gets them from `caller`. → U1
+- **O2:** Tool definitions are built once per process, and the `tools/list` reply once per set of profiles (the set, not its spelling). → U1
+- **O3:** The connector knows no tool, no option and no app. Adding any of these changes no line of it. → U3
 
 ## Contracts
 
-### C1. Address and admission
-`http://127.0.0.1:47840/mcp/<app>?tool-profile=<names>&show-tabs=true`. Checks run in this order, before any tool code:
-
-| Check | Refusal |
-|---|---|
-| Remote address is loopback | 403 |
-| `Host` is `127.0.0.1:<port>` or `localhost:<port>` | 403 |
-| No `Origin` header (a web page sends one; none of the three clients does) | 403 |
-| `GET /health` | 200 `{ ok: true, startedAt }`, no token needed |
-| `Authorization: Bearer <shared token>` | 401 |
-| `<app>` is a configured name | 404, listing the configured names |
-| `tool-profile` parses (`resolveMcpToolProfile`; omitted means `full`, as ADR 0003 has it) | 400, with the parser's message |
-| Method is `POST` | 405 |
-
-The process listens on 127.0.0.1 only. If the port is taken it prints the port and exits 1; it never tries another. Port 47840 lies outside 47811–47830, which the bench app can occupy.
-
-Start options: `--app <name>=<state folder>` (repeatable; default `desktop=` the default state folder), `--port`, `--state-dir` (holds the shared token; default `~/.agentify-mcp`). At start the process removes `AGENTIFY_DESKTOP_TOKEN` and `AGENTIFY_DESKTOP_STATE_DIR` from its own environment, because one value cannot be right for two apps.
-
-The shared token is made once by `ensureToken` with that folder. `agentify_rotate_token` rotates the app's token and never this one.
+### C1. Between connector and server
+- The folder is `AGENTIFY_MCP_DIR`, or `~/.agentify-mcp`. It holds `mcp.sock`, `lock`, `pid` and `server.log`. The connector creates it for the owner only and refuses one that others can enter. The socket path must be under 100 bytes; a longer one is an error that says so.
+- **Greeting:** a decimal byte count and a newline, then that many bytes: `first`, `again` or `stop`, the working folder, the number of options, each option, then each `AGENTIFY_*` variable as `NAME=value`, separated by NUL bytes. After it, both directions carry MCP's stdio lines unchanged.
+- Every reply the server writes begins `{"jsonrpc":"2.0","id":<id>,`. The connector reads the ID there.
+- Connectors from old sessions meet newer servers for days. So the greeting's fields never change meaning or order. A greeting the server cannot read gets its connection closed and one line in the log.
 
 ### C2. The caller
-- `folder`: from stdio, `process.cwd()`. Over HTTP, `X-Agentify-Folder`, percent-encoded because a header cannot carry every character a path can. A value that does not decode to an absolute path is a 400.
-- A relative path in `attachments`, `contextPaths`, `contextSelections` or `folderPath` resolves in `caller.folder`. With no folder the tool answers with an error and sends nothing: `relative_path_needs_folder field=<name>[<index>]. This client did not say which folder it runs in. Send an absolute path.`
-- `signal`: aborted by C4.
-- `connect()`: C3, already carrying `signal`, the app's state folder and `show-tabs`.
+- `folder`, `argv` and `env` come from the greeting, or from the process itself in `mcp-server.mjs`. From them: the profile (`resolveMcpToolProfile({ argv, env })`), `--show-tabs`, the state folder and the app's token. `defaultStateDir` and `readToken` take the environment as an argument.
+- `signal` aborts when the client cancels or its connection closes.
+- `connect()` finds or starts the app (C3) and returns an object whose `request()` sends to that app. Every request carries `signal`, joined with any limit of its own. The waiters (`run-waiter.mjs`, `dot-message-waiter.mjs`) receive this `request`.
+- An app started for a caller gets that caller's `AGENTIFY_*` variables, as today.
 
-### C3. Finding or starting the app
-- The check is `state.json`, `token.txt`, then `GET /health` with a matching `serverId`. It touches no page. Port and token are read on every call.
-- A 401 from the app means the token was rotated after it was read. The caller reads it again and repeats the request once. That is safe: the app checks the token before it runs a route.
-- Callers that need the app while it is down share one start per state folder. A caller that cancels leaves the start running for the others. `show-tabs` of the caller that began the start applies, as it does today.
-- The app is started with this process's own Node and Electron's `cli.js`, on every platform. `node_modules/.bin/electron` begins with `#!/usr/bin/env node`, and a login service's `PATH` has no `node` (executed 2026-12-23: exit 127).
+### C3. Finding the app
+- The check is `state.json`, the token, then `GET /health`. It passes only when the reply is 200, `ok` is `true`, and its `serverId` equals a non-empty `serverId` in `state.json`. Nothing carrying the token is sent before that. It touches no page.
+- Starting the app does not change: each caller that finds it down starts it, and Electron's single-instance lock keeps one.
+- A request waits for the app's reply as long as its own limit allows. It has no 300-second limit: use `node:http` instead of `fetch`.
 
 ### C4. How a call ends
 
 | Event | The call in progress | Other callers | The next call |
 |---|---|---|---|
-| Client cancels: `notifications/cancelled` with its session ID and request ID | its signal aborts, its HTTP wait on the app closes; a run it started goes on | unaffected | normal |
-| Client disappears (its connection closes) | as a cancel | unaffected | — |
+| Client cancels | its request to the app closes; a run it started goes on | unaffected | normal |
+| Client exits | the connector exits, then as a cancel | unaffected | — |
 | App stops during a wait | error: `Agentify Desktop stopped during this call. runId=<id>. Call agentify_wait_run with this runId.` | the same, for calls to that app | starts the app; the run then reads `interrupted` |
 | App hung, `/health` silent | error after the existing 30 s start limit | calls to the other app unaffected | the same |
-| Shared server told to stop (SIGTERM) | answered before exit, within 2 s: `The Agentify MCP server restarted during this call. A run it started goes on: find it with agentify_list_runs. Repeat a wait.` | the same | works once the server is back |
-| Shared server killed | the client reports a lost connection; Claude Code and Codex did not send the call again | the same | works once the server is back |
-| A handler throws | that call's error | unaffected | normal |
+| Shared server told to stop (SIGTERM) | answered before exit: `The shared Agentify MCP server restarted during this call. A run it started goes on: find it with agentify_list_runs. Repeat a wait.` | the same | starts the server |
+| Shared server killed | the connector answers with that text, `stopped` for `restarted` | the same | starts the server |
+| Shared server does not start | after 20 s: `The shared Agentify MCP server did not start. Its log is <folder>/server.log.` | the same | tries again |
+| A handler throws | that call's error, as `mcp-server.mjs` words it today | unaffected | normal |
 
-The session ID is a random UUID set on the `initialize` reply and stored nowhere. In-flight calls are held under session ID, request ID and the ID's type (`1` and `"1"` differ). A request with no session ID can be cancelled only by closing its connection.
+The stop text is chosen in `createToolServer` by racing the handler against the stop, not by aborting it, so no handler's error wrapper can replace it.
 
-The server keeps an idle connection open for an hour (`keepAliveTimeout`). With Node's default of 5 seconds, clients reused connections the server was closing and calls failed with `ECONNRESET` (ADR 0023, "Idle connections").
+The connector holds a request until its reply arrives. When the connection drops it answers held `tools/call` requests with the error above and sends the others (`initialize`, `tools/list`) again. It connects again at the client's next message, not before, so a stopped server stays stopped until someone calls.
 
-An unhandled rejection is logged and the process goes on. An uncaught exception is logged and the process exits 1. Logs hold tool names, app names, durations and error codes: no arguments, paths, tokens or replies.
+An unhandled rejection is logged and the server goes on. An uncaught exception is logged and it exits 1. The log holds tool names, durations and error codes: no options, paths, tokens or replies.
 
-**Long calls.** Claude Code drops an HTTP call after 300 s with no reply and no progress message; over stdio it does not. So the HTTP entry sends `notifications/progress` on the call's own response every 20 s, from the first 20 s until the call ends, whenever the request carried `_meta.progressToken`. Comment bytes do not count as progress. This applies to every tool, because a blocking query is as silent as a wait. agy drops a call after 180 s over either entry unless its configuration sets `timeoutSeconds`; Codex uses `tool_timeout_sec`.
+### C5. One server at a time
+- A connector that cannot connect opens `lock` and tries to lock it without waiting. If it gets the lock it starts the server and lets it inherit the open file; if not, a server is running or starting, and it keeps trying to connect. The lock ends with the server.
+- The server runs in its own session, in the folder of C1, with no `AGENTIFY_*` variable except `AGENTIFY_MCP_DIR`, with `--max-old-space-size=512 --max-semi-space-size=2`.
+- The server removes an old `mcp.sock` before it listens. Started by hand, with a server already answering there, it exits 1.
+- `npm run mcp:stop` sends the greeting `stop`, which the server treats as SIGTERM. On the first message after that, a connection greeted `again` gets `notifications/tools/list_changed`.
 
-### C5. Two entries side by side
-- `mcp-server.mjs` keeps its path, flags and environment variables. Its `tools/list` reply and error texts stay equal to those of the commit U1 starts from.
-- The app's HTTP routes, `/status` included, do not change here. Servers started before the switch still call them.
-- Compatibility review: the stdio entry is **required** (README, `scripts/quickstart.sh` and the package's bin publish it, and open sessions reconnect through that path). The older HTTP+SSE transport is **unnecessary** (all three clients use Streamable HTTP). No name carries a version.
+### C6. Two entries side by side
+- `mcp-server.mjs` keeps its path, options and environment variables. Its tool list and error texts stay equal to those of the commit U1 starts from.
+- The app's HTTP routes, `/status` included, do not change. Servers started before the switch still call them.
+- Compatibility review: the stdio entry is **required** (README, `scripts/quickstart.sh` and the package's bin publish it, open sessions reconnect through it, and Windows has no connector). The greeting carries no version: one form exists.
 
 ### Shared Scenarios
-- **S1 Two folders:** two HTTP clients with different folder headers send `agentify_query` with the same relative `contextPaths` at the same time; the stub app receives two different absolute paths, each in its own client's folder. (U1 resolves, U3 proves over HTTP)
-- **S2 Same tools:** `tools/list` from the stdio entry deep-equals a fixture captured from the commit U1 starts from, for `core`, `full` and each single profile; over HTTP it equals the stdio reply. (U1, U3)
+- **S1 Two folders:** two callers in different folders, neither of them the server's own, send the same relative `contextPaths` at the same time; the stub app receives two absolute paths, each in its own caller's folder. (U1, U3)
+- **S2 Same tools:** `tools/list` deep-equals a fixture captured from the commit U1 starts from, for each single profile, `full`, and the mixes `core,library` and `operations,library`. The same calls return the same reply for: an unknown tool, a wrong argument type, an extra argument, a failed `.refine()`, and a handler that throws. (U1 for `mcp-server.mjs`, U3 through the connector)
 
 ## Implementation Units
 
-### U1. Build the tools once, and tell each handler who called
-- **Goal:** the same tools answer over stdio with no process-wide caller state.
-- **Requirements:** R3, R8
-- **Dependencies:** None. Land it as its own commit after any open branch that edits `mcp-server.mjs`: it moves about 3,000 lines, and git does not follow a move out of a file that still exists.
-- **Files:** Create `mcp-tools.mjs`, `mcp-tool-server.mjs`, `tests/mcp-tool-server.test.mjs`, `tests/fixtures/mcp-tools-list.json`. Modify `mcp-server.mjs`, `tests/mcp-server-names.test.mjs` (it reads the source file by path).
-- **Approach & Patterns:** Capture the fixture from the unchanged server first. Move the body; `registerTool` (357–372) collects definitions and keeps its secret-masking wrapper; handlers take `(args, caller)` and call `caller.connect()`. `createToolServer` uses the SDK's `Server`; `McpServer`'s argument checks and error replies (`server/mcp.js` 120–180) are the behavior to match.
-- **Test scenarios:** S2 over stdio. A tool outside the profile and an argument of the wrong type each return the text they returned before the move. Relative and absolute paths in all four fields. No folder: `relative_path_needs_folder`, and the stub app receives no request. A message holding a secret is still masked.
-- **Verification & Proven through:** the stdio tests that exist pass unchanged apart from the source path above; stub HTTP app as in `tests/mcp-tool-profile-integration.test.mjs`.
-- **Verify at contact:** low-level `Server` validation text equals `McpServer`'s → compare both on the same bad input → fallback: keep `McpServer` with shared definitions (3.2 ms per request in the trial).
-- **Checkpoint:** `auto — tests/mcp-tool-server.test.mjs and the existing stdio test files`
+U2 comes first, then U1, U3, U4. **U2 and U1 are needed whichever way sessions reach the shared server.** Both change what every new session loads as soon as the checkout is updated.
 
-### U2. Check the connection without touching a page
-- **Goal:** a tool answers while the default tab hangs, and callers that arrive together start one app.
+### U2. Check the connection without touching a page, and let a request last
+- **Goal:** a tool answers while the default tab hangs, the token goes only to the app, and a blocking query can outlast five minutes.
 - **Requirements:** R2, R7
-- **Dependencies:** None
-- **Files:** Modify `mcp-lib.mjs`, `tests/mcp-lib.test.mjs`, `tests/mcp-multi-provider-stdio.test.mjs` where a test makes `/status` hang to reach the connection check.
-- **Approach & Patterns:** C3. `bin/agentify-desktop.mjs` already starts Electron through `process.execPath` and `cli.js`; do the same and drop the platform branch in `electronLaunch`.
-- **Test scenarios:** `/status` never answers and `agentify_get_run` still returns. Ten callers with the app down spawn once. The first of two waiting callers cancels and the second connects. A rotated token gives one repeat; a second 401 is an error. A `serverId` mismatch still starts the app.
-- **Verification & Proven through:** the spawn count and request log of the fake `fetchImpl` and `spawnImpl` that `tests/mcp-lib.test.mjs` uses. Tests that expect a `/status` request or the `.bin/electron` path change because C3 changes them; put those edits in their own commit that says so.
+- **Dependencies:** None. The in-range update of `@modelcontextprotocol/sdk` lands before or after it.
+- **Files:** Modify `mcp-lib.mjs`, `mcp-server.mjs` (one comment on the 300 s limit), `BACKLOG.md` (`blocking-query-header-timeout`, `mcp-test-launches-app`), `tests/mcp-lib.test.mjs`, `tests/mcp-multi-provider-stdio.test.mjs` where a test makes `/status` hang to reach the check.
+- **Approach & Patterns:** C3. `validateConn` (63–78) keeps its first half, made strict. `requestJson` keeps its `fetchImpl` parameter; the default becomes a small function over `http.request`.
+- **Test scenarios:** `/status` never answers and `agentify_get_run` still returns. Not accepted, with no token sent: 200 with HTML, 200 with `{}`, `ok: false`, a wrong `serverId`, no `serverId` on either side. An aborted signal closes the request. A reply that starts late is received: the test shortens the old limit, and the real 310 s case is recorded once.
+- **Verification & Proven through:** a stub server's request log. Tests that expect a `/status` request change because C3 changes them; put those edits in their own commit that says so.
+- **Runtime evidence:** executed 2026-12-23 on Node 24.14.0 against a server whose reply began after 310 s: `fetch` failed at 301 s with `UND_ERR_HEADERS_TIMEOUT`; `http.request` got the reply.
 - **Checkpoint:** `auto — tests/mcp-lib.test.mjs`
 
-### U3. Serve the tools over HTTP to many clients
-- **Goal:** any number of clients use one process, each with its own folder, app and profile.
-- **Requirements:** R1, R3, R4, R5, R6
-- **Dependencies:** U1, U2, and the in-range update of `@modelcontextprotocol/sdk`: this unit loads the SDK's web-server packages, which `npm audit` flags at the installed 1.26.0.
-- **Files:** Create `mcp-http-server.mjs`, `mcp-client-headers.mjs`, `tests/mcp-http-server.test.mjs`, `tests/mcp-client-headers.test.mjs`. Modify `http/router.mjs` (export its loopback and token checks; `parseBody` is exported already), `bin/agentify-desktop.mjs` (`mcp-http`), `package.json` (`mcp:http`), `tests/package-manifest.test.mjs`.
-- **Approach & Patterns:** C1, C2, C4. `node:http` with the SDK's `StreamableHTTPServerTransport`, one transport per request with no session generator. Set the session header on the `initialize` reply before handing the response over, and take `notifications/cancelled` before the SDK sees it. `mcp-client-headers.mjs` prints JSON with the token and `encodeURIComponent(process.cwd())`.
-- **Test scenarios:** S1, S2. Each refusal in C1, with the stub app receiving nothing. Two clients that use request ID 2 at once: cancelling one leaves the other to finish. A closed connection ends the wait on the stub app. The server is stopped and started between calls on one client object, and the next call succeeds. SIGTERM during a wait returns the C4 text. Two apps: one hangs, the other answers. A folder named `资料 "a"` arrives intact. The port is taken: exit 1. A client that reuses a connection idle for 6 s succeeds. A call that carries a progress token gets progress messages with rising counts, and they stop when it ends or is cancelled (short interval passed in by the test); a call with no token gets none. A handler that rejects late does not end the process.
-- **Verification & Proven through:** the SDK's own client for the protocol, raw `http` requests for refusals, stub apps on their own state folders.
-- **Verify at contact:** a request with a session ID this process never issued is answered on the installed SDK (true on 1.26.0 and 1.32.3) → first test of the unit → stop if it is refused.
-- **Runtime evidence:** executed in the trial on 2026-12-23 against Claude Code 2.1.358, Codex 0.179.0 and agy 1.6.4 (ADR 0023). Two real Claude Code sessions in two folders at the same moment each got their own folder.
-- **Checkpoint:** `auto — tests/mcp-http-server.test.mjs`
+### U1. Build the tools once, and tell each handler who called
+- **Goal:** the same tools answer over stdio with no process-wide caller state.
+- **Requirements:** R3, R4, R6, R8
+- **Dependencies:** U2. Land it as its own commit after any open branch that edits `mcp-server.mjs`: it moves about 3,000 lines, and git does not follow a move out of a file that still exists.
+- **Files:** Create `mcp-tools.mjs`, `mcp-tool-server.mjs`, `tests/mcp-tool-server.test.mjs`, `tests/fixtures/mcp-tools-list.json`. Modify `mcp-server.mjs`, `state.mjs`, `mcp-lib.mjs`, `run-waiter.mjs`, `dot-message-waiter.mjs`, `tests/mcp-server-names.test.mjs` (it reads the source file by path), `tests/state.test.mjs`.
+- **Approach & Patterns:** Capture the fixture first. Move the body; `registerTool` (357–372) collects definitions and keeps its secret-masking wrapper; a description may be a function of the enabled tools. Handlers take `(args, caller)`, and `const conn = await getConn()` becomes `const app = await caller.connect()`. `createToolServer` uses the SDK's low-level `Server`; `McpServer`'s argument checks and error replies (`server/mcp.js` 120–180) are the behavior to match.
+- **Test scenarios:** S1 and S2 on `createToolServer`. All five tools that take paths (`agentify_query`, `agentify_research`, `agentify_image_gen`, `agentify_save_bundle`, `agentify_add_watch_folder`) with a caller folder that is not the test's own. Two callers with different `AGENTIFY_DESKTOP_TOKEN` and state folder in one process reach two stub apps. A cancel closes the app request for a handler that passed no signal before (`agentify_query`) and for a waiter. The app stops during `agentify_wait_run`, with and without `answerOnly`: C4's text. A stop during `agentify_query`, `agentify_list_runs`, `agentify_query_transcript` and an `answerOnly` wait: C4's text.
+- **Verification & Proven through:** existing stdio tests pass unchanged apart from the source path above; stub HTTP app as in `tests/mcp-tool-profile-integration.test.mjs`.
+- **Verify at contact:** the low-level `Server` gives the replies S2 lists → compare on the same inputs → fallback: `McpServer` over shared definitions (3.2 ms per client in the trial).
+- **Checkpoint:** `auto — tests/mcp-tool-server.test.mjs and the existing stdio test files`
 
-### U4. Document how to run it and connect to it
-- **Goal:** a person can install the shared server and point each client at it from the README.
-- **Requirements:** R1, R5, R8
+### U3. Share the server through a connector
+- **Goal:** any number of sessions use one process and never notice it stopping.
+- **Requirements:** R1, R2, R3, R5, R6, R9
+- **Dependencies:** U1, U2
+- **Files:** Create `mcp-connect.pl`, `mcp-shared-server.mjs`, `tests/mcp-shared-server.test.mjs`. Modify `package.json` (`mcp:shared`, `mcp:stop`), `tests/package-manifest.test.mjs`.
+- **Approach & Patterns:** C1, C4, C5. `/usr/bin/perl` with core modules only (`Socket`, `Fcntl`, `Cwd`; `POSIX` only in the child that becomes the server). Read strings in a loop, not with one repeated group: Perl limits such a group's repeats, and a long prompt exceeds it. The server serializes each reply with `jsonrpc` and `id` first.
+- **Test scenarios:** S1 and S2 through the connector. No server: ten connectors start at once, one server starts, ten answers. Stopped between calls; stopped during a call; killed during a call, and the stub app saw that call once; killed before `tools/list` is answered, and the answer still comes. Two connectors use request ID 2 at once; cancelling one leaves the other. The connector's input closes: it exits and the server's request to the app closes. The server is killed while an app it started still runs: a new server starts. A message whose arguments hold `"id"`, `"method"` and 50,000 escaped line breaks. A folder named `资料 "a"`. A 2 MB reply. After a stop, the client gets `list_changed` once. A folder others can enter, and a socket path of 120 bytes, are refused. A late rejection does not end the server. Skipped on Windows.
+- **Verification & Proven through:** the SDK's stdio client with `perl mcp-connect.pl` as its command, stub apps on their own state folders, a short `AGENTIFY_MCP_DIR` per test.
+- **Verify at contact:** the CI machine has `/usr/bin/perl` → run `perl -v` there → add it to that machine. No test may skip because Perl is missing.
+- **Runtime evidence:** executed in the trial on 2026-12-23 (ADR 0023): start, stop, kill, cancel, a new tool, 270 connectors, and the lock not passing to a program the server starts; the last on Debian 12 too. Not executed: the real app started by the shared server.
+- **Checkpoint:** `auto — tests/mcp-shared-server.test.mjs`
+
+### U4. Document how to use it
+- **Goal:** a person can switch a client from the README by changing its command.
+- **Requirements:** R5, R8
 - **Dependencies:** U3
-- **Files:** Modify `README.md`, `CLAUDE.md` (the reload table gains a row for the shared server), `docs/mcp-method-happy-paths.md` (which entry a journey ran through), `docs/adr/0003-profile-mcp-tools-at-server-startup.md` and `docs/adr/0023-share-one-mcp-server-between-agent-sessions.md` (status lines).
-- **Approach & Patterns:** one README section: start command, a macOS login-service file, and one configuration block per client from the table below. The login-service file runs `node` by absolute path with `--max-old-space-size=512 --max-semi-space-size=2`, `RunAtLoad` and `KeepAlive`.
-- **Test scenarios:** `Test expectation: none — documents only`; the client checks before the switch use these exact blocks.
-- **Verification & Proven through:** the README's commands start the server from a clean clone, and `/health` answers.
-- **Checkpoint:** `auto — run the README's start command and request /health`
+- **Files:** Modify `README.md`, `CLAUDE.md` (the reload table: tool code is loaded by `npm run mcp:stop`), `docs/mcp-method-happy-paths.md`, `docs/adr/0003-profile-mcp-tools-at-server-startup.md` and `docs/adr/0023-share-one-mcp-server-between-agent-sessions.md` (status lines).
+- **Approach & Patterns:** one README section with the table below. The bench app's script sets its own `AGENTIFY_MCP_DIR`, and so does any checkout under development: the first connector to start a server decides which checkout's tools everyone gets.
+- **Test scenarios:** `Test expectation: none — documents only`
+- **Verification & Proven through:** the README's block works in one real client from a clean clone.
+- **Checkpoint:** `auto — start the README's command by hand and list the tools`
 
-| Client | Configuration |
+| Client | Change |
 |---|---|
-| Claude Code 2.1.358 | `"type": "http"`, `"url"`, `"headersHelper": "<path>/mcp-client-headers.mjs"`; no time setting is needed |
-| Codex 0.179.0 | `url`, `http_headers_helper = "<path>/mcp-client-headers.mjs"`, and the existing `tool_timeout_sec` |
-| agy 1.6.4 | `"url"`, a fixed `Authorization` header and `"timeoutSeconds": 7200`; it has no header command, so relative paths are refused |
+| Claude Code, Codex, agy | command `perl` for `node`, and `mcp-connect.pl` for `mcp-server.mjs`. Options and environment stay as they are. |
+| agy | also `"timeoutSeconds": 7200`: agy 1.6.4 ends any call at 180 s without it, today too |
+| Codex | keep `tool_timeout_sec` |
 
 ## Running old and new side by side
 
-1. Merge the SDK update, then U1 to U4. Until a client's configuration changes, nothing uses the new server.
-2. Install the login service with one `--app` per app. `/health` answers.
-3. Change one client profile. In a new session: a status call, a relative path, a cancelled wait, a wait longer than 5 minutes, and no new `mcp-server.mjs` process.
-4. Change the other clients. Open sessions keep their own servers until they end; both kinds use the same app and the same runs.
-5. The switch is finished when no `mcp-server.mjs` process is left. The stdio entry stays.
+1. Merge U2, then U1. New sessions load them at once through `mcp-server.mjs`, so watch those two as a normal release.
+2. Merge U3 and U4. Until a client's command changes, nothing uses them.
+3. Change one client profile. In new sessions: a status call, a relative path, a cancelled wait, a wait longer than 5 minutes, `npm run mcp:stop` followed by a call, and no new `mcp-server.mjs` process.
+4. Start the real app through the shared server once, stop the shared server, and see that the app and a run on it go on.
+5. Change the other clients. Open sessions keep their own servers until they end; both kinds use the same app and the same runs.
+6. The switch is finished when no `mcp-server.mjs` process is left. The entry stays.
 
-**Going back:** restore the client's earlier configuration block and start a new session. Nothing stored needs undoing.
+**Going back:** restore the client's command and start a new session. That undoes U3 only. A fault in U1 or U2 is also in `mcp-server.mjs` and needs those commits reverted.
 
-After the switch, new tool code is loaded by restarting the login service. That ends waits in progress with the C4 text; runs go on.
+**After each update of the checkout:** `npm run mcp:stop`. It ends waits in progress with C4's text; runs go on.
 
 ## Scope Boundaries & Deferred Work
 
-- No change to the app's HTTP routes, run records or tool behavior.
-- The check of search results in the MCP tools stays here. The app can still run older code than the shared server, so a reply that ignored the caller's filters must still be refused. Reducing the match arithmetic (190 lines) to that one test is separate work, after U1.
-- The repo ships no installer for the login service.
-- Relative paths for agy: `BACKLOG.md`, `agy-relative-paths`.
+- No change to the app's HTTP routes, run records or tool behavior beyond C3 and C4.
+- The check of search results in the MCP tools stays here. The app can run older code than the shared server, so a reply that ignored the caller's filters must still be refused. Reducing the match arithmetic (190 lines) to that one test is separate work, after U1.
+- `scripts/quickstart.sh` keeps installing `mcp-server.mjs`, which works everywhere.
+- The shared server does not restart itself when its code changes.
 
 ## Risks, Disconfirming Evidence & System-Wide Impact
 
 | Risk | Effect | Mitigation or test that would show it |
 |---|---|---|
-| macOS may charge the app's file access to a different parent when the login service starts it, and ask again for folder permission | a permission prompt at the first upload from a protected folder | unverified; attach a file from such a folder once after the switch |
-| Stopping the login service also stops an app it started | active runs end | a detached child outlived its job on 2026-12-23 (macOS 26.7.1, a stand-in process, not the app); repeat with the app before the switch |
-| Large replies from many callers exceed the 512 MB heap limit | every caller loses its call until restart | 20 replies of 2 MB at once reached 179 MB; repeat with the built server |
-| One client floods the server | others slow down | accepted: every caller is the same person's agent, and the app limits its own provider work |
-| A configuration still names the old port or token | that client shows a refused connection | the port and token never change on their own |
+| A connector bug leaves a request without an answer | that call hangs: stdio clients have no limit of their own | U3's kill tests; the connector is about 60 lines and knows no tool |
+| `mcp.sock` is deleted while the server runs | new sessions get "did not start" until the server is stopped | accepted; the error names the folder, whose `pid` file names the process |
+| The session that starts the server runs in a sandbox | the shared server is limited the same way, for everyone | accepted; `npm run mcp:stop`, then a call from another session |
+| Many large replies exceed the 512 MB heap | every call in progress ends; the next call starts a new server | accepted; 20 replies of 2 MB at once reached 179 MB in the first trial |
+| A call arrives as the server is stopping | it is answered with an error although it never ran | accepted; the text says to check, and R9 forbids sending it again |
+| macOS drops Perl | the connector does not start | `mcp-server.mjs` still works; ADR 0023, "Revisit Triggers" |
 
 ## Decisions the Spec Did Not Cover
 
 | Decision | Why | Rejected |
 |---|---|---|
-| Refuse a relative path when the folder is unknown | the wrong file could be uploaded | resolve in the server's folder |
-| Give out a session ID and store nothing | Claude Code cancels by message, not by closing the request | no ID (cancel lost); stored sessions (first call after a restart refused) |
-| Progress messages from the server | works with no client setting, so no configuration can forget it | a time setting in every Claude Code profile |
-| A fixed token in a file, printed by the header command | no token in Claude Code's or Codex's configuration, or in any shell's environment | an environment variable per shell |
-| Refuse any `Origin` header | keeps web pages out even with a guessed token | a list of allowed origins |
+| Forward options and `AGENTIFY_*` variables unread | the connector then never needs to change with the tools | parsing options in Perl |
+| Pass the lock file to the server | the system frees it however the server ends; Node need not know | a process ID file with a staleness rule |
+| Error for a lost tool call, resend for the rest | a repeated `agentify_query` would send a prompt twice | resend everything; fail everything |
+| No shared app start among callers | keeps callers independent; today's lock already leaves one app | one start per app, shared and cancellable |
+| No repeat after a rotated token | each call reads the token afresh; a wait across a rotation fails today too | a repeat in every request |
 
 ## Build Execution Contract
 
-- **Closed decisions:** Architecture Decision; C1–C5; O1–O3.
+- **Closed decisions:** Architecture Decision; C1–C6; O1–O3.
 - **Builder autonomy:** internal function names, log wording, test layout, how the `tools/list` reply is converted, provided S2 holds.
 - **Verify at contact:** the entries in U1 and U3; line numbers above, against the branch's own base.
-- **Stop conditions:** S2 cannot hold for some profile; the updated SDK refuses a request whose session ID it did not issue; a client named in U4's table no longer accepts its configuration block.
-- **Authority boundaries:** no real client configuration, login service or running app is changed by the build. Tests use temporary state folders and free ports, never 47840, and a fake `spawnImpl`, so no test starts the app.
+- **Stop conditions:** S2 cannot hold for some profile; the SDK's `StdioServerTransport` no longer accepts streams.
+- **Authority boundaries:** the build changes no real client configuration and no running app. Tests use temporary folders, never `~/.agentify-mcp`, and stub apps that answer `/health`, so no test starts the app.
 - **Expected gate map:**
 
 | Unit | Green | Allowed to fail for now |
 |---|---|---|
-| U1 | its new test file; all `tests/mcp-*.test.mjs` | nothing |
 | U2 | `tests/mcp-lib.test.mjs`, `tests/mcp-multi-provider-stdio.test.mjs` | nothing |
-| U3 | its new test files; `tests/package-manifest.test.mjs`; the full suite | nothing |
-| U4 | full suite | nothing |
+| U1 | its new test file; all `tests/mcp-*.test.mjs` | nothing |
+| U3 | its new test file; `tests/package-manifest.test.mjs`; the full suite | nothing |
+| U4 | the full suite | nothing |
 
 - **Human inventory:** none for the build.

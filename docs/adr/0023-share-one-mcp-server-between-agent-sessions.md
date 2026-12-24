@@ -2,115 +2,92 @@
 
 - **Status:** Proposed
 - **Date:** 2026-12-23
-- **Deciders:** pending review; drafted by a Claude Opus 5.6 design session
-- **Amends on acceptance:** ADR 0003 (the tool profile is chosen by the address a client connects to, not only at process start)
+- **Deciders:** pending; drafted by a Claude Opus 5.6 design session, revised after an independent review the same day
+- **Amends on acceptance:** ADR 0003 (a tool list no longer needs a client restart to change)
 - **Plan:** [2026-12-23-001](../plans/2026-12-23-001-feat-shared-mcp-server-plan.md)
 
 ## Context
 
-Every agent session starts its own `mcp-server.mjs`, one per Agentify app it uses. On one development machine on 2026-12-23 there were 256 such processes for 147 client processes, with a footprint of 33 to 35 MB each (six sampled), about 8.5 GB together. Each keeps the code it loaded until its session ends, so a fixed tool reaches no open session.
+Every agent session starts its own `mcp-server.mjs`, one per Agentify app it uses. On one development machine on 2026-12-23 there were 256 to 267 such processes for 147 client processes, with a footprint of 33 to 35 MB each (six sampled), about 9 GB together. Each keeps the code it loaded until its session ends, so a fixed tool reaches no open session.
 
-The process does four things a shared server must still do: it starts the app when the app is down, resolves relative file paths in the session's own folder, offers the tool list that session was configured with, and stops a wait when the caller cancels.
+That process does more than answer calls. It runs in its session's folder, so relative paths work: in 30 days of Claude Code transcripts (a time-limited scan, so a lower bound) 126 of 225 `contextPaths` entries were relative, and all 257 live servers checked ran in their client's own folder. It takes its tool list, its app and `--show-tabs` from its start options and environment. It starts the app when the app is down. It stops a wait when the caller cancels.
 
 ## Decision
 
-Run **one small process beside the app**, `mcp-http-server.mjs`, that serves MCP over Streamable HTTP at a fixed loopback address and talks to every Agentify app over the HTTP API the app already has. `mcp-server.mjs` stays as the stdio entry. Both serve the same tool definitions, which are built once.
+Each session starts a **small connector**, `mcp-connect.pl`, in place of `mcp-server.mjs`, with the same options and environment. The connector passes the session's messages over a Unix socket to **one shared server**, `mcp-shared-server.mjs`, which holds the tools once and talks to every Agentify app over the HTTP API the app already has.
 
-1. **Starting the app.** The shared server starts it on the first call that needs it, as each session's server does now. Callers that arrive together share one start. The operating system's login service keeps the shared server itself running.
-2. **The caller's folder** arrives in a request header, `X-Agentify-Folder`, printed by a small command the client runs at connect time. A relative path from a client that sent no folder is refused with an error that asks for an absolute path. It is never resolved in the server's own folder.
-3. **Address and token.** `http://127.0.0.1:47840/mcp/<app>`. The port never moves; if it is taken, the server exits with an error. The shared server has its own token. It reads the app's port and token from the app's state folder on each call, so neither an app restart nor `agentify_rotate_token` reaches a client.
-4. **Tool list and `--show-tabs`** are part of the address: `?tool-profile=core&show-tabs=true`.
-5. **One server for every app.** The app is the last part of the path. Which state folder a name means is set by the server's start options.
-6. **App restart.** The client stays connected. A call in progress ends with an error that names what to do next; the next call finds or starts the app.
-7. **No stored sessions.** The server hands each client a session ID and keeps no record of it. A request is answered from its own address, headers and body, so a server restart needs no reconnect. The ID has one use: a cancel message names the ID and the request, and the server stops that request only.
-8. **Beside the app, not inside it.** See the table.
-9. **Long waits.** While a call runs, the server sends an MCP progress message every 20 seconds to a client that asked for progress.
+1. **Starting things.** The connector starts the shared server when none runs. The shared server starts the app when a call needs it, as each session's server does now. No login service is involved.
+2. **One server, not two.** The connector that starts the server holds a lock file and hands it over open. The system releases the lock when the server ends, however it ends.
+3. **Who is calling.** The connector's first message gives its working folder, its options and its `AGENTIFY_*` variables. The server treats them as `mcp-server.mjs` treats its own, so one server serves every app and every tool profile.
+4. **A lost server.** The connector remembers only requests that have no answer yet. If the server goes, it answers each unfinished tool call with an error that says what to do, sends any other request again, and starts or finds a server at the next message. It never sends a tool call twice.
+5. **New code.** Stopping the shared server is enough: the next call in any open session starts the new one, which tells the client to read the tool list again.
+6. **Written in Perl.** macOS and most Linux systems have it, so nothing is compiled.
+7. **`mcp-server.mjs` stays** as the entry that needs neither Perl nor a Unix socket, and as the one Windows uses. Both entries serve the same tool definitions.
 
 ## Evidence
 
-A trial server (SDK 1.26.0, Node 24.14.0) answered `agentify_status` from a running app on 2026-12-23. Claude Code 2.1.358 and agy 1.6.4 each made a real call from a model turn. Codex 0.179.0 listed the tools and made a call through `codex app-server` with no model turn.
+Trials on 2026-12-23 with Claude Code 2.1.358, Codex 0.179.0 (through `codex app-server`, no model turn) and agy 1.6.4, on macOS 26.7.1, Node 24.14.0 and Perl 5.34.1, at a load average between 90 and 180. Both forms were tried with the real clients.
 
-| What was tried | Claude Code 2.1.358 | Codex 0.179.0 | agy 1.6.4 |
-|---|---|---|---|
-| Server restarted between calls | next call works | next call works | next call works |
-| Call while the server is down | error at once | error at once | error at once |
-| First call after it is back, no stored sessions | works | works | works |
-| First call after it is back, stored sessions | refused: "not connected" | works after a new handshake | not reached |
-| Server killed during a call | error; call sent once | error; call sent once | not tried |
-| Client started while the server is down | no tools; they appeared within 8 s of the server starting | not tried | not tried |
-| Folder in a header from a command | correct | correct | no such option found |
-| Two sessions in two folders at once | each got its own folder | not tried | not tried |
-| Cancel | sends a cancel message and leaves the request open | cancel message, from source `26ad281fd1` | on its own time limit: closes the request and sends a cancel message |
+| What was tried | Connector and socket | HTTP, no stored sessions |
+|---|---|---|
+| Session opens while the server is down | all three clients: the server starts and the call works | Claude Code: no tools until the server was up, then within 8 s. Codex: that session never got its tools |
+| Server stopped between calls | next call works, all three | next call works, all three |
+| Server killed during a call | error naming the next step, all three; call sent once | Claude Code and Codex: a lost-connection error; call sent once. agy not tried |
+| Open session calls a tool only the new server has | works in Claude Code and Codex | not offered: the server has no way to announce it |
+| Two sessions in two folders at once | right folder, Codex; one session at a time, Claude Code | right folder, Claude Code and Codex |
+| Relative paths in agy | the folder agy starts the connector in, as today (the session's own for all 16 live servers; the plugin's own when a plugin starts it) | refused: agy cannot send a folder |
+| Cancel | reaches the call, Claude Code | needed an ID handed to each client and a table of open calls |
+| One silent call of 330 s in Claude Code | answered | dropped at 300 s unless the server sends progress messages |
+| One silent call of 210 s in agy | answered, with `timeoutSeconds` set; agy ends a call at 180 s without it, over today's stdio too | the same setting is needed |
+| 270 connectors start at once with no server | one server started; all 270 answered in 3.1 s; after a stop, all 270 again in 6.4 s | not tried |
 
-**Long silent calls.** `agentify_wait_run` can be silent for an hour. One call of 330 s (210 s on agy):
+**Memory**, by `footprint`:
 
-| | Claude Code 2.1.358 | Codex 0.179.0 | agy 1.6.4 |
-|---|---|---|---|
-| stdio, as today | answered | not tried | gave up at 180 s |
-| HTTP, nothing sent | gave up at 300 s | answered, with `tool_timeout_sec = 7200` | gave up at 180 s |
-| HTTP, comment bytes every 20 s | gave up at 300 s | answered, same setting | not tried |
-| HTTP, progress message every 20 s | answered | not tried | gave up at 180 s |
-| HTTP, the client's own time setting | answered, `"timeout"` | see above | answered, `"timeoutSeconds"` |
+| | Each session | 270 sessions |
+|---|---|---|
+| Today | 33 to 35 MB | about 9 GB |
+| Connector in Perl | 4.7 MB; 13 MB after passing a 2 MB reply | about 1.3 GB, plus 95 MB for the server |
+| The same connector in C | 1.2 MB; 6 MB after the same reply | about 0.3 GB, plus the server |
+| A Node connector that only copies bytes | 12 MB | about 3.2 GB, plus the server |
+| HTTP | nothing | the server alone |
 
-The restart and cancel results repeated on SDK 1.32.3 for Claude Code, and the restart result for Codex.
+The server's 95 MB is with all 53 tools and 270 connections, under a 512 MB heap limit. Its definitions must be built once: rebuilding them for each request cost 20 ms and took a server to 634 MB.
 
-Claude Code's cancel stopped nothing on a server that gave out no ID. With the unrecorded ID the wait stopped 2.1 s after it began, when the cancel arrived.
-
-**Folders matter.** In 30 days of Claude Code transcripts (a time-limited scan, so a lower bound), 126 of 225 `contextPaths` entries were relative. All 257 live stdio servers ran in their client's own folder, so those paths work today.
-
-**Memory**, by `footprint`, 20 clients connected:
-
-| Server | 1 client | 20 clients | after steady calls |
-|---|---|---|---|
-| `agentify_status` only | 47 MB | 95 MB | 144 MB |
-| All 53 tools, rebuilt for each request (20 ms each) | 94 MB | 302 MB | 634 MB |
-| All 53 tools, one server object per stored session | 84 MB | 180 MB | 283 MB |
-| All 53 tools, built once and shared | 86 MB | 107 MB | 299 MB and still rising slowly at 40 s |
-| The same with a 512 MB heap limit and 2 MB young generation | not measured | 44 MB idle | 66 to 93 MB over 1,465 calls in 40 s, none failed |
-
-Under that limit, 20 clients that each fetched a 2 MB reply at once took it to at most 179 MB.
-
-**Idle connections.** Node closes an idle HTTP connection after 5 seconds by default. Four of five large-reply runs lost calls that way, 3 to 16 of 20 in a round, with `ECONNRESET` wherever the reason was recorded (three runs). With a one-hour limit, none of three runs lost a call.
+The connector checks (start, stop, kill, cancel, a 2 MB reply) gave the same results on SDK 1.26.0 and 1.32.3. Start, stop, kill, cancel and the lock also passed in a Debian 12 container (Perl 5.36, Node 24.24.0), with the same script.
 
 ## Alternatives
 
-| | The app serves MCP | **One process beside the app** | A lighter process per session |
-|---|---|---|---|
-| Starts the app when it is down | nobody can: with the app down a new session has no tools to call | the shared server | the pipe, or a shared server behind it |
-| Caller's folder | header | header | its own working folder, for every client |
-| Address and token | one port and token per app; rotating the token breaks clients | one of each | none in the client |
-| Tool list, `--show-tabs` | address | address | start options, as now |
-| Both apps | two servers | one | one process per app and session |
-| App restart | every client loses its server; a reload of the app is routine here | clients stay connected | clients stay connected |
-| Cancel and isolation | same work as beside; a fault takes the browser windows down too | one fault reaches every caller until the service restarts it | strongest: separate processes |
-| New code reaches open sessions | when the app reloads, which ends active runs | when the shared server restarts; runs go on | only if the tools live in a shared server |
-| Memory for 256 | inside the app | about 0.1 GB | about 5 GB: a Node pipe is 20 MB (54 MB when it uses `fetch`) |
-| Existing code it removes | the connection check and app start in `mcp-lib.mjs`, and the second check of results in `mcp-server.mjs` (190 lines of match arithmetic, 288 of reply shapes), but only once no stdio client is left | the page-touching half of the connection check | nothing |
+**HTTP at a fixed local address** was this record's first draft. It needs no process per session and no second language. It lost on what a session can count on:
 
-The app-hosted form removes the most code and was rejected on the first row. Reloading the app is how most changes are loaded, and an agent whose session began while the app was down could neither see a tool nor start the app.
+- With the server down, a new Codex session is without tools for good. Something outside the project, a login service, would have to keep the server up.
+- agy would lose relative paths.
+- It adds a port, a token in client settings, checks against web pages, an ID per client with a table of open calls for cancels, progress messages every 20 seconds, and a longer idle-connection limit (with Node's default, 4 of 5 large-reply runs lost calls). The connector needs none of these: the client side stays plain stdio.
 
-The lighter process was rejected because it saves about 40% of the memory and needs the shared server anyway to stop sessions running old code.
+**The connector in C** saves another 1 GB at 270 sessions. It was built and passes the same checks. It would give this repository its first build step, and a clone without a compiler, or with a binary for another processor, would have no connector. If Perl disappears from macOS, this is the replacement.
 
-Stored sessions, the SDK's usual pattern, were rejected on the measured refusal after a restart and on memory per session.
+**The connector in Node** keeps one language but saves the least, and Node has no way to take the lock described above.
+
+**The app serves MCP itself** removes the most code. It was rejected because a session that opens while the app is down would have no tools, and so no way to start the app; reloading the app is routine here.
 
 ## Consequences
 
 Positive:
 
-- Memory no longer grows with the number of sessions.
-- One restart gives every open session the new tools' code. A client may still show the old tool list until it reconnects.
-- A tool call no longer runs a script in the default tab's page to check the connection.
+- About 7.6 GB less memory at 270 sessions.
+- A session needs nothing to be running first.
+- Client settings change in one place, the command. No token or address is stored in them.
+- New tools reach open sessions.
 
 Negative:
 
-- One process now stands between every session and every app. If it stops, all sessions lose Agentify until the login service restarts it.
-- It must be installed as a login service. Until then clients see a refused connection.
-- agy cannot say which folder it is in, so its relative paths are refused. It must send absolute paths.
-- Claude Code limits a silent HTTP call to 300 s, which it does not do over stdio. Long waits depend on the progress messages.
+- One fault in the shared server ends every caller's call in progress. The next call starts a new server.
+- The repository gains about 60 lines of Perl that must be right about lost connections.
+- A connector runs the code it started with until its session ends, so the greeting between connector and server must stay readable by old connectors.
+- The shared server inherits the surroundings (path, limits, any sandbox) of the session that happened to start it.
 - The app and the shared server can still run different versions of the code, so a reply must still show that the app applied the caller's filters.
 
 ## Revisit Triggers
 
-- The app becomes always-on under a login service of its own: the app-hosted form loses its main objection.
-- The three clients agree on a way to send the folder without a command, such as MCP roots. Codex 0.179.0 does not offer roots.
-- The MCP protocol without a handshake (`server/discover`, which Claude Code and agy already try first) reaches the SDK's stable release: the unrecorded ID may no longer be needed.
+- A macOS release ships without `/usr/bin/perl`. Apple said in the macOS 10.15 release notes that future versions would not include scripting languages by default; 26.7.1 still has Perl.
+- Memory for connectors becomes a problem again: use the C form.
+- Clients run on machines other than the app's: HTTP becomes necessary.
