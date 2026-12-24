@@ -3,7 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { parseCompletionEvidence } from '../chatgpt-completion-evidence.mjs';
 import { assertArtifactFileReady, ensureRunArtifactsDir, registerArtifact } from '../artifact-store.mjs';
-import { assertWithin } from '../orchestrator/security.mjs';
+import { assertWithin } from '../path-containment.mjs';
 import { atomicWriteFile, atomicWriteJson } from '../fs-utils.mjs';
 import { normalizeToolUse, toolUseCounts } from '../provider-core.mjs';
 import { PROVIDER_DESCRIPTORS } from '../providers/descriptors.mjs';

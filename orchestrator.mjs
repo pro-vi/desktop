@@ -11,7 +11,7 @@ import { formatResultBlock, makeChunkedMessages } from './orchestrator/posting.m
 import { getSession, setSession, getWorkspace, setWorkspace, isHandled, markHandled, loadHandled } from './orchestrator/storage.mjs';
 import { runCodexExec } from './orchestrator/codex.mjs';
 import { appendLog } from './orchestrator/logging.mjs';
-import { assertWithin } from './orchestrator/security.mjs';
+import { assertWithin } from './path-containment.mjs';
 import fs from 'node:fs/promises';
 
 function argValue(name) {

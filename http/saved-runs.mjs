@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { assertSameDotBinding, parseDotRunFields } from '../chatgpt-recipient.mjs';
 import { artifactsRoot, assertArtifactFileReady } from '../artifact-store.mjs';
-import { assertWithin } from '../orchestrator/security.mjs';
+import { assertWithin } from '../path-containment.mjs';
 import { identityFromOwnedLocation } from '../conversation-identity.mjs';
 import { conversationUrlForLocation, derivedChatKey, locationFromConversationUrl } from '../provider-location.mjs';
 import { scopedConversationKeyFromUrl } from './conversation-locations.mjs';

@@ -9,7 +9,7 @@ import {
   parseConversationArtifactProvenance
 } from '../../conversation-artifact-contract.mjs';
 import { assertArtifactFileReady, ensureArtifactsDir, registerArtifact } from '../../artifact-store.mjs';
-import { assertWithin } from '../../orchestrator/security.mjs';
+import { assertWithin } from '../../path-containment.mjs';
 import { atomicWriteFile } from '../../fs-utils.mjs';
 import {
   getTabIdFromUrl,
