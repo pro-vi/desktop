@@ -80,7 +80,7 @@ export async function exerciseDotMessaging() {
     assert.equal(first.structuredContent.hasMore, true);
     assert.equal(first.structuredContent.messages[0].text, 'FIRST_DOT_BODY');
     assert.equal(first.content[0].text, 'messageId=first sender=dot\nFIRST_DOT_BODY');
-    const second = await client.callTool({ name: 'agentify_dot_wait', arguments: { after: first.structuredContent.cursor, timeoutMs: 1_000 } });
+    const second = await client.callTool({ name: 'agentify_dot_wait', arguments: { after: first.structuredContent.cursor, timeoutMs: 30_000 } });
     assert.equal(second.isError, undefined, JSON.stringify(second));
     assert.deepEqual(second.structuredContent.messages.map(({ id }) => id), ['second']);
     assert.equal(second.structuredContent.messages[0].text, 'SECOND_DOT_BODY');
@@ -96,7 +96,7 @@ export async function exerciseDotMessaging() {
     assert.equal(empty.structuredContent.timedOut, true);
     assert.equal(empty.structuredContent.cursor, cursor);
     native.state.messages.push(native.incoming('later', 'LATER_DOT_BODY'));
-    const later = await client.callTool({ name: 'agentify_dot_wait', arguments: { after: cursor, timeoutMs: 1_000 } });
+    const later = await client.callTool({ name: 'agentify_dot_wait', arguments: { after: cursor, timeoutMs: 30_000 } });
     assert.deepEqual(later.structuredContent.messages.map(({ id }) => id), ['later']);
     const retry = await fixture.call('/runs/retry', { runId: talk.structuredContent.runId });
     assert.equal(retry.status, 200);

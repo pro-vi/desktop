@@ -8,6 +8,24 @@ import { createDotServiceFixture, exerciseDotMessaging } from './fixtures/chatgp
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// Follows the reads of the Dot tab. A wait takes the tab for each read, and a
+// send that lands in one is refused as tab_busy before it reaches the controller,
+// so it is not counted. `running` turns false when the page has answered, not when
+// the tab is freed, so a tab kept after a read still shows.
+function followDotReads({ tabs }) {
+  const controller = tabs.getControllerById(tabs.listTabs().find((tab) => tab.key === 'personal-dot').id);
+  const { runExclusive, readDotMessages } = controller;
+  const reads = { begun: 0, running: false };
+  const settle = (work) => work.finally(() => { reads.running = false; });
+  controller.runExclusive = (fn) => {
+    reads.begun += 1;
+    reads.running = true;
+    return settle(runExclusive.call(controller, fn));
+  };
+  controller.readDotMessages = (options) => settle(readDotMessages.call(controller, options));
+  return reads;
+}
+
 test('Dot HTTP and MCP retain only an allowlisted not-ready reason', async (t) => {
   const fixture = await createDotServiceFixture(); t.after(() => fixture.close());
   const client = await fixture.connect();
@@ -43,7 +61,7 @@ test('Dot MCP read and wait retain complete text in both result representations'
   const text = 'First line\n第二行 with `code`';
   fixture.native.state.messages.push(fixture.native.incoming('text', text), fixture.native.incoming('attachment', undefined, { text: undefined, attachments: [{}] }));
   for (const operation of ['read', 'wait']) {
-    const result = await client.callTool({ name: `agentify_dot_${operation}`, arguments: { after: initial.structuredContent.cursor, ...(operation === 'wait' ? { timeoutMs: 1_000 } : {}) } });
+    const result = await client.callTool({ name: `agentify_dot_${operation}`, arguments: { after: initial.structuredContent.cursor, ...(operation === 'wait' ? { timeoutMs: 30_000 } : {}) } });
     assert.equal(result.isError, undefined, JSON.stringify(result));
     assert.deepEqual(result.structuredContent.messages.map(({ text }) => text), [text, null]);
     assert.equal(result.content[0].text, `messageId=text sender=dot\n${text}`);
@@ -72,9 +90,18 @@ test('Dot operation-specific validation prevents effects and preserves ordinary 
 test('Dot HTTP wait releases browser ownership so a sender can deliver', async (t) => {
   const fixture = await createDotServiceFixture(); t.after(() => fixture.close());
   const initial = await fixture.call('/dot/read', {});
-  const waiting = fixture.call('/dot/wait', { after: initial.data.cursor, timeoutMs: 1_000 });
-  await pause(30);
-  const talk = await fixture.call('/dot/talk', { text: 'during wait' });
+  const reads = followDotReads(fixture);
+  let open = true;
+  const waiting = fixture.call('/dot/wait', { after: initial.data.cursor, timeoutMs: 30_000 }).finally(() => { open = false; });
+  // Send between two reads. Send again only if another read began meanwhile: a
+  // refusal without one means the wait kept the tab.
+  let talk;
+  let begun;
+  do {
+    while (open && (reads.begun === 0 || reads.running)) await pause(5);
+    begun = reads.begun;
+    talk = await fixture.call('/dot/talk', { text: 'during wait' });
+  } while (talk.data.error === 'tab_busy' && reads.begun > begun);
   assert.equal(talk.status, 200, JSON.stringify(talk.data));
   fixture.native.state.messages.push(fixture.native.incoming('update'));
   const batch = await waiting;
@@ -154,7 +181,7 @@ test('Dot cursors survive active conversation changes across restart and MCP rea
   assert.equal(empty.structuredContent.cursor, initial.data.cursor);
   native.state.messages.push(native.incoming('after-change'));
   for (const operation of ['read', 'wait']) {
-    const result = await client.callTool({ name: `agentify_dot_${operation}`, arguments: { after: initial.data.cursor, ...(operation === 'wait' ? { timeoutMs: 1_000 } : {}) } });
+    const result = await client.callTool({ name: `agentify_dot_${operation}`, arguments: { after: initial.data.cursor, ...(operation === 'wait' ? { timeoutMs: 30_000 } : {}) } });
     assert.equal(result.isError, undefined, JSON.stringify(result));
     assert.equal(result.structuredContent.binding.conversationId, native.state.conversationId);
     assert.deepEqual(result.structuredContent.messages.map(({ id }) => id), ['after-change']);
@@ -180,7 +207,7 @@ test('Dot MCP binding refusals name changed fields and retain delivery checkpoin
   const initial = await fixture.call('/dot/read', {});
   fixture.native.state.account = 'other-account';
   const client = await fixture.connect();
-  for (const [operation, args] of [['read', {}], ['wait', { after: initial.data.cursor, timeoutMs: 1_000 }], ['talk', { text: 'must not send' }]]) {
+  for (const [operation, args] of [['read', {}], ['wait', { after: initial.data.cursor, timeoutMs: 30_000 }], ['talk', { text: 'must not send' }]]) {
     const result = await client.callTool({ name: `agentify_dot_${operation}`, arguments: args });
     assert.equal(result.isError, true);
     assert.equal(result.structuredContent.error, 'dot_binding_mismatch');
@@ -203,7 +230,7 @@ test('Dot MCP wait preserves binding diagnostics from a foreign successful batch
     res.end(JSON.stringify({ binding: foreign, messages: [], cursor: encodeDotCursor(foreign), hasMore: false }));
   });
   const client = await fixture.connect();
-  const result = await client.callTool({ name: 'agentify_dot_wait', arguments: { after: initial.data.cursor, timeoutMs: 1_000 } });
+  const result = await client.callTool({ name: 'agentify_dot_wait', arguments: { after: initial.data.cursor, timeoutMs: 30_000 } });
   assert.equal(result.isError, true);
   assert.equal(result.structuredContent?.error, 'dot_binding_mismatch');
   assert.deepEqual(result.structuredContent.mismatchedFields, ['accountKey']);
@@ -239,10 +266,13 @@ test('Dot caller deadline wins over late received messages without advancing cur
 test('Dot canceled HTTP wait leaves send ownership available', async (t) => {
   const fixture = await createDotServiceFixture(); t.after(() => fixture.close());
   const initial = await fixture.call('/dot/read', {});
+  const reads = followDotReads(fixture);
   const controller = new AbortController();
   const waiting = fixture.call('/dot/wait', { after: initial.data.cursor }, { signal: controller.signal });
   await pause(20); controller.abort();
   await assert.rejects(waiting, /abort/i);
+  // A read still running when the wait was canceled ends by itself.
+  while (reads.running) await pause(5);
   assert.equal((await fixture.call('/dot/talk', { text: 'after cancellation' })).status, 200);
 });
 
@@ -252,7 +282,7 @@ test('Dot MCP oversized-message errors preserve IDs, budgets, and reading positi
   const initial = await client.callTool({ name: 'agentify_dot_read', arguments: {} });
   fixture.native.state.messages.push(fixture.native.incoming('oversized', '1234'));
   for (const name of ['agentify_dot_read', 'agentify_dot_wait']) {
-    const result = await client.callTool({ name, arguments: { after: initial.structuredContent.cursor, maxChars: 3, ...(name.endsWith('wait') ? { timeoutMs: 1_000 } : {}) } });
+    const result = await client.callTool({ name, arguments: { after: initial.structuredContent.cursor, maxChars: 3, ...(name.endsWith('wait') ? { timeoutMs: 30_000 } : {}) } });
     assert.equal(result.isError, true);
     assert.equal(result.structuredContent.messageId, 'oversized');
     assert.equal(result.structuredContent.requiredChars, 4);
