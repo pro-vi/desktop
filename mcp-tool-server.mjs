@@ -9,8 +9,8 @@ import { resolveMcpToolProfile } from './mcp-tool-profile.mjs';
 import { MCP_TOOLS } from './mcp-tools.mjs';
 import { defaultStateDir } from './state.mjs';
 
-// Converting the argument schemas is the slow part of a client's start, so each
-// distinct set of tools is converted once per process.
+// Converting the argument schemas costs far more than the rest of adding a
+// client, so each distinct set of tools is converted once per process.
 const listReplies = new Map();
 
 function toolList(enabledTools) {
@@ -54,8 +54,8 @@ async function answerBeforeStop(stop, call) {
 // One client's view of the tools. client = { folder, argv, env }: where its
 // relative paths start, its start options and its environment. One process can
 // serve clients that differ in all three, so nothing behind this function may
-// read the process's own. `stop` is an AbortSignal a shared process aborts
-// before it exits.
+// take a folder, an option or an AGENTIFY_* variable from the process. `stop`
+// is an AbortSignal that a shared process aborts before it exits.
 //
 // The SDK's McpServer keeps its own copy of every tool, so this uses the Server
 // underneath it, and answers as McpServer does in SDK 1.32.3.
@@ -83,8 +83,11 @@ export function createToolServer(client, { stop } = {}) {
           signal: within(limit)
         });
         return {
-          request: ({ signal: requestLimit, ...request }) =>
-            requestJson({ ...conn, ...request, signal: within(requestLimit) })
+          request: async ({ signal: requestLimit, ...request }) => {
+            // The caller has been told that the call ended: it must send nothing more.
+            stop?.throwIfAborted();
+            return await requestJson({ ...conn, ...request, signal: within(requestLimit) });
+          }
         };
       }
     };

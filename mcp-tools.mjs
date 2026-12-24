@@ -2362,7 +2362,7 @@ registerTool(
     const data = await app.request({ method: 'POST', path: '/runs/list', body }).catch(error => {
       const code = error?.data?.body?.error;
       if (code === 'run_cursor_mismatch') throw new Error('run_cursor_mismatch. Restart the list without cursor.');
-      if (code === 'invalid_run_filter' || code === 'privacy_projection_forbidden') throw new Error(code);
+      if (['invalid_run_filter', 'privacy_projection_forbidden', 'unauthorized'].includes(code)) throw new Error(code);
       throw new Error('run_list_unavailable');
     });
     checkRunPage(data, body);
@@ -2427,7 +2427,7 @@ function answerReadError(error) {
   const code = error?.data?.body?.error;
   return new Error([
     'invalid_answer_range', 'run_not_found', 'run_status_unconfirmed', 'run_wait_unsupported',
-    'run_answer_unavailable', 'run_answer_changed', 'privacy_projection_forbidden'
+    'run_answer_unavailable', 'run_answer_changed', 'privacy_projection_forbidden', 'unauthorized'
   ].includes(code) ? code : 'run_answer_unavailable', { cause: error });
 }
 

@@ -38,11 +38,14 @@ async function tempFolder(t) {
 
 // A stand-in for the app. It must answer /health as the app in its state.json,
 // or the call under test would start a real one. `reply` answers other routes.
-async function startApp(t, { token, reply = async () => ({ status: 404, body: { error: 'not_found' } }) }) {
+async function startApp(t, { token, health = async () => {}, reply = async () => ({ status: 404, body: { error: 'not_found' } }) }) {
   const stateDir = await tempFolder(t);
   const requests = [];
   const server = http.createServer(async (req, res) => {
-    if (req.url === '/health') return res.end(JSON.stringify({ ok: true, serverId: token }));
+    if (req.url === '/health') {
+      await health();
+      return res.end(JSON.stringify({ ok: true, serverId: token }));
+    }
     const closed = new Promise((resolve) => res.once('close', () => resolve(!res.writableEnded)));
     const request = { path: req.url, authorization: req.headers.authorization, body: await json(req).catch(() => null), closed };
     requests.push(request);
@@ -66,7 +69,7 @@ async function connectInProcess(t, server) {
 const connectCaller = (t, { folder = os.tmpdir(), argv = [], env, stop }) =>
   connectInProcess(t, createToolServer({ folder, argv, env }, { stop }));
 
-// ResultSchema keeps every field, where client.listTools() drops unknown ones.
+// ResultSchema keeps every field. client.listTools() in SDK 1.32.3 drops unknown ones.
 const listTools = async (client) => (await client.request({ method: 'tools/list' }, ResultSchema)).tools;
 
 // Every tool once, as the full profile lists it. A profile's list then names
@@ -226,7 +229,8 @@ test('a call that is cancelled, or whose client leaves, closes its own request a
     const cancel = new AbortController();
     const call = client.callTool({ name, arguments: input }, undefined, { signal: cancel.signal });
     call.catch(() => {});
-    // The SDK's client keeps a 60 s timer for each call until it is cancelled.
+    // The client in SDK 1.32.3 keeps a 60 s timer for a call until it is answered
+    // or cancelled.
     t.after(() => cancel.abort());
     return { call, cancel, request: await arrived };
   };
@@ -329,6 +333,35 @@ test('calls in progress when the server is told to stop say what to do next', as
   // A call that arrives after the stop never reaches the app.
   assert.deepEqual(await call(calls[0]), expected);
   assert.equal(app.requests.length, calls.length);
+});
+
+test('a query still looking for its app when the server stops is never sent', { timeout: 20_000 }, async (t) => {
+  const checked = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const app = await startApp(t, {
+    token: 'stop-early',
+    health: () => { checked.resolve(); return release.promise; },
+    reply: async () => ({ body: { ok: true, tabs: [] } })
+  });
+  const stop = new AbortController();
+  const stopping = await connectCaller(t, { env: app.env, stop: stop.signal });
+  const answer = stopping.callTool({ name: 'agentify_query', arguments: { prompt: 'Hello' } });
+  await checked.promise;
+  stop.abort();
+  assert.equal((await answer).isError, true);
+  release.resolve();
+  // The query would have gone out before this later call is answered.
+  await (await connectCaller(t, { env: app.env })).callTool({ name: 'agentify_tabs', arguments: {} });
+  assert.deepEqual(app.requests.map((request) => request.path), ['/tabs']);
+});
+
+test('a refused token is reported as that, not as a missing answer or list', async (t) => {
+  const app = await startApp(t, { token: 'refused', reply: async () => ({ status: 401, body: { error: 'unauthorized' } }) });
+  const client = await connectCaller(t, { env: app.env });
+  for (const [name, input] of [['agentify_get_run', { runId: 'r1', answerOnly: true }], ['agentify_list_runs', {}]]) {
+    const result = await client.callTool({ name, arguments: input });
+    assert.deepEqual(result, { content: [{ type: 'text', text: 'unauthorized' }], isError: true }, name);
+  }
 });
 
 test('detached queries started in the same millisecond get tabs of their own', async (t) => {
