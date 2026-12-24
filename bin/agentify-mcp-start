@@ -47,6 +47,7 @@ use constant LONGEST_LOG => 1_000_000;
 $SIG{CHLD} = 'DEFAULT';    # the connector ignores it, and this script waits for its children
 $SIG{PIPE} = 'IGNORE';
 $SIG{TTOU} = 'IGNORE';     # in a process group of its own, writing to some terminals would stop it
+$SIG{__WARN__} = sub { complain($_[0]) };    # one that nobody reads must not keep this script here
 my $client_umask = umask 0077;
 binmode $_ for *STDIN, *STDOUT;
 
@@ -474,11 +475,12 @@ sub refuse {
   exit 0;
 }
 
-# To stderr, last, and only if it is read: a full pipe would keep this script here.
+# To stderr, and only as much as it takes at once: a full pipe would keep this
+# script here. One that select calls writable has room for 512 bytes.
 sub complain {
   my $can_write = '';
   vec($can_write, 2, 1) = 1;
-  syswrite STDERR, "agentify-mcp: $_[0]\n" if select(undef, $can_write, undef, 0) > 0;
+  syswrite STDERR, "agentify-mcp: $_[0]\n", 512 if select(undef, $can_write, undef, 0) > 0;
 }
 
 # Answers the client in the server's place. It leaves once the client has said

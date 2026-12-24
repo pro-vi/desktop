@@ -21,6 +21,15 @@ async function replyInFile(p, s, args = {}) {
   return { id, other, file: path.join(p.folder, file) };
 }
 
+// A pipe that nobody reads, filled to the last byte.
+function fullPipe(p) {
+  const pipe = path.join(p.top, 'full');
+  execFileSync('mkfifo', [pipe]);
+  const fill = fs.openSync(pipe, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
+  assert.throws(() => { for (;;) fs.writeSync(fill, 'x'); }, { code: 'EAGAIN' });
+  return fs.openSync(pipe, 'r+');
+}
+
 export const connectorChecks = [
   // --- replies in files ---
   check('a reply in a file arrives although the server died and another started', {
@@ -215,11 +224,7 @@ export const connectorChecks = [
       ['the connector has warnings on', [[CONNECTOR, '#!/usr/bin/perl\n', '#!/usr/bin/perl -w\n']], /waited for the connector to end/]
     ]
   }, async (p) => {
-    const pipe = path.join(p.top, 'full');
-    execFileSync('mkfifo', [pipe]);
-    const fill = fs.openSync(pipe, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
-    assert.throws(() => { for (;;) fs.writeSync(fill, 'x'); }, { code: 'EAGAIN' });
-    const s = p.session({ stdio: ['pipe', 'pipe', fs.openSync(pipe, 'r+')], env: NO_NODE });
+    const s = p.session({ stdio: ['pipe', 'pipe', fullPipe(p)], env: NO_NODE });
     assert.match(await s.result(s.call('length')), /no Node\.js/);
     fs.rmSync(p.path(START));
     // The first start script leaves only when its client has been quiet.
@@ -229,6 +234,14 @@ export const connectorChecks = [
       return s.code !== undefined;
     });
     assert.notEqual(s.code, 0);
+  }),
+
+  check('a warning in the start script does not hold it up when nobody reads stderr', {
+    patches: [[START, 'setpgrp(0, 0);\n', "setpgrp(0, 0);\nwarn 'planted';\n"]],
+    defects: [['it goes to stderr like any other', [[START, "$SIG{__WARN__} = sub { complain($_[0]) };\n", '']], /waited for the reply/]]
+  }, async (p) => {
+    const s = await p.connect({ stdio: ['pipe', 'pipe', fullPipe(p)] });
+    await s.status();
   })
 ];
 
