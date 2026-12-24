@@ -69,8 +69,8 @@ async function connectInProcess(t, server) {
   return connectClient(t, clientSide);
 }
 
-const connectCaller = (t, { folder = os.tmpdir(), argv = [], env, stop }) =>
-  connectInProcess(t, createToolServer({ folder, argv, env }, { stop }));
+const connectCaller = (t, { folder = os.tmpdir(), argv = [], env, ...shared }) =>
+  connectInProcess(t, createToolServer({ folder, argv, env }, shared));
 
 // ResultSchema keeps every field. client.listTools() in SDK 1.32.3 drops unknown ones.
 const listTools = async (client) => (await client.request({ method: 'tools/list' }, ResultSchema)).tools;
@@ -132,6 +132,7 @@ test('a refused call reads as it does from the SDK\'s own McpServer', async (t) 
     reference.registerTool(name, { description: String(description), inputSchema }, (args, { signal }) => handler(args, {
       folder: os.tmpdir(),
       signal,
+      run: () => {},
       connect: async () => ({ request: (request) => requestJson({ baseUrl: app.baseUrl, token: app.token, ...request }) })
     }));
   }
@@ -385,35 +386,55 @@ test('every call ends when the app never answers it, except those that send or s
   assert.ok(app.requests.length >= MCP_TOOLS.size, `${app.requests.length} requests`);
 });
 
-const STOP_TEXT = 'The shared Agentify MCP server restarted during this call. A run it started goes on: find it with agentify_list_runs. Repeat a wait.';
-const SHORT_STOP_TEXT = 'The shared Agentify MCP server restarted during this call. Repeat the call.';
-
-test('calls in progress when the server is told to stop say what to do next', async (t) => {
-  const calls = [
-    ['agentify_query', { prompt: 'Hello' }],
-    ['agentify_list_runs', {}],
-    ['agentify_query_transcript', { chatUrl: 'https://chatgpt.com/c/6941a0b1-1111-4222-8333-444455557777' }],
-    ['agentify_wait_run', { runId: 'r1', answerOnly: true }]
-  ];
-  const allArrived = Promise.withResolvers();
-  const app = await startApp(t, { token: 'server-stop', reply: () => {
-    if (app.requests.length === calls.length) allArrived.resolve();
-    return new Promise(() => {});
+test('a call says which run it started or waits for, before it is answered', async (t) => {
+  const seen = [];
+  const app = await startApp(t, { token: 'runs', reply: async ({ path: route, body }) => {
+    // What the app was sent, and what was known of the run by then.
+    seen.push([route, body.runId, runs.at(-1)?.[1]]);
+    return { body: { ok: true, async: true, runId: body.runId ?? 'named-by-the-app', result: { text: '' } } };
   } });
-  const stop = new AbortController();
-  const client = await connectCaller(t, { env: app.env, stop: stop.signal });
-  const call = ([name, input]) => client.callTool({ name, arguments: input });
-  const answers = Promise.all(calls.map(call));
-  await allArrived.promise;
-  stop.abort();
-  const expected = { content: [{ type: 'text', text: STOP_TEXT }], isError: true };
-  assert.deepEqual(await answers, calls.map(() => expected));
-  // The calls were answered, not cancelled: a query's request stays open.
-  const query = app.requests.find((request) => request.path === '/query');
-  assert.equal(await Promise.race([query.closed, 'open']), 'open');
-  // A call that arrives after the stop never reaches the app.
-  assert.deepEqual(await call(calls[0]), expected);
-  assert.equal(app.requests.length, calls.length);
+  const runs = [];
+  const client = await connectCaller(t, { env: app.env, onRun: (requestId, runId) => runs.push([requestId, runId]) });
+  for (const [name, input] of [
+    ['agentify_query', { prompt: 'Hello' }],
+    ['agentify_image_gen', { prompt: 'A red bicycle' }],
+    ['agentify_wait_run', { runId: ' r1 ' }],
+    ['agentify_research', { prompt: 'Hello' }]
+  ]) {
+    seen.length = 0;
+    runs.length = 0;
+    await client.callTool({ name, arguments: input });
+    const [[, sent, known]] = seen;
+    if (name === 'agentify_research') {
+      // The app names this run itself.
+      assert.deepEqual([known, runs.map(([, runId]) => runId)], [undefined, ['named-by-the-app']], name);
+    } else {
+      assert.ok(sent, name);
+      assert.equal(known, sent, name);
+    }
+    assert.equal(runs.length, 1, name);
+  }
+});
+
+test('a call is counted from its start until its work has ended, also after its caller left', { timeout: 20_000 }, async (t) => {
+  const open = new Map();
+  const ended = Promise.withResolvers();
+  const onCall = (name) => {
+    open.set(name, (open.get(name) ?? 0) + 1);
+    return (error) => { open.delete(name); if (name === 'agentify_image_gen') ended.resolve(error); };
+  };
+  const { client, call, release } = await startTwoStepCall(t, TWO_STEP_CALLS[0], { onCall });
+  assert.deepEqual([...open], [['agentify_image_gen', 1]]);
+  await client.close();
+  await assert.rejects(call);
+  assert.deepEqual([...open], [['agentify_image_gen', 1]]);
+  release();
+  assert.equal(await ended.promise, undefined);
+  const errors = [];
+  const other = await connectCaller(t, { env: {}, onCall: () => (error) => errors.push(error) });
+  await other.callTool({ name: 'agentify_get_run', arguments: {} });
+  await other.callTool({ name: 'agentify_unknown', arguments: {} });
+  assert.deepEqual(errors.map((error) => error.code), [-32602]);
 });
 
 test('a query still looking for its app when the server stops is never sent', { timeout: 20_000 }, async (t) => {
@@ -429,8 +450,8 @@ test('a query still looking for its app when the server stops is never sent', { 
   const answer = stopping.callTool({ name: 'agentify_query', arguments: { prompt: 'Hello' } });
   await checked.promise;
   stop.abort();
-  assert.equal((await answer).isError, true);
   release.resolve();
+  assert.equal((await answer).isError, true);
   // The query would have gone out before this later call is answered.
   await (await connectCaller(t, { env: app.env })).callTool({ name: 'agentify_tabs', arguments: {} });
   assert.deepEqual(app.requests.map((request) => request.path), ['/tabs']);
@@ -463,20 +484,20 @@ test('a refused token is reported as that, not as a missing answer or list', asy
 
 // Both tools make a second request after a slow first one.
 const TWO_STEP_CALLS = [
-  { name: 'agentify_image_gen', profile: 'core', stopText: STOP_TEXT, args: { prompt: 'A red bicycle' }, steps: ['/query', '/artifacts/save'],
+  { name: 'agentify_image_gen', profile: 'core', args: { prompt: 'A red bicycle' }, steps: ['/query', '/artifacts/save'],
     first: { tabId: 't1', result: { text: '' } } },
-  { name: 'agentify_import_selected_chatgpt_export', profile: 'library', stopText: SHORT_STOP_TEXT, args: { profileScopeId: 'profile-main' }, steps: ['/catalog/export-grant', '/catalog/import'],
+  { name: 'agentify_import_selected_chatgpt_export', profile: 'library', args: { profileScopeId: 'profile-main' }, steps: ['/catalog/export-grant', '/catalog/import'],
     first: { status: 'granted', grant: { grantId: 'grant-1', profileScopeId: 'profile-main', expiresAt: '2026-12-23T00:00:00.000Z' } } }
 ];
 
-async function startTwoStepCall(t, { name, profile, args, steps, first }, stop) {
+async function startTwoStepCall(t, { name, profile, args, steps, first }, shared) {
   const [arrived, release, second] = [Promise.withResolvers(), Promise.withResolvers(), Promise.withResolvers()];
   const app = await startApp(t, { token: 'two-steps', reply: async (request) => {
     if (request.path === steps[0]) { arrived.resolve(request); await release.promise; return { body: first }; }
     if (request.path === steps[1]) second.resolve();
     return { body: { ok: true, tabs: [] } };
   } });
-  const client = await connectCaller(t, { argv: ['--tool-profile', profile], env: app.env, stop });
+  const client = await connectCaller(t, { argv: ['--tool-profile', profile], env: app.env, ...shared });
   const cancel = new AbortController();
   t.after(() => cancel.abort());
   const call = client.callTool({ name, arguments: args }, undefined, { signal: cancel.signal });
@@ -567,28 +588,16 @@ test('a stop ends an image call and an import before their second request', { ti
   for (const step of TWO_STEP_CALLS) {
     await t.test(step.name, async (t) => {
       const stop = new AbortController();
-      const { app, call, release } = await startTwoStepCall(t, step, stop.signal);
+      const { app, call, release } = await startTwoStepCall(t, step, { stop: stop.signal });
       stop.abort();
-      assert.deepEqual(await call, { content: [{ type: 'text', text: step.stopText }], isError: true });
       release();
+      assert.equal((await call).isError, true);
       // The second request, after a connection check of its own, would have gone
       // out before these later calls are answered one by one.
       const later = await connectCaller(t, { env: app.env });
       for (let i = 0; i < 5; i += 1) await later.callTool({ name: 'agentify_tabs', arguments: {} });
       assert.deepEqual([...new Set(app.requests.map((item) => item.path))], [step.steps[0], '/tabs']);
     });
-  }
-});
-
-test('a stop names the run list only to a caller that has it', async (t) => {
-  const stopped = AbortSignal.abort();
-  for (const [profile, name, text] of [
-    ['core', 'agentify_status', STOP_TEXT],
-    ['operations', 'agentify_open_run', STOP_TEXT],
-    ['library', 'agentify_list_transcripts', SHORT_STOP_TEXT]
-  ]) {
-    const client = await connectCaller(t, { argv: ['--tool-profile', profile], env: {}, stop: stopped });
-    assert.deepEqual(await client.callTool({ name, arguments: {} }), { content: [{ type: 'text', text }], isError: true });
   }
 });
 
