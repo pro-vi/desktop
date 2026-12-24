@@ -261,6 +261,90 @@ test('mcp-lib: a failed launcher is not repeatedly respawned', async (t) => {
   assert.equal(spawned, 1);
 });
 
+// State folders with a token and no app. start(dir) asks for the folder's app.
+// That app answers from serve(dir) until stop(dir), and its launcher never ends.
+async function appFolders(t, count) {
+  const dirs = [];
+  const launches = [];
+  const ended = new AbortController();
+  t.after(() => ended.abort());
+  for (let i = 0; i < count; i += 1) {
+    const dir = await tempDir();
+    t.after(() => fs.rm(dir, { recursive: true, force: true }));
+    await fs.writeFile(path.join(dir, 'token.txt'), 't\n');
+    dirs.push(dir);
+  }
+  return {
+    dirs,
+    launches,
+    serve: (dir) => writeState({ port: 1, serverId: 'sid-new' }, dir),
+    stop: (dir) => writeState({ port: 1, serverId: 'sid-ended' }, dir),
+    start: (stateDir, options) => ensureDesktopRunning({
+      stateDir,
+      signal: ended.signal,
+      fetchImpl: makeFetch({ getServerId: () => 'sid-new' }),
+      spawnImpl: (_command, _args, { env }) => {
+        const launcher = { exitCode: null, signalCode: null, unref() {} };
+        launches.push({ dir: env.AGENTIFY_DESKTOP_STATE_DIR, launcher });
+        return launcher;
+      },
+      ...options
+    })
+  };
+}
+
+const until = async (condition) => {
+  while (!condition()) await new Promise((resolve) => setTimeout(resolve, 5));
+};
+
+test('mcp-lib: calls that wait for the same app share one launch, and each folder has its own', { timeout: 20_000 }, async (t) => {
+  const { dirs: [dir, other], launches, serve, start } = await appFolders(t, 2);
+  const calls = Promise.all([start(dir), start(dir), start(dir), start(other)]);
+  calls.catch(() => {});
+  await until(() => launches.length >= 2);
+  // Long enough for each call to look again, and to launch again if it would.
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  assert.deepEqual(launches.map((launch) => launch.dir).sort(), [dir, other].sort());
+  // The app met another one on its folder and ended, so one more start is due.
+  launches.find((launch) => launch.dir === dir).launcher.exitCode = 0;
+  await until(() => launches.length >= 3);
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  assert.deepEqual(launches.slice(2).map((launch) => launch.dir), [dir]);
+  await Promise.all([serve(dir), serve(other)]);
+  assert.deepEqual((await calls).map((conn) => conn.serverId), Array(4).fill('sid-new'));
+});
+
+test('mcp-lib: a launch that brought no app in time does not keep the next call from starting one', { timeout: 20_000 }, async (t) => {
+  const { dirs: [dir], launches, start } = await appFolders(t, 1);
+  await assert.rejects(start(dir, { timeoutMs: 400 }), { message: 'desktop_start_timeout' });
+  assert.equal(launches.length, 1);
+  // Also when the clock was set back since.
+  const now = Date.now;
+  t.mock.method(Date, 'now', () => now() - 3_600_000);
+  await assert.rejects(start(dir, { timeoutMs: 400 }), { message: 'desktop_start_timeout' });
+  assert.equal(launches.length, 2);
+  // Nor does one whose caller left before that.
+  const left = new AbortController();
+  const call = start(dir, { timeoutMs: 1000, signal: left.signal });
+  await until(() => launches.length === 3);
+  left.abort();
+  await assert.rejects(call, { name: 'AbortError' });
+  await assert.rejects(start(dir, { timeoutMs: 1500 }), { message: 'desktop_start_timeout' });
+  assert.equal(launches.length, 4);
+});
+
+test('mcp-lib: an app that no longer answers is started again, also while its process is still there', { timeout: 20_000 }, async (t) => {
+  const { dirs: [dir], launches, serve, stop, start } = await appFolders(t, 1);
+  for (const count of [1, 2]) {
+    const call = start(dir);
+    call.catch(() => {});
+    await until(() => launches.length === count);
+    await serve(dir);
+    await call;
+    await stop(dir);
+  }
+});
+
 test('mcp-lib: a stale PID belonging to another process does not block startup', async (t) => {
   const dir = await tempDir();
   t.after(() => fs.rm(dir, { recursive: true, force: true }));

@@ -153,6 +153,18 @@ function appEnvironment(env) {
   return { ...Object.fromEntries(shared), ...env };
 }
 
+// The last start this process made for each state folder whose app has not answered
+// yet. Several calls can wait for one app, and beside a start in progress a second
+// one normally only ends again, so they share it. An app that failed to start runs
+// on until someone closes its error box, so a start is shared only until the limit
+// of the call that made it.
+const starts = new Map();
+
+function isStarting(stateDir) {
+  const { launcher, limit } = starts.get(stateDir) ?? {};
+  return launcher?.exitCode === null && launcher.signalCode === null && !limit.aborted;
+}
+
 export async function ensureDesktopRunning({
   stateDir,
   env = process.env,
@@ -171,7 +183,9 @@ export async function ensureDesktopRunning({
   const findApp = async () => {
     const conn = await loadConnection({ stateDir, env });
     const found = conn && await isRecordedApp({ conn, fetchImpl, signal }).catch(() => false);
-    return found && !signal.aborted ? conn : null;
+    if (!found || signal.aborted) return null;
+    starts.delete(stateDir);
+    return conn;
   };
   const running = await findApp();
   if (running) return running;
@@ -191,9 +205,10 @@ export async function ensureDesktopRunning({
     callerSignal?.throwIfAborted();
     if (launchError) throw launchError;
     if (signal.aborted || Date.now() >= deadline) break;
-    // Lock denial exits normally. Retry after that launcher exits, since
-    // shutdown can close HTTP before Electron releases its instance lock.
-    if (!spawned || launcher?.exitCode === 0) {
+    // An app that finds another one on its folder exits normally. Retry after
+    // that launcher exits, since an app that ends closes HTTP before it lets go
+    // of the folder.
+    if ((!spawned || launcher?.exitCode === 0) && !isStarting(stateDir)) {
       launcher = spawnImpl(launch.command, [...launch.argsPrefix, entry], {
         detached: true,
         stdio: 'ignore',
@@ -205,6 +220,7 @@ export async function ensureDesktopRunning({
         shell: launch.shell
       });
       spawned = true;
+      starts.set(stateDir, { launcher, limit: startup });
       launcher?.once?.('error', (error) => { launchError = error; });
       launcher?.unref?.();
     }
