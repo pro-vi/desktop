@@ -131,7 +131,7 @@ The server gives the SDK a transport of its own for each connection, in `mcp-con
 
 ### C3. Finding the app
 - The check is `state.json`, the token, then `GET /health`. It passes only when the reply is 200, `ok` is `true`, and its `serverId` equals a non-empty `serverId` in `state.json`. Nothing carrying the token is sent before that. It touches no page.
-- Starting the app does not change: each caller that finds it down starts it, and Electron's single-instance lock keeps one.
+- A caller that finds the app down starts it. Calls of one server that wait for the same app share one start. When several servers start it at once, the first app claims the state folder (`claimFolder` in `state.mjs`), and the others end. Electron's own lock is not enough for that: before 2026-12-24, when the app relied on it alone, two apps could stay on one folder.
 - A request waits for the app's reply as long as its own limit allows. It has no 300-second limit: use `node:http` instead of `fetch`.
 
 ### C4. How a call ends
@@ -276,7 +276,7 @@ U2 comes first, then U1, U3, U4. **U2 and U1 are needed whichever way sessions r
 - **Verification & Proven through:** a bare client that keeps every line it gets, for the table; the SDK's stdio client with `bin/agentify-mcp` as its command, for S1 and S2; stub apps on their own state folders; a short `AGENTIFY_MCP_DIR` per test. Fill a socket until it is full rather than by a fixed amount: it holds 1 MB on the machine of the trial and about 0.2 MB on Linux. Where replies must pile up, let every call be taken before the first reply is ready.
 - **In the build, not in the trial:** `folder` fails when it is unknown (C2); the run ID comes from the four handlers; the log keeps to C4 (the trial writes folders and options to a file of its own), and a server whose log cannot be written goes on.
 - **Verify at contact:** the CI machine has `/usr/bin/perl` with `JSON::PP` → run `perl -MJSON::PP -e 1` there → install the full `perl` package. No test may skip because Perl is missing. Every tool in every profile answers `tools/list` and `initialize` without waiting for the app → read their handlers → a request that waits holds up the messages behind it.
-- **Runtime evidence:** executed in the trial on 2026-12-23 and 24: every row of the table, both ways, on macOS 26.7.1; the left column on Debian 12 too; all three clients; 270 sessions (ADR 0023). Not executed: the real app started by the shared server, and a connector that runs for days.
+- **Runtime evidence:** executed in the trial on 2026-12-23 and 24: every row of the table, both ways, on macOS 26.7.1; the left column on Debian 12 too; all three clients; 270 sessions (ADR 0023). The shared server also started the real app on 2026-12-24, on stand-in pages and not signed in. Not executed: a connector that runs for days.
 - **Checkpoint:** `auto — tests/mcp-shared-server.test.mjs and tests/mcp-connector.test.mjs`
 
 ### U4. Document how to use it
@@ -340,7 +340,7 @@ U2 comes first, then U1, U3, U4. **U2 and U1 are needed whichever way sessions r
 | Pass the lock file to the server | the system frees it however the server ends; Node need not know how to lock | a process ID file with a staleness rule |
 | The folder is named after the checkout | a session in a development worktree must not serve everyone | one folder, with a rule to override it by hand |
 | No limit on how long a server may leave a message untaken | see "The shared server hangs" under Risks | a time limit in the connector |
-| No shared app start among callers | keeps callers independent; today's lock already leaves one app | one start per app, shared and cancellable |
+| The callers of one app share its start (2026-12-24; at first each made its own) | eight sessions made 8 to 16 starts at each restart, and all but one could only end again | a start for each caller; a start that a cancelled call ends |
 | No repeat after a rotated token | each call reads the token afresh; a wait across a rotation fails today too | a repeat in every request |
 
 ## Build Execution Contract
