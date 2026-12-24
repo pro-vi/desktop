@@ -106,6 +106,11 @@ function isAllowedBlankAuthPopup({
   const frame = String(frameName || '').trim().toLowerCase();
   if (!['auth', 'signin', 'login'].some((word) => frame.includes(word))) return false;
 
+  return mayOpenBlankSignInPopup(openerUrl);
+}
+
+// Whether a page at this address belongs to a supported or sign-in site.
+export function mayOpenBlankSignInPopup(openerUrl) {
   let openerHost = '';
   try {
     openerHost = normalizeHostname(new URL(String(openerUrl || '')).hostname);

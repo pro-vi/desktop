@@ -4,7 +4,7 @@ import path from 'node:path';
 import electron from 'electron';
 import { rendererEvaluationError } from './browser-backend.mjs';
 import { captureNetworkJsonOverCdp } from './network-json-capture.mjs';
-import { shouldAllowPopup } from './popup-policy.mjs';
+import { mayOpenBlankSignInPopup, shouldAllowPopup } from './popup-policy.mjs';
 
 import {
   DEEP_RESEARCH_IFRAME_SELECTOR,
@@ -701,8 +701,15 @@ export class ElectronBrowserBackend {
   // A popup's own popups follow the same rule: Electron opens any address from a
   // window that has no open handler (39.8.10).
   #governPopups(win, { url = '', vendorId }) {
-    win.webContents.on('did-create-window', (childWin) => {
+    win.webContents.on('did-create-window', (childWin, details) => {
       if (!childWin || childWin.isDestroyed?.()) return;
+      // The open handler learns the address of the window's page and not of the
+      // frame that asked (Electron 39.8.10). The new window's opener is that
+      // frame, so a blank popup that a frame of an unlisted site opened is closed.
+      if (details?.url === 'about:blank' && !mayOpenBlankSignInPopup(childWin.webContents.opener?.origin)) {
+        childWin.destroy();
+        return;
+      }
       trackWindow(this.windows, childWin);
       this.#governPopups(childWin, { vendorId });
       try {

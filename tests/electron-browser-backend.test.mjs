@@ -323,6 +323,23 @@ test('electron-browser-backend: a blank sign-in popup needs a page of a supporte
   await backend.dispose();
 });
 
+test('electron-browser-backend: a blank popup that a frame of an unlisted site opened is closed', async () => {
+  const { backend, win } = await openAppWindow();
+  const openedBy = (opener, url = 'about:blank') => {
+    const popup = new MockBrowserWindow();
+    popup.webContents.opener = opener;
+    win.emitWebContents('did-create-window', popup, { url });
+    return popup;
+  };
+  assert.equal(openedBy({ origin: 'https://chatgpt.com' }).destroyed, false);
+  for (const opener of [{ origin: 'https://unlisted.example.net' }, { origin: 'null' }, null]) {
+    assert.equal(openedBy(opener).destroyed, true, JSON.stringify(opener));
+  }
+  // An address was checked before the window opened, whoever asked for it.
+  assert.equal(openedBy({ origin: 'https://unlisted.example.net' }, 'https://accounts.google.com/signin').destroyed, false);
+  await backend.dispose();
+});
+
 test('electron-browser-backend: turning the sign-in popup setting off closes them in windows already open', async () => {
   let allowed = true;
   const { backend, win } = await openAppWindow({ allowAuthPopups: () => allowed });
@@ -356,8 +373,8 @@ test('electron-browser-backend: a page is refused every permission but writing t
     return granted;
   };
   const checked = (permission) => win.permissionCheckHandler(win.webContents, permission, 'https://chatgpt.com/', {});
-  // The names in Electron 39.8.10's types, one its page asked for that they do
-  // not list (persistent-storage), and one that does not exist.
+  // The names in Electron 39.8.10's types, persistent-storage (a page asked for
+  // it there, though the types do not list it), and one that does not exist.
   for (const permission of [
     'media', 'display-capture', 'geolocation', 'notifications', 'clipboard-read', 'deprecated-sync-clipboard-read',
     'fullscreen', 'pointerLock', 'keyboardLock', 'openExternal', 'fileSystem', 'hid', 'serial', 'usb', 'midi',
@@ -372,12 +389,12 @@ test('electron-browser-backend: a page is refused every permission but writing t
   await backend.dispose();
 });
 
-test('electron-browser-backend: permissions are limited before the first page loads', async () => {
+test('electron-browser-backend: a window has its popup and permission rules before the first page loads', async () => {
   let limitedAtLoad = null;
   const backend = new ElectronBrowserBackend({
     BrowserWindowClass: class extends MockBrowserWindow {
       async loadURL() {
-        limitedAtLoad = !!this.permissionRequestHandler && !!this.permissionCheckHandler;
+        limitedAtLoad = !!this.permissionRequestHandler && !!this.permissionCheckHandler && !!this.windowOpenHandler;
       }
     }
   });
