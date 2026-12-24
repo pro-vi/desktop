@@ -23,16 +23,13 @@
     "dist": "electron-builder"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.26.0",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "commonmark": "^0.31.2",
     "zod": "^3.22.3"
   },
   "devDependencies": {
-    "electron": "^39.6.0",
-    "electron-builder": "^26.7.0"
-  },
-  "overrides": {
-    "hono": "^4.11.7"
+    "electron": "^39.8.10",
+    "electron-builder": "^26.18.1"
   },
   "build": {
     "appId": "com.agentify.desktop",
