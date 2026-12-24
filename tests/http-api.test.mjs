@@ -11606,6 +11606,31 @@ test('http-api: a run recorded as not_applicable is left alone by transcript pub
   });
 });
 
+test('http-api: an Instant answer from the fallback model succeeds and says so, and a Pro request it answers fails', async (t) => {
+  const { port } = await startContinuationHttp(t, {
+    resultMeta: {
+      responseModeEvidence: { source: 'response_metadata', conversationId: 'thread-123', providerMessageId: 'message-2', modelSlug: 'gpt-instant-fallback', resolvedModelSlug: 'gpt-instant-fallback' }
+    }
+  });
+  const ask = async (modeIntent) => await req({
+    port,
+    token: 'secret',
+    method: 'POST',
+    pth: '/query',
+    body: { liveSourceId: 'source-1', key: 'thread-key', chatUrl: 'https://chatgpt.com/c/thread-123', prompt: 'fallback check', modeIntent }
+  });
+
+  const instant = await ask('instant');
+  assert.equal(instant.res.status, 200, JSON.stringify(instant.data));
+  const run = await readFinishedRun(t, port, instant.data.runId);
+  assert.deepEqual([run.status, run.label, run.modeUsed, run.modelUsed], ['success', 'Response received (mode downgraded)', 'instant', 'gpt-instant-fallback']);
+  assert.deepEqual(run.degradedFrom, { model: { afterAnswer: 'gpt-instant-fallback', source: 'response_metadata' } });
+
+  const pro = await ask('extended-pro');
+  assert.equal(pro.res.status, 409);
+  assert.equal(pro.data.data.reason, 'mode_intent_downgrade_detected');
+});
+
 test('http-api: a blocking query refused on a limited account says so and names what is open', async (t) => {
   const { port } = await startContinuationHttp(t, {
     queryError: pickerError('account_limited', {

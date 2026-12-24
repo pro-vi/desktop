@@ -417,7 +417,8 @@ const errorOutcome = (error, op, failure) => {
 
 // Delivery and mode checks report on a saved answer, never fail
 // it; the label is the one line every read path shows, so it carries each
-// notice. A downgrade reaches a success only through a later mode recheck.
+// notice. Another mode than the requested one reaches a success only through a
+// later mode recheck; a fallback model marks one when it completes.
 export const successLabel = (answer) => {
   const warnings = answerWarnings(answer);
   const notices = [];

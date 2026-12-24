@@ -37,6 +37,8 @@ test('a model slug names the answer mode, and a generation alone is Instant', ()
     ['gpt-6-2', 'instant'],
     ['gpt-6', 'instant'],
     ['gpt-5.5', 'instant'],
+    ['gpt-instant-fallback', 'instant'],
+    ['gpt-pro-fallback', null],
     ['gpt-6-mini', null],
     ['gpt-4o', null],
     ['o3', null],

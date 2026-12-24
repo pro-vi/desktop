@@ -1,5 +1,7 @@
 import {
+  fallbackModelForEvidence,
   modeIntentForResponseModeEvidence,
+  modeShortfall,
   responseModeEvidenceForMessage
 } from '../chatgpt-response-mode.mjs';
 import { normalizeChatGptModeIntent } from '../chatgpt-mode-intent.mjs';
@@ -35,7 +37,8 @@ export const queryUsageForResult = ({ result, conversationUrl, modeIntent = null
   const responseModeEvidence = responseModeEvidenceForMessage(resultMeta.responseModeEvidence, { conversationUrl, providerMessageId: resultMeta.providerMessageId });
   const modeUsed = modeIntentForResponseModeEvidence(responseModeEvidence);
   const modelUsed = trimOrNull(
-    resultMeta.modelUsed ||
+    fallbackModelForEvidence(responseModeEvidence) ||
+      resultMeta.modelUsed ||
       resultMeta.actualModelIntent ||
       resultMeta.confirmedPicker?.model ||
       activeQuery?.pickerConfirmation?.model ||
@@ -43,9 +46,7 @@ export const queryUsageForResult = ({ result, conversationUrl, modeIntent = null
       (modelIntent ? modelProvenance?.requestedIntent || modelIntent : null)
   );
   const targetIntent = normalizeChatGptModeIntent(modeIntent, { fallback: null });
-  const degradedFrom = responseModeEvidence && targetIntent && modeUsed && modeUsed !== targetIntent
-    ? { modeIntent: targetIntent }
-    : null;
+  const degradedFrom = modeShortfall(targetIntent, responseModeEvidence);
   const modeVerification = responseModeEvidence && modeUsed ? 'observed' : resultMeta.modeVerification != null || resultMeta.responseModeEvidence != null ? 'unverified' : null;
   return {
     modeIntent: normalizeChatGptModeIntent(modeIntent, { fallback: null }),

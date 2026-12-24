@@ -2,18 +2,22 @@ import { locationFromConversationUrl } from './location.mjs';
 import { providerConversationIdFromOwnedLocation } from '../../conversation-identity.mjs';
 import {
   MODE_READ_LIMIT,
+  fallbackModelForEvidence,
   isRetryableModeReadFailure,
   modeIntentForResponseModeEvidence,
   modeReadFailureDetail,
+  modeShortfall,
   responseModeEvidenceForMessage,
   responseModeFromConversation
 } from '../../chatgpt-response-mode.mjs';
 
 export {
   MODE_READ_LIMIT,
+  fallbackModelForEvidence,
   isRetryableModeReadFailure,
   modeIntentForResponseModeEvidence,
   modeReadFailureDetail,
+  modeShortfall,
   responseModeEvidenceForMessage,
   responseModeFromConversation
 };

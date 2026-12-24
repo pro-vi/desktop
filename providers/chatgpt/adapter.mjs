@@ -41,7 +41,7 @@ import {
   projectChatGptBackendPages
 } from './backend-parser.mjs';
 import { downloadConversationArtifacts } from './artifacts.mjs';
-import { modeIntentForResponseModeEvidence } from './response-metadata.mjs';
+import { modeIntentForResponseModeEvidence, modeShortfall } from './response-metadata.mjs';
 
 function buildResearchMeta({ activated = false, error = null, tabId = null, conversationUrl = null, debug = null } = {}) {
   return {
@@ -303,10 +303,10 @@ async function readResponseMetadata(ctx, { pickerIntent, captured, conversationU
     }));
   }
   const modeUsed = modeIntentForResponseModeEvidence(responseModeEvidence);
-  const degradedFrom = requestedMode && modeUsed && modeUsed !== requestedMode ? { modeIntent: requestedMode } : null;
+  const degradedFrom = modeShortfall(requestedMode, responseModeEvidence);
   const modeVerification = ctx.vendorId === 'chatgpt' && !imageGeneration ? modeUsed ? 'observed' : 'unverified' : null;
   await ctx.emitProgress({
-    phase: degradedFrom ? 'mode_intent_mismatch' : modeUsed ? 'response_mode_verified' : 'response_mode_unverified',
+    phase: degradedFrom?.modeIntent ? 'mode_intent_mismatch' : modeUsed ? 'response_mode_verified' : 'response_mode_unverified',
     modeUsed,
     degradedFrom
   });

@@ -12,7 +12,7 @@ import {
   pickerError
 } from '../../picker-contract.mjs';
 import { clipText, sleep } from './page.mjs';
-import { modeIntentForResponseModeEvidence } from './response-metadata.mjs';
+import { fallbackModelForEvidence, modeIntentForResponseModeEvidence } from './response-metadata.mjs';
 
 export const CHATGPT_POWER_SLIDER_STEPS = Object.freeze([
   Object.freeze({ sliderIndex: 0, optionId: 'step-0', label: 'Instant', modelLabel: '6.2 Sol', effortToken: 'instant', impliedSurface: 'chat', supportsFast: false }),
@@ -1359,7 +1359,8 @@ export function buildChatGptPickerVerification({
   const isWorkSlug = Boolean(slug && /^gpt-\d+(?:[.-]\d+)*(?:-[a-z0-9]+)*-wm$/i.test(slug));
   const observedSurface = slug ? (slug.endsWith('-wm') ? 'work' : 'chat') : null;
 
-  const modelStatus = slug
+  const answeredByFallback = fallbackModelForEvidence(responseModeEvidence) && (requested.model || confirmedBeforeSend?.model);
+  const modelStatus = answeredByFallback ? 'mismatch' : slug
     ? (requested.model && !modelMatchesQuery(slug, requested.model) && !isUnpinnedModelLabel(requested.model)
         ? (slug.includes('astra') && normCompact(requested.model).includes('astra') ? 'observed'
           : slug.includes('6-2') && normCompact(requested.model).includes('62sol') ? 'observed'

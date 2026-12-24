@@ -4,6 +4,16 @@ import { MODE_READ_LIMIT, modeReadFailureDetail } from './run-recipient-contract
 
 export { MODE_READ_LIMIT, modeReadFailureDetail };
 
+const INSTANT_FALLBACK_SLUG = 'gpt-instant-fallback';
+
+// The fallback model that wrote an answer, or null when another model did. The
+// menu still showed GPT-6.2 Sol while it answered (2026-12-24 UTC), so the model
+// is read from the answer.
+export function fallbackModelForEvidence(evidence) {
+  const slug = evidence?.resolvedModelSlug || evidence?.modelSlug;
+  return slug === INSTANT_FALLBACK_SLUG ? slug : null;
+}
+
 // The mode an answer's model metadata names:
 // - a `-pro`, `-thinking` or `-instant` suffix after a numbered `gpt-`
 //   generation, or that generation alone (`gpt-6-2`, Instant on chatgpt.com as
@@ -13,11 +23,17 @@ export { MODE_READ_LIMIT, modeReadFailureDetail };
 //   `thinking_effort` metadata, because one `-wm` slug backs multiple slider
 //   levels (`ultra` = Pro, `standard` / `medium` = Medium/Thinking; Light and
 //   High stay unmapped so no unverified level claims a mode).
-// Any other slug, such as a fallback model's `gpt-6-mini`, names no mode.
-// Evidence: docs/probes/2026-12-04-instant-answer-model-slug.md and
-// docs/probes/2026-12-16-chatgpt-work-chat-and-anchors.md.
+// - the fallback model `gpt-instant-fallback`, which answered while the menu
+//   read Instant on an account inferred to be limited (2026-12-24 UTC). It is
+//   Instant as a level, so a Pro or Thinking request it answers is a mismatch;
+//   modeShortfall reports the model.
+// Any other slug, such as `gpt-6-mini`, names no mode.
+// Evidence: docs/probes/2026-12-04-instant-answer-model-slug.md,
+// docs/probes/2026-12-16-chatgpt-work-chat-and-anchors.md and
+// docs/probes/2026-12-23-chat-only-model-menu.md.
 export function modeIntentForResponseModelSlug(value, { thinkingEffort = null } = {}) {
   const slug = String(value || '');
+  if (slug === INSTANT_FALLBACK_SLUG) return 'instant';
   const match = /^gpt-\d+(?:[.-]\d+)*(?:-(pro|thinking|instant))?$/.exec(slug);
   if (match) {
     const [, suffix = 'instant'] = match;
@@ -38,6 +54,18 @@ export function modeIntentForResponseModeEvidence(evidence) {
     evidence.resolvedModelSlug || evidence.modelSlug,
     { thinkingEffort: evidence.thinkingEffort ?? null }
   );
+}
+
+// How an answer fell short of the mode it was asked for, as a run's
+// `degradedFrom`: another mode, or the requested mode from a fallback model
+// (which a mode recheck must name without a picker verification to read).
+// Null when it did not, or when no mode was asked for or read.
+export function modeShortfall(requestedMode, evidence) {
+  const modeUsed = modeIntentForResponseModeEvidence(evidence);
+  if (!requestedMode || !modeUsed) return null;
+  if (modeUsed !== requestedMode) return { modeIntent: requestedMode };
+  const fallbackModel = fallbackModelForEvidence(evidence);
+  return fallbackModel ? { model: { afterAnswer: fallbackModel, source: evidence.source } } : null;
 }
 
 // A read that failed for one of these reasons may succeed when made again: a

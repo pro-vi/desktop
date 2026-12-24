@@ -5765,6 +5765,7 @@ test('chatgpt-controller: response mode comes from its message metadata rather t
     { modelSlug: 'gpt-5-6-pro', expectedMode: 'extended-pro' },
     { modelSlug: 'gpt-6-thinking', expectedMode: 'thinking' },
     { modelSlug: 'gpt-6-2', expectedMode: 'instant' },
+    { modelSlug: 'gpt-instant-fallback', expectedMode: 'instant' },
     // A failure another read may cure is read again, up to three reads in all.
     { expectedReason: 'conversation_response_not_seen', expectedReads: 3, expectedFailures: Array(3).fill(failed('conversation_response_not_seen')) },
     { modelSlug: 'gpt-5-6-pro', expectedMode: 'extended-pro', firstReads: [{ unavailable: 'conversation_body_unreadable', detail: 'No resource with given identifier found' }], expectedReads: 2, expectedFailures: [failed('conversation_body_unreadable', 'No resource with given identifier found')] },

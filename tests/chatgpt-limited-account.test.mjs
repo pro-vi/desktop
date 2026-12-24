@@ -4,10 +4,12 @@ import assert from 'node:assert/strict';
 import { parsePickerRequest } from '../picker-contract.mjs';
 import {
   applyChatGptTwoViewPicker,
+  buildChatGptPickerVerification,
   discoverChatGptProviderOptions
 } from '../providers/chatgpt/picker.mjs';
 import { chatgptAdapter } from '../providers/chatgpt/adapter.mjs';
 import { ProviderCore } from '../provider-core.mjs';
+import { queryUsageForResult } from '../http/answer-mode.mjs';
 import { createRunOutcomes } from '../http/run-outcomes.mjs';
 import { createChatOnlyMenuPage, createLimitedAccountMenuPage, LIMITED_LEVELS } from './fixtures/chat-only-model-menu.mjs';
 
@@ -25,6 +27,21 @@ const refusal = async (page, request) => {
 const SHORT_LEVELS = { ...LIMITED_LEVELS, 'GPT-6.2 Sol': ['Instant', 'Medium'] };
 
 const { outcomeFromError } = createRunOutcomes({ runRecordForId: () => null });
+
+const conversationUrl = 'https://chatgpt.com/c/conversation';
+const fallbackEvidence = {
+  source: 'response_metadata',
+  conversationId: 'conversation',
+  providerMessageId: 'answer',
+  modelSlug: 'gpt-instant-fallback',
+  resolvedModelSlug: 'gpt-instant-fallback',
+  requestedModelSlug: 'gpt-instant-fallback'
+};
+const usageFor = (modeIntent, evidence = fallbackEvidence) => queryUsageForResult({
+  result: { meta: { providerMessageId: 'answer', responseModeEvidence: evidence, confirmedPicker: { model: 'GPT-6.2 Sol' } } },
+  conversationUrl,
+  modeIntent
+});
 
 test('the listed options name a limited account and hold no credits row', async () => {
   const page = createLimitedAccountMenuPage();
@@ -187,4 +204,30 @@ test('the credits row cannot be asked for as a model', async () => {
     assert.equal((await refusal(page, { modelIntent })).code, 'model_intent_unsupported');
     assert.equal(page.state.creditsClicks, 0);
   }
+});
+
+test('the fallback model answers as Instant and is shown to a caller who asked for Instant', () => {
+  const instant = usageFor('instant');
+  assert.deepEqual([instant.modeUsed, instant.modeVerification], ['instant', 'observed']);
+  assert.deepEqual(instant.degradedFrom, { model: { afterAnswer: 'gpt-instant-fallback', source: 'response_metadata' } });
+  assert.equal(instant.modelUsed, 'gpt-instant-fallback');
+
+  // A caller who asked for Pro got less than Pro, whatever the model.
+  assert.deepEqual(usageFor('extended-pro').degradedFrom, { modeIntent: 'extended-pro' });
+  // A caller who asked for no mode was owed none.
+  assert.equal(usageFor(null).degradedFrom, null);
+
+  const usual = usageFor('instant', { ...fallbackEvidence, modelSlug: 'gpt-6-2', resolvedModelSlug: 'gpt-6-2' });
+  assert.deepEqual([usual.modeUsed, usual.degradedFrom, usual.modelUsed], ['instant', null, 'GPT-6.2 Sol']);
+});
+
+test('the fallback model is a mismatch for the model the menu confirmed', () => {
+  const verify = (request, confirmedBeforeSend) => buildChatGptPickerVerification({
+    requested: parsePickerRequest(request), confirmedBeforeSend, responseModeEvidence: fallbackEvidence
+  });
+  const confirmed = { model: 'GPT-6.2 Sol', effort: 'Instant', surface: 'chat' };
+  const instant = verify({ modeIntent: 'instant' }, confirmed);
+  assert.deepEqual([instant.model.status, instant.effort.status, instant.surface.status], ['mismatch', 'observed', 'observed']);
+  assert.equal(verify({ modelIntent: 'Latest' }, { ...confirmed, model: 'Latest' }).model.status, 'mismatch');
+  assert.equal(verify({ modeIntent: 'none' }, null).model.status, 'observed');
 });
