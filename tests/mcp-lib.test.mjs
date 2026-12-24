@@ -18,8 +18,8 @@ async function tempDir() {
   return base;
 }
 
-function makeFetch({ getServerId, acceptToken = 't' }) {
-  return async (url, opts = {}) => {
+function makeFetch({ getServerId }) {
+  return async (url) => {
     const u = String(url);
     if (u.endsWith('/health')) {
       return {
@@ -27,17 +27,6 @@ function makeFetch({ getServerId, acceptToken = 't' }) {
         status: 200,
         async json() {
           return { ok: true, serverId: getServerId() };
-        }
-      };
-    }
-    if (u.endsWith('/status')) {
-      const hdr = String(opts?.headers?.authorization || '');
-      const okAuth = hdr === `Bearer ${acceptToken}`;
-      return {
-        ok: okAuth,
-        status: okAuth ? 200 : 401,
-        async json() {
-          return okAuth ? { ok: true, url: 'https://chatgpt.com/', tabs: [] } : { error: 'unauthorized' };
         }
       };
     }
@@ -81,7 +70,7 @@ test('mcp-lib: ensureDesktopRunning uses existing connection when serverId match
 
   const conn = await ensureDesktopRunning({
     stateDir: dir,
-    fetchImpl: makeFetch({ getServerId: () => 'sid-a', acceptToken: token }),
+    fetchImpl: makeFetch({ getServerId: () => 'sid-a' }),
     spawnImpl: () => {
       throw new Error('should_not_spawn');
     },
@@ -98,7 +87,7 @@ test('mcp-lib: ensureDesktopRunning spawns if serverId mismatches and then recov
   await writeState({ ok: true, port: 12345, serverId: 'sid-old' }, dir);
 
   let fetchServerId = 'sid-wrong';
-  const fetchImpl = makeFetch({ getServerId: () => fetchServerId, acceptToken: token });
+  const fetchImpl = makeFetch({ getServerId: () => fetchServerId });
 
   let spawned = 0;
   const spawnImpl = (_cmd, _args, opts) => {
@@ -129,7 +118,7 @@ test('mcp-lib: Windows spawn uses Node-hosted Electron CLI without shell', async
   let spawnShell = null;
   const conn = await ensureDesktopRunning({
     stateDir: dir,
-    fetchImpl: makeFetch({ getServerId: () => fetchServerId, acceptToken: token }),
+    fetchImpl: makeFetch({ getServerId: () => fetchServerId }),
     platform: 'win32',
     spawnImpl: (cmd, args, opts) => {
       spawnedCmd = cmd;
@@ -162,7 +151,7 @@ test('mcp-lib: ensureDesktopRunning resolves bundled electron relative to deskto
   let running = false;
   try {
     process.chdir(fakeCwd);
-    const fetchImpl = makeFetch({ getServerId: () => (running ? 'sid-new' : 'sid-missing'), acceptToken: token });
+    const fetchImpl = makeFetch({ getServerId: () => (running ? 'sid-new' : 'sid-missing') });
     const spawnImpl = (cmd, args, opts) => {
       spawnedCmd = cmd;
       spawnedArgs = args;

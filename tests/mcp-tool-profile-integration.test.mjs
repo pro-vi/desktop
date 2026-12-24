@@ -337,7 +337,6 @@ test('mcp conversation read returns artifact metadata without duplicating the co
   let requestBody = null;
   const api = http.createServer(async (req, res) => {
     if (req.url === '/health') return sendJson(res, { ok: true, serverId });
-    if (req.url === '/status') return sendJson(res, { ok: true, url: 'https://chatgpt.com/' });
     if (req.url === '/read-conversation') {
       requestBody = await readJsonBody(req);
       return sendJson(res, {
@@ -405,7 +404,6 @@ test('mcp incomplete conversation read is an error that names its saved file and
   const capturedText = 'CAPTURED_TURN_TEXT_MUST_STAY_IN_THE_FILE';
   const api = http.createServer(async (req, res) => {
     if (req.url === '/health') return sendJson(res, { ok: true, serverId });
-    if (req.url === '/status') return sendJson(res, { ok: true, url: 'https://chatgpt.com/' });
     if (req.url === '/read-conversation') {
       await readJsonBody(req);
       return sendJson(res, {
@@ -473,7 +471,6 @@ async function callReadConversationTool(t, payload) {
   const serverId = 'mcp-read-reason-server';
   const api = http.createServer(async (req, res) => {
     if (req.url === '/health') return sendJson(res, { ok: true, serverId });
-    if (req.url === '/status') return sendJson(res, { ok: true, url: 'https://chatgpt.com/' });
     if (req.url === '/read-conversation') {
       await readJsonBody(req);
       return sendJson(res, payload);
@@ -553,7 +550,6 @@ test('mcp retry passes a replacement mode intent to the app, and omits it when n
   const retryBodies = [];
   const api = http.createServer(async (req, res) => {
     if (req.url === '/health') return sendJson(res, { ok: true, serverId });
-    if (req.url === '/status') return sendJson(res, { ok: true, url: 'https://chatgpt.com/' });
     if (req.url === '/runs/retry') {
       retryBodies.push(await readJsonBody(req));
       return sendJson(res, { ok: true, async: true, runId: `retry-${retryBodies.length}` });
@@ -591,7 +587,6 @@ test('mcp page read keeps plain text and exposes resolved tab provenance', async
   const readPageBodies = [];
   const api = http.createServer(async (req, res) => {
     if (req.url === '/health') return sendJson(res, { ok: true, serverId });
-    if (req.url === '/status') return sendJson(res, { ok: true, url: 'https://chatgpt.com/' });
     if (req.url === '/read-page') {
       requestBody = await readJsonBody(req);
       readPageBodies.push(requestBody);
@@ -679,7 +674,6 @@ test('mcp wait timeout returns the latest diagnostic snapshot without mutating t
   let getCalls = 0;
   const api = http.createServer(async (req, res) => {
     if (req.url === '/health') return sendJson(res, { ok: true, serverId });
-    if (req.url === '/status') return sendJson(res, { ok: true, url: 'https://chatgpt.com/' });
     if (req.url === '/runs/wait') {
       waitCalls += 1;
       await readJsonBody(req);
@@ -751,7 +745,6 @@ test('mcp wait_run defaults to a bounded output preview and forwards explicit op
   };
   const api = http.createServer(async (req, res) => {
     if (req.url === '/health') return sendJson(res, { ok: true, serverId });
-    if (req.url === '/status') return sendJson(res, { ok: true, url: 'https://chatgpt.com/' });
     if (req.url === '/runs/wait') {
       const body = await readJsonBody(req);
       waitBodies.push(body);
@@ -825,7 +818,6 @@ test('mcp wait_run keeps diagnostics in the text only for non-success outcomes',
   };
   const api = http.createServer(async (req, res) => {
     if (req.url === '/health') return sendJson(res, { ok: true, serverId });
-    if (req.url === '/status') return sendJson(res, { ok: true, url: 'https://chatgpt.com/' });
     if (req.url === '/runs/wait') {
       await readJsonBody(req);
       return sendJson(res, { ok: true, run });
@@ -866,7 +858,6 @@ test('mcp query forwards an optional live continuation binding through real stdi
   const serverId = 'mcp-live-continuation-server';
   const api = http.createServer(async (req, res) => {
     if (req.url === '/health') return sendJson(res, { ok: true, serverId });
-    if (req.url === '/status') return sendJson(res, { ok: true, url: 'https://chatgpt.com/' });
     const body = req.method === 'POST' ? await readJsonBody(req) : undefined;
     requests.push({ method: req.method, path: req.url, authorization: req.headers.authorization, body });
     if (req.url === '/query') {
@@ -970,7 +961,6 @@ test('mcp sync query carries the response text exactly once', async (t) => {
   const serverId = 'mcp-single-copy-server';
   const api = http.createServer(async (req, res) => {
     if (req.url === '/health') return sendJson(res, { ok: true, serverId });
-    if (req.url === '/status') return sendJson(res, { ok: true, url: 'https://chatgpt.com/' });
     if (req.url === '/query') {
       await readJsonBody(req);
       return sendJson(res, {
@@ -1041,7 +1031,6 @@ test('mcp query states truncated files and capped limits in a text block', async
   };
   const api = http.createServer(async (req, res) => {
     if (req.url === '/health') return sendJson(res, { ok: true, serverId });
-    if (req.url === '/status') return sendJson(res, { ok: true, url: 'https://chatgpt.com/' });
     if (req.url === '/query') {
       const body = await readJsonBody(req);
       if (body.fireAndForget) {
@@ -1105,7 +1094,6 @@ test('mcp query and wait_run state an incomplete prompt delivery in text', async
   };
   const api = http.createServer(async (req, res) => {
     if (req.url === '/health') return sendJson(res, { ok: true, serverId });
-    if (req.url === '/status') return sendJson(res, { ok: true, url: 'https://chatgpt.com/' });
     if (req.url === '/query') {
       await readJsonBody(req);
       return sendJson(res, { ok: true, tabId: 'tab-delivery', runId: 'run-delivery', result: { text: 'answer', meta: { promptDelivery }, recovery: null } });
@@ -1156,7 +1144,6 @@ test('mcp query surfaces the stable live-continuation guard error through real s
   const serverId = 'mcp-live-continuation-error-server';
   const api = http.createServer(async (req, res) => {
     if (req.url === '/health') return sendJson(res, { ok: true, serverId });
-    if (req.url === '/status') return sendJson(res, { ok: true, url: 'https://chatgpt.com/' });
     const body = req.method === 'POST' ? await readJsonBody(req) : undefined;
     requests.push({ method: req.method, path: req.url, authorization: req.headers.authorization, body });
     if (req.url === '/query') {
@@ -1211,7 +1198,6 @@ test('mcp query reports where prompt staging went wrong through real stdio', asy
   const promptStaging = { expectedChars: 6578, stagedChars: 6578, firstDifference: { at: 812, line: 3 } };
   const api = http.createServer(async (req, res) => {
     if (req.url === '/health') return sendJson(res, { ok: true, serverId });
-    if (req.url === '/status') return sendJson(res, { ok: true, url: 'https://chatgpt.com/' });
     if (req.url === '/query') {
       await readJsonBody(req);
       return sendJsonStatus(res, 409, { error: 'prompt_staging_failed', detail, promptStaging, data: { ...promptStaging, firstDifference: { at: 812, line: 3, expected: ' Second line' } } });
@@ -1342,7 +1328,6 @@ test('mcp catalog tools forward authenticated HTTP through the real stdio server
   const serverId = 'mcp-catalog-test-server';
   const api = http.createServer(async (req, res) => {
     if (req.url === '/health') return sendJson(res, { ok: true, serverId });
-    if (req.url === '/status') return sendJson(res, { ok: true, url: 'https://chatgpt.com/' });
     const body = req.method === 'POST' ? await readJsonBody(req) : undefined;
     requests.push({ method: req.method, path: req.url, authorization: req.headers.authorization, body });
     if (req.url === '/catalog/export-grant') {
@@ -1501,7 +1486,6 @@ test('mcp catalog tools fail closed and redact malformed or private HTTP respons
   const serverId = 'mcp-catalog-redaction-server';
   const api = http.createServer(async (req, res) => {
     if (req.url === '/health') return sendJson(res, { ok: true, serverId });
-    if (req.url === '/status') return sendJson(res, { ok: true, url: 'https://chatgpt.com/' });
     const body = req.method === 'POST' ? await readJsonBody(req) : {};
     if (req.url === '/catalog/export-grant') {
       return sendJson(res, { ...exportGrantFixture(), archivePath: '/Users/private/export.zip' });
@@ -1632,7 +1616,6 @@ test('mcp transcript tools forward authenticated HTTP and return only safe metad
   const serverId = 'mcp-transcript-test-server';
   const api = http.createServer(async (req, res) => {
     if (req.url === '/health') return sendJson(res, { ok: true, serverId });
-    if (req.url === '/status') return sendJson(res, { ok: true, url: 'https://chatgpt.com/' });
     const body = req.method === 'POST' ? await readJsonBody(req) : undefined;
     requests.push({ method: req.method, path: req.url, authorization: req.headers.authorization, body });
     if (req.url === '/transcripts/track') return sendJson(res, transcriptSourceFixture());
@@ -1807,7 +1790,6 @@ test('mcp transcript tools fail closed and redact malformed or private HTTP resp
   const privateResponseMarker = 'PRIVATE_MCP_RESPONSE_MARKER';
   const api = http.createServer(async (req, res) => {
     if (req.url === '/health') return sendJson(res, { ok: true, serverId });
-    if (req.url === '/status') return sendJson(res, { ok: true, url: 'https://chatgpt.com/' });
     const body = req.method === 'POST' ? await readJsonBody(req) : {};
     if (req.url === '/transcripts/sync' && body.sourceId === 'malformed-200') {
       return sendJson(res, { status: 'complete', transcript: 'PRIVATE TRANSCRIPT BODY' });
@@ -1942,13 +1924,8 @@ test('mcp image generation resolves and forwards reference attachments', async (
   const serverId = 'mcp-image-test-server';
   const api = http.createServer(async (req, res) => {
     if (req.url === '/health') {
-      requests.push({ method: req.method, path: req.url });
-      sendJson(res, { ok: true, serverId });
-      return;
-    }
-    if (req.url === '/status') {
       requests.push({ method: req.method, path: req.url, authorization: req.headers.authorization });
-      sendJson(res, { ok: true, url: 'https://chatgpt.com/' });
+      sendJson(res, { ok: true, serverId });
       return;
     }
     if (req.method === 'POST' && (req.url === '/query' || req.url === '/artifacts/save')) {
@@ -2005,15 +1982,15 @@ test('mcp image generation resolves and forwards reference attachments', async (
   }
 
   assert.deepEqual(requests.map((request) => request.path), [
-    '/health', '/status', '/query', '/artifacts/save',
-    '/health', '/status', '/query', '/artifacts/save'
+    '/health', '/query', '/artifacts/save',
+    '/health', '/query', '/artifacts/save'
   ]);
-  const statusRequest = requests.find((request) => request.path === '/status');
+  const healthRequest = requests.find((request) => request.path === '/health');
   const queryRequests = requests.filter((request) => request.path === '/query');
   const saveRequests = requests.filter((request) => request.path === '/artifacts/save');
   const queryRequest = queryRequests[0];
   const saveRequest = saveRequests[0];
-  assert.equal(statusRequest?.authorization, `Bearer ${token}`);
+  assert.equal(healthRequest?.authorization, undefined);
   assert.equal(queryRequest?.authorization, `Bearer ${token}`);
   assert.equal(queryRequest?.body?.source, 'mcp');
   assert.equal(queryRequest?.body?.imageGeneration, true);
@@ -2040,11 +2017,6 @@ test('mcp image generation on Gemini returns the images its run saved and calls 
     if (req.url === '/health') {
       requests.push({ path: req.url });
       sendJson(res, { ok: true, serverId });
-      return;
-    }
-    if (req.url === '/status') {
-      requests.push({ path: req.url });
-      sendJson(res, { ok: true, url: 'https://gemini.google.com/app' });
       return;
     }
     if (req.method === 'POST' && req.url === '/query') {
@@ -2083,7 +2055,7 @@ test('mcp image generation on Gemini returns the images its run saved and calls 
   } finally {
     await client.close();
   }
-  assert.deepEqual(requests.map((request) => request.path), ['/health', '/status', '/query']);
+  assert.deepEqual(requests.map((request) => request.path), ['/health', '/query']);
   const queryBody = requests.find((request) => request.path === '/query').body;
   assert.equal(queryBody.model, 'gemini');
   assert.equal(queryBody.imageGeneration, true);
@@ -2114,7 +2086,6 @@ test('mcp query names its run id when the connection ends before the response', 
   let queryBody = null;
   const api = http.createServer(async (req, res) => {
     if (req.url === '/health') return sendJson(res, { ok: true, serverId });
-    if (req.url === '/status') return sendJson(res, { ok: true, url: 'https://chatgpt.com/' });
     if (req.url === '/query') {
       queryBody = await readJsonBody(req);
       // The run carries on in the app; only this request's connection ends.
@@ -2345,7 +2316,6 @@ test('mcp agentify_wait_run aborts its /runs/wait request when the caller cancel
   // cancel that reaches the HTTP request closes it.
   const api = http.createServer(async (req, res) => {
     if (req.url === '/health') return sendJson(res, { ok: true, serverId });
-    if (req.url === '/status') return sendJson(res, { ok: true, url: 'https://chatgpt.com/' });
     if (req.url === '/runs/wait') {
       res.on('close', onClosed);
       onRequest();
@@ -2391,7 +2361,6 @@ test('mcp wait_run and get_run show a failed run\'s failure line above its label
   };
   const api = http.createServer(async (req, res) => {
     if (req.url === '/health') return sendJson(res, { ok: true, serverId });
-    if (req.url === '/status') return sendJson(res, { ok: true, url: 'https://chatgpt.com/' });
     if (req.url === '/runs/wait' || req.url === '/runs/get') {
       const body = await readJsonBody(req);
       return sendJson(res, { ok: true, run: runs[body.runId] });
@@ -2436,7 +2405,6 @@ test('mcp agentify_query reports a blocking run failure with its run id and fail
   const serverId = 'mcp-query-failure-server';
   const api = http.createServer(async (req, res) => {
     if (req.url === '/health') return sendJson(res, { ok: true, serverId });
-    if (req.url === '/status') return sendJson(res, { ok: true, url: 'https://chatgpt.com/' });
     if (req.url === '/query') {
       await readJsonBody(req);
       return sendJsonStatus(res, 409, {

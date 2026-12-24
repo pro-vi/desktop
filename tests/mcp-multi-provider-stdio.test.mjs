@@ -39,6 +39,8 @@ async function startStubDesktop(t, handlers) {
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
     const url = new URL(req.url, 'http://127.0.0.1');
     if (url.pathname === '/health') {
+      await handlers['GET /health']?.({ req, res });
+      if (res.destroyed) return;
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ ok: true, serverId: 'stub-mp' }));
       return;
@@ -661,12 +663,12 @@ test('an answer-only deadline also cancels the connection check', { timeout: 10_
   const handlers = {};
   const stub = await startStubDesktop(t, handlers);
   const client = await connectMcp(t, { ...stub, profile: 'core' });
-  // The first health request can consume the deadline before a status
-  // request exists. Establish the connection before stalling that request.
+  // Answer one call first, so that starting up cannot consume the deadline
+  // before the stalled request exists.
   const ready = await client.callTool({ name: 'agentify_status', arguments: { detail: true } });
   assert.equal(ready.structuredContent?.ok, true);
   let entered = false;
-  handlers['GET /status'] = ({ res }) => new Promise(resolve => {
+  handlers['GET /health'] = ({ res }) => new Promise(resolve => {
     entered = true;
     const timer = setTimeout(resolve, 2_000);
     res.on('close', () => { clearTimeout(timer); closed.resolve(!res.writableEnded); resolve(); });
