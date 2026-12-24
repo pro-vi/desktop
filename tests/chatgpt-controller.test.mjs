@@ -9652,7 +9652,7 @@ test('chatgpt-controller: an all-image mapped window reports unavailable text in
   });
   const controller = new ChatGPTController({ page, selectors: {} });
 
-  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000, firstMessageWaitMs: 60, firstMessagePollMs: 10 });
 
   assert.equal(capture.status, 'partial');
   assert.equal(capture.reason, 'conversation_message_text_unavailable');
@@ -9684,7 +9684,7 @@ test('chatgpt-controller: a fully served conversation with no transcript text an
   });
   const controller = new ChatGPTController({ page, selectors: {} });
 
-  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000, firstMessageWaitMs: 60, firstMessagePollMs: 10 });
 
   assert.equal(capture.status, 'partial');
   assert.equal(capture.reason, 'compatibility_drift');
@@ -9704,7 +9704,7 @@ test('chatgpt-controller: assistant-first textless capture still reports compati
   });
   const controller = new ChatGPTController({ page, selectors: {} });
 
-  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000, firstMessageWaitMs: 60, firstMessagePollMs: 10 });
 
   assert.equal(capture.status, 'partial');
   assert.equal(capture.reason, 'compatibility_drift');
@@ -9747,7 +9747,7 @@ for (const length of [2, 3]) {
     });
     const controller = new ChatGPTController({ page, selectors: {} });
 
-    const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+    const capture = await controller.captureConversation({ maxCaptureBytes: 100_000, firstMessageWaitMs: 60, firstMessagePollMs: 10 });
 
     assert.equal(capture.status, 'partial');
     assert.equal(capture.reason, 'conversation_message_text_unavailable');
@@ -9788,7 +9788,7 @@ test('chatgpt-controller: image-only input without provider positions remains co
   });
   const controller = new ChatGPTController({ page, selectors: {} });
 
-  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000, firstMessageWaitMs: 60, firstMessagePollMs: 10 });
 
   assert.equal(capture.status, 'partial');
   assert.equal(capture.reason, 'compatibility_drift');
@@ -11756,7 +11756,7 @@ test('chatgpt-controller: readConversationText names the capture reason that the
   });
   const controller = new ChatGPTController({ page, selectors: {} });
 
-  const result = await controller.readConversationText({ maxChars: 500 });
+  const result = await controller.readConversationText({ maxChars: 500, firstMessageWaitMs: 60, firstMessagePollMs: 10 });
 
   assert.equal(result.complete, false);
   assert.equal(result.captureReason, 'conversation_capture_invalid');
