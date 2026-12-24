@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
-import { existsSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { createRequire, isBuiltin } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-// The matcher and the directory walk electron-builder itself packs with, so this
-// test cannot disagree with a build about what a pattern means.
+// The matcher and the directory walk electron-builder itself packs with (as of
+// 26.18.1), so this test and a build read a pattern the same way.
 const require = createRequire(import.meta.url);
 const builderRequire = createRequire(require.resolve('electron-builder'));
 const { getMainFileMatchers } = builderRequire('app-builder-lib/out/fileMatcher.js');
@@ -19,12 +19,12 @@ const pkg = require('../package.json');
 
 const ENTRY_POINTS = ['main.mjs', 'mcp-server.mjs'];
 const LICENCE_FILES = ['LICENSE', 'TRADEMARKS.md'];
-// main.mjs names it only to start it as a child process, and a packaged
-// Electron app does not run a script named on its command line.
+// main.mjs names it only to start it as a child process, and a packaged app
+// does not run a script named on its command line (Electron 39.8.10).
 const NAMED_BUT_NOT_LOADED = new Set(['orchestrator.mjs']);
 
-// Private folders, loose files at the root, and unrelated files beside the ones
-// that ship.
+// What must not ship: private folders, stray files, and source the app never
+// loads.
 const DECOYS = [
   '.inbox/note.md',
   '.research/x.md',
@@ -49,6 +49,12 @@ const DECOYS = [
   'providers/.claude/x.mjs',
   'providers/chatgpt/notes.md',
   'providers/unnamed-provider/adapter.mjs',
+  'http/scratch.mjs',
+  'http/routes/scratch.mjs',
+  'providers/scratch.mjs',
+  'providers/chatgpt/scratch.mjs',
+  'providers/gemini/scratch.json',
+  'ui/scratch.js',
   'orchestrator.mjs',
   'orchestrator/codex.mjs'
 ];
@@ -84,7 +90,7 @@ async function scan() {
     }
     for (const next of found) {
       if (next.startsWith('node_modules') || NAMED_BUT_NOT_LOADED.has(next)) continue;
-      assert.ok(existsSync(path.join(root, next)) && statSync(path.join(root, next)).isFile(), `${file} names ${next}, which is not a file`);
+      assert.ok(statSync(path.join(root, next), { throwIfNoEntry: false })?.isFile(), `${file} names ${next}, which is not a file`);
       queue.push(next);
     }
     if (file.endsWith('.html')) continue;
@@ -125,7 +131,7 @@ async function packedFrom(appDir, platform) {
 
 test('the installer holds what the app loads and nothing else lying in the folder', async (t) => {
   const { files } = await loadedByTheApp;
-  // Guards the scan above: one file for each way of naming a file.
+  // Guards the scan above: one file for each way the app names a file today.
   for (const expected of [
     'chrome-cdp-backend.mjs',
     'providers/kimi/profile.json',
@@ -151,15 +157,16 @@ test('the installer holds what the app loads and nothing else lying in the folde
   );
 
   for (const platform of ['mac', 'win', 'linux']) {
+    // A per-platform list is added to the main one, and the last check reads
+    // only the main one.
+    assert.equal(pkg.build[platform].files, undefined);
     const packed = await packedFrom(appDir, platform);
     assert.deepEqual(packed.filter((file) => !wanted.includes(file)), [], `${platform}: would ship but must not`);
     assert.deepEqual(wanted.filter((file) => !packed.includes(file)), [], `${platform}: left out but the app needs it`);
   }
 
-  // The folder above cannot show a name that outlived its file's last use, or a
-  // stray module a folder pattern picks up, so check this checkout too.
-  assert.deepEqual(pkg.build.files.filter((entry) => !entry.includes('*') && !wanted.includes(entry)), [], 'named but not loaded');
-  assert.deepEqual((await packedFrom(root, 'mac')).filter((file) => !wanted.includes(file)), [], 'this checkout would ship files nothing loads');
+  // The folder above cannot show a name that outlived its file's last use.
+  assert.deepEqual(pkg.build.files.filter((entry) => !wanted.includes(entry)), [], 'named but not loaded');
 });
 
 test('every package the app imports is one the installer carries', async () => {
