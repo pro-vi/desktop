@@ -398,7 +398,7 @@ It tells you, at a glance:
 - which text files were inlined, and which of them were cut to fit (`truncatedFiles`)
 - which requested limits were held to their caps (`clampedLimits`)
 - which files were auto-attached
-- which files were left out and why (files past `maxContextFiles` are not read and not listed)
+- which files were left out and why (links, and files past `maxContextFiles`, are not listed)
 
 3. If the first pass is too large or too small, set the budget explicitly:
 

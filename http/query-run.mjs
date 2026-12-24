@@ -262,7 +262,7 @@ export const researchTimeoutMs = (value, fallback = 45 * 60_000) => positiveIntO
 
 // Packing waits for a tab, so a route asks this first: a folder named by the
 // request or its bundle is refused with nothing opened or recorded. The bundle
-// is read here, so a bundle that cannot be read now fails this early too. A
+// is read here, so a bundle that cannot be read fails this early too. A
 // missing bundle or a relative path is left for packing to report.
 export async function refuseContextFolders({ stateDir, contextPaths = [], bundleName = null }) {
   const bundle = bundleName ? await getBundle(stateDir, bundleName) : null;
