@@ -108,16 +108,17 @@ export const startChecks = [
   check('the server keeps none of its first client\'s files or variables', {
     defects: [
       ['the files are left open', [[START, '  POSIX::close($_) for $first_unused .. 1023;\n', '']], /waited for the client's own files to close/],
-      ['the variables are passed on', [[START, '  delete @ENV{grep { /^(AGENTIFY_|NODE_)/ } keys %ENV};\n', '']], /did not match|was expected to not match|ended with|refused|waited/]
+      ['the variables are passed on', [[START, '  delete @ENV{grep { /^(AGENTIFY_|NODE_|ELECTRON_)/ } keys %ENV};\n', '']], /did not match|was expected to not match|ended with|refused|waited/],
+      ['only those of Electron are passed on', [[START, '(AGENTIFY_|NODE_|ELECTRON_)', '(AGENTIFY_|NODE_)']], /was expected to not match/]
     ]
   }, async (p) => {
-    const s = p.session({ stdio: ['pipe', 'pipe', 'pipe', 'pipe', 'pipe', 'pipe'], env: { AGENTIFY_X: '1', NODE_NO_WARNINGS: '1' } });
+    const s = p.session({ stdio: ['pipe', 'pipe', 'pipe', 'pipe', 'pipe', 'pipe'], env: { AGENTIFY_X: '1', NODE_NO_WARNINGS: '1', ELECTRON_RUN_AS_NODE: '1' } });
     let closed = 0;
     for (const number of [3, 4, 5]) s.child.stdio[number].on('close', () => { closed += 1; }).resume();
     await s.open();
     const variables = environmentOf(p.server);
     assert.match(variables, /HOME=/);
-    assert.doesNotMatch(variables, /AGENTIFY_X=|NODE_NO_WARNINGS=/);
+    assert.doesNotMatch(variables, /AGENTIFY_X=|NODE_NO_WARNINGS=|ELECTRON_RUN_AS_NODE=/);
     s.child.stdin.end();
     await s.gone;
     await until('the client\'s own files to close', () => closed === 3);

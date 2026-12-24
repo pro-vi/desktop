@@ -98,7 +98,7 @@ Negative:
 - When the server cannot start, a client shows the connection as working with one tool, not as failed. The reason is in that tool's description and in its reply.
 - An open session learns of a new tool at its first Agentify call after the restart, not before.
 - A reply over 64 KB is on disk for a moment, in a folder only the owner can enter.
-- The shared server inherits the surroundings (path, variables, limits, file mode, any sandbox) of the session that happened to start it, except its folder, its open files, and `AGENTIFY_*`, `NODE_*` and Perl variables.
+- The shared server inherits the surroundings (path, variables, limits, file mode, any sandbox) of the session that happened to start it, except its folder, its open files, and `AGENTIFY_*`, `NODE_*`, `ELECTRON_*` and Perl variables.
 - The app and the shared server can still run different versions of the code, so a reply must still show that the app applied the caller's filters.
 
 **Who can reach the server.** Any process of the same user that can open the socket can call any tool and name any folder. That is what such a process can do today by reading the app's token file and calling its HTTP API. A sandbox that must keep a program away from Agentify has to deny it both the app's state folder and `~/.agentify-mcp`.
