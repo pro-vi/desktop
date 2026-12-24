@@ -147,7 +147,7 @@ export function createRunRecords({
     if (!id) throw new Error('missing_run_id');
     if (unconfirmedRunTerminals.has(id)) throw new Error('run_status_unconfirmed');
     const run = runStore.get(id);
-    if (!run) throw new Error('run_not_found');
+    if (!run) throw Object.assign(new Error('run_not_found'), { data: { runId: id } });
     return run;
   };
 
@@ -155,7 +155,7 @@ export function createRunRecords({
     const id = String(runId || '').trim();
     if (!id) throw new Error('missing_run_id');
     const run = runStore.getSummary(id, { includeResearchMeta: true });
-    if (!run) throw new Error('run_not_found');
+    if (!run) throw Object.assign(new Error('run_not_found'), { data: { runId: id } });
     return run;
   };
 

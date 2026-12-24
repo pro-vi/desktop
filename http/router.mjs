@@ -5,7 +5,7 @@ import { DOT_HTTP_ERROR_STATUS, parseDotRunFields } from '../chatgpt-recipient.m
 import { parseResponseDebug, parseResponseRecovery } from '../run-store.mjs';
 import { createProviderSlotLeases } from '../provider-slot-leases.mjs';
 import { catalogHttpStatusForErrorCode, transcriptHttpStatusForErrorCode } from '../library-http-errors.mjs';
-import { PROVIDER_ERRORS } from '../provider-errors.mjs';
+import { MODE_CHECK_RUNNING, PROVIDER_ERRORS } from '../provider-errors.mjs';
 import { redactForbiddenSecrets, sanitizeErrorPayload } from '../privacy-projection.mjs';
 import { reconcileTimeoutDetail, stagingFailureFields } from './run-outcomes.mjs';
 
@@ -293,12 +293,20 @@ export function createGovernor({ getSettings, onProviderSlotsChanged }) {
 // `routes` maps 'METHOD /path' to the function that answers it. A path ending in
 // `/*` answers every path under it. Each function receives the request, the
 // response, the parsed URL and the governor settings read for this request.
-export function createHttpRouter({ host, serverId, tokenRef, getGovernor, recordToolUsage, routes }) {
+export function createHttpRouter({ host, serverId, tokenRef, getGovernor, providerSlots, recordToolUsage, routes }) {
   const prefixRoutes = Object.keys(routes)
     .filter((route) => route.endsWith('/*'))
     .map((route) => ({ prefix: route.slice(0, -1), answer: routes[route] }));
   const answerFor = (route) => routes[route]
     ?? prefixRoutes.find(({ prefix }) => route.startsWith(prefix))?.answer;
+
+  // What a refusal adds when a mode check is the reason for it.
+  const modeCheckNotice = (error, code) => {
+    const check = providerSlots.snapshot().activeLeases.find((lease) => lease.kind === 'mode-check');
+    return check && (error.data?.reason === 'provider_slot' || error.data?.runId === check.runId)
+      ? { message: `${code}: ${MODE_CHECK_RUNNING}` }
+      : {};
+  };
 
   return http.createServer(async (req, res) => {
     try {
@@ -340,7 +348,7 @@ export function createHttpRouter({ host, serverId, tokenRef, getGovernor, record
           }
         : {};
       const mapped = mapErrorToHttp(error);
-      if (mapped) return sendJson(res, mapped.code, { ...mapped.body, ...runFailure });
+      if (mapped) return sendJson(res, mapped.code, { ...mapped.body, ...modeCheckNotice(error, mapped.body.error), ...runFailure });
       const sanitized = sanitizeErrorPayload(error);
       return sendJson(res, 500, {
         error: 'internal_error',

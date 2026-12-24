@@ -919,6 +919,7 @@ test('http-multi-provider: POST /query/stop cancels queued runs with runId and a
   assert.equal(rateLimited.data.error, 'rate_limited');
   assert.equal(rateLimited.data.reason, 'provider_slot');
   assert.equal(Object.hasOwn(rateLimited.data, 'legacyReason'), false);
+  assert.equal(rateLimited.data.message, undefined);
 
   // Queue an async Gemini query behind the slot, then cancel it via POST /query/stop.
   const queued = await httpJson({

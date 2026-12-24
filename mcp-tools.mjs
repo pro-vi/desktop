@@ -47,7 +47,7 @@ import {
 import { EXPORT_GRANT_ID_PATTERN, parseExportGrantId } from './export-import-grants.mjs';
 import { isNoReply, normalizeDesktopStatus } from './mcp-lib.mjs';
 import { waitForRun } from './run-waiter.mjs';
-import { hiddenWindowNote } from './provider-errors.mjs';
+import { MODE_CHECK_RUNNING, hiddenWindowNote } from './provider-errors.mjs';
 import { LIVE_RUN_STATUSES, RUN_STATUSES, isFailedRunStatus, matchesRunFilters, publishedAnswerId, withoutAnswerPreview } from './run-lifecycle.mjs';
 import { RUN_STEPS, runFailureLine } from './run-failure.mjs';
 import { isSafeLibraryHttpErrorCode } from './library-http-errors.mjs';
@@ -2464,7 +2464,8 @@ function checkAnswerRange({ runId, answerOnly, textStart, maxOutputChars, includ
 }
 
 function answerReadError(error) {
-  const code = error?.data?.body?.error;
+  const { error: code, message } = error?.data?.body ?? {};
+  if (message === `run_not_found: ${MODE_CHECK_RUNNING}`) return new Error(message, { cause: error });
   return new Error([
     'invalid_answer_range', 'run_not_found', 'run_status_unconfirmed', 'run_wait_unsupported',
     'run_answer_unavailable', 'run_answer_changed', 'privacy_projection_forbidden', 'unauthorized'

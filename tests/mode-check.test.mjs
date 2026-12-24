@@ -9,6 +9,10 @@ import { text } from 'node:stream/consumers';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+
+import { createToolServer } from '../mcp-tool-server.mjs';
 import { writeState, writeToken } from '../state.mjs';
 import { startModeCheckApp } from './fixtures/mode-check-app.mjs';
 
@@ -110,6 +114,21 @@ async function assertNothingHeld(app) {
   assertOwnTabsClosed(app);
 }
 
+// Connects an agent to this app. The function it returns calls a tool that must be
+// refused, and returns the first line of the refusal. After it come the ID and the
+// failure record of a run that failed.
+async function agent(t, stateDir) {
+  const client = new Client({ name: 'mode-check-test', version: '1.0.0' }, { capabilities: {} });
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+  await createToolServer({ folder: stateDir, argv: [], env: { AGENTIFY_DESKTOP_STATE_DIR: stateDir } }).connect(serverSide);
+  await client.connect(clientSide);
+  return async (name, args) => {
+    const { isError, content } = await client.callTool({ name: `agentify_${name}`, arguments: args });
+    assert.equal(isError, true, name);
+    return content[0].text.split('\n')[0];
+  };
+}
+
 const line = (status, asked) => new RegExp(`^  ${status} +${asked} `, 'm');
 
 // Several at once: each has an app of its own, with its own clock.
@@ -164,6 +183,29 @@ describe('check-modes', { concurrency: 8 }, () => {
     assertNothingTypedOrSent(app);
     await app.tabs.closeTab(app.tabs.listTabs().find((tab) => tab.key === 'other').id);
     assertOwnTabsClosed(app);
+  });
+
+  test('while it runs, an agent that queries, waits for it or reads it is told so', async (t) => {
+    const state = await setup(t);
+    const app = await state.startApp({ menu: { levels: LEVELS } });
+    const refused = await agent(t, state.stateDir);
+    const release = app.hold({ level: 'Pro' });
+    const command = state.run();
+    await until(async () => await state.levelNow() === 'Pro', 'the modes are being checked');
+    const runtime = async () => (await app.request('GET', '/status')).data.runtime;
+    const [{ id: runId }] = (await runtime()).activeQueries;
+    const why = 'A check of the ChatGPT modes (npm run check-modes) is running, and no run can start beside it. Try again in a few minutes.';
+    assert.equal(await refused('query', { key: 'other', prompt: 'A private question' }), `rate_limited: ${why}`);
+    assert.equal(await refused('image_gen', { key: 'other', prompt: 'A private picture' }), `rate_limited: ${why}`);
+    for (const answerOnly of [undefined, true]) {
+      assert.equal(await refused('wait_run', { runId, answerOnly }), `run_not_found: ${why}`);
+      assert.equal(await refused('get_run', { runId, answerOnly }), `run_not_found: ${why}`);
+    }
+    assert.equal(await refused('get_run', { runId: 'another-id' }), 'run_not_found');
+    await killAndTell(app, command.child);
+    release();
+    await until(async () => (await runtime()).inflightQueries === 0, 'the check has ended');
+    assert.equal(await refused('get_run', { runId }), 'run_not_found');
   });
 
   test('a menu that renamed a level fails and names the mode', async (t) => {

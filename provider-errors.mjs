@@ -5,6 +5,11 @@ export const hiddenWindowNote = (d) => (d?.pageVisibility === 'hidden'
   ? ' The provider tab was hidden. Show the tab and retry.'
   : '');
 
+// A mode check holds every provider slot. /status lists it among the active
+// queries, but it has no run record. The app adds this sentence to a refusal for
+// want of a slot, and to one that concerns the check's ID.
+export const MODE_CHECK_RUNNING = 'A check of the ChatGPT modes (npm run check-modes) is running, and no run can start beside it. Try again in a few minutes.';
+
 export const PROVIDER_ERRORS = Object.freeze({
   site_not_queryable: {
     status: 400,

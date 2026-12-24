@@ -93,7 +93,7 @@ export function startHttpApi({
   const {
     runtimeSnapshot, lastOutcomes, lastQueryAt, emitRuntimeChanged, listRunsAction, runsReady,
     getRunRecordOrThrow, archiveRunRecord, openRunAction, retryRunAction, stopActiveQuery, closeIdleTabs,
-    flushToolUsage, getGovernor, recordToolUsage
+    flushToolUsage, getGovernor, providerSlots, recordToolUsage
   } = services;
 
   const server = createHttpRouter({
@@ -101,6 +101,7 @@ export function startHttpApi({
     serverId,
     tokenRef,
     getGovernor,
+    providerSlots,
     recordToolUsage,
     routes: Object.assign({}, ...[
       createQueryRoutes, createConversationRoutes, createTranscriptRoutes, createRunRoutes, createTabRoutes,
