@@ -24,7 +24,7 @@ Claude Code session
 
 Changes to an MCP tool schema (for example, adding `chatUrl` to `agentify_query` or `agentify_read_conversation`) require both reloads: restart the MCP server so the client sees the new tool schema, then run `agentify_shutdown` so Electron reloads the HTTP routing/controller implementation.
 
-One Electron app serves every MCP client, and `agentify_shutdown` ends all of their in-flight runs as `interrupted`. Before a reload, check `runtime.activeQueries` in `/status` and all active runs via `agentify_list_runs({ status: "active", includeArchived: true })`. Check `activeCount` even if the page is short. On an older app, check `/runs/list` for queued, running or blocked runs. Treat an entry in either place as ongoing work and wait for it before reloading.
+One Electron app serves every MCP client, and `agentify_shutdown` ends all of their in-flight runs as `interrupted`. Before a reload, check `runtime.activeQueries` in `/status` and all active runs via `agentify_list_runs({ status: "active", includeArchived: true })`. Check `activeCount` even if the page is short. `npm run check-modes` is never in the run list, and between two of its tabs it is not in `activeQueries` either, so `runtime.inflightQueries` must be 0 too: a reload then would leave the account on another model or level. On an older app, check `/runs/list` for queued, running or blocked runs. Treat an entry in either place as ongoing work and wait for it before reloading.
 
 The app never reloads on its own, so it can run for days on code older than the checkout. `agentify_status` and the reply about a failed run, though not the run list, say so within about 10 seconds of HEAD moving to a commit that changes a file the app loads. An uncommitted edit or a changed dependency raises no notice: reload for those yourself. `appRevision.commit` in `agentify_status({ detail: true })` is the commit the running app loaded. No `appRevision` means the app started before this check existed, so it needs a reload. A null `commit` means the app cannot tell.
 
@@ -81,6 +81,8 @@ E2E map: docs/mcp-method-happy-paths.md
 ## Live provider probes
 
 Probes against the real ChatGPT surface need explicit scoped consent from the user for that probe before anything is sent. Follow the exemplar skeleton under `docs/probes/` (respawn via `agentify_shutdown` → exercise one bounded behavior → verify against the run record → record under `docs/probes/YYYY-MM-DD-<name>.md` → close the tab). A reusable consent-gated probe runner is deferred in `BACKLOG.md` with a reopen trigger, not silently dropped.
+
+`npm run check-modes` selects the ChatGPT modes, levels and models through the query's own code and sends nothing (`README.md`, "Check that every ChatGPT mode can be selected"). It changes the account's model and level while it runs and puts them back, so it needs the user's consent too, and exit code 3 means the setting may not be back. Run it when queries fail with a picker code, or after a change to `providers/chatgpt/picker.mjs` once the app has been reloaded on that change: it tests the code the app loaded.
 
 ## Ops gotchas
 

@@ -37,6 +37,12 @@ export function createProviderSlotLeases({ maxSlots = 3, now = () => Date.now(),
     } catch {}
   };
 
+  // An exclusive lease is given only while no other is held, and none is given
+  // beside it, whatever the capacity becomes.
+  const admits = (request) => (request.exclusive
+    ? active.size === 0
+    : active.size < capacity && !Array.from(active.values()).some((lease) => lease.exclusive));
+
   const queueIndex = (runId) => queue.findIndex((item) => item.runId === runId);
 
   const activeList = () => Array.from(active.values())
@@ -65,6 +71,7 @@ export function createProviderSlotLeases({ maxSlots = 3, now = () => Date.now(),
       vendorId: request.vendorId || null,
       kind: request.kind || 'query',
       source: request.source || 'http',
+      ...(request.exclusive ? { exclusive: true } : {}),
       acquiredAt: timestamp,
       heartbeatAt: timestamp
     };
@@ -80,7 +87,7 @@ export function createProviderSlotLeases({ maxSlots = 3, now = () => Date.now(),
 
   const drain = () => {
     const started = [];
-    while (active.size < capacity && queue.length > 0) {
+    while (queue.length > 0 && admits(queue[0])) {
       const request = queue.shift();
       if (!request || request.cancelled) continue;
       const lease = startRequest(request);
@@ -114,7 +121,8 @@ export function createProviderSlotLeases({ maxSlots = 3, now = () => Date.now(),
     vendorId = null,
     kind = 'query',
     source = 'http',
-    mode = 'fail-fast'
+    mode = 'fail-fast',
+    exclusive = false
   } = {}) => {
     const normalizedRunId = normalizeString(runId);
     if (!normalizedRunId) throw new Error('missing_run_id');
@@ -124,7 +132,8 @@ export function createProviderSlotLeases({ maxSlots = 3, now = () => Date.now(),
       key: normalizeString(key),
       vendorId: normalizeString(vendorId),
       kind: normalizeString(kind) || 'query',
-      source: normalizeString(source) || 'http'
+      source: normalizeString(source) || 'http',
+      exclusive
     };
     const existing = active.get(request.runId);
     if (existing) return cloneLease(existing);
@@ -138,7 +147,7 @@ export function createProviderSlotLeases({ maxSlots = 3, now = () => Date.now(),
       err.data.position = queuedIndex + 1;
       throw err;
     }
-    if (active.size < capacity) {
+    if (admits(request)) {
       const lease = startRequest(request);
       emitChange();
       return lease;

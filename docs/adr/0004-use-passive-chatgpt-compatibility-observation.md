@@ -39,6 +39,7 @@ Negative:
 ## Amendments
 
 - *(2026-12-15)* `agentify_status` returns a summary by default (`docs/plans/2026-12-15-001-feat-agent-results-accurate-and-lean-plan.md`, U3). Of the compatibility status schema the summary carries only the overall `verdict`: as `compatibility` in `structuredContent` and as one `compatibility=<verdict>` token in its text. The verdict comes from the same closed-schema parse, so an unknown wire variant still shows as `incompatible`. `agentify_status` with `detail: true` carries the whole schema, as authenticated `/status`, IPC state and the Control Center do.
+- *(2026-12-24)* `npm run check-modes` selects ChatGPT modes, levels and models on the live account when someone starts it, through the query's own selection code, and sends nothing. It changes the account's setting while it runs and puts it back, and its selections are recorded as observations, as a query's are. Each live run needs the user's consent (`CLAUDE.md`, "Live provider probes"). It does not run by itself: a scheduled or background canary, and automated repair, stay excluded.
 
 ## Revisit Triggers
 

@@ -98,3 +98,20 @@ test('provider-slot-leases: stale leases are reaped and queued work starts', asy
   assert.equal((await bPromise).runId, 'run-b');
   assert.deepEqual(leases.snapshot().activeLeases.map((item) => item.runId), ['run-b']);
 });
+
+test('provider-slot-leases: an exclusive lease has the slots to itself, also when the limit is raised', async () => {
+  const leases = createProviderSlotLeases({ maxSlots: 2 });
+  const unavailable = { message: 'provider_slot_unavailable' };
+  await leases.acquire({ runId: 'run-a' });
+  await assert.rejects(leases.acquire({ runId: 'alone', exclusive: true }), unavailable);
+  leases.release('run-a');
+
+  await leases.acquire({ runId: 'alone', exclusive: true });
+  await assert.rejects(leases.acquire({ runId: 'run-b' }), unavailable);
+  const queued = leases.acquire({ runId: 'run-c', mode: 'queue' });
+  leases.setMaxSlots(5);
+  assert.deepEqual(leases.snapshot().activeLeases.map((item) => item.runId), ['alone']);
+
+  leases.release('alone');
+  assert.equal((await queued).runId, 'run-c');
+});

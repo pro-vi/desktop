@@ -145,6 +145,7 @@ function mapErrorToHttp(error) {
   if (msg === 'missing_key') return { code: 400, body: { error: 'missing_key' } };
   if (msg === 'missing_run_id') return { code: 400, body: { error: 'missing_run_id' } };
   if (msg === 'run_not_found') return { code: 404, body: { error: 'run_not_found' } };
+  if (msg === 'runs_active') return { code: 409, body: { error: msg, data: error.data } };
   if (msg === 'run_not_retryable') return { code: 409, body: { error: 'run_not_retryable' } };
   if (msg === 'run_mode_recheck_unsupported' || msg === 'run_answer_identity_missing' || msg === 'run_metadata_unavailable') return { code: 409, body: { error: msg, data: safeData } };
   if (msg === 'run_wait_unsupported') return { code: 409, body: { error: 'run_wait_unsupported' } };

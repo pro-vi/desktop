@@ -12,6 +12,7 @@ import { createActiveQueries } from './http/active-queries.mjs';
 import { createDotMessages } from './http/dot-messages.mjs';
 import { createSavedRuns } from './http/saved-runs.mjs';
 import { createQueryRun } from './http/query-run.mjs';
+import { createModeCheck } from './http/mode-check.mjs';
 import { createGovernor, createHttpRouter } from './http/router.mjs';
 import { createAdminRoutes } from './http/routes/admin.mjs';
 import { createTabRoutes } from './http/routes/tabs.mjs';
@@ -56,7 +57,8 @@ export function startHttpApi({
   requestExportGrant,
   providerTabOperations,
   idleTabCloseMs = 15 * 60_000,
-  idleTabSweepMs = 60_000
+  idleTabSweepMs = 60_000,
+  modeCheckTimings
 }) {
   if (
     typeof providerTabOperations?.assertAvailable !== 'function' ||
@@ -77,6 +79,7 @@ export function startHttpApi({
     onWatchFoldersList, onAddWatchFolder, onRemoveWatchFolder, onOpenWatchFolder, onScanWatchFolder,
     getStatus, getCompatibilityStatus, getSettings, onRuntimeChanged, onRunsChanged, transcriptSync,
     transcriptRead, transcriptQuery, localArtifactIndex, catalogSync, requestExportGrant, idleTabCloseMs,
+    modeCheckTimings,
     operationScopes: providerTabOperations,
     runStore: createRunStore(stateDir),
     // Read when a slot changes, because a later factory provides it.
@@ -85,7 +88,7 @@ export function startHttpApi({
   for (const create of [
     createKeyLocations, createToolUsage, createLiveContinuation, createRunTranscripts, createRunRecords,
     createRunOutcomes, createGovernor, createOperationScopes, createActiveQueries, createRunOutputs,
-    createTabTargets, createDotMessages, createSavedRuns, createQueryRun
+    createTabTargets, createDotMessages, createSavedRuns, createQueryRun, createModeCheck
   ]) Object.assign(services, create(services));
   const {
     runtimeSnapshot, lastOutcomes, lastQueryAt, emitRuntimeChanged, listRunsAction, runsReady,

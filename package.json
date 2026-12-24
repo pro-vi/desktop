@@ -18,6 +18,7 @@
     "mcp:bench": "AGENTIFY_DESKTOP_STATE_DIR=\"$HOME/.agentify-bench\" node mcp-server.mjs",
     "mcp:core": "node mcp-server.mjs --tool-profile core",
     "wait-run": "node wait-run.mjs",
+    "check-modes": "node check-modes.mjs",
     "test": "node --import ./tests/fixtures/end-what-stays-open.mjs --test tests/*.test.mjs",
     "dist": "electron-builder"
   },
@@ -116,6 +117,7 @@
       "http/conversation-locations.mjs",
       "http/dot-messages.mjs",
       "http/live-continuation.mjs",
+      "http/mode-check.mjs",
       "http/operation-scopes.mjs",
       "http/query-run.mjs",
       "http/request-fields.mjs",
@@ -147,6 +149,7 @@
       "providers/chatgpt/entry.mjs",
       "providers/chatgpt/location.mjs",
       "providers/chatgpt/media.mjs",
+      "providers/chatgpt/menu-facts.mjs",
       "providers/chatgpt/message-identity.mjs",
       "providers/chatgpt/page.mjs",
       "providers/chatgpt/picker.mjs",

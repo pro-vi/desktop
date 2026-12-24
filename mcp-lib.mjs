@@ -160,6 +160,7 @@ export async function ensureDesktopRunning({
   fetchImpl = fetchWithoutTimeLimit,
   spawnImpl = spawn,
   timeoutMs = 30_000,
+  start = true,
   showTabs = false,
   platform = process.platform
 }) {
@@ -174,6 +175,7 @@ export async function ensureDesktopRunning({
   };
   const running = await findApp();
   if (running) return running;
+  if (!start) throw new Error('app_not_running');
 
   callerSignal?.throwIfAborted();
   const entry = path.join(__dirname, 'main.mjs');

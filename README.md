@@ -986,7 +986,26 @@ You can adjust these limits in the Control Center after acknowledging the discla
 
 Agentify observes its declared ChatGPT UI contract only while carrying out an operation you requested. The Control Center, authenticated `/status`, and `agentify_status` with `detail: true` report the **observed cohort** for this installation: map hash, exercised coverage, staleness, apparatus health, and capability results. Unobserved, stale, and incomplete are not healthy. This is not a claim that the map represents the globally latest ChatGPT UI.
 
-The observer is passive: it adds no prompt, navigation, export, retry, background scan, or account action. An **Active canary** and automated selector repair are intentionally deferred. Receipt-backed query/research completion and saved artifacts remain authoritative; a DOM match alone cannot certify completion.
+The observer is passive: it adds no prompt, navigation, export, retry, background scan, or account action. An **Active canary** that runs by itself and automated selector repair are intentionally deferred; `npm run check-modes` below selects modes only when you start it. Receipt-backed query/research completion and saved artifacts remain authoritative; a DOM match alone cannot certify completion.
+
+### Check that every ChatGPT mode can be selected
+
+ChatGPT changes its model menu without notice, and a query is then refused before Send. To find out first, run this from the checkout against the running app:
+
+```bash
+npm run check-modes
+npm run check-modes -- --project https://chatgpt.com/g/g-p-.../project
+```
+
+It selects `extended-pro`, `thinking` and `instant`, then the other levels of the slider they share, each surface, and each model that `agentify_provider_options` lists, with the code a query uses. It does so on the home page and on the project page you name, types nothing and sends nothing. The levels of the other models are not tried, nor is Deep research, and Fast only when the current setting shows its control. The app selects with the code it loaded at its start, so restart it first if you changed that code.
+
+- **It changes the account's model and level while it works,** and puts them back at the end. It confirms that from a newly loaded page and says `THE SETTING IS NOT BACK` when it could not. The setting is first noted in `mode-check.json` in the state folder. If the app is stopped in between, the note stays, and the next check first puts back what it names. When it cannot select that setting in the menu as it is now, it says so and ends without checking a mode. If it could select the one it found again, it removes the note and the check after it works as usual; otherwise the note stays.
+- **It does not leave a setting it might not get back.** It stops before the first mode when the picker refuses the current setting where it already is, or when the account is limited and its level is not the lowest.
+- **It refuses to start while a run is active,** and names the run. Until it ends no other run gets a provider slot, so a new one waits or is refused as on a full app.
+- **Each mode is `works`, `LIMITED`, or `BROKEN` with the picker's own code.** A mode works when a reading of the menu after the selection shows it; when the picker confirmed it and that reading does not, the code is `selection_not_shown`. `LIMITED` is `account_limited`: ChatGPT refused the mode to this account, so nothing is known about whether it can be selected otherwise, and a level that ChatGPT renamed looks the same there. A model that is turned off without a sign of a limit is `turned off`.
+- **It also prints how the menu is marked up,** for repairing the picker. The report holds menu labels and codes, and no address, page title or prompt.
+
+It exits `0` when every mode the account offers works and the setting is back, `1` when a mode is broken, `2` when the check could not run, or ended early with the setting back, `3` when the setting that this check or an earlier one noted is not back or may not be, `4` when nothing is broken but no selection changed what the menu shows, so selecting was not tested, and `75` when a run is active.
 
 ### Updating the ChatGPT UI contract
 

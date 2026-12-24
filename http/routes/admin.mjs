@@ -1,13 +1,14 @@
 import crypto from 'node:crypto';
 import { writeToken } from '../../state.mjs';
 import { parseChatGptCompatibilityStatus } from '../../chatgpt-compatibility.mjs';
+import { parseChatGptProjectUrl } from '../../providers/chatgpt/location.mjs';
 import { hasScopedTabSelector } from '../request-fields.mjs';
 import { resolveTab } from '../tab-targets.mjs';
 import { parseBody, sendJson } from '../router.mjs';
 
 export function createAdminRoutes({
   appRevision, stateDir, tabs, defaultTabId, vendors, tokenRef, onHide, onShutdown, getStatus, getCompatibilityStatus,
-  runStore, toolUsage, runsReady, activeQueries, runtimeSnapshot, pendingToolUsageWrites
+  runStore, toolUsage, runsReady, activeQueries, runtimeSnapshot, pendingToolUsageWrites, checkModes
 }) {
   return {
     'GET /usage': async ({ res }) => {
@@ -52,6 +53,15 @@ export function createAdminRoutes({
         activeQuery: activeQueries.get(tabId) || null,
         runtime: runtimeSnapshot()
       });
+    },
+
+    // For operators, so no MCP tool calls it. Its own path makes an app from
+    // before it answer 404, where a flag on /query would be ignored and send.
+    'POST /modes/check': async ({ req, res }) => {
+      const { projectUrl } = await parseBody(req);
+      const caller = new AbortController();
+      res.once('close', () => caller.abort());
+      return sendJson(res, 200, await checkModes({ projectUrl: parseChatGptProjectUrl(projectUrl), signal: caller.signal }));
     },
 
     'POST /shutdown': async ({ req, res }) => {

@@ -679,7 +679,7 @@ export function readChatGptTwoViewPickerDom(a, h) {
   };
 }
 
-async function waitForPickerState(read, predicate, { timeoutMs = 1_500, pollMs = 60 } = {}) {
+export async function waitForPickerState(read, predicate, { timeoutMs = 1_500, pollMs = 60 } = {}) {
   let state = await read();
   if (predicate(state)) return state;
   const deadline = Date.now() + timeoutMs;
@@ -691,7 +691,7 @@ async function waitForPickerState(read, predicate, { timeoutMs = 1_500, pollMs =
   return state;
 }
 
-async function pointAt(page, rect) {
+export async function pointAt(page, rect) {
   const x = Math.round(rect.x + rect.w / 2);
   const y = Math.round(rect.y + rect.h / 2);
   await page.moveMouse(x, y);
@@ -705,7 +705,7 @@ async function press(page, { x, y }) {
   await page.mouseUp(x, y, { button: 'left', clickCount: 1 });
 }
 
-async function clickCenter(page, rect) {
+export async function clickCenter(page, rect) {
   await press(page, await pointAt(page, rect));
 }
 
@@ -732,7 +732,7 @@ async function clickInModelList(page, read, state, find, { timeoutMs = 1_000 } =
 }
 
 // Opens the composer model picker with one hydration-safe cold-start retry.
-async function openPickerMenuWithRetry(page, read, {
+export async function openPickerMenuWithRetry(page, read, {
   waitMs = 1_500,
   triggerWaitMs = 2_500,
   retryDelayMs = 250,
@@ -789,7 +789,7 @@ async function openOlderModelsSubmenu(page, read, olderTrigger, beforeCount, { t
   return await waitForPickerState(read, opened, { timeoutMs: Math.min(timeoutMs, 500), pollMs: 50 });
 }
 
-async function dismissOpenMenus(page, read, { maxEscapes = 3 } = {}) {
+export async function dismissOpenMenus(page, read, { maxEscapes = 3 } = {}) {
   for (let i = 0; i < maxEscapes; i += 1) {
     await page.sendKey('Escape').catch(() => {});
     const afterEsc = await waitForPickerState(read, (s) => !s?.menuOpen, { timeoutMs: 350, pollMs: 50 }).catch(() => null);
@@ -813,6 +813,17 @@ function focusActiveSlider(_a, h) {
   return document.activeElement === slider;
 }
 
+// The middle of a slider position's mark on the track.
+export function sliderMarkRect(slider, position) {
+  const min = slider.min ?? 0;
+  const max = slider.max ?? 5;
+  const steps = Math.max(1, max - min);
+  const fraction = (position - min) / steps;
+  const trackInset = Math.min(14, Math.max(0, slider.rect.w / 4));
+  const usableW = Math.max(0, slider.rect.w - trackInset * 2);
+  return { x: slider.rect.x + trackInset + usableW * fraction, y: slider.rect.y + slider.rect.h / 2, w: 0, h: 0 };
+}
+
 // A press on a level the account lacks can open a dialog, whose buttons would
 // take the next press. One that was there before the press does not count.
 const dialogOpened = (before, now) => now?.dialogs > before.dialogs && (!now.slider || now.slider.covered);
@@ -821,14 +832,9 @@ const dialogOpened = (before, now) => now?.dialogs > before.dialogs && (!now.sli
 async function moveSliderToStep(page, read, from, targetIndex) {
   const { slider } = from;
   const ended = (state) => state?.slider?.value === targetIndex || !state?.slider || dialogOpened(from, state);
-  const min = slider.min ?? 0;
-  const max = slider.max ?? 5;
-  const steps = Math.max(1, max - min);
-  const fraction = (targetIndex - min) / steps;
-  const trackInset = Math.min(14, Math.max(0, slider.rect.w / 4));
-  const usableW = Math.max(0, slider.rect.w - trackInset * 2);
-  const targetX = Math.round(slider.rect.x + trackInset + usableW * fraction);
-  const targetY = Math.round(slider.rect.y + slider.rect.h / 2);
+  const mark = sliderMarkRect(slider, targetIndex);
+  const targetX = Math.round(mark.x);
+  const targetY = Math.round(mark.y);
 
   // Stage 1: Direct track click at target mark.
   await page.moveMouse(targetX, targetY);
@@ -874,7 +880,7 @@ async function moveSliderToStep(page, read, from, targetIndex) {
 // Returns the menu from the model list to the Power view. The merged menu keeps
 // its toggle in both views. The Chat-only menu has none in the model list, where
 // choosing the model already checked leads back and changes nothing.
-async function showPowerView(page, read, state, { timeoutMs = 1_500 } = {}) {
+export async function showPowerView(page, read, state, { timeoutMs = 1_500 } = {}) {
   if (!state?.menuOpen || state.slider || !state.modelItems?.length) return state;
   const wayBack = (s) => (s?.slider ? null : s?.viewToggle || s?.modelItems?.find((item) => item.selected && !item.disabled));
   if (!wayBack(state)) return state;
@@ -1348,6 +1354,9 @@ export async function applyChatGptTwoViewPicker(page, {
     return Object.freeze({
       confirmed: true,
       model: observedModel,
+      // The row that must be checked in the model list. `model` can be the name
+      // of the model behind a level instead.
+      modelRow: plan.targetModel?.label ?? availableOptions.models.find((item) => item.selected)?.label ?? null,
       effort: observedLevelName || observedStep?.label || (plan.targetStep?.label ?? null),
       sliderIndex: observedSlider,
       sliderMax: reread?.slider?.max ?? null,

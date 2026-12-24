@@ -60,6 +60,9 @@ export function createChatOnlyMenuPage({
   openLevels = null,
   closedLevelDialog = false,
   closesOnModel = false,
+  noSlider = [],
+  nameless = [],
+  fastFrom = 0,
   tooltip = false,
   fast = null,
   statusFor = (name, step, count) => `${name}, ${step + 1} of ${count}.`
@@ -124,9 +127,9 @@ export function createChatOnlyMenuPage({
         rect: { x: 690, y: 190, w: 246, h: 32 },
         onClick: only('simple', () => { state.view = 'advanced'; })
       }),
-      node('span', { attrs: { role: 'status', id: 'level', 'aria-live': 'polite' }, text: statusFor(level, state.step, names().length) }),
+      node('span', { attrs: { role: 'status', id: 'level', 'aria-live': 'polite' }, text: nameless.includes(state.model) ? 'Auto' : statusFor(level, state.step, names().length) }),
       node('span', { attrs: { id: 'keys' }, text: 'Use Left and Right arrow keys to adjust power' }),
-      node('div', {
+      ...(noSlider.includes(state.model) ? [] : [node('div', {
         attrs: { role: 'menuitem', 'aria-label': 'Power', 'aria-describedby': 'level keys', 'data-reasoning-slider': 'true' },
         rect: track,
         onClick: only('simple', () => {
@@ -140,8 +143,8 @@ export function createChatOnlyMenuPage({
           },
           rect: { x: track.x + Math.round((state.step / last) * (track.w - 28)), y: 228, w: 28, h: 28 }
         })]
-      }),
-      ...(state.fast === null || state.fastHidden ? [] : [node('div', {
+      })]),
+      ...(state.fast === null || state.fastHidden || state.step < fastFrom ? [] : [node('div', {
         attrs: { role: 'menuitemcheckbox', 'aria-label': 'Fast', 'aria-checked': String(state.fast) },
         text: 'Fast',
         rect: { x: 690, y: 270, w: 246, h: 32 },

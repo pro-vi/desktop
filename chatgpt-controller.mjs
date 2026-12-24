@@ -21,6 +21,7 @@ import {
   prepareChatEntry,
   waitForPromptVisible
 } from './providers/chatgpt/entry.mjs';
+import { describeChatGptModelMenu } from './providers/chatgpt/menu-facts.mjs';
 import {
   exportResearchMarkdown,
   looksLikeResearchReport,
@@ -149,6 +150,10 @@ export class ChatGPTController extends ProviderCore {
 
   #stepRun() {
     return chatGptStepRun(this.adapterContext());
+  }
+
+  async describeModelMenu(options) {
+    return await this.runExclusive(() => describeChatGptModelMenu(this.page, options));
   }
 
   async inspectDotBinding() {

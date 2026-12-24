@@ -1065,6 +1065,19 @@ export class ProviderCore {
     return mergeResolvedLegacyAliases(parsedPicker, aliasPatch);
   }
 
+  // Selects a mode, model or level on the page the tab shows, as a query does,
+  // and returns the picker's confirmation. The page keeps the selection. On Kimi
+  // the surface check removes files left in the composer, as before a query.
+  async selectMode({ timeoutMs = 30_000, onProgress = null, ...request } = {}) {
+    const pickerIntent = this.#pickerIntentFor(request);
+    return await this.#runAttempt({
+      kind: 'select',
+      onProgress,
+      options: {},
+      execute: (ctx) => this.#enterAndSelect(ctx, { timeoutMs, pickerIntent, applyPicker: true })
+    });
+  }
+
   async query(options = {}) {
     const {
       prompt,
