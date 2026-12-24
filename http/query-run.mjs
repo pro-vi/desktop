@@ -233,7 +233,7 @@ export async function refuseContextFolders({ stateDir, contextPaths = [], bundle
   const bundle = bundleName ? await getBundle(stateDir, bundleName) : null;
   await assertNoContextFolders(bundle?.contextPaths || []).catch((error) => {
     // The caller typed the bundle's name, not this path.
-    error.data.detail += ` Saved bundle "${bundle.name}" names this folder: save it again with files.`;
+    if (error.data) error.data.detail += ` Saved bundle "${bundle.name}" names this folder: save it again with files.`;
     throw error;
   });
   // Trimmed as packing trims them, so padding cannot slip a folder past.

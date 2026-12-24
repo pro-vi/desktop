@@ -120,6 +120,13 @@ async function main() {
   let server = null;
   let exportImportGrants = null;
   try {
+    // An MCP session can outlive the folder it runs in and start the app from
+    // there. Resolving any path would then throw, and every query with it.
+    try {
+      process.cwd();
+    } catch {
+      process.chdir('/');
+    }
     const stateDir = argValue('--state-dir') || defaultStateDir();
     const basePort = Number(argValue('--port') || process.env.AGENTIFY_DESKTOP_PORT || 0);
     const startMinimized = argFlag('--start-minimized');
