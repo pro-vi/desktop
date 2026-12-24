@@ -3,7 +3,7 @@ import { parseChatGptRecipient } from '../chatgpt-recipient.mjs';
 import { normalizeChatGptModeIntent } from '../chatgpt-mode-intent.mjs';
 import { chatGptProjectIdFromUrl } from '../providers/chatgpt/location.mjs';
 import { assertQueryableSite, detectProviderFromUrl } from '../providers/descriptors.mjs';
-import { getTabIdFromUrl, normalizeVendorToken, requestKey, trimOrNull } from './request-fields.mjs';
+import { getTabIdFromUrl, normalizeVendorToken, parseWindowAddress, requestKey, trimOrNull } from './request-fields.mjs';
 import { assertServedLocation, scopedConversationKeyFromUrl } from './conversation-locations.mjs';
 
 // Chooses the vendor and tab for a request or a saved run, brings the tab to the
@@ -111,6 +111,21 @@ export function chatGptTabMetaPatch({ projectUrl, modeIntent } = {}) {
   if (projectUrl) patch.projectUrl = projectUrl;
   if (modeIntent) patch.modeIntent = modeIntent;
   return patch;
+}
+
+// Where a saved run goes back to: its conversation, or else its project. The record
+// can be older than the rule for addresses, so call this before a tab opens: it
+// throws when the rule refuses the address the run would open. A refused project
+// behind a conversation is left out, so the tab does not keep it for a later request.
+export function savedRunLocation({ conversationUrl, projectUrl }) {
+  if (conversationUrl) parseWindowAddress(conversationUrl, { field: 'conversationUrl' });
+  try {
+    if (projectUrl) parseWindowAddress(projectUrl, { field: 'projectUrl' });
+    return { conversationUrl, projectUrl };
+  } catch (error) {
+    if (!conversationUrl) throw error;
+    return { conversationUrl, projectUrl: null };
+  }
 }
 
 function listedTabMatchesModeIntent(tab, modeIntent) {
@@ -335,8 +350,10 @@ export function createTabTargets({
     const imageGeneration = !!run?.logicalRequest?.imageGeneration;
     const resolvedRun = {
       ...run,
-      projectUrl: run.projectUrl || savedMeta?.projectUrl || null,
-      conversationUrl: run.conversationUrl || (imageGeneration ? null : savedMeta?.conversationUrl || null),
+      ...savedRunLocation({
+        projectUrl: run.projectUrl || savedMeta?.projectUrl || null,
+        conversationUrl: run.conversationUrl || (imageGeneration ? null : savedMeta?.conversationUrl || null)
+      }),
       modeIntent: run.modeIntent || run.logicalRequest?.modeIntent || savedMeta?.modeIntent || null,
       modelIntent: run.modelIntent || run.logicalRequest?.modelIntent || null
     };

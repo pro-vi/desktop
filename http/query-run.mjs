@@ -29,7 +29,8 @@ import {
   chatGptTabMetaPatch,
   finalizeCompatibilityTerminal,
   getTabMeta,
-  runExclusive
+  runExclusive,
+  savedRunLocation
 } from './tab-targets.mjs';
 import {
   assertLiveContinuationServedRoute,
@@ -764,7 +765,6 @@ export function createQueryRun({
     const liveContinuationUrl = trimOrNull(original?.logicalRequest?.chatUrl);
     const replyToRunId = original.logicalRequest?.replyToRunId;
     const persistKeyLocationForRun = !imageGeneration;
-    const originalProjectUrl = original.projectUrl || savedMeta?.projectUrl || null;
     let initialTabUrl = null;
     let retryProfileScopeId = resolveOptionalProfileScope(original.logicalRequest?.profileScopeId);
     let retryConversationUrl = hasLiveContinuation || replyToRunId
@@ -787,6 +787,10 @@ export function createQueryRun({
       initialTabUrl = location.freshChatUrl(null, retryProfileScopeId);
       retryConversationUrl = null;
     }
+    const { projectUrl: originalProjectUrl } = savedRunLocation({
+      projectUrl: original.projectUrl || savedMeta?.projectUrl || null,
+      conversationUrl: retryConversationUrl
+    });
     const storedPickerIntent = original.logicalRequest?.pickerIntent
       ? parsePickerRequest({ pickerIntent: original.logicalRequest.pickerIntent })
       : parsePickerRequest({

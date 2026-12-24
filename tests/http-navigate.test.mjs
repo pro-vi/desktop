@@ -6,11 +6,15 @@ import path from 'node:path';
 
 import { startHttpApi } from '../http-api.mjs';
 import { createProviderTabOperationLeases } from '../provider-tab-operation-leases.mjs';
+import { createRunStore } from '../run-store.mjs';
 
 // `opened` holds every address the signed-in window was sent to.
-async function startWithWindow(t, settings = {}) {
+async function startWithWindow(t, settings = {}, savedRuns = []) {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-navigate-'));
+  const store = createRunStore(stateDir);
+  for (const run of savedRuns) await store.create(run);
   const opened = [];
+  const tab = { id: 't1', key: 'default', vendorId: 'chatgpt', vendorName: 'ChatGPT' };
   let tabsMade = 0;
   let currentUrl = 'https://chatgpt.com/';
   const controller = {
@@ -31,7 +35,8 @@ async function startWithWindow(t, settings = {}) {
     port: 0,
     token: 'secret',
     tabs: {
-      listTabs: () => [{ id: 't1', key: 'default', vendorId: 'chatgpt', vendorName: 'ChatGPT' }],
+      listTabs: () => [{ ...tab }],
+      updateTabMeta: (_tabId, patch) => { Object.assign(tab, patch); },
       ensureTab: makeTab,
       createTab: makeTab,
       getControllerById: () => controller
@@ -141,5 +146,52 @@ test('an image request cannot open a refused address as its project, named or de
     assert.equal(status, 400);
     assert.equal(data.error, 'address_not_allowed');
     assert.deepEqual(data.data, { field, reason: 'unsupported_scheme' });
+  }
+});
+
+const PROJECT = 'http://chatgpt.com/g/g-p-0123456789abcdef0123456789abcdef/project';
+const CONVERSATION = 'https://chatgpt.com/c/01234567-89ab-cdef-0123-456789abcdef';
+
+// A record can be older than the rule, or than the parsing of a query's own project.
+const savedRun = (id, { kind = 'query', imageGeneration = false, ...fields }) => ({
+  id,
+  kind,
+  status: 'running',
+  key: 'default',
+  vendorId: 'chatgpt',
+  logicalRequest: { prompt: 'draw a circle', imageGeneration },
+  materializedReplay: { kind, prompt: 'draw a circle', attachments: [], timeoutMs: 60_000 },
+  ...fields
+});
+
+test('a saved run cannot be retried or opened at a refused address', async (t) => {
+  const runs = [
+    savedRun('image', { imageGeneration: true, projectUrl: PROJECT }),
+    savedRun('query', { projectUrl: PROJECT }),
+    savedRun('research', { kind: 'research', projectUrl: PROJECT }),
+    savedRun('conversation', { conversationUrl: CONVERSATION.replace('https:', 'http:') })
+  ];
+  const { post, opened, tabsMade } = await startWithWindow(t, {}, runs);
+  for (const { id: runId, conversationUrl } of runs) {
+    for (const route of ['/runs/retry', '/runs/open']) {
+      const { status, data } = await post(route, { runId, confirmResend: true });
+      assert.deepEqual(opened, [], `${route} ${runId}`);
+      assert.equal(status, 400, `${route} ${runId}`);
+      assert.equal(data.error, 'address_not_allowed', `${route} ${runId}`);
+      assert.deepEqual(data.data, { field: conversationUrl ? 'conversationUrl' : 'projectUrl', reason: 'unsupported_scheme' });
+    }
+  }
+  assert.equal(tabsMade(), 0);
+  assert.equal((await post('/runs/list', {})).data.runs.length, runs.length, 'no run was recorded');
+});
+
+test('a saved run with a conversation opens it, and leaves no refused project for the next request', async (t) => {
+  for (const route of ['/runs/retry', '/runs/open']) {
+    const { post, opened } = await startWithWindow(t, {}, [
+      savedRun('image', { imageGeneration: true, projectUrl: PROJECT, conversationUrl: CONVERSATION })
+    ]);
+    await post(route, { runId: 'image', confirmResend: true });
+    await post('/query', { tabId: 't1', prompt: 'draw a square', imageGeneration: true });
+    assert.deepEqual(opened, [CONVERSATION], route);
   }
 });
