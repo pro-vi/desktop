@@ -21,12 +21,21 @@ async function replyInFile(p, s, args = {}) {
   return { id, other, file: path.join(p.folder, file) };
 }
 
-// A pipe that nobody reads, filled to the last byte.
-function fullPipe(p) {
-  const pipe = path.join(p.top, 'full');
+// The line that keeps the connector's Perl quiet.
+export const SILENT = 'BEGIN { $SIG{__WARN__} = sub {} }';
+
+// A copy whose start script has had its sixty seconds when the check says so.
+const LIMIT = 'if ($script && !length $out && time > $until)';
+const LIMIT_ON_REQUEST = [CONNECTOR, LIMIT, `$until = 0 if unlink "$self-start.late";\n  ${LIMIT}`];
+const endLimit = (p) => fs.writeFileSync(p.path(`${START}.late`), '');
+
+// A pipe that nobody reads, filled but for `room` bytes.
+function fullPipe(p, room = 0) {
+  const pipe = fs.mkdtempSync(path.join(p.top, 'full-')) + '/pipe';
   execFileSync('mkfifo', [pipe]);
   const fill = fs.openSync(pipe, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
   assert.throws(() => { for (;;) fs.writeSync(fill, 'x'); }, { code: 'EAGAIN' });
+  if (room) assert.equal(fs.readSync(fill, Buffer.alloc(room)), room);
   return fs.openSync(pipe, 'r+');
 }
 
@@ -136,6 +145,30 @@ export const connectorChecks = [
     assert.deepEqual(s.got, []);
   }),
 
+  // macOS writes a long string to a Unix socket in pieces of 64 KB and, when a
+  // later piece finds no buffer space, reports only that error. That shortage
+  // cannot be caused here, so this copy's first long write meets it.
+  check('a long hello is sent once although buffer space runs out in the middle', {
+    patches: [
+      [CONNECTOR, 'length $head ? syswrite $conn, $head, 65536 :', 'length $head ? short_of_space($head, 65536) :'],
+      [CONNECTOR, '# Whether a failed read or write will do later.', `sub short_of_space {
+  my ($bytes, $size) = @_;
+  $size //= length $bytes;
+  return syswrite $conn, $bytes, $size if length $bytes < 100_000 || $main::shortages++;
+  syswrite $conn, $bytes, 65536 if $size > 65536;
+  $! = $^O eq 'linux' ? 105 : 55;
+  return undef;
+}
+# Whether a failed read or write will do later.`]
+    ],
+    defects: [['it is written whole', [[CONNECTOR, 'short_of_space($head, 65536)', 'short_of_space($head)']], /took more than it was sent|waited for the reply/]]
+  }, async (p) => {
+    const env = Object.fromEntries(['A', 'B', 'C'].map((name) => [`AGENTIFY_${name}`, name.repeat(100_000)]));
+    const s = await p.connect({ env });
+    await s.status();
+    assert.deepEqual(p.events('opened').map((row) => row.env.sort()), [['AGENTIFY_A', 'AGENTIFY_B', 'AGENTIFY_C', 'AGENTIFY_MCP_DIR']]);
+  }),
+
   // --- what it needs from the system ---
   check('a failed fork, socket or socket pair is tried again without a word from the client', {
     patches: [
@@ -152,27 +185,51 @@ export const connectorChecks = [
   }),
 
   check('a start script that hangs is given up on', {
-    patches: [[CONNECTOR, '= ($pid, time + 60);', '= ($pid, time + 5);'], [CONNECTOR, '  $until = time + 60;\n', '  $until = time + 5;\n']],
-    defects: [['the connector waits for it for ever', [[CONNECTOR, 'if ($script && !length $out && time > $until)', 'if (0)']], /waited for the reply/]]
+    patches: [LIMIT_ON_REQUEST],
+    defects: [
+      ['the connector waits for it for ever', [[CONNECTOR, LIMIT, 'if (0)']], /waited for the reply/],
+      ['the script is left running', [[CONNECTOR, 'kill 9, $script unless waitpid $script, 1;', '']], /waited for the script to end/]
+    ]
   }, async (p) => {
-    const repair = p.replace(START, `#!/bin/sh\ntouch ${p.top}/ran\nwhile [ -e "$0" ]; do sleep 1; done\n`);
+    const ran = path.join(p.top, 'ran');
+    const repair = p.replace(START, `#!/bin/sh\necho $$ > ${ran}\nwhile [ -e "$0" ]; do sleep 1; done\n`);
     const s = p.session();
     const id = s.ask('ping');
-    await until('the script to run', () => fs.existsSync(`${p.top}/ran`));
+    const script = Number(await until('the script to run', () => fs.existsSync(ran) && fs.readFileSync(ran, 'utf8')));
     repair();
+    endLimit(p);
     assert.ok((await s.reply(id)).result);
+    await until('the script to end', () => !alive(script));
+  }),
+
+  // A process ID that is no longer the script's can belong to another program.
+  check('a start script that has ended is not signalled while something else holds its socket', {
+    patches: [LIMIT_ON_REQUEST, [CONNECTOR, 'kill 9, $script', "syswrite(STDERR, 'signalled'), kill 9, $script"]],
+    defects: [['the connector does not ask whether it has ended', [[CONNECTOR, ' unless waitpid $script, 1;', ';']], /signalled/]]
+  }, async (p) => {
+    const ran = path.join(p.top, 'ran');
+    // The program it leaves behind keeps its stdout, the connector's socket.
+    const repair = p.replace(START, `#!/bin/sh\nwhile [ -e "$0" ]; do sleep 1; done &\necho $$ > ${ran}\n`);
+    const s = p.session();
+    const id = s.ask('ping');
+    const script = Number(await until('the script to run', () => fs.existsSync(ran) && fs.readFileSync(ran, 'utf8')));
+    await until('the script to end', () => !alive(script));
+    repair();
+    endLimit(p);
+    assert.ok((await s.reply(id)).result);
+    assert.doesNotMatch(s.stderr, /signalled/);
   }),
 
   check('a start script that answered while the connector was paused is not signalled', {
-    patches: [[CONNECTOR, '= ($pid, time + 60);', '= ($pid, time + 10);'], [CONNECTOR, 'kill 9, $script;', "kill(9, $script); syswrite STDERR, 'signalled';"]],
-    defects: [['the connector looks only at the clock', [[CONNECTOR, 'if (!select $v, undef, undef, 0)', 'if (1)']], /signalled/]]
+    patches: [LIMIT_ON_REQUEST, [CONNECTOR, 'kill 9, $script', "syswrite(STDERR, 'signalled'), kill 9, $script"]],
+    defects: [['the connector looks only at the clock', [[CONNECTOR, 'if (!select $v, undef, undef, 0)', 'if (1)'], [CONNECTOR, ' unless waitpid $script, 1;', ';']], /signalled/]]
   }, async (p) => {
     const s = p.session();
     const id = s.ask('ping');
     const script = Number(await until('the start script', () => p.folder && p.text('starting')));
     await pause(s.child.pid);
     await until('the script to end', () => /^\d+$/.test(p.text('lock')) && !alive(script));
-    await sleep(11_000);
+    endLimit(p);
     s.child.kill('SIGCONT');
     assert.ok((await s.reply(id)).result);
     assert.doesNotMatch(s.stderr, /signalled/);
@@ -221,7 +278,7 @@ export const connectorChecks = [
     defects: [
       ['the start script prints the reason first', [[START, '  stand_in($why);\n', '  print STDERR "$why\\n";\n  stand_in($why);\n']], /waited for the reply/],
       ['the connector prints before it ends', [[CONNECTOR, 'if select(undef, $w, undef, 0) > 0;', ';']], /waited for the connector to end/],
-      ['the connector has warnings on', [[CONNECTOR, '#!/usr/bin/perl\n', '#!/usr/bin/perl -w\n']], /waited for the connector to end/]
+      ['the connector has warnings on', [[CONNECTOR, '#!/usr/bin/perl\n', '#!/usr/bin/perl -w\n'], [CONNECTOR, SILENT, '']], /waited for the connector to end/]
     ]
   }, async (p) => {
     const s = p.session({ stdio: ['pipe', 'pipe', fullPipe(p)], env: NO_NODE });
@@ -236,9 +293,43 @@ export const connectorChecks = [
     assert.notEqual(s.code, 0);
   }),
 
+  check('warnings that the client\'s PERL5OPT asks for do not hold the connector up when nobody reads stderr', {
+    defects: [['the connector prints them', [[CONNECTOR, SILENT, '']], /waited for the connector to end/]]
+  }, async (p) => {
+    fs.rmSync(p.path(START));
+    await Promise.all(['-w', '-W', '-Mwarnings'].map(async (option) => {
+      const s = p.session({ stdio: ['pipe', 'pipe', fullPipe(p)], env: { PERL5OPT: option } });
+      s.ask('ping');
+      await until('the connector to end', () => s.code !== undefined);
+      assert.equal(s.code, 1, option);
+    }));
+  }),
+
+  check('the connector\'s last message is at most 512 bytes, which a pipe that select calls writable has room for', {
+    defects: [['it is written whole', [[CONNECTOR, '"agentify-mcp: $_[0]\\n", 512 if', '"agentify-mcp: $_[0]\\n" if']], /strictly equal|waited for the connector to end/]]
+  }, async (p) => {
+    fs.rmSync(p.path(START));
+    // The message names the start script by its path, which is long here.
+    const deep = path.join(p.top, ...Array.from({ length: 3 }, () => 'd'.repeat(200)));
+    fs.mkdirSync(deep, { recursive: true });
+    fs.symlinkSync(p.root, path.join(deep, 'co'));
+    const command = path.join(deep, 'co', CONNECTOR);
+    const s = p.session({ command });
+    s.ask('ping');
+    await until('the connector to end', () => s.code !== undefined);
+    await s.closed;
+    assert.equal(s.stderr.length, 512);
+    assert.match(s.stderr, /^agentify-mcp: /);
+    // As of macOS 26, select calls a pipe with 520 bytes left writable, and a
+    // longer write then waits. Linux wants a whole free page.
+    const t = p.session({ command, stdio: ['pipe', 'pipe', fullPipe(p, 520)] });
+    t.ask('ping');
+    await until('the connector to end', () => t.code !== undefined);
+  }),
+
   check('a warning in the start script does not hold it up when nobody reads stderr', {
     patches: [[START, 'setpgrp(0, 0);\n', "setpgrp(0, 0);\nwarn 'planted';\n"]],
-    defects: [['it goes to stderr like any other', [[START, "$SIG{__WARN__} = sub { complain($_[0]) };\n", '']], /waited for the reply/]]
+    defects: [['it goes to stderr like any other', [[START, "$SIG{__WARN__} = sub { complain($_[0]) };", '']], /waited for the reply/]]
   }, async (p) => {
     const s = await p.connect({ stdio: ['pipe', 'pipe', fullPipe(p)] });
     await s.status();

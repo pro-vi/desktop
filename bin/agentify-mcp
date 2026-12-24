@@ -19,6 +19,7 @@
 # It loads no module but strict: Socket, Fcntl and Errno would more than double
 # its memory. It has no warnings on: where nobody reads stderr, one would block it.
 use strict;
+BEGIN { $SIG{__WARN__} = sub {} }    # the client's PERL5OPT can turn them on
 
 my $self = $0;
 while (defined(my $to = readlink $self)) { $self = $to =~ m{^/} ? $to : $self =~ s{[^/]*$}{}r . $to }
@@ -54,7 +55,8 @@ while (1) {
   # Looked at afresh: after a pause of this process the clock has run on, and the script may have answered and ended.
   if ($script && !length $out && time > $until) {
     my $v = ''; vec($v, fileno $conn, 1) = 1;
-    if (!select $v, undef, undef, 0) { kill 9, $script; gone(); next }
+    # SIGCHLD is ignored here, so the system frees an ended script's number: it can be another program's by now.
+    if (!select $v, undef, undef, 0) { kill 9, $script unless waitpid $script, 1; gone(); next }
   }
   if ($ready < 0 && $! + 0 != 4) { select undef, undef, undef, 0.01 }
   next if $ready <= 0;
@@ -69,7 +71,8 @@ while (1) {
     exit 0 if defined $n ? !$n : !later();
   }
   if ($conn && vec($w, fileno $conn, 1)) {
-    my $n = length $head ? syswrite $conn, $head : syswrite $conn, $queue, 65536, $sent;
+    # At most 64 KB at a time: macOS 26 writes more in pieces, and if a later one fails it does not say that the first ones left.
+    my $n = length $head ? syswrite $conn, $head, 65536 : syswrite $conn, $queue, 65536, $sent;
     # A failed write is not the end: frames sent before the other side died are still to be read.
     if (!$n) { $deaf = 1 unless later() }
     elsif (length $head) { substr($head, 0, $n, '') }
@@ -94,7 +97,7 @@ sub nonblocking { fcntl($_[0], 4, $^O eq 'linux' ? 2048 : 4) or quit("fcntl: $!"
 # The client may never read what this says, and a full pipe must not keep it from ending.
 sub quit {
   my $w = ''; vec($w, 2, 1) = 1;
-  syswrite STDERR, "agentify-mcp: $_[0]\n" if select(undef, $w, undef, 0) > 0;
+  syswrite STDERR, "agentify-mcp: $_[0]\n", 512 if select(undef, $w, undef, 0) > 0;    # macOS 26, Linux 7: a writable pipe has room for that
   exit 1;
 }
 

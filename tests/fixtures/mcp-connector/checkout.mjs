@@ -216,6 +216,7 @@ export class Session {
       this.code = code ?? signal;
       return this.code;
     });
+    this.closed = once(this.child, 'close');    // after its last output was read
     this.output = fifo ? new PipeReader(pipe) : this.child.stdout;
     let parts = [];
     this.output.on('data', (data) => {

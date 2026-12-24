@@ -9,7 +9,7 @@ import { SUPPORTED_PROTOCOL_VERSIONS } from '@modelcontextprotocol/sdk/types.js'
 import { callChecks } from './fixtures/mcp-connector/calls.mjs';
 import { runCheck } from './fixtures/mcp-connector/check.mjs';
 import { CONNECTOR, patched, START } from './fixtures/mcp-connector/checkout.mjs';
-import { connectorChecks } from './fixtures/mcp-connector/connector.mjs';
+import { connectorChecks, SILENT } from './fixtures/mcp-connector/connector.mjs';
 import { startChecks } from './fixtures/mcp-connector/start.mjs';
 
 // Each check runs in a throwaway checkout with a server of its own. `npm run
@@ -21,14 +21,17 @@ describe('the connector and its shared server', { concurrency: 4, skip: process.
 });
 
 it('both Perl files can be run, and compile without a warning', { skip: process.platform === 'win32' }, () => {
+  const source = (file) => path.join(import.meta.dirname, '..', file);
+  const connector = fs.readFileSync(source(CONNECTOR), 'utf8');
   for (const file of [CONNECTOR, START]) {
-    const source = path.join(import.meta.dirname, '..', file);
-    fs.accessSync(source, fs.constants.X_OK);
-    const { stderr, status } = spawnSync('/usr/bin/perl', ['-wc', source], { encoding: 'utf8' });
-    assert.deepEqual([stderr, status], [`${source} syntax OK\n`, 0]);
+    fs.accessSync(source(file), fs.constants.X_OK);
+    // Without the line that would hide the connector's warnings from this too.
+    const text = fs.readFileSync(source(file), 'utf8').replace(SILENT, '');
+    const { stderr, status } = spawnSync('/usr/bin/perl', ['-wc'], { input: text, encoding: 'utf8' });
+    assert.deepEqual([stderr, status], ['- syntax OK\n', 0], file);
   }
+  assert.ok(connector.includes(SILENT));
   // Any other module would more than double the memory of every session's connector.
-  const connector = fs.readFileSync(path.join(import.meta.dirname, '..', CONNECTOR), 'utf8');
   assert.deepEqual(connector.match(/^\s*(use|require)\b.*$/gm), ['use strict;']);
 });
 
