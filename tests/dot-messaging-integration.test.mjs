@@ -263,6 +263,13 @@ test('Dot caller deadline wins over late received messages without advancing cur
   assert.equal(result.cursor, cursor);
 });
 
+test('Dot wait without a deadline ends when the app stops answering', { timeout: 10_000 }, async (t) => {
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, 'timeout', (ms) => timeout(ms / 3000));
+  const request = ({ signal }) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  await assert.rejects(waitForDotMessages({ body: { after: encodeDotCursor(binding) }, request }), { message: 'fetch failed' });
+});
+
 test('Dot canceled HTTP wait leaves send ownership available', async (t) => {
   const fixture = await createDotServiceFixture(); t.after(() => fixture.close());
   const initial = await fixture.call('/dot/read', {});

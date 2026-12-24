@@ -433,13 +433,19 @@ test('mcp-lib: a reply that starts after fetch would give up is still received',
   assert.deepEqual(await late, { ok: true, runId: 'late' });
 });
 
-test('mcp-lib: a reply cut off midway is an error, not an empty result', { timeout: 10_000 }, async (t) => {
-  const app = await startServer(t, (_req, res) => {
-    res.writeHead(200, { 'content-length': 100 });
-    res.write('{"ok":true,', () => res.destroy());
-  });
-  await assert.rejects(
-    requestJson({ baseUrl: app.baseUrl, token: 't', method: 'GET', path: '/tabs' }),
-    { message: 'fetch failed' }
-  );
+test('mcp-lib: a lost or cut-off reply is an error, and the request is not sent again', { timeout: 10_000 }, async (t) => {
+  for (const lose of [
+    (res) => res.destroy(),
+    (res) => {
+      res.writeHead(200, { 'content-length': 100 });
+      res.write('{"ok":true,', () => res.destroy());
+    }
+  ]) {
+    const app = await startServer(t, (_req, res) => lose(res));
+    await assert.rejects(
+      requestJson({ baseUrl: app.baseUrl, token: 't', method: 'POST', path: '/query', body: {} }),
+      { message: 'fetch failed' }
+    );
+    assert.equal(app.requests.length, 1);
+  }
 });

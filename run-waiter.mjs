@@ -8,7 +8,7 @@ import {
   withoutAnswerPreview
 } from './run-lifecycle.mjs';
 import { parseRunFailure } from './run-failure.mjs';
-import { requestJson } from './mcp-lib.mjs';
+import { poll, requestJson } from './mcp-lib.mjs';
 
 export const RUN_EXIT_CODE_BY_STATUS = Object.freeze({
   success: 0,
@@ -33,7 +33,7 @@ async function requestWithinDeadline({ request, requestOptions, remaining, signa
     if (signal.aborted) onAbort();
     else signal.addEventListener('abort', onAbort, { once: true });
   }
-  const running = Promise.resolve().then(async () => await request({
+  const running = Promise.resolve().then(async () => await poll(request, {
     ...requestOptions,
     signal: controller.signal
   }));
@@ -93,7 +93,7 @@ export async function waitForRun({
     };
     const data = Number.isFinite(remaining)
       ? await requestWithinDeadline({ request, requestOptions, remaining, signal, lastData })
-      : await request({ ...requestOptions, signal });
+      : await poll(request, { ...requestOptions, signal });
     lastData = data;
     const run = data?.run;
     if (run?.id !== id) throw new Error('invalid_run_wait_response');

@@ -278,6 +278,30 @@ test('an app that stops during a wait leaves the caller the run to wait for agai
   }
 });
 
+test('an app that stops answering ends a status call and a wait, with or without a deadline', { timeout: 20_000 }, async (t) => {
+  const app = await startApp(t, { token: 'hung', reply: () => new Promise(() => {}) });
+  const client = await connectCaller(t, { env: app.env });
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  // Seconds in place of the real half minute and five minutes.
+  t.mock.method(AbortSignal, 'timeout', (ms) => timeout(ms / (ms > 60_000 ? 300 : 10)));
+  const texts = [];
+  for (const [name, input] of [
+    ['agentify_status', {}],
+    ['agentify_wait_run', { runId: 'r1', timeoutMs: 50 }],
+    ['agentify_wait_run', { runId: 'r1' }]
+  ]) {
+    const result = await client.callTool({ name, arguments: input });
+    assert.equal(result.isError, true, name);
+    texts.push(result.content[0].text);
+  }
+  assert.deepEqual(texts, [
+    'Agentify Desktop did not report its status within 30 s. The checked tab may be hung.',
+    'run_wait_timeout',
+    'Agentify Desktop stopped during this call. runId=r1. Call agentify_wait_run with this runId.'
+  ]);
+  assert.deepEqual(app.requests.map((request) => request.path), ['/status', '/runs/wait', '/runs/get', '/runs/wait']);
+});
+
 test('calls in progress when the server is told to stop say what to do next', async (t) => {
   const stopText = 'The shared Agentify MCP server restarted during this call. A run it started goes on: find it with agentify_list_runs. Repeat a wait.';
   const calls = [

@@ -71,13 +71,15 @@ async function isRecordedApp({ conn, fetchImpl, signal }) {
   return health.status === 200 && data?.ok === true && data.serverId === conn.serverId;
 }
 
+const noReply = (cause) => new TypeError('fetch failed', { cause });
+
 // Stands in for fetch, which gives up when a reply has not begun after 300 s
 // (Node 24.14). A blocking /query replies only when its run ends. Failures keep
 // fetch's shape, because callers report its message and cause. The whole reply
 // is read before this resolves, so one cut off midway is a failure too.
 function fetchWithoutTimeLimit(url, { method, headers, body, signal } = {}) {
   return new Promise((resolve, reject) => {
-    const fail = (cause) => reject(signal?.aborted ? signal.reason : new TypeError('fetch failed', { cause }));
+    const fail = (cause) => reject(signal?.aborted ? signal.reason : noReply(cause));
     // A connection of its own: a kept one can close just as it is reused.
     const request = http.request(url, { method, headers, signal, agent: false }, (res) => {
       text(res).then((reply) => resolve(new Response(reply || null, { status: res.statusCode }))).catch(fail);
@@ -87,10 +89,21 @@ function fetchWithoutTimeLimit(url, { method, headers, body, signal } = {}) {
   });
 }
 
-// The app went away before it replied. A caller that rewords an error keeps the
-// original as its cause.
+// No complete reply came from the app. An error reworded on its way here keeps
+// the original as its cause.
 export function isNoReply(error) {
   return [error, error?.cause].some((failure) => failure?.message === 'fetch failed');
+}
+
+// A poll asks the app to answer within 30 s. One that is silent for five minutes
+// has hung, and nothing else would end a wait that has no deadline.
+export async function poll(request, { signal, ...options }) {
+  const hung = AbortSignal.timeout(300_000);
+  try {
+    return await request({ ...options, signal: signal ? AbortSignal.any([signal, hung]) : hung });
+  } catch (error) {
+    throw hung.aborted && !signal?.aborted ? noReply(error) : error;
+  }
 }
 
 export function normalizeDesktopStatus(data = {}) {

@@ -1,3 +1,4 @@
+import { poll } from './mcp-lib.mjs';
 import { parseDotCursor, parseDotMessageBatch, assertSameDotBinding } from './chatgpt-recipient.mjs';
 
 export async function waitForDotMessages({ body, signal, request }) {
@@ -13,7 +14,7 @@ export async function waitForDotMessages({ body, signal, request }) {
     let timer;
     let expired = false;
     try {
-      const running = request({ method: 'POST', path: '/dot/wait', signal: controller.signal, body: { ...body, timeoutMs: Math.min(25_000, remaining) } });
+      const running = poll(request, { method: 'POST', path: '/dot/wait', signal: controller.signal, body: { ...body, timeoutMs: Math.min(25_000, remaining) } });
       const response = Number.isFinite(remaining) ? await Promise.race([running, new Promise((resolve) => {
         timer = setTimeout(() => { expired = true; controller.abort(); resolve(null); }, remaining);
       })]) : await running;

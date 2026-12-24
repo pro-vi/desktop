@@ -236,7 +236,7 @@ function runStatusText(run = {}, data = {}) {
   return lines.join('\n');
 }
 
-// A failure with no HTTP response (fetch failed) can leave the run to finish on
+// A failure with no complete reply (fetch failed) can leave the run to finish on
 // its own. The error carries the run id so the caller can wait on it.
 function rethrowQueryTransport(error, { tool, runId, next = 'call agentify_wait_run with this runId' }) {
   if (error?.data) throw error;
@@ -2064,7 +2064,11 @@ registerTool(
     if (vendorId) qs.set('vendorId', vendorId);
     if (model) qs.set('model', model);
     const path = qs.size ? `/status?${qs.toString()}` : '/status';
-    const data = await app.request({ method: 'GET', path });
+    // The app reads the checked tab's page for this, and a hung page never answers.
+    const limit = AbortSignal.timeout(30_000);
+    const data = await app.request({ method: 'GET', path, signal: limit }).catch((error) => {
+      throw limit.aborted ? new Error('Agentify Desktop did not report its status within 30 s. The checked tab may be hung.') : error;
+    });
     const status = normalizeDesktopStatus(data);
     if (detail) return { content: [{ type: 'text', text: JSON.stringify(status, null, 2) }], structuredContent: status };
     const summary = desktopStatusSummary(status);
@@ -2555,8 +2559,9 @@ registerTool(
       }
       if (error?.message !== 'run_wait_timeout') throw error;
       const fallbackData = error?.data?.run ? error.data : null;
+      // The caller's deadline has passed, so an app that hangs gets only a moment.
       data = await app.request({
-        method: 'POST', path: '/runs/get', signal,
+        method: 'POST', path: '/runs/get', signal: AbortSignal.timeout(10_000),
         body: { runId, view: 'summary', includeOutputText: false }
       }).catch(() => fallbackData);
       if (!data?.run) throw error;
