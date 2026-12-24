@@ -12904,6 +12904,8 @@ test('http-api: a folder in context paths is refused before a tab opens or a run
     assert.equal(refused.data.data.path, folder);
     assert.match(refused.data.data.detail, /Name the files/);
     assert.equal(/Saved bundle "old"/.test(refused.data.data.detail), extra.bundleName === 'old', pth);
+    // An MCP server that started before folders were refused shows only this.
+    assert.equal(refused.data.message, `context_path_is_folder ${folder}: ${refused.data.data.detail}`, pth);
   }
   assert.deepEqual(touched, []);
   assert.deepEqual((await post('/runs/list', { includeArchived: true })).data.runs, []);

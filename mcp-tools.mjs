@@ -134,9 +134,6 @@ function rethrowComposeError(error) {
   if (error?.data?.status === 404 && body?.error === 'not_found') {
     throw new Error('Desktop lacks this query route. Check active runs before restarting Desktop and reconnecting MCP.');
   }
-  if (body?.error === 'context_path_is_folder') {
-    throw new Error(`context_path_is_folder ${body.data?.path}: ${body.data?.detail}`);
-  }
   if (body?.error === 'invalid_context_selection') {
     const { reason, index } = body.data || {};
     const field = Number.isSafeInteger(index) ? 'contextSelections[' + index + ']' : 'contextSelections';
