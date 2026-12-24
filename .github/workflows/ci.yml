@@ -1,13 +1,18 @@
 name: CI
 
-# push-to-main only (no PR trigger: this repo is direct-to-main, and a fork PR
-# would run untrusted code on the shared household runner). workflow_dispatch
+# push-to-main only (no PR trigger: this repo is direct-to-main). That alone
+# does not keep a fork's code off the shared household runner, because a fork's
+# PR can add a workflow of its own; the repo's Actions setting that requires
+# approval for all external contributors does (ADR 0012). workflow_dispatch
 # arms the no-fire diagnostic path: dispatch works even when push delivery
 # does not, separating trigger delivery from runner pickup.
 on:
   push:
     branches: [main]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 # Deliberately no concurrency block: with no PRs there is nothing to
 # supersede, and a ref-keyed group would replace *pending* runs even with
@@ -19,9 +24,11 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      # No `cache: npm`: on this runner the restore times out and the setup step
+      # takes five minutes or more; npm ci without it usually takes under one
+      # (readings of 2026-12-23, ADR 0012).
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-          cache: npm
       - run: npm ci
       - run: npm test

@@ -70,7 +70,7 @@ Counts start from the instance's first run on a build that has the counter (2026
 
 **Verification contract:** a revision is verified only by a successful CI run for its exact SHA; missing, queued, canceled, or overdue evidence does not verify it. After pushing to `main`, work that depends on the push is not done until the run for that SHA is green (`gh run list -R pro-vi/desktop --branch main`, or the SHA-scoped `actions/runs?head_sha=` API) or the push is explicitly recorded as unresolved. `workflow_dispatch` is also armed — `gh workflow run ci.yml -R pro-vi/desktop --ref main` — and doubles as the diagnostic path when a push does not seem to fire (dispatch works even when push delivery does not, separating trigger delivery from runner pickup).
 
-Optional local pre-push convenience (documented, never auto-installed): `npm test && git push`. The workflow has no `pull_request` trigger on purpose (a fork PR would run untrusted code on the shared household runner) and no concurrency group on purpose (nothing to supersede without PRs; every SHA keeps its own run).
+Optional local pre-push convenience (documented, never auto-installed): `npm test && git push`. The workflow has no `pull_request` trigger because this repo takes no PRs. What keeps a fork's code off the shared household runner is the repo's Actions setting that requires approval for all external contributors (ADR 0012). Keep it on, and never approve a fork's run: approval is what starts it. `gh api repos/pro-vi/desktop/actions/permissions/fork-pr-contributor-approval --jq .approval_policy` must print `all_external_contributors`. The workflow also has no concurrency group on purpose (nothing to supersede without PRs; every SHA keeps its own run).
 
 ## Feature checklist
 
