@@ -178,12 +178,12 @@ describe('the shared server with the shipped tools', { concurrency: 3, skip: pro
         await Promise.all([stdio.close(), connected.close()]);
       }
     };
-    // The profile with every tool is tried also with each argument, and with an app that refuses.
-    await Promise.all([
-      ...PROFILES.map((profile) => compare(profile)),
-      compare('full', { each: true }),
-      compare('full', { reply: refusing })
-    ]);
+    // The profile with every tool is tried also with each argument, and with an app
+    // that refuses. Four at a time, because each starts four processes.
+    const comparisons = [...PROFILES.map((profile) => [profile]), ['full', { each: true }], ['full', { reply: refusing }]];
+    await Promise.all(Array.from({ length: 4 }, async () => {
+      for (let next; (next = comparisons.pop());) await compare(...next);
+    }));
     t.diagnostic(JSON.stringify(compared));
     // So that the comparison cannot pass by comparing nothing.
     assert.ok(compared.calls > 2_000 && compared.requests > 1_000 && compared.inFolder > 50, JSON.stringify(compared));
