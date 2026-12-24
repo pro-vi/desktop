@@ -172,7 +172,12 @@ export async function ensureDesktopRunning({
   fetchImpl = fetchWithoutTimeLimit,
   spawnImpl = spawn,
   timeoutMs = 30_000,
-  start = true,
+  // A test's stand-in app can end before the test does. The real app must not take
+  // its place, signed out and on the real network. `node --test` sets the variable,
+  // and a server that a test starts with its environment inherits it (Node 24.14.0).
+  // bin/agentify-mcp-start removes it from the shared server, whose tests run in
+  // copies of the checkout without Electron.
+  start = !(process.env.NODE_TEST_CONTEXT && spawnImpl === spawn),
   showTabs = false,
   platform = process.platform
 }) {

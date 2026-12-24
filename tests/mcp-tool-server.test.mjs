@@ -40,7 +40,7 @@ after(() => fs.rm(tempRoot, { recursive: true, force: true, maxRetries: 5, retry
 const tempFolder = () => fs.mkdtemp(path.join(tempRoot, 'folder-'));
 
 // A stand-in for the app. It must answer /health as the app in its state.json,
-// or the call under test would start a real one. `reply` answers other routes.
+// or the call under test finds no app. `reply` answers other routes.
 async function startApp(t, { token, health = async () => {}, reply = async () => ({ status: 404, body: { error: 'not_found' } }) }) {
   const requests = [];
   const server = http.createServer(async (req, res) => {
@@ -261,6 +261,20 @@ test('a session whose folder was deleted before it started still gets its tools'
     stderr: 'ignore'
   }));
   assert.equal((await listTools(client)).length, 2);
+});
+
+// Tests that run a server directly rely on this: a stand-in app that ends too early
+// must not be replaced by the real one, signed out and on the real network.
+test('a call whose stand-in app has ended fails, and starts no app', { timeout: 100_000 }, async (t) => {
+  // A start would look for Electron here and find none (electron 39.8.10).
+  process.env.ELECTRON_OVERRIDE_DIST_PATH = await tempFolder();
+  t.after(() => { delete process.env.ELECTRON_OVERRIDE_DIST_PATH; });
+  const app = await startApp(t, { token: 'ended' });
+  const ownProcess = new StdioClientTransport({ command: process.execPath, args: [serverPath], env: { ...process.env, ...app.env }, stderr: 'ignore' });
+  const clients = [await connectCaller(t, app), await connectClient(t, ownProcess)];
+  await app.stop();
+  const results = await Promise.all(clients.map((client) => client.callTool({ name: 'agentify_status', arguments: {} })));
+  assert.deepEqual(results.map(({ isError, content }) => [isError, content[0].text]), Array(2).fill([true, 'app_not_running']));
 });
 
 test('an app that stops during a wait leaves the caller the run to wait for again', async (t) => {
