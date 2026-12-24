@@ -34,15 +34,20 @@ function toolList(enabledTools) {
 
 const errorResult = (text) => ({ content: [{ type: 'text', text }], isError: true });
 
-const SERVER_STOPPED = 'The shared Agentify MCP server restarted during this call. A run it started goes on: find it with agentify_list_runs. Repeat a wait.';
+// Names no tool that the caller does not have.
+function stoppedResult(enabledTools) {
+  return errorResult('The shared Agentify MCP server restarted during this call. ' + (enabledTools.has('agentify_list_runs')
+    ? 'A run it started goes on: find it with agentify_list_runs. Repeat a wait.'
+    : 'Repeat the call.'));
+}
 
 // Answers a call that is still running when `stop` aborts. The call is raced,
 // not aborted, because a handler would put its own words on an aborted request.
-async function answerBeforeStop(stop, call) {
+async function answerBeforeStop(stop, enabledTools, call) {
   if (!stop) return call();
-  if (stop.aborted) return errorResult(SERVER_STOPPED);
+  if (stop.aborted) return stoppedResult(enabledTools);
   let onStop;
-  const stopped = new Promise((resolve) => { onStop = () => resolve(errorResult(SERVER_STOPPED)); });
+  const stopped = new Promise((resolve) => { onStop = () => resolve(stoppedResult(enabledTools)); });
   stop.addEventListener('abort', onStop, { once: true });
   try {
     return await Promise.race([call(), stopped]);
@@ -106,14 +111,15 @@ export function createToolServer(client, { stop } = {}) {
           `Input validation error: Invalid arguments for tool ${name}: ${getParseErrorMessage(input.error)}`
         );
       }
-      return await tool.handler(input.data, callerFor(signal));
+      const callSignal = tool.finishAfterCancel ? new AbortController().signal : signal;
+      return await tool.handler(input.data, callerFor(callSignal));
     } catch (error) {
       return errorResult(error instanceof Error ? error.message : String(error));
     }
   }
 
   server.setRequestHandler(CallToolRequestSchema, ({ params }, { signal }) =>
-    answerBeforeStop(stop, () => callTool(params, signal)));
+    answerBeforeStop(stop, enabledTools, () => callTool(params, signal)));
 
   return server;
 }

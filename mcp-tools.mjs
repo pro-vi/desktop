@@ -372,13 +372,16 @@ function desktopStatusSummaryText(summary) {
 //   signal     aborts when the caller cancels or leaves
 //   connect()  finds or starts the caller's app and returns { request() }
 // A description can be a function of the set of tools the caller can use.
+// finishAfterCancel keeps a call going when its caller cancels or leaves: its
+// signal never aborts. Only a stop of the server ends it.
 export const MCP_TOOLS = new Map();
 
-function registerTool(name, { description, inputSchema }, handler) {
+function registerTool(name, { description, inputSchema, finishAfterCancel = false }, handler) {
   if (MCP_TOOLS.has(name)) throw new Error(`Tool ${name} is already registered`);
   MCP_TOOLS.set(name, {
     description,
     inputSchema: inputSchema instanceof z.ZodType ? inputSchema : objectFromShape(inputSchema),
+    finishAfterCancel,
     handler: async (args, caller) => {
       try {
         return await handler(args, caller);
@@ -1706,6 +1709,9 @@ registerTool(
 registerTool(
   'agentify_import_selected_chatgpt_export',
   {
+    // A client's own time limit can end while the person is still in the file
+    // picker. The file they pick is imported all the same.
+    finishAfterCancel: true,
     description: 'Open Agentify Desktop\'s native ZIP picker for human selection, then import the selected ChatGPT export without returning its path or one-use grant to the agent.',
     inputSchema: z.object({
       profileScopeId: z.string().regex(PROFILE_SCOPE_ID_PATTERN)
@@ -2695,6 +2701,8 @@ registerTool(
 registerTool(
   'agentify_image_gen',
   {
+    // The images have cost quota by the time they are saved, in a second request.
+    finishAfterCancel: true,
     description:
       'Generate images. Supported vendors: ChatGPT and Gemini. Kimi refuses image requests (`image_generation_unsupported`); the other vendors run ChatGPT\'s page steps best-effort, untested on them. ChatGPT (default): sends the prompt, then downloads the images of the latest assistant message (best-effort) and returns their paths; use a dedicated key/projectUrl if your normal ChatGPT project is pinned to a Pro model that cannot create images. Gemini (model "gemini"): opens a fresh chat, turns on and confirms the "Create image" tool, sends the prompt, waits for the generated image, and saves each full-size image through the page\'s own download into the run\'s artifacts; `files` lists each saved image with its pixel width and height read from the file, and a run that saved no image is an error (`image_not_generated` keeps the text Gemini answered with). Reference images go in `attachments` on either vendor.',
     inputSchema: {

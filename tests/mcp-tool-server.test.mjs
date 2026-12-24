@@ -306,8 +306,9 @@ test('an app that stops answering ends a status call and a wait, with or without
   assert.deepEqual(app.requests.map((request) => request.path), ['/status', '/runs/wait', '/runs/get', '/runs/wait']);
 });
 
+const STOP_TEXT = 'The shared Agentify MCP server restarted during this call. A run it started goes on: find it with agentify_list_runs. Repeat a wait.';
+
 test('calls in progress when the server is told to stop say what to do next', async (t) => {
-  const stopText = 'The shared Agentify MCP server restarted during this call. A run it started goes on: find it with agentify_list_runs. Repeat a wait.';
   const calls = [
     ['agentify_query', { prompt: 'Hello' }],
     ['agentify_list_runs', {}],
@@ -325,7 +326,7 @@ test('calls in progress when the server is told to stop say what to do next', as
   const answers = Promise.all(calls.map(call));
   await allArrived.promise;
   stop.abort();
-  const expected = { content: [{ type: 'text', text: stopText }], isError: true };
+  const expected = { content: [{ type: 'text', text: STOP_TEXT }], isError: true };
   assert.deepEqual(await answers, calls.map(() => expected));
   // The calls were answered, not cancelled: a query's request stays open.
   const query = app.requests.find((request) => request.path === '/query');
@@ -361,6 +362,80 @@ test('a refused token is reported as that, not as a missing answer or list', asy
   for (const [name, input] of [['agentify_get_run', { runId: 'r1', answerOnly: true }], ['agentify_list_runs', {}]]) {
     const result = await client.callTool({ name, arguments: input });
     assert.deepEqual(result, { content: [{ type: 'text', text: 'unauthorized' }], isError: true }, name);
+  }
+});
+
+// Both tools make a second request after a slow first one.
+const TWO_STEP_CALLS = [
+  { name: 'agentify_image_gen', args: { prompt: 'A red bicycle' }, steps: ['/query', '/artifacts/save'],
+    first: { tabId: 't1', result: { text: '' } } },
+  { name: 'agentify_import_selected_chatgpt_export', args: { profileScopeId: 'profile-main' }, steps: ['/catalog/export-grant', '/catalog/import'],
+    first: { status: 'granted', grant: { grantId: 'grant-1', profileScopeId: 'profile-main', expiresAt: '2026-12-23T00:00:00.000Z' } } }
+];
+
+async function startTwoStepCall(t, { name, args, steps, first }, stop) {
+  const [arrived, release, second] = [Promise.withResolvers(), Promise.withResolvers(), Promise.withResolvers()];
+  const app = await startApp(t, { token: 'two-steps', reply: async (request) => {
+    if (request.path === steps[0]) { arrived.resolve(request); await release.promise; return { body: first }; }
+    if (request.path === steps[1]) second.resolve();
+    return { body: { ok: true, tabs: [] } };
+  } });
+  const client = await connectCaller(t, { env: app.env, stop });
+  const cancel = new AbortController();
+  t.after(() => cancel.abort());
+  const call = client.callTool({ name, arguments: args }, undefined, { signal: cancel.signal });
+  call.catch(() => {});
+  const request = await arrived.promise;
+  return { app, client, call, cancel, request, release: () => release.resolve(), second: second.promise };
+}
+
+test('images are saved and a picked export is imported after the caller cancels or leaves', { timeout: 20_000 }, async (t) => {
+  for (const step of TWO_STEP_CALLS) {
+    for (const end of ['cancels', 'leaves']) {
+      await t.test(`${step.name}, caller ${end}`, async (t) => {
+        const { app, client, call, cancel, request, release, second } = await startTwoStepCall(t, step);
+        if (end === 'cancels') cancel.abort();
+        else await client.close();
+        await assert.rejects(call);
+        // A cancel that reached the app would have closed the first request
+        // before this later call is answered.
+        await (await connectCaller(t, { env: app.env })).callTool({ name: 'agentify_tabs', arguments: {} });
+        release();
+        assert.equal(await request.closed, false, 'the first request was dropped');
+        await second;
+        assert.deepEqual(app.requests.map((item) => item.path), [step.steps[0], '/tabs', step.steps[1]]);
+      });
+    }
+  }
+});
+
+test('a stop ends an image call and an import before their second request', { timeout: 20_000 }, async (t) => {
+  for (const step of TWO_STEP_CALLS) {
+    await t.test(step.name, async (t) => {
+      const stop = new AbortController();
+      const { app, call, release } = await startTwoStepCall(t, step, stop.signal);
+      stop.abort();
+      const result = await call;
+      assert.equal(result.isError, true);
+      assert.match(result.content[0].text, /^The shared Agentify MCP server restarted during this call\./);
+      release();
+      // The second request, after a connection check of its own, would have gone
+      // out before these later calls are answered one by one.
+      const later = await connectCaller(t, { env: app.env });
+      for (let i = 0; i < 5; i += 1) await later.callTool({ name: 'agentify_tabs', arguments: {} });
+      assert.deepEqual([...new Set(app.requests.map((item) => item.path))], [step.steps[0], '/tabs']);
+    });
+  }
+});
+
+test('a stop names the run list only to a caller that has it', async (t) => {
+  const stopped = AbortSignal.abort();
+  for (const [profile, name, text] of [
+    ['core', 'agentify_status', STOP_TEXT],
+    ['library', 'agentify_list_transcripts', 'The shared Agentify MCP server restarted during this call. Repeat the call.']
+  ]) {
+    const client = await connectCaller(t, { argv: ['--tool-profile', profile], env: {}, stop: stopped });
+    assert.deepEqual(await client.callTool({ name, arguments: {} }), { content: [{ type: 'text', text }], isError: true });
   }
 });
 
