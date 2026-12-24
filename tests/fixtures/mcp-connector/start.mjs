@@ -357,7 +357,7 @@ export const startChecks = [
     await a.status();
     await p.kill();
     const before = fs.readFileSync(used, 'utf8').length;
-    const b = p.session({ env: { PATH: '/usr/bin:/bin', HOME: '/nowhere' } });
+    const b = p.session({ env: { PATH: '/nowhere', HOME: '/nowhere' } });
     await b.open();
     assert.ok(fs.readFileSync(used, 'utf8').length > before, 'another node was used');
   }),
