@@ -153,7 +153,7 @@ function looksLikeResearchShellText(value) {
   );
 }
 
-export async function inspectConversationRoute(page) {
+export async function inspectConversationRoute(page, { waitMs }) {
     if (page.recipient.kind === 'dot') throw new Error('dot_operation_unsupported');
     const messageSelector = page.transcriptDependencySelector(
       'transcript-message',
@@ -209,7 +209,7 @@ export async function inspectConversationRoute(page) {
       return visibleTurns.size;
     })()`);
 
-    const deadline = Date.now() + 1_500;
+    const deadline = Date.now() + waitMs;
     while (true) {
       const visibleTurnCount = await inspectOnce();
       if (!Number.isSafeInteger(visibleTurnCount) || visibleTurnCount < 0) {

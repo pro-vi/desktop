@@ -73,6 +73,7 @@ export function createChatGptAdapter({ chatPage = null } = {}) {
     name: 'ChatGPT',
     quarantineError: 'tab_busy',
     defaultUrl: 'https://chatgpt.com/',
+    timings: Object.freeze({ answerPollMs: 400, servedTurnsWaitMs: 1_500 }),
     location: chatgptLocation,
     entry: {
       detectPageState: async (ctx) => {
@@ -146,7 +147,7 @@ export function createChatGptAdapter({ chatPage = null } = {}) {
       finishSend,
       attachFiles: async (ctx, files) => {
         const cp = requireChatPage(ctx, 'composer.attachFiles');
-        return await attachFiles(cp, chatGptStepRun(ctx), files);
+        return await attachFiles(cp, chatGptStepRun(ctx), files, { pollMs: ctx.timings.pollMs });
       },
       stagePrompt: async (ctx, { prompt }) => {
         const cp = requireChatPage(ctx, 'composer.stagePrompt');
@@ -199,6 +200,7 @@ export function createChatGptAdapter({ chatPage = null } = {}) {
         const sendReceipt = ctx.submission.sendReceipt;
         const result = await waitForAssistantStable(cp, chatGptStepRun(ctx), {
           timeoutMs,
+          pollMs: ctx.timings.answerPollMs,
           imageGeneration,
           durableObservation,
           reconcileGraceMs,

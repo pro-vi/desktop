@@ -1009,8 +1009,7 @@ export async function clickSend(page, run, options = {}) {
   );
 }
 
-async function attachFilesImpl(page, run, files, diagnostics) {
-  if (!files?.length) return;
+async function attachFilesImpl(page, run, files, diagnostics, { pollMs }) {
   const absFiles = files.map((p) => path.resolve(p));
   const expectedNames = absFiles.map((file) => path.basename(file));
   for (const f of absFiles) await fs.access(f);
@@ -1149,7 +1148,7 @@ async function attachFilesImpl(page, run, files, diagnostics) {
   let lastUploadSig = null;
   while (Date.now() < deadline) {
     run.throwIfStopRequested();
-    await sleep(500);
+    await sleep(pollMs);
     const observation = await page.eval(`(() => {
         ${buildFindChatGptPromptScript(page.selectors.promptTextarea, { defineVisible: true })}
         const prompt = findChatGptPrompt();
@@ -1280,13 +1279,13 @@ async function attachFilesImpl(page, run, files, diagnostics) {
   throw err;
 }
 
-export async function attachFiles(page, run, files) {
-  if (!files?.length) return await attachFilesImpl(page, run, files);
+export async function attachFiles(page, run, files, { pollMs }) {
+  if (!files?.length) return;
   const diagnostics = { stage: 'prepare', inputs: [] };
   try {
     return await page.runCompatibilityCapability(
       'attachment',
-      async () => await attachFilesImpl(page, run, files, diagnostics),
+      async () => await attachFilesImpl(page, run, files, diagnostics, { pollMs }),
       { anchorId: 'composer-menu-button', postcondition: () => true, authoritativeTerminal: true }
     );
   } catch (error) {

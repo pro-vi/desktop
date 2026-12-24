@@ -690,7 +690,7 @@ test('ChatGPT matches each requested file to a distinct visible attachment', asy
           return status;
         }
       };
-      const attempt = attachFiles(page, { progress() {}, throwIfStopRequested() {} }, files);
+      const attempt = attachFiles(page, { progress() {}, throwIfStopRequested() {} }, files, { pollMs: 1 });
       if (valid) await attempt;
       else await assert.rejects(attempt, /attachment_upload_stalled/);
     });

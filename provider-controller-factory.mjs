@@ -73,7 +73,8 @@ export function createProviderControllerFactory({
       onMutationStart,
       onMutationResolved,
       onBlocked,
-      onUnblocked
+      onUnblocked,
+      timings
     });
     if (serverId) controller.serverId = serverId;
     return controller;

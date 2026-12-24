@@ -83,7 +83,8 @@ export class ChatGPTController extends ProviderCore {
     navigationTimeoutMs,
     responseSettlementTimeoutMs,
     submitReadyTimeoutMs,
-    modeReadRetryDelayMs = 2_000
+    modeReadRetryDelayMs = 2_000,
+    timings = {}
   }) {
     const traceFile = process.env.AGENTIFY_PAGE_TRACE;
     super({
@@ -97,7 +98,7 @@ export class ChatGPTController extends ProviderCore {
       onUnblocked,
       onMutationStart,
       onMutationResolved,
-      timings: { navigationMs: timeoutOrDefault(navigationTimeoutMs, 30_000, 5 * 60_000) }
+      timings: { ...timings, navigationMs: timeoutOrDefault(navigationTimeoutMs ?? timings.navigationMs, 30_000, 5 * 60_000) }
     });
     this.selectors = selectors;
     const parsedRecipient = parseChatGptRecipient(recipient);
@@ -167,7 +168,7 @@ export class ChatGPTController extends ProviderCore {
   }
 
   async inspectConversationRoute() {
-    return await inspectConversationRoute(this.chatPage);
+    return await inspectConversationRoute(this.chatPage, { waitMs: this.timings.servedTurnsWaitMs });
   }
 
   async readPageText(options = {}) {

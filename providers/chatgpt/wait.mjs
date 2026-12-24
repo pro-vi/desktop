@@ -316,7 +316,7 @@ async function rereadReplacedReply(page, run, { heldText, currentUrl, readUntil,
 async function waitForAssistantStableImpl(page, run, {
     timeoutMs = 5 * 60_000,
     stableMs = 1500,
-    pollMs = 400,
+    pollMs,
     preSendCount = 0,
     preSendText = '',
     preSendPageText = '',

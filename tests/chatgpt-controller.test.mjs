@@ -42,6 +42,12 @@ function readyState() {
   };
 }
 
+// For tests that only pass through the answer and upload polls. Their clock
+// moves with each Date.now() call, so a shorter sleep leaves the number of
+// polls the same. The Deep Research report frame is read on the first answer
+// poll and then every 5 s worth of them, which is every 5,000th here.
+const QUICK_POLLS = Object.freeze({ answerPollMs: 1, pollMs: 1 });
+
 test('chatgpt-controller: Dot-bound stop is local even without a current run', async () => {
   let evaluations = 0;
   const recipient = { kind: 'dot', dotUrl: 'https://chatgpt.com/fixture-dot' };
@@ -993,6 +999,7 @@ test('chatgpt-controller: query does not accept unchanged fallback page text fro
 
     const controller = new ChatGPTController({
       page,
+      timings: QUICK_POLLS,
       selectors: {
         promptTextarea: '#prompt-textarea',
         sendButton: 'button[data-testid="send-button"]',
@@ -1089,7 +1096,7 @@ test('chatgpt-controller: durable query does not accept fallback progress chrome
       async mouseUp() {},
       async setFileInputFiles() {}
     };
-    const controller = new ChatGPTController({ page, selectors: {
+    const controller = new ChatGPTController({ page, timings: QUICK_POLLS, selectors: {
       promptTextarea: '#prompt-textarea',
       composerRoot: 'form, main, [data-composer-body], [data-composer-grid]',
       sendButton: 'button[data-testid="send-button"]',
@@ -1179,6 +1186,7 @@ test('chatgpt-controller: query does not accept composer clearing as assistant p
 
     const controller = new ChatGPTController({
       page,
+      timings: QUICK_POLLS,
       selectors: {
         promptTextarea: '#prompt-textarea',
         sendButton: 'button[data-testid="send-button"]',
@@ -1262,6 +1270,7 @@ test('chatgpt-controller: durable reconciliation reaches a hard terminal with fi
   };
   const controller = new ChatGPTController({
     page,
+    timings: QUICK_POLLS,
     selectors: {
       promptTextarea: '#prompt-textarea',
       sendButton: 'button[data-testid="send-button"]',
@@ -1364,7 +1373,7 @@ test('chatgpt-controller: durable text query does not complete on page-chrome im
     async mouseUp() {},
     async setFileInputFiles() {}
   };
-  const controller = new ChatGPTController({ page, selectors: {
+  const controller = new ChatGPTController({ page, timings: QUICK_POLLS, selectors: {
     promptTextarea: '#prompt-textarea',
     sendButton: 'button[data-testid="send-button"]',
     stopButton: 'button[data-testid="stop-button"]',
@@ -1448,7 +1457,7 @@ test('chatgpt-controller: a stabilized progress-only assistant label stays trans
     async mouseUp() {},
     async setFileInputFiles() {}
   };
-  const controller = new ChatGPTController({ page, selectors: {
+  const controller = new ChatGPTController({ page, timings: QUICK_POLLS, selectors: {
     promptTextarea: '#prompt-textarea',
     sendButton: 'button[data-testid="send-button"]',
     stopButton: 'button[data-testid="stop-button"]',
@@ -1522,7 +1531,7 @@ test('chatgpt-controller: a completing node without a provider message id cannot
     async mouseUp() {},
     async setFileInputFiles() {}
   };
-  const controller = new ChatGPTController({ page, selectors: {
+  const controller = new ChatGPTController({ page, timings: QUICK_POLLS, selectors: {
     promptTextarea: '#prompt-textarea',
     sendButton: 'button[data-testid="send-button"]',
     stopButton: 'button[data-testid="stop-button"]',
@@ -1591,7 +1600,7 @@ test('chatgpt-controller: a page without provider message ids completes on posit
     async mouseUp() {},
     async setFileInputFiles() {}
   };
-  const controller = new ChatGPTController({ page, selectors: {
+  const controller = new ChatGPTController({ page, timings: QUICK_POLLS, selectors: {
     promptTextarea: '#prompt-textarea',
     sendButton: 'button[data-testid="send-button"]',
     stopButton: 'button[data-testid="stop-button"]',
@@ -1661,7 +1670,7 @@ test('chatgpt-controller: stop-gone timing never starts while a stop control is 
     async mouseUp() {},
     async setFileInputFiles() {}
   };
-  const controller = new ChatGPTController({ page, selectors: {
+  const controller = new ChatGPTController({ page, timings: QUICK_POLLS, selectors: {
     promptTextarea: '#prompt-textarea',
     sendButton: 'button[data-testid="send-button"]',
     stopButton: 'button[data-testid="stop-button"]',
@@ -1768,6 +1777,7 @@ test('chatgpt-controller: the wait loop cannot complete on a broad container whi
   };
   const controller = new ChatGPTController({
     page,
+    timings: QUICK_POLLS,
     selectors: {
       promptTextarea: '#prompt-textarea',
       sendButton: 'button[data-testid="send-button"]',
@@ -1851,6 +1861,7 @@ test('chatgpt-controller: a page whose qualified nodes never mount runs to timeo
   };
   const controller = new ChatGPTController({
     page,
+    timings: QUICK_POLLS,
     selectors: {
       promptTextarea: '#prompt-textarea',
       sendButton: 'button[data-testid="send-button"]',
@@ -1923,7 +1934,7 @@ test('chatgpt-controller: a vendor page without the role attribute keeps the ver
     async mouseUp() {},
     async setFileInputFiles() {}
   };
-  const controller = new ChatGPTController({ page, selectors: {
+  const controller = new ChatGPTController({ page, timings: QUICK_POLLS, selectors: {
     promptTextarea: '#prompt-textarea',
     sendButton: 'button[data-testid="send-button"]',
     stopButton: 'button[data-testid="stop-button"]',
@@ -2013,7 +2024,7 @@ test('chatgpt-controller: the wait loop cannot complete on the previous assistan
     async mouseUp() {},
     async setFileInputFiles() {}
   };
-  const controller = new ChatGPTController({ page, selectors: {
+  const controller = new ChatGPTController({ page, timings: QUICK_POLLS, selectors: {
     promptTextarea: '#prompt-textarea',
     sendButton: 'button[data-testid="send-button"]',
     stopButton: 'button[data-testid="stop-button"]',
@@ -2084,7 +2095,7 @@ test('chatgpt-controller: a previous reply that is never replaced times out inst
     async mouseUp() {},
     async setFileInputFiles() {}
   };
-  const controller = new ChatGPTController({ page, selectors: {
+  const controller = new ChatGPTController({ page, timings: QUICK_POLLS, selectors: {
     promptTextarea: '#prompt-textarea',
     sendButton: 'button[data-testid="send-button"]',
     stopButton: 'button[data-testid="stop-button"]',
@@ -2109,6 +2120,7 @@ function scriptedConversationPage({
   conversationUrl,
   navigationFails = false,
   navigationTimeoutMs,
+  timings = QUICK_POLLS,
   replyFor,
   tailFor = null,
   codeBlocksFor = () => []
@@ -2165,7 +2177,7 @@ function scriptedConversationPage({
     async mouseUp() {},
     async setFileInputFiles() {}
   };
-  const controller = new ChatGPTController({ page, navigationTimeoutMs, selectors: {
+  const controller = new ChatGPTController({ page, navigationTimeoutMs, timings, selectors: {
     promptTextarea: '#prompt-textarea',
     sendButton: 'button[data-testid="send-button"]',
     stopButton: 'button[data-testid="stop-button"]',
@@ -2199,6 +2211,50 @@ function stalledRenderPage({
     }
   });
 }
+
+test('chatgpt-controller: without overrides the polls and the served-turn wait keep their production length', async (t) => {
+  const delays = [];
+  const realSetTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
+    delays.push(ms);
+    return realSetTimeout(callback, ms > 500 ? ms : 0, ...args);
+  });
+
+  let answerPolls = 0;
+  const { controller } = scriptedConversationPage({
+    conversationUrl: 'https://chatgpt.com/c/production-waits',
+    timings: {},
+    replyFor: ({ polls }) => {
+      answerPolls = polls;
+      return { generating: polls <= 3, txt: 'The answer', providerMessageId: 'msg-new' };
+    }
+  });
+  assert.equal(controller.timings.servedTurnsWaitMs, 1_500);
+  await queryWithFakeClock({ controller });
+  assert.ok(answerPolls > 1);
+  assert.equal(delays.filter((ms) => ms === 400).length, answerPolls - 1);
+
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-production-waits-'));
+  t.after(() => fs.rm(folder, { recursive: true, force: true }));
+  const file = path.join(folder, 'fixture.txt');
+  await fs.writeFile(file, 'fixture');
+  let uploadReads = 0;
+  const uploader = new ChatGPTController({
+    selectors: {},
+    page: {
+      evaluate: async (js) => {
+        if (js.includes('upload_menu_item_visible')) return { action: 'file_input_ready' };
+        if (js.includes('const fileData =')) return { ok: true, count: 1 };
+        uploadReads += 1;
+        return uploadReads < 3 ? { pending: true, items: [] } : { items: [{ text: 'fixture.txt' }] };
+      }
+    }
+  });
+  delays.length = 0;
+  await uploader.adapter.composer.attachFiles(uploader.adapterContext(), [file]);
+  assert.equal(uploadReads, 3);
+  assert.equal(delays.filter((ms) => ms === 500).length, uploadReads);
+});
 
 test('chatgpt-controller: a finished reply that never renders is read after reloading the conversation', async () => {
   const page = stalledRenderPage();
@@ -3034,7 +3090,7 @@ test('chatgpt-controller: final reconciliation rejects a baseline-only virtualiz
     async mouseUp() {},
     async setFileInputFiles() {}
   };
-  const controller = new ChatGPTController({ page, selectors: {
+  const controller = new ChatGPTController({ page, timings: QUICK_POLLS, selectors: {
     promptTextarea: '#prompt-textarea',
     sendButton: 'button[data-testid="send-button"]',
     stopButton: 'button[data-testid="stop-button"]',
@@ -3136,6 +3192,7 @@ test('chatgpt-controller: query emits conversationUrl progress when a new thread
 
     const controller = new ChatGPTController({
       page,
+      timings: QUICK_POLLS,
       selectors: {
         promptTextarea: '#prompt-textarea',
         sendButton: 'button[data-testid="send-button"]',
@@ -3254,6 +3311,7 @@ test('chatgpt-controller: query keeps waiting while the reply\'s stop control re
 
     const controller = new ChatGPTController({
       page,
+      timings: QUICK_POLLS,
       selectors: {
         promptTextarea: '#prompt-textarea',
         sendButton: 'button[data-testid="send-button"]',
@@ -6271,6 +6329,7 @@ test('chatgpt-controller: query treats creating-image placeholders as still gene
 
     const controller = new ChatGPTController({
       page,
+      timings: QUICK_POLLS,
       selectors: {
         promptTextarea: '#prompt-textarea',
         sendButton: 'button[data-testid="send-button"]',
@@ -6364,6 +6423,7 @@ test('chatgpt-controller: image-generation queries keep waiting while fallback t
 
     const controller = new ChatGPTController({
       page,
+      timings: QUICK_POLLS,
       selectors: {
         promptTextarea: '#prompt-textarea',
         sendButton: 'button[data-testid="send-button"]',
@@ -6457,6 +6517,7 @@ test('chatgpt-controller: image-generation queries do not treat loader canvases 
 
     const controller = new ChatGPTController({
       page,
+      timings: QUICK_POLLS,
       selectors: {
         promptTextarea: '#prompt-textarea',
         sendButton: 'button[data-testid="send-button"]',
@@ -6751,7 +6812,7 @@ test('ChatGPT checks the attachment bytes before opening the upload picker', asy
   };
   const attach = () => attachFiles(page, {
     expectedAttachmentHashes: hashes, progress: async () => {}, throwIfStopRequested() {}
-  }, [file]);
+  }, [file], { pollMs: 1 });
   await assert.rejects(attach(), /fixture_picker_reached/);
   assert.equal(attempts, 1);
   await fs.writeFile(file, 'different contents!');
@@ -7009,6 +7070,7 @@ test('chatgpt-controller: query fails when attachment upload stays pending', asy
 
     const controller = new ChatGPTController({
       page,
+      timings: QUICK_POLLS,
       selectors: {
         promptTextarea: '#prompt-textarea',
         sendButton: 'button[data-testid="send-button"]',
@@ -7202,6 +7264,7 @@ test('chatgpt-controller: query does not treat generic attachment chrome as a su
 
     const controller = new ChatGPTController({
       page,
+      timings: QUICK_POLLS,
       selectors: {
         promptTextarea: '#prompt-textarea',
         sendButton: 'button[data-testid="send-button"]',
@@ -7299,6 +7362,7 @@ test('chatgpt-controller: query proceeds when uploaded chip is present without v
 
     const controller = new ChatGPTController({
       page,
+      timings: QUICK_POLLS,
       selectors: {
         promptTextarea: '#prompt-textarea',
         sendButton: 'button[data-testid="send-button"]',
@@ -7716,6 +7780,7 @@ test('chatgpt-controller: a changed deep research planning panel without the nat
   };
   const controller = new ChatGPTController({
     page,
+    timings: QUICK_POLLS,
     selectors: {
       promptTextarea: '#prompt-textarea',
       sendButton: 'button[data-testid="send-button"]',
@@ -7871,6 +7936,7 @@ test('chatgpt-controller: a Deep Research acknowledgement reply does not finish 
   };
   const controller = new ChatGPTController({
     page,
+    timings: QUICK_POLLS,
     selectors: {
       promptTextarea: '#prompt-textarea',
       sendButton: 'button[data-testid="send-button"]',
@@ -9012,7 +9078,7 @@ test('chatgpt-controller: served route inspection requires a visible mapped mess
 
 test('chatgpt-controller: a generic-ready route without mapped served-turn evidence is unavailable', async () => {
   const fixture = conversationRouteInspectionPage({ served: false });
-  const controller = new ChatGPTController({ page: fixture.page, selectors: {} });
+  const controller = new ChatGPTController({ page: fixture.page, selectors: {}, timings: { servedTurnsWaitMs: 60 } });
 
   assert.deepEqual(await controller.inspectConversationRoute(), {
     status: 'unavailable',
@@ -9028,7 +9094,7 @@ test('chatgpt-controller: hidden and malformed provider turns cannot serve route
   ]) {
     await t.test(name, async () => {
       const fixture = conversationRouteInspectionPage(options);
-      const controller = new ChatGPTController({ page: fixture.page, selectors: {} });
+      const controller = new ChatGPTController({ page: fixture.page, selectors: {}, timings: { servedTurnsWaitMs: 60 } });
       assert.deepEqual(await controller.inspectConversationRoute(), {
         status: 'unavailable',
         reason: 'not-found'
