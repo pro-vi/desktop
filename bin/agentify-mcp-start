@@ -1,4 +1,4 @@
-#!/usr/bin/env -S -u PERL5LIB -u PERL5OPT -u PERLLIB -u PERL_UNICODE /usr/bin/perl
+#!/usr/bin/env -S -u PERL5LIB -u PERL5OPT -u PERLLIB -u PERL_UNICODE PERL_BADLANG=0 /usr/bin/perl
 # Finds the shared Agentify MCP server of this checkout, or starts it. The
 # connector (bin/agentify-mcp) runs this file afresh for every connection, so a
 # fix here reaches sessions that are already open.
@@ -12,9 +12,10 @@
 # what is wrong. Calling that tool tries again.
 #
 # The first line drops the client's own Perl settings before Perl starts. Modules
-# built for another Perl would stop this script at its first "use". And with
-# warnings on, Perl 5.34 and 5.36 print one before they read a line of it, because
-# the connector ignores SIGCHLD: where nobody reads stderr, that would block it.
+# built for another Perl would stop this script at its first "use". And Perl 5.34
+# and 5.36 can print before they read a line of it, which blocks where nobody reads
+# stderr: a warning that the connector ignores SIGCHLD, when PERL5OPT asks for
+# warnings, and one about a locale that the system lacks, but for PERL_BADLANG=0.
 use strict;
 use warnings;
 use Cwd ();
@@ -240,6 +241,9 @@ sub find_server {
     close $starting;    # the next attempt, by any script, needs it free
     my $failed = slurp("$dir/failed");
     refuse($failed =~ s/^\S* //r) if $failed ne $failed_before;
+    # The clock can have run on while this script stood still.
+    $address = running_server();
+    return $address if $address;
     if ($woken && time > $until) {
       refuse("something holds $dir/starting. This command finds it: lsof $dir/starting");
     }
@@ -387,8 +391,9 @@ sub node_places {
   return $ENV{AGENTIFY_MCP_NODE} if $ENV{AGENTIFY_MCP_NODE};
   my @on_path = map { "$_/node" } split /:/, $ENV{PATH} // '';
   my @last = $known =~ /^(.*) \d+ \d+\z/s;
+  my @failed = $known =~ / 0 0\z/ ? splice @last : ();    # it ended the last start
   my @usual = ('/opt/homebrew/bin/node', '/usr/local/bin/node', '/usr/bin/node');
-  return (@on_path, @last, @usual, nvm_nodes());
+  return (@on_path, @last, @usual, nvm_nodes(), @failed);
 }
 
 # Those that nvm installed, the newest first.

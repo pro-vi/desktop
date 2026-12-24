@@ -77,7 +77,8 @@ function onCall(tool) {
 
 // The app names its errors with a code, which arrives beside the message.
 function codeOf(error) {
-  const code = String(error?.code ?? error?.data?.body?.error ?? error?.name);
+  const known = error instanceof DOMException ? null : error?.code;    // that of an ended call is a bare 20
+  const code = String(known ?? error?.data?.body?.error ?? error?.name);
   return /^[\w.-]{1,60}$/.test(code) ? code : 'error';
 }
 

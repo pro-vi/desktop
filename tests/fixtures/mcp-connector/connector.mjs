@@ -25,23 +25,32 @@ async function replyInFile(p, s, args = {}) {
 export const SILENT = 'BEGIN { $SIG{__WARN__} = sub {} }';
 
 // The start script's first line.
-const DROPS_SETTINGS = '#!/usr/bin/env -S -u PERL5LIB -u PERL5OPT -u PERLLIB -u PERL_UNICODE /usr/bin/perl\n';
+const DROPS_SETTINGS = '#!/usr/bin/env -S -u PERL5LIB -u PERL5OPT -u PERLLIB -u PERL_UNICODE PERL_BADLANG=0 /usr/bin/perl\n';
 
 // A copy whose start script has had its sixty seconds when the check says so.
 const LIMIT = 'if ($script && !length $out && time > $until)';
 const LIMIT_ON_REQUEST = [CONNECTOR, LIMIT, `$until = 0 if unlink "$self-start.late";\n  ${LIMIT}`];
 const endLimit = (p) => fs.writeFileSync(p.path(`${START}.late`), '');
 
-// A pipe that nobody reads, filled but for `room` bytes.
-function fullPipe(p, room = 0) {
+// A pipe that nobody reads: its end for a client's stderr, and what fills it.
+function unreadPipe(p) {
   const pipe = fs.mkdtempSync(path.join(p.top, 'full-')) + '/pipe';
   execFileSync('mkfifo', [pipe]);
-  const fill = fs.openSync(pipe, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
-  for (const size of [4096, 512, 1]) {
-    assert.throws(() => { for (;;) fs.writeSync(fill, Buffer.alloc(size)); }, { code: 'EAGAIN' });
-  }
-  if (room) assert.equal(fs.readSync(fill, Buffer.alloc(room)), room);
-  return fs.openSync(pipe, 'r+');
+  const own = fs.openSync(pipe, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
+  const fill = () => {
+    for (const size of [4096, 512, 1]) {
+      assert.throws(() => { for (;;) fs.writeSync(own, Buffer.alloc(size)); }, { code: 'EAGAIN' });
+    }
+  };
+  return { own, fill, end: fs.openSync(pipe, 'r+') };
+}
+
+// The same, filled but for `room` bytes.
+function fullPipe(p, room = 0) {
+  const { own, fill, end } = unreadPipe(p);
+  fill();
+  if (room) assert.equal(fs.readSync(own, Buffer.alloc(room)), room);
+  return end;
 }
 
 export const connectorChecks = [
@@ -397,6 +406,17 @@ export const connectorChecks = [
       const s = await p.connect({ stdio: ['pipe', 'pipe', fullPipe(p)], env: { PERL5OPT: option } });
       await s.status();
     }));
+  }),
+
+  check('a locale that the system lacks does not hold the start script up when nobody reads stderr', {
+    defects: [['Perl complains of it', [[START, ' PERL_BADLANG=0 /usr/bin/perl', ' /usr/bin/perl']], /waited for the reply/]]
+  }, async (p) => {
+    const { fill, end } = unreadPipe(p);
+    // The connector's own Perl complains as well, once, before the pipe is full.
+    const s = await p.connect({ stdio: ['pipe', 'pipe', end], env: { LC_ALL: 'xx_XX.UTF-8' } });
+    fill();
+    await p.kill();
+    await s.status();
   }),
 
   check('a warning in the start script does not hold it up when nobody reads stderr', {

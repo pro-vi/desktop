@@ -41,7 +41,7 @@ const shared = (t, checkout, options) => connect(t, checkout, { ...options, comm
 // 1.32.3 do not.
 const listTools = async (client) => (await client.request({ method: 'tools/list' }, ResultSchema)).tools;
 const callTool = (client, name, args, options) =>
-  client.request({ method: 'tools/call', params: { name, arguments: args } }, CallToolResultSchema.passthrough(), { timeout: 600_000, ...options });
+  client.request({ method: 'tools/call', params: { name, arguments: args } }, CallToolResultSchema.passthrough(), { timeout: 180_000, ...options });
 
 // An app of one caller. It answers /health as the app in its state file, so no
 // call starts another one.
@@ -294,7 +294,7 @@ describe('the shared server with the shipped tools', { concurrency: 3, skip: pro
     process.kill(server, 'SIGTERM');
     await until('the lock to say so', () => checkout.text('lock') === `stopping ${server}`);
     release.resolve();
-    await until('the call to end', () => /agentify_image_gen \d+ ms/.test(checkout.text('server.log')));
+    await until('the call to end', () => /agentify_image_gen \d+ ms AbortError$/m.test(checkout.text('server.log')));
     assert.ok(alive(server), 'the server did not wait, so this shows nothing');
     process.kill(connector, 'SIGCONT');
     assert.match((await answer).content[0].text, /stopped during this call/);

@@ -25,7 +25,11 @@ function silentNode(p) {
 }
 
 // The machine that runs this check may have one there.
-const NO_USUAL_NODE = [START, "('/opt/homebrew/bin/node', '/usr/local/bin/node', '/usr/bin/node')", '()'];
+const NO_USUAL_NODE = [START, "('/opt/homebrew/bin/node', '/usr/local/bin/node', '/usr/bin/node')", '($ENV{USUAL_NODE} // ())'];
+
+// Each script that waits for another's start leaves a file.
+const WAITING = [START, '    my $woken = within(', '    open(my $waits, \'>\', "$dir/waits-$$");\n    my $woken = within('];
+const waiting = (p) => (p.folder ? fs.readdirSync(p.folder).filter((name) => name.startsWith('waits-')).length : 0);
 
 // A PATH whose first node is this script. The one that runs this check comes after it.
 function nodeThat(p, name, script) {
@@ -255,21 +259,20 @@ export const startChecks = [
     fs.rmSync(path.join(p.folder, 'events.jsonl'));
     const s = await p.connect({ command: '/bin/sh', args: ['-c', 'ulimit -f 64 && exec "$0"', p.path('bin/agentify-mcp')] });
     assert.equal((await s.result(s.call('big', { size: 200_000 }))).length, 200_000);
-    assert.deepEqual(p.replyFiles, []);
+    await until('what was written of the reply file to go', () => !p.replyFiles.length);
     assert.equal(await s.result(s.call('length', { text: 'abc' })), '3');
     assert.equal(p.text('server.log').length, limit);
   }),
 
   // --- when there is no server to be had ---
   check('thirty sessions learn why a server cannot start from one attempt, and the first gets its tools after the repair', {
-    // Each script that waits for another's start leaves a file.
-    patches: [[START, '    my $woken = within(', '    open(my $waits, \'>\', "$dir/waits-$$");\n    my $woken = within(']],
+    patches: [WAITING],
     defects: [['the failure is not shared', [[START, 'refuse($failed =~ s/^\\S* //r) if $failed ne $failed_before;', '']], /strictly equal|waited/]]
   }, async (p) => {
     const repair = p.replace(SERVER, `import fs from 'node:fs';\nwhile (!fs.existsSync('may-fail')) await new Promise((resolve) => setTimeout(resolve, 20));\nJSON.parse('{');\n`);
     const sessions = Array.from({ length: 30 }, () => p.session());
     const opened = sessions.map((s) => s.reply(s.ask('initialize', OPENING)));
-    await until('29 scripts to wait', () => p.folder && fs.readdirSync(p.folder).filter((name) => name.startsWith('waits-')).length === 29);
+    await until('29 scripts to wait', () => waiting(p) >= 29);
     fs.writeFileSync(path.join(p.folder, 'may-fail'), '');
     await Promise.all(opened);
     assert.equal(p.attempts, 1);
@@ -344,7 +347,7 @@ export const startChecks = [
   }),
 
   check('Node.js is found again for a client whose PATH lacks it', {
-    defects: [['the last good one is not remembered', [[START, '(@on_path, @last, @usual, nvm_nodes())', '(@on_path, @usual, nvm_nodes())']], /another node was used/]]
+    defects: [['the last good one is not remembered', [[START, '(@on_path, @last, @usual, nvm_nodes(), @failed)', '(@on_path, @usual, nvm_nodes(), @failed)']], /another node was used/]]
   }, async (p) => {
     const dir = path.join(p.top, 'nodes');
     const used = path.join(p.top, 'used');
@@ -394,6 +397,37 @@ export const startChecks = [
     assert.match(await s.reason(), /ended with signal 9/);
     repair();
     await s.recovered();
+  }),
+
+  check('a remembered node that ended a start is tried after the others', {
+    patches: [NO_USUAL_NODE],
+    defects: [['it is tried before them', [[START, '(@on_path, @last, @usual, nvm_nodes(), @failed)', '(@on_path, @last, @failed, @usual, nvm_nodes())']], /is not valid JSON/]]
+  }, async (p) => {
+    // It says its version, but can run no program.
+    const PATH = nodeThat(p, 'bad', '[ "$1" = --version ] && echo v24.0.0 && exit\nkill -ABRT $$');
+    const first = p.session({ env: { PATH } });
+    await first.open();
+    assert.match(await first.reason(), /ended with signal/);
+    const s = p.session({ env: { PATH: '/nowhere', HOME: '/nowhere', USUAL_NODE: process.execPath } });
+    await s.open();
+    await s.status();
+  }),
+
+  check('a script that stood still past the limit takes the server that is there by then', {
+    // The clock of this copy runs on when the check says so.
+    patches: [
+      WAITING,
+      [SERVER, 'const connections = new Set();\n', "while (!fs.existsSync('may-start')) await new Promise((resolve) => setTimeout(resolve, 20));\nconst connections = new Set();\n"],
+      [START, 'if ($woken && time > $until) {', 'if ($woken && (time > $until || -e "$dir/late")) {']
+    ],
+    defects: [['it looks at the clock first', [[START, '    # The clock can have run on while this script stood still.\n    $address = running_server();\n    return $address if $address;\n', '']], /a stand-in answered it/]]
+  }, async (p) => {
+    const sessions = [p.session(), p.session()];
+    const opened = sessions.map((s) => s.reply(s.ask('initialize', OPENING)));
+    await until('one script to wait', () => waiting(p) === 1);
+    fs.writeFileSync(path.join(p.folder, 'late'), '');
+    fs.writeFileSync(path.join(p.folder, 'may-start'), '');
+    for (const { result } of await Promise.all(opened)) assert.equal(result.serverInfo.version, '0.1.0', 'a stand-in answered it');
   }),
 
   check('a remembered node that no longer runs is asked again', {
