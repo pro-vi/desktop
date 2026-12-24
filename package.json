@@ -63,6 +63,7 @@
       "electron-browser-backend.mjs",
       "export-import-grants.mjs",
       "fs-utils.mjs",
+      "git-read.mjs",
       "http-api.mjs",
       "library-blob-store.mjs",
       "library-http-errors.mjs",

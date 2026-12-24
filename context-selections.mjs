@@ -1,13 +1,10 @@
-import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import { z } from 'zod';
 
+import { readGit } from './git-read.mjs';
 import { detectForbiddenSecret } from './privacy-projection.mjs';
 
-const exec = promisify(execFile);
 const lineNumber = z.number().int().positive().safe();
 const name = z.string().min(1).refine(s => s.trim() === s && s.isWellFormed() && !/[\x00-\x1f]/.test(s));
 export const contextSelectionSchema = z.object({
@@ -120,19 +117,9 @@ async function readSections(file, titles, maxChars) {
 }
 
 async function gitPatch(cwd, name, diff, maxChars) {
-  const git = async args => {
-    const { stdout } = await exec('git', [
-      '--no-optional-locks', '--literal-pathspecs', '-c', 'core.fsmonitor=false', ...args, '--', name
-    ], {
-      cwd, encoding: 'buffer', timeout: 30_000, windowsHide: true,
-      maxBuffer: 4 * maxChars + 4096,
-      env: {
-        PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1',
-        GIT_CONFIG_GLOBAL: os.devNull, GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1'
-      }
-    });
-    return decode(stdout);
-  };
+  const git = async args => decode(await readGit(
+    cwd, ['--literal-pathspecs', ...args, '--', name], { maxBuffer: 4 * maxChars + 4096 }
+  ));
   // Git 2.50.1 prints the same value for an absent filter and a driver
   // named "unspecified". List assigned attributes before reading the tree.
   const attrs = (await git(['check-attr', '-z', '--all'])).split('\0');
