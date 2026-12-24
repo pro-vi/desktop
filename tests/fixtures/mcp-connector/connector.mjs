@@ -24,6 +24,9 @@ async function replyInFile(p, s, args = {}) {
 // The line that keeps the connector's Perl quiet.
 export const SILENT = 'BEGIN { $SIG{__WARN__} = sub {} }';
 
+// The start script's first line.
+const DROPS_SETTINGS = '#!/usr/bin/env -S -u PERL5LIB -u PERL5OPT -u PERLLIB -u PERL_UNICODE /usr/bin/perl\n';
+
 // A copy whose start script has had its sixty seconds when the check says so.
 const LIMIT = 'if ($script && !length $out && time > $until)';
 const LIMIT_ON_REQUEST = [CONNECTOR, LIMIT, `$until = 0 if unlink "$self-start.late";\n  ${LIMIT}`];
@@ -309,7 +312,7 @@ export const connectorChecks = [
     defects: [
       ['the connector leaves its sockets as text streams',
         [[CONNECTOR, 'binmode $conn;    # PERL_UNICODE', '# PERL_UNICODE'], [CONNECTOR, '  binmode $conn;\n  my $pid', '  my $pid']], /the connector ended with/],
-      ['the start script keeps the settings', [[START, '  if (@set) {\n', '  if (0) {\n']], /the connector ended with|waited/],
+      ['the start script keeps the settings', [[START, DROPS_SETTINGS, '#!/usr/bin/perl\n']], /the connector ended with|waited/],
       ['the connector\'s last message goes to a text stream', [[CONNECTOR, '*STDIN, *STDOUT, *STDERR;', '*STDIN, *STDOUT;']], /did not match/]
     ]
   }, async (p) => {
@@ -381,6 +384,17 @@ export const connectorChecks = [
     const t = p.session({ command, stdio: ['pipe', 'pipe', fullPipe(p, 520)] });
     t.ask('ping');
     await until('the connector to end', () => t.code !== undefined);
+  }),
+
+  // Perl prints one of its own before the script's first line, because the
+  // connector ignores SIGCHLD.
+  check('warnings that the client\'s PERL5OPT asks for do not hold the start script up when nobody reads stderr', {
+    defects: [['Perl prints them', [[START, DROPS_SETTINGS, '#!/usr/bin/perl\n']], /waited for the reply/]]
+  }, async (p) => {
+    await Promise.all(['-w', '-W', '-Mwarnings'].map(async (option) => {
+      const s = await p.connect({ stdio: ['pipe', 'pipe', fullPipe(p)], env: { PERL5OPT: option } });
+      await s.status();
+    }));
   }),
 
   check('a warning in the start script does not hold it up when nobody reads stderr', {

@@ -1,4 +1,4 @@
-#!/usr/bin/perl
+#!/usr/bin/env -S -u PERL5LIB -u PERL5OPT -u PERLLIB -u PERL_UNICODE /usr/bin/perl
 # Finds the shared Agentify MCP server of this checkout, or starts it. The
 # connector (bin/agentify-mcp) runs this file afresh for every connection, so a
 # fix here reaches sessions that are already open.
@@ -10,16 +10,11 @@
 # client, because a client whose opening is refused has no tools for the rest of
 # its session (Claude Code 2.1.358, Codex 0.179.0), and offers one tool that says
 # what is wrong. Calling that tool tries again.
-
-# A client's Perl settings are for its own Perl. Modules built for another one
-# would stop this script at its first "use".
-BEGIN {
-  my @set = grep { defined $ENV{$_} } qw(PERL5LIB PERL5OPT PERLLIB PERL_UNICODE);
-  if (@set) {
-    delete @ENV{@set};
-    exec { $0 } $0, @ARGV;
-  }
-}
+#
+# The first line drops the client's own Perl settings before Perl starts. Modules
+# built for another Perl would stop this script at its first "use". And with
+# warnings on, Perl 5.34 and 5.36 print one before they read a line of it, because
+# the connector ignores SIGCHLD: where nobody reads stderr, that would block it.
 use strict;
 use warnings;
 use Cwd ();
