@@ -349,15 +349,22 @@ describe('the shared server with the shipped tools', { concurrency: 3, skip: pro
   });
   `, { mode: 0o755 });
     fs.writeFileSync(checkout.path('main.mjs'), '');
-    const start = async (name, args, chrome) => {
-      const stateDir = path.join(checkout.top, `state-${name}`);
-      const client = await shared(t, checkout, { args, env: {
-        PATH: '/nowhere', AGENTIFY_MCP_NODE: process.execPath,
-        AGENTIFY_DESKTOP_STATE_DIR: stateDir, AGENTIFY_DESKTOP_TOKEN: name, AGENTIFY_DESKTOP_CHROME_BIN: chrome
-      } });
+    const stateOf = (name) => path.join(checkout.top, `state-${name}`);
+    const clientOf = (name, args, chrome) => shared(t, checkout, { args, env: {
+      PATH: '/nowhere', AGENTIFY_MCP_NODE: process.execPath,
+      AGENTIFY_DESKTOP_STATE_DIR: stateOf(name), AGENTIFY_DESKTOP_TOKEN: name, AGENTIFY_DESKTOP_CHROME_BIN: chrome
+    } });
+    const start = async (name, ...options) => {
+      const client = await clientOf(name, ...options);
       assert.equal((await callTool(client, 'agentify_tabs', {})).isError, undefined, name);
-      return { client, started: JSON.parse(fs.readFileSync(path.join(stateDir, 'started.json'), 'utf8')) };
+      return { client, started: JSON.parse(fs.readFileSync(path.join(stateOf(name), 'started.json'), 'utf8')) };
     };
+    // Electron's launcher would download a missing binary. The call fails instead.
+    const early = await callTool(await clientOf('early', []), 'agentify_tabs', {});
+    assert.match(early.content[0].text, /^missing_electron_binary/);
+    assert.equal(fs.existsSync(stateOf('early')), false);
+    fs.mkdirSync(checkout.path('node_modules/electron/dist'), { recursive: true });
+    for (const file of ['path.txt', 'dist/electron']) fs.writeFileSync(checkout.path('node_modules/electron', file), 'electron');
     // The app runs in the server's folder. A path is meant from the caller's, and a
     // bare name is looked up on the PATH.
     const [a, b] = await Promise.all([start('a', ['--show-tabs'], './tools/chrome'), start('b', [], 'chrome')]);
@@ -365,7 +372,7 @@ describe('the shared server with the shipped tools', { concurrency: 3, skip: pro
     assert.deepEqual(a.started, { showTabs: 'true', token: 'a', chrome: path.join(checkout.top, 'tools/chrome'), entry });
     assert.deepEqual(b.started, { token: 'b', chrome: 'chrome', entry });
     // The app does not hold the lock of the server that started it, and stays.
-    const appOf = (name) => JSON.parse(fs.readFileSync(path.join(checkout.top, `state-${name}`, 'state.json'), 'utf8')).serverId;
+    const appOf = (name) => JSON.parse(fs.readFileSync(path.join(stateOf(name), 'state.json'), 'utf8')).serverId;
     const first = appOf('a');
     await checkout.kill();
     assert.equal((await callTool(a.client, 'agentify_tabs', {})).isError, undefined);

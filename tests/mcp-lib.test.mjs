@@ -4,7 +4,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 
@@ -172,6 +172,55 @@ test('mcp-lib: ensureDesktopRunning resolves bundled electron relative to deskto
   } finally {
     process.chdir(originalCwd);
   }
+});
+
+test('mcp-lib: with no Electron binary a start fails at once and runs nothing', async (t) => {
+  const dir = await tempDir();
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  // A checkout of its own: the module looks for Electron beside itself.
+  const checkout = path.join(dir, 'checkout');
+  await fs.cp(repoDir, checkout, {
+    recursive: true,
+    filter: (source) => /^(|providers(\/.*)?|[^/]+\.(mjs|json))$/.test(path.relative(repoDir, source).replaceAll(path.sep, '/'))
+  });
+  const electron = path.join(checkout, 'node_modules', 'electron');
+  const ran = path.join(dir, 'electron-ran');
+  await fs.mkdir(path.join(checkout, 'node_modules', '.bin'), { recursive: true });
+  await fs.mkdir(electron);
+  await fs.writeFile(path.join(electron, 'cli.js'), `#!/usr/bin/env node
+import('node:fs').then((fs) => { fs.writeFileSync(${JSON.stringify(ran)}, ''); process.exitCode = 1; });
+`, { mode: 0o755 });
+  await fs.symlink(path.join('..', 'electron', 'cli.js'), path.join(checkout, 'node_modules', '.bin', 'electron'));
+  await fs.symlink(path.join(repoDir, 'node_modules', 'zod'), path.join(checkout, 'node_modules', 'zod'), 'junction');
+  const { ensureDesktopRunning: start } = await import(pathToFileURL(path.join(checkout, 'mcp-lib.mjs')).href);
+  const hasRun = () => fs.access(ran).then(() => true, () => false);
+
+  await assert.rejects(start({ stateDir: dir, start: true }), /missing_electron_binary/);
+  await fs.writeFile(path.join(electron, 'path.txt'), 'electron');
+  await assert.rejects(start({ stateDir: dir, start: true }), /missing_electron_binary/);
+  assert.equal(await hasRun(), false);
+
+  await fs.mkdir(path.join(electron, 'dist'));
+  await fs.writeFile(path.join(electron, 'dist', 'electron'), '');
+  const stop = new AbortController();
+  let ended = false;
+  const failure = start({ stateDir: dir, start: true, signal: stop.signal })
+    .then(() => null, (error) => error)
+    .finally(() => { ended = true; });
+  while (!ended && !(await hasRun())) await new Promise((resolve) => setTimeout(resolve, 50));
+  stop.abort();
+  assert.equal((await failure)?.name, 'AbortError');
+
+  // Two calls make one start. A launcher that ends normally is started again, but
+  // not once the binary is gone.
+  await fs.writeFile(path.join(electron, 'cli.js'), `#!/usr/bin/env node
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(ran)}, 'again');
+fs.rmSync(${JSON.stringify(path.join(electron, 'dist'))}, { recursive: true, force: true });
+`);
+  const calls = ['a', 'b'].map(() => start({ stateDir: path.join(dir, 'other'), start: true }));
+  await Promise.all(calls.map((call) => assert.rejects(call, /missing_electron_binary/)));
+  assert.equal(await fs.readFile(ran, 'utf8'), 'again');
 });
 
 test('mcp-lib: relaunch retries after a lock-denied launcher exits normally', async (t) => {

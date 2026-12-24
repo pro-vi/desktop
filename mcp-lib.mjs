@@ -21,14 +21,26 @@ async function fileExists(p) {
   }
 }
 
+// The electron package downloads a missing binary when it is run. From here that
+// can outlast the start limit unseen, and two at once can leave a binary that never
+// starts, so a missing one is an error. path.txt names the binary, and is the last
+// file the installer writes (electron 45.8.2).
+async function electronInstalled() {
+  const folder = path.resolve(__dirname, 'node_modules', 'electron');
+  const binary = await fs.readFile(path.join(folder, 'path.txt'), 'utf8').catch(() => '');
+  return binary !== '' && await fileExists(path.join(folder, 'dist', binary));
+}
+
+const missingElectron = () => new Error(`missing_electron_binary: in one session only, run "npm run prepare" in ${__dirname}`);
+
 // Windows starts node_modules/.bin/electron.cmd, which Node spawns only
 // through a shell, so there Electron's cli.js runs under this Node instead.
 // Other platforms run node_modules/.bin/electron directly.
 async function electronLaunch({ platform, env, allowFallback = false }) {
   if (platform !== 'win32') {
     let command = path.resolve(__dirname, 'node_modules', '.bin', 'electron');
-    if (!(await fileExists(command))) {
-      if (!allowFallback) throw new Error('missing_electron_binary');
+    if (!(await electronInstalled())) {
+      if (!allowFallback) throw missingElectron();
       command = env.AGENTIFY_DESKTOP_ELECTRON_BIN || 'electron';
     }
     return { command, argsPrefix: [], shell: false };
@@ -43,8 +55,8 @@ async function electronLaunch({ platform, env, allowFallback = false }) {
     };
   }
 
-  const electronCli = path.resolve(__dirname, 'node_modules', 'electron', 'cli.js');
-  if (await fileExists(electronCli)) {
+  if (await electronInstalled()) {
+    const electronCli = path.resolve(__dirname, 'node_modules', 'electron', 'cli.js');
     return { command: process.execPath, argsPrefix: [electronCli], shell: false };
   }
 
@@ -52,7 +64,7 @@ async function electronLaunch({ platform, env, allowFallback = false }) {
     return { command: 'electron', argsPrefix: [], shell: true };
   }
 
-  throw new Error('missing_electron_binary');
+  throw missingElectron();
 }
 
 async function loadConnection({ stateDir, env }) {
@@ -198,7 +210,6 @@ export async function ensureDesktopRunning({
 
   callerSignal?.throwIfAborted();
   const entry = path.join(__dirname, 'main.mjs');
-  const launch = await electronLaunch({ platform, env, allowFallback: spawnImpl !== spawn });
   if (!(await fileExists(entry))) throw new Error('missing_desktop_entry');
 
   let spawned = false;
@@ -213,7 +224,11 @@ export async function ensureDesktopRunning({
     // An app that finds another one on its folder exits normally. Retry after
     // that launcher exits, since an app that ends closes HTTP before it lets go
     // of the folder.
-    if ((!spawned || launcher?.exitCode === 0) && !isStarting(stateDir)) {
+    const due = () => (!spawned || launcher?.exitCode === 0) && !isStarting(stateDir);
+    // Looked for before each start, because the binary can go while this waits.
+    // During the look another call can start the app.
+    const launch = due() && await electronLaunch({ platform, env, allowFallback: spawnImpl !== spawn });
+    if (launch && due()) {
       launcher = spawnImpl(launch.command, [...launch.argsPrefix, entry], {
         detached: true,
         stdio: 'ignore',
