@@ -72,12 +72,14 @@ export function createToolServer(client, { stop } = {}) {
     { capabilities: { tools: { listChanged: true } } }
   );
 
-  function callerFor(signal, limitMs) {
+  function callerFor(cancelled, tool, args) {
+    const limitMs = tool.limitMs(args);
+    let signal = cancelled;
     // Every request ends with the call. It can have a limit of its own as well.
     const within = (limit) => (limit ? AbortSignal.any([signal, limit]) : signal);
     return {
       get folder() { return client.folder; },
-      signal,
+      get signal() { return signal; },
       async connect({ signal: limit } = {}) {
         const stateDir = defaultStateDir(env);
         const conn = await ensureDesktopRunning({
@@ -90,6 +92,8 @@ export function createToolServer(client, { stop } = {}) {
           request: async ({ signal: requestLimit, ...request }) => {
             // The caller has been told that the call ended: it must send nothing more.
             stop?.throwIfAborted();
+            signal.throwIfAborted();
+            if (tool.finishAfterCancel) signal = new AbortController().signal;
             const options = { ...conn, ...request, signal: within(requestLimit) };
             return await (limitMs ? requestUnlessHung(requestJson, { ...options, limitMs }) : requestJson(options));
           }
@@ -111,8 +115,7 @@ export function createToolServer(client, { stop } = {}) {
           `Input validation error: Invalid arguments for tool ${name}: ${getParseErrorMessage(input.error)}`
         );
       }
-      const callSignal = tool.finishAfterCancel ? new AbortController().signal : signal;
-      return await tool.handler(input.data, callerFor(callSignal, tool.limitMs(input.data)));
+      return await tool.handler(input.data, callerFor(signal, tool, input.data));
     } catch (error) {
       const minutes = silentMinutes(error);
       if (minutes) return errorResult(`Agentify Desktop did not answer within ${minutes} min. A tab may be hung, or busy with a run. The app may still finish this call.`);

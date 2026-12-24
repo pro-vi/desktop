@@ -490,6 +490,59 @@ test('only the two tools that need it finish after a cancel', () => {
   assert.deepEqual(marked.sort(), TWO_STEP_CALLS.map(({ name }) => name).sort());
 });
 
+test('an image call or a file picker cancelled while its app is being found is never sent', { timeout: 20_000 }, async (t) => {
+  for (const { name, profile, args } of TWO_STEP_CALLS) {
+    for (const end of ['cancels', 'leaves']) {
+      await t.test(`${name}, caller ${end}`, async (t) => {
+        const [checked, release] = [Promise.withResolvers(), Promise.withResolvers()];
+        const app = await startApp(t, {
+          token: 'cancel-early',
+          health: () => { checked.resolve(); return release.promise; },
+          reply: async () => ({ body: { ok: true, tabs: [] } })
+        });
+        const client = await connectCaller(t, { argv: ['--tool-profile', profile], env: app.env });
+        const cancel = new AbortController();
+        const call = client.callTool({ name, arguments: args }, undefined, { signal: cancel.signal });
+        call.catch(() => {});
+        await checked.promise;
+        if (end === 'cancels') cancel.abort();
+        else await client.close();
+        await assert.rejects(call);
+        const later = await connectCaller(t, { env: app.env });
+        release.resolve();
+        // The call would have gone out before these are answered one by one.
+        for (let i = 0; i < 5; i += 1) await later.callTool({ name: 'agentify_tabs', arguments: {} });
+        assert.deepEqual([...new Set(app.requests.map((request) => request.path))], ['/tabs']);
+      });
+    }
+  }
+});
+
+test('a cancel between finding the app and the first request still counts', async (t) => {
+  const app = await startApp(t, { token: 'cancel-between', reply: async () => ({ body: { ok: true } }) });
+  const [found, go, sent] = [Promise.withResolvers(), Promise.withResolvers(), Promise.withResolvers()];
+  const tool = MCP_TOOLS.get('agentify_image_gen');
+  t.after(() => MCP_TOOLS.set('agentify_image_gen', tool));
+  MCP_TOOLS.set('agentify_image_gen', { ...tool, handler: async (args, caller) => {
+    const { request } = await caller.connect();
+    found.resolve();
+    await go.promise;
+    const sending = request({ method: 'POST', path: '/query', body: args });
+    sent.resolve(sending);
+    return sending;
+  } });
+  const client = await connectCaller(t, { env: app.env });
+  const cancel = new AbortController();
+  const call = client.callTool({ name: 'agentify_image_gen', arguments: { prompt: 'A red bicycle' } }, undefined, { signal: cancel.signal });
+  call.catch(() => {});
+  await found.promise;
+  cancel.abort();
+  await assert.rejects(call);
+  go.resolve();
+  await assert.rejects(sent.promise);
+  assert.deepEqual(app.requests, []);
+});
+
 test('images are saved and a picked export is imported after the caller cancels or leaves', { timeout: 20_000 }, async (t) => {
   for (const step of TWO_STEP_CALLS) {
     for (const end of ['cancels', 'leaves']) {

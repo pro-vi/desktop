@@ -371,8 +371,9 @@ function desktopStatusSummaryText(summary) {
 //   signal     aborts when the caller cancels or leaves
 //   connect()  finds or starts the caller's app and returns { request() }
 // A description can be a function of the set of tools the caller can use.
-// finishAfterCancel keeps a call going when its caller cancels or leaves: its
-// signal never aborts. Only a stop, or the end of this process, ends it.
+// finishAfterCancel keeps a call going when its caller cancels or leaves after
+// its first request has gone out: from then on its signal never aborts. Only a
+// stop, or the end of this process, ends it.
 // limitMs is how long the app may take to answer one request, or a function of
 // the arguments that says so. It is null for a tool that sends a prompt, saves
 // files or imports them, since how long that takes is not known beforehand, and

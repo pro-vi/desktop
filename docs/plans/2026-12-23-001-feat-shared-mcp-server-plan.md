@@ -81,7 +81,7 @@ The SDK's `StdioServerTransport` accepts any pair of streams, so the server runs
 
 ### C2. The caller
 - `folder`, `argv` and `env` come from the greeting, or from the process itself in `mcp-server.mjs`. From them: the profile (`resolveMcpToolProfile({ argv, env })`), `--show-tabs`, the state folder and the app's token. `defaultStateDir` and `readToken` take the environment as an argument.
-- `signal` aborts when the client cancels or its connection closes. Two tools are the exception, marked `finishAfterCancel` in their definition: `agentify_image_gen`, whose images have cost quota by the time its second request saves them, and `agentify_import_selected_chatgpt_export`, where a client's own limit can end while a person is in the file picker. Their signal never aborts; only a stop of the server ends them.
+- `signal` aborts when the client cancels or its connection closes. Two tools are the exception, marked `finishAfterCancel` in their definition: `agentify_image_gen`, whose images have cost quota by the time its second request saves them, and `agentify_import_selected_chatgpt_export`, where a client's own limit can end while a person is in the file picker. Once the first request of such a call has gone out, its signal never aborts; only a stop of the server ends it.
 - `connect()` finds or starts the app (C3) and returns an object whose `request()` sends to that app. Every request carries `signal`, joined with any limit of its own. The waiters (`run-waiter.mjs`, `dot-message-waiter.mjs`) receive this `request`.
 - An app started for a caller gets that caller's `AGENTIFY_*` variables, as today.
 
@@ -94,7 +94,7 @@ The SDK's `StdioServerTransport` accepts any pair of streams, so the server runs
 
 | Event | The call in progress | Other callers | The next call |
 |---|---|---|---|
-| Client cancels | its request to the app closes; a run it started goes on. The two tools marked `finishAfterCancel` (C2) carry on to their end | unaffected | normal |
+| Client cancels | its request to the app closes; a run it started goes on. The two tools marked `finishAfterCancel` (C2) carry on to their end once their first request has gone out | unaffected | normal |
 | Client exits | the connector exits, then as a cancel | unaffected | — |
 | App stops during a wait | error: `Agentify Desktop stopped during this call. runId=<id>. Call agentify_wait_run with this runId.` | the same, for calls to that app | starts the app; the run then reads `interrupted` |
 | App hung, `/health` silent | error after the existing 30 s start limit | calls to the other app unaffected | the same |
