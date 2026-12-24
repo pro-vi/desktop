@@ -6,14 +6,24 @@
 
 export const VISIBLE_CONTENT_TYPES = Object.freeze(['text', 'multimodal_text', 'code_visible']);
 
+// From a link's start to the first character that cannot be part of it. Links
+// joined without a space count as one.
+const LINK = /https?:\/\/[^\s"'<>)]*/gi;
+
+// Each finds what matches `pattern` and, where a rule has one, contains `secret`.
+// Both in one expression would look through the rest of joined links again from
+// each "http://" in them: 200 KB of such links took 2.8 seconds, in which the
+// process did nothing else.
 const FORBIDDEN_RULES = Object.freeze([
   {
     reason: 'signed_provider_download_url',
-    pattern: /https?:\/\/[^\s"'<>)]*(?:oaiusercontent\.com|backend-api\/estuary\/content|googleusercontent\.com\/(?:gg|rd-gg|download)[^\s"'<>)]*)[^\s"'<>)]*/gi
+    pattern: LINK,
+    secret: /oaiusercontent\.com|backend-api\/estuary\/content|googleusercontent\.com\/(?:gg|rd-gg|download)/i
   },
   {
     reason: 'signed_url_query_parameter',
-    pattern: /https?:\/\/[^\s"'<>)]*[?&](?:sig|x-amz-signature|x-goog-signature|x-amz-credential|x-amz-security-token|access_token|token)=[^\s"'<>)]+/gi
+    pattern: LINK,
+    secret: /[?&](?:sig|x-amz-signature|x-goog-signature|x-amz-credential|x-amz-security-token|access_token|token)=[^\s"'<>)]/i
   },
   {
     reason: 'bearer_token',
@@ -29,6 +39,8 @@ const FORBIDDEN_RULES = Object.freeze([
   }
 ]);
 
+const isSecret = ({ secret }, found) => !secret || secret.test(found);
+
 function privacyError(code, field, reason) {
   const error = new Error(`${code}:${reason}`);
   error.code = code;
@@ -40,9 +52,8 @@ export function detectForbiddenSecret(text) {
   if (typeof text !== 'string' || text.length === 0) return { forbidden: false, reason: null };
   for (const rule of FORBIDDEN_RULES) {
     rule.pattern.lastIndex = 0;
-    if (rule.pattern.test(text)) {
-      rule.pattern.lastIndex = 0;
-      return { forbidden: true, reason: rule.reason };
+    for (let match; (match = rule.pattern.exec(text));) {
+      if (isSecret(rule, match[0])) return { forbidden: true, reason: rule.reason };
     }
   }
   return { forbidden: false, reason: null };
@@ -52,9 +63,7 @@ export function redactForbiddenSecrets(text, replacement = '[redacted-secret]') 
   if (typeof text !== 'string' || text.length === 0) return '';
   let output = text;
   for (const rule of FORBIDDEN_RULES) {
-    rule.pattern.lastIndex = 0;
-    output = output.replace(rule.pattern, replacement);
-    rule.pattern.lastIndex = 0;
+    output = output.replace(rule.pattern, (found) => (isSecret(rule, found) ? replacement : found));
   }
   return output;
 }

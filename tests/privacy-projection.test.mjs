@@ -12,6 +12,7 @@ import {
   sanitizeErrorPayload
 } from '../privacy-projection.mjs';
 import { modeReadFailureDetail } from '../run-recipient-contract.mjs';
+import { growsWithItsText } from './fixtures/cpu-time.mjs';
 
 test('privacy_projection_allows_benign_prose_and_filenames', () => {
   const benignSamples = [
@@ -168,4 +169,50 @@ test('modeReadFailureDetail redacts Bearer tokens and signed URLs before storing
   assert.equal(typeof redacted, 'string');
   assert.equal(detectForbiddenSecret(redacted).forbidden, false, redacted);
   assert.ok(redacted.includes('[redacted-secret]'));
+});
+
+// What the two rules about links find, each as one expression. These are easier
+// to check by eye, and take quadratic time on joined links.
+const LINK_RULES = {
+  signed_provider_download_url: /https?:\/\/[^\s"'<>)]*(?:oaiusercontent\.com|backend-api\/estuary\/content|googleusercontent\.com\/(?:gg|rd-gg|download))[^\s"'<>)]*/gi,
+  signed_url_query_parameter: /https?:\/\/[^\s"'<>)]*[?&](?:sig|x-amz-signature|x-goog-signature|x-amz-credential|x-amz-security-token|access_token|token)=[^\s"'<>)]+/gi
+};
+
+test('privacy projection finds a secret anywhere in joined links, and masks from the first link to the end', () => {
+  const pieces = [
+    'http://', 'HTTPS://', 'https://e.com/', 'http://', 'v', 'v', ',', ',', ' ', ')', '=', '?', '&sig',
+    'oaiusercontent.com', 'backend-api/estuary/content', 'googleusercontent.com/', 'googleusercontent.com/gg', 'rd-gg', 'Download',
+    '?sig=', '&X-Amz-Signature=', '?x-goog-signature=', '&x-amz-credential=', '?x-amz-security-token=', '&access_token=', '?Token='
+  ];
+  let seed = 1;
+  const next = (below) => {
+    seed = (seed * 48_271) % 2_147_483_647;
+    return seed % below;
+  };
+  const found = { null: 0, signed_provider_download_url: 0, signed_url_query_parameter: 0 };
+  for (let i = 0; i < 20_000; i += 1) {
+    const text = Array.from({ length: 1 + next(16) }, () => pieces[next(pieces.length)]).join('');
+    const reason = Object.keys(LINK_RULES).find((name) => text.search(LINK_RULES[name]) >= 0) ?? null;
+    // Twice, because a look must not depend on the one before it.
+    for (let look = 0; look < 2; look += 1) assert.equal(detectForbiddenSecret(text).reason, reason, text);
+    const masked = Object.values(LINK_RULES).reduce((rest, rule) => rest.replace(rule, '[redacted-secret]'), text);
+    assert.equal(redactForbiddenSecrets(text), masked, text);
+    found[reason] += 1;
+  }
+  assert.ok(Object.values(found).every((count) => count > 3_000), JSON.stringify(found));
+});
+
+// The process that masks a reply serves every session, and does nothing else
+// meanwhile.
+test('the time that masking takes grows only as its text does, also for text that is made to be slow', () => {
+  const units = [
+    'https://example.com/a/b,', 'https://e.com/?a=1&b=2,', 'https://e.com/?sig,', 'https://e.com&token', 'http://',
+    'Cookie:', 'Cookie: x ', 'Bearer ', 'cf_clearance='
+  ];
+  const texts = units.map((unit) => (times) => unit.repeat(Math.ceil(400 / unit.length) * times));
+  for (const start of ['Cookie', 'Cookie:', 'Bearer']) texts.push((times) => `${start}${' '.repeat(400 * times)}!`);
+  for (const textOf of texts) {
+    assert.ok(growsWithItsText(detectForbiddenSecret, textOf), `looking: ${textOf(1).slice(0, 40)}`);
+    assert.ok(growsWithItsText(redactForbiddenSecrets, textOf), `masking: ${textOf(1).slice(0, 40)}`);
+  }
 });
