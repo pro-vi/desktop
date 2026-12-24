@@ -3,7 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-09-23
 - **Deciders:** the maintainer, who selected "Drop it, check after send" on 2026-09-23, and the 2026-09-23 session
-- **References:** `1e55f49`; `#readPromptDelivery()` in `chatgpt-controller.mjs`; `docs/probes/2026-09-23-prompt-line-delivery-probe.md`; `BACKLOG.md`, "Isolate what makes ChatGPT drop a prompt line"
+- **References:** `1e55f49`; `promptDeliveryFor()` in `provider-core.mjs`; `docs/probes/2026-09-23-prompt-line-delivery-probe.md`; `BACKLOG.md`, "Isolate what makes ChatGPT drop a prompt line"
 
 ## Context
 

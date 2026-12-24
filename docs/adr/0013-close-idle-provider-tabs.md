@@ -3,7 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-09-23
 - **Deciders:** the maintainer, who selected "Close idle tabs, build now" from four options on 2026-09-23, and the 2026-09-23 session
-- **References:** `726df2e`; `closeIdleTabs()` in `http-api.mjs`; `TabManager.idleTabIds()` and `TabManager.touchTab()` in `tab-manager.mjs`; ADR 0009 (leases)
+- **References:** `726df2e`; `closeIdleTabs()` in `http/active-queries.mjs`; `TabManager.idleTabIds()` and `TabManager.touchTab()` in `tab-manager.mjs`; ADR 0009 (leases)
 
 ## Context
 

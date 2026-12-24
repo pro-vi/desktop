@@ -10,7 +10,7 @@ Agentify's MCP server exposes 34 tools spanning core provider work, browser cont
 
 ## Decision
 
-Filter tool registration through named startup profiles: `core`, `browser`, `context`, `operations`, `media`, and `admin`. Allow profiles to compose as a comma-separated union without duplicate tools. Retain `full` as the compatibility default.
+Filter tool registration through named startup profiles: `core`, `browser`, `context`, `operations`, `media`, and `admin`. *(Amended 2026-12-24: `library`, for transcripts and ChatGPT exports, was added later.)* Allow profiles to compose as a comma-separated union without duplicate tools. Retain `full` as the compatibility default.
 
 Select the profile using `--tool-profile` or `AGENTIFY_MCP_TOOL_PROFILE`. Keep the selected tool list stable for the lifetime of one MCP server process; clients refresh it by restarting their MCP connection.
 
@@ -22,7 +22,7 @@ Startup profiles reduce the advertised schema without replacing clear single-pur
 
 Positive:
 
-- The recommended core surface contains 9 tools rather than 34.
+- The recommended core surface contains 9 tools rather than 34. *(Amended 2026-12-24: 16 rather than 53.)*
 - Specialized capabilities remain available through explicit additive profiles.
 - Existing installations retain the full surface until they opt into profiling.
 

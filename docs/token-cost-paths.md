@@ -34,6 +34,11 @@ print('outputs n/median/p90/max:', len(ol), ol[len(ol)//2], ol[int(len(ol)*.9)],
 
 ## Cost paths
 
+The rows describe the code of 2026-09-15, and P-STATUS that of 2026-12-15.
+The improvement paths marked shipped have since changed P-INLINE-OUTPUT,
+P-SYNC-DUP, P-READ-PAGE, P-WAIT-NOISE and P-STATUS. On 2026-12-24 the full
+set is 53 tools and the core profile is 16.
+
 | Path | Mechanism | Est. cost |
 |---|---|---|
 | P-SESSION | 49 MCP tool schemas + descriptions load into every session before any call (~29k description chars alone) | ~7–15k tokens/session |

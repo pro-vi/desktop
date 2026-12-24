@@ -101,7 +101,7 @@ Negative:
 ## References
 
 - `picker-contract.mjs`, `providers/chatgpt/picker.mjs`, `providers/gemini/picker.mjs`, `providers/kimi/picker.mjs`
-- `chatgpt-mode-intent.mjs`, `chatgpt-response-mode.mjs`, `mcp-server.mjs`, `mcp-tool-profile.mjs`
+- `chatgpt-mode-intent.mjs`, `chatgpt-response-mode.mjs`, `mcp-tools.mjs`, `mcp-tool-profile.mjs`
 - Superseded ADR: `docs/adr/0005-pin-only-the-chatgpt-intelligence-axis.md`
 - Related ADRs: ADR 0004, ADR 0018, ADR 0020
 - Live evidence: `docs/probes/2026-12-16-chatgpt-work-chat-and-anchors.md`, `docs/probes/2026-12-17-multi-provider-live-verification.md`

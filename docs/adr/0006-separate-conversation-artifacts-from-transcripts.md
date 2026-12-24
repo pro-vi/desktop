@@ -14,7 +14,7 @@ Downloading a file is also different from reading a transcript. It mutates the l
 
 Keep conversation artifacts in an exact sidecar inventory produced during the same virtualized conversation walk. Transcript completeness continues to describe only transcript text; artifact-inventory completeness is reported separately.
 
-Download selected artifacts through a separate command. The browser owns authenticated download capture, the controller identifies and clicks the exact provider message and file card, and the HTTP service validates and registers the resulting local file. Do not return or persist signed provider URLs.
+Download selected artifacts through a separate command. The browser owns authenticated download capture, the controller identifies and clicks the exact provider message and file card, and the HTTP service validates and registers the resulting local file. *(Amended 2026-12-24: on ChatGPT that is the path of a `ca1_` key. A file with a `ca2_` key (ADR 0022) is fetched by a script inside the page, without a click, and only its bytes leave the page.)* Do not return or persist signed provider URLs.
 
 The first contract supports ChatGPT file cards only. Canvas documents remain unsupported until a live public Canvas surface supplies evidence for a separate contract.
 
@@ -46,8 +46,8 @@ Negative:
 ## References
 
 - `conversation-artifact-contract.mjs`
-- `chatgpt-controller.mjs` — conversation capture, inventory, and selected download flow
-- `http-api.mjs` — service-owned validation and artifact registration
+- `providers/chatgpt/capture.mjs` and `providers/chatgpt/artifacts.mjs` — conversation capture, inventory, and selected download flow
+- `http/routes/conversations.mjs` — service-owned validation and artifact registration
 - `electron-browser-backend.mjs` and `chrome-cdp-backend.mjs` — bounded native download capture
 - `docs/probes/chatgpt-canvas-artifacts.md`
 - Commits `bf751e9`, `5a3de00`, `d9c2a71`, and `1cb948d`

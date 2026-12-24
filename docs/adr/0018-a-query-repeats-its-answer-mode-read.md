@@ -3,7 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-11-30
 - **Deciders:** the 2026-11-30 build session, on the plan the maintainer chose to build
-- **References:** `readAnswerMode` in `chatgpt-controller.mjs`; `isRetryableModeReadFailure` and `MODE_READ_LIMIT` in `chatgpt-response-mode.mjs`; `modeFieldsFromUsage` in `http-api.mjs`; `parseModeReadFailures` in `run-store.mjs`; plan `docs/plans/2026-11-29-001-fix-answer-mode-read-repeats-plan.md`; `BACKLOG.md`, "Some Pro answers' mode metadata read fails; the read now repeats, and whether that cures it is not yet known"
+- **References:** `readAnswerMode` in `providers/chatgpt/wait.mjs`; `isRetryableModeReadFailure` in `chatgpt-response-mode.mjs` and `MODE_READ_LIMIT` in `run-recipient-contract.mjs`; `modeFieldsFromUsage` in `http/answer-mode.mjs`; `parseModeReadFailures` in `run-store.mjs`; plan `docs/plans/2026-11-29-001-fix-answer-mode-read-repeats-plan.md`; `BACKLOG.md`, "Some Pro answers' mode metadata read fails; the read now repeats, and whether that cures it is not yet known"
 
 ## Context
 

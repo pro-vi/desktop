@@ -3,7 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-09-26
 - **Deciders:** the 2026-09-26 session, under the maintainer's instruction to "diagnose it first, and then you know, fix that" and their choice to continue into the long-conversation reader
-- **References:** `8d94029`; `#captureConversationBundle()` and `captureConversation()` in `chatgpt-controller.mjs`; `controller-dom-043`, `-055`, `-056` in `chatgpt-compatibility.json`; `docs/probes/2026-09-26-search-unit-markup-probe.md`
+- **References:** `8d94029`; `captureConversationBundle()` and `captureConversation()` in `providers/chatgpt/capture.mjs`; `controller-dom-043`, `-055`, `-056` in `chatgpt-compatibility.json`; `docs/probes/2026-09-26-search-unit-markup-probe.md`
 
 ## Context
 

@@ -44,7 +44,7 @@ Negative:
 ## References
 
 - `docs/plans/2026-07-15-001-feat-image-gen-attachment-support-plan.md`
-- `mcp-server.mjs`
+- `mcp-tools.mjs`
 - `tests/mcp-server-names.test.mjs`
 - `tests/mcp-tool-profile-integration.test.mjs`
 - `tests/http-api.test.mjs`

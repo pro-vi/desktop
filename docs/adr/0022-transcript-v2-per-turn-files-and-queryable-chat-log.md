@@ -97,7 +97,7 @@ Negative:
 ## References
 
 - `transcript-contract.mjs`, `transcript-query.mjs`, `transcript-query-service.mjs`, `tail-capture-cache.mjs`, `privacy-projection.mjs`, `local-artifact-index.mjs`
-- `transcript-read.mjs`, `transcript-store.mjs`, `transcript-sync.mjs`, `library-blob-store.mjs`, `conversation-artifact-contract.mjs`, `mcp-server.mjs`, `mcp-tool-profile.mjs`
+- `transcript-read.mjs`, `transcript-store.mjs`, `transcript-sync.mjs`, `library-blob-store.mjs`, `conversation-artifact-contract.mjs`, `mcp-tools.mjs`, `mcp-tool-profile.mjs`
 - Amended ADRs: `docs/adr/0006-separate-conversation-artifacts-from-transcripts.md`, `docs/adr/0011-transcript-by-default-pointer-first.md`
 - Related ADRs: ADR 0003, ADR 0008, ADR 0015, ADR 0020, ADR 0021
 - Live evidence: `docs/probes/2026-12-17-multi-provider-live-verification.md`

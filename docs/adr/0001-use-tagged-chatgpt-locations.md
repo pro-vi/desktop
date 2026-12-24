@@ -50,6 +50,6 @@ The coding orchestrator named under Consequences was removed. The route contract
 ## References
 
 - `docs/plans/2026-07-11-001-feat-chat-url-continuation-plan.md`
-- `chatgpt-location.mjs`
+- `providers/chatgpt/location.mjs`
 - `tests/chatgpt-location.test.mjs`
 - `tests/http-api.test.mjs`

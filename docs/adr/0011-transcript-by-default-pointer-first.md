@@ -35,4 +35,4 @@ Negative:
 
 ## References
 
-- `transcript-sync.mjs` — `resolveSource`, `inspectSnapshot`; `http-api.mjs` — `publishRunTranscript`, `awaitRunTranscriptTerminal`; `run-store.mjs` — `attachTranscript`
+- `transcript-sync.mjs` — `resolveSource`, `inspectSnapshot`; `http/run-transcripts.mjs` — `publishRunTranscript`, `awaitRunTranscriptTerminal`; `run-store.mjs` — `attachTranscript`

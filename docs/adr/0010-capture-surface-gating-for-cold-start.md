@@ -35,6 +35,6 @@ Negative:
 
 ## References
 
-- `chatgpt-controller.mjs` — `applyAssistantNodeBasis`, the first-message probe in `#captureConversationBundle`, the stop-visibility clauses in `#waitForAssistantStableImpl`
+- `providers/chatgpt/message-identity.mjs` — `applyAssistantNodeBasis`; `providers/chatgpt/capture.mjs` — the first-message probe in `captureConversationBundle`; `providers/chatgpt/wait.mjs` — the stop-visibility clauses in `waitForAssistantStable`
 - `tests/chatgpt-controller-answer.test.mjs` — the container and stop-visibility oracles
 - `tests/chatgpt-controller-capture.test.mjs` — the first-message oracle

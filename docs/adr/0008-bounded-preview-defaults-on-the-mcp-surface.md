@@ -40,5 +40,5 @@ Negative:
 
 ## References
 
-- `mcp-server.mjs` — `runStatusText`, the `agentify_wait_run`/`agentify_query`/`agentify_read_page` handlers
+- `mcp-tools.mjs` — `runStatusText`, the `agentify_wait_run`/`agentify_query`/`agentify_read_page` handlers
 - `tests/mcp-tool-profile-integration.test.mjs` — preview default, opt-up, single-copy, and diagnostic-gating tests
