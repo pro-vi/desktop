@@ -10,9 +10,9 @@ export function createRunTranscripts({ transcriptSync, transcriptQuery = null, o
   // continuation sources win; otherwise the conversation is auto-tracked
   // idempotently), sync it, and attach the snapshot to the run record — but
   // `ready` only when the committed snapshot verifiably contains the run's
-  // answer turn. The run's finalize already wrote a `pending` transcript
-  // state; every terminal state below is explicit, and publication failure
-  // never touches run success.
+  // answer turn. The run's finalize already wrote `pending` or
+  // `not_applicable`; only the former is published, every terminal state
+  // below is explicit, and publication failure never touches run success.
   async function publishRunTranscript({
     runId,
     liveSourceId = null,
@@ -36,6 +36,9 @@ export function createRunTranscripts({ transcriptSync, transcriptQuery = null, o
     ) {
       return;
     }
+    // The finished record decides: `not_applicable` owes no publication, so
+    // the conversation is neither opened nor read.
+    if (runStore.get(runId)?.outputManifest?.transcript?.state === 'not_applicable') return;
     // Publication can fail without changing which answer the provider sent.
     // Keep the ID (including an explicit null) for a later mode recheck.
     const attach = async (transcript) => {

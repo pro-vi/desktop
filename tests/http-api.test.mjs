@@ -1128,6 +1128,8 @@ async function startContinuationHttp(t, {
   queryError = null,
   queryResultUrl = null,
   answerId = 'message-2',
+  resultMeta = {},
+  resolveSource = null,
   inspectTurnIds = ['message-2'],
   syncImpl = async () => ({ outcome: { kind: 'complete', snapshot: { hash: 'f'.repeat(64), contentHash: 'e'.repeat(64) } }, source: { key: 'thread-key' } }),
   maxInflightQueries = 2,
@@ -1170,7 +1172,7 @@ async function startContinuationHttp(t, {
           currentObservedUrl = queuedNavigationUrl;
         }).catch(() => {});
       }
-      return { text: 'receipt-backed continuation', codeBlocks: [], meta: { completionEvidence: { source: 'assistant-node', observedAt: 1 }, providerMessageId: answerId } };
+      return { text: 'receipt-backed continuation', codeBlocks: [], meta: { completionEvidence: { source: 'assistant-node', observedAt: 1 }, providerMessageId: answerId, ...resultMeta } };
     },
     navigate: async (targetUrl) => {
       events.push(['navigate', targetUrl]);
@@ -1233,6 +1235,7 @@ async function startContinuationHttp(t, {
     ...sourcePatch
   };
   const transcriptSync = {
+    ...(resolveSource ? { resolveSource } : {}),
     list: async () => {
       listCalls += 1;
       events.push(['list']);
@@ -11559,6 +11562,36 @@ test('http-api: transcript publication is answer-anchored and explicit about eve
   assert.equal(typeof block.snapshotPath, 'string');
   assert.equal(block.providerMessageId, 'message-2');
   assert.equal(block.turnCount, 1);
+});
+
+test('http-api: a run recorded as not_applicable is left alone by transcript publication', { timeout: 20_000 }, async (t) => {
+  const degraded = { pickerVerification: { status: 'unverified' }, degradedFrom: { modeIntent: 'extended-pro' } };
+  for (const scenario of [
+    // Image runs name no chat or live source; publication resolves one.
+    { name: 'image run, blocking', body: { imageGeneration: true } },
+    { name: 'degraded run, blocking', body: { liveSourceId: 'source-1', chatUrl: 'https://chatgpt.com/c/thread-123' }, resultMeta: degraded },
+    { name: 'image run, fire-and-forget', body: { imageGeneration: true, fireAndForget: true } }
+  ]) await t.test(scenario.name, async (t) => {
+    let resolved = 0;
+    const http = await startContinuationHttp(t, {
+      resultMeta: scenario.resultMeta,
+      resolveSource: async () => { resolved += 1; return { status: 'resolved', source: { id: 'source-1' } }; }
+    });
+    const query = await req({
+      port: http.port, token: 'secret', method: 'POST', pth: '/query',
+      body: { key: 'thread-key', prompt: 'no publication', ...scenario.body }
+    });
+    assert.equal(query.res.status, scenario.body.fireAndForget ? 202 : 200, JSON.stringify(query.data));
+    // A publication starts as soon as the run finishes. Let the tab go idle so
+    // a detached one has had its turn before looking.
+    await readFinishedRun(t, http.port, query.data.runId);
+    await waitFor(async () => (await req({ port: http.port, token: 'secret', method: 'GET', pth: '/status' })).data.runtime.activeQueries.length === 0);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const run = await readFinishedRun(t, http.port, query.data.runId);
+    assert.equal(http.events.filter(([kind]) => kind === 'sync').length, 0);
+    assert.equal(resolved, 0);
+    assert.deepEqual(run.outputManifest.transcript, { state: 'not_applicable', providerMessageId: 'message-2' });
+  });
 });
 
 test('http-api: idle sweep closes unused tabs but not the default tab or one whose key is leased', async (t) => {
