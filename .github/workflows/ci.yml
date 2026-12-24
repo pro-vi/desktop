@@ -30,5 +30,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - run: npm ci
+      # --ignore-scripts skips the prepare script, which downloads Electron's
+      # 120 MB binary. No test here uses it, and the first run with 45.8.2 spent
+      # eight minutes on the download and failed (ADR 0012).
+      - run: npm ci --ignore-scripts
       - run: npm test

@@ -64,7 +64,7 @@ say "Repo: ${REPO_ROOT}"
 
 say "1) Installing dependencies (npm ci)..."
 if ! (cd "${REPO_ROOT}" && npm ci --no-fund --no-audit); then
-  say "npm ci failed (likely package-lock drift). Falling back to npm install..."
+  say "npm ci failed. Trying npm install..."
   (cd "${REPO_ROOT}" && npm install --no-fund --no-audit)
 fi
 

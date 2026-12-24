@@ -87,7 +87,7 @@ Counts start from the instance's first run on a build that has the counter (2026
 
 ## Canonical gate (2026-09-18)
 
-`npm test` is the fast local command — the full stub-based suite, minutes. It launches Electron only for the Transcript Library's visual proof, on a machine with a display. The check of record is the Tart CI run: every push to `main` fires `.github/workflows/ci.yml` on the household Linux VM (`[self-hosted, Linux, ARM64, tart]`, Node 24, `npm ci && npm test`, 30-min timeout). Jobs queue up to 24h while the laptop sleeps — a queued run is not a missing one.
+`npm test` is the fast local command — the full stub-based suite, minutes. It launches Electron only for the Transcript Library's visual proof, on a machine with a display. The check of record is the Tart CI run: every push to `main` fires `.github/workflows/ci.yml` on the household Linux VM (`[self-hosted, Linux, ARM64, tart]`, Node 24, `npm ci --ignore-scripts && npm test`, 30-min timeout). Jobs queue up to 24h while the laptop sleeps — a queued run is not a missing one.
 
 `npm run test:mcp-defects` is not part of `npm test`. It plants more than 130 defects in copies of the connector, its start script and the shared server, one at a time, and expects the matching check to fail for the reason named beside it. Run it after a change to any of those files or to `tests/fixtures/mcp-connector/`. It takes 10 to 20 minutes.
 
