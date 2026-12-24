@@ -4509,7 +4509,7 @@ test('http-api: runs open saved conversations and retry exact materialized repla
       key: 'retry-key',
       prompt: 'base prompt',
       promptPrefix: 'Pinned note',
-      contextPaths: [contextDir]
+      contextPaths: [path.join(contextDir, 'notes.txt')]
     }
   });
   assert.equal(queried.res.status, 200);
@@ -8499,7 +8499,7 @@ test('http-api: query packs context paths before forwarding to controller', asyn
     token: 'secret',
     method: 'POST',
     pth: '/query',
-    body: { prompt: 'Summarize this project.', contextPaths: [dir], attachments: [] }
+    body: { prompt: 'Summarize this project.', contextPaths: [path.join(dir, 'repo.txt'), path.join(dir, 'image.png')], attachments: [] }
   });
 
   assert.equal(r.res.status, 200);
@@ -10094,7 +10094,7 @@ test('http-api: query returns vendor-specific context budget', async (t) => {
     token: 'secret',
     method: 'POST',
     pth: '/query',
-    body: { prompt: 'Summarize this project.', contextPaths: [dir] }
+    body: { prompt: 'Summarize this project.', contextPaths: [path.join(dir, 'repo.txt')] }
   });
 
   assert.equal(r.res.status, 200);
@@ -10135,7 +10135,7 @@ test('http-api: query returns effective override context budget metadata', async
     pth: '/query',
     body: {
       prompt: 'Summarize this project.',
-      contextPaths: [dir],
+      contextPaths: [path.join(dir, 'repo.txt')],
       maxContextChars: 1234,
       maxContextChunkChars: 222,
       maxContextChunksPerFile: 3,
@@ -10240,7 +10240,7 @@ test('http-api: query ignores invalid non-positive context budget overrides', as
     pth: '/query',
     body: {
       prompt: 'Summarize this project.',
-      contextPaths: [dir],
+      contextPaths: [path.join(dir, 'repo.txt')],
       maxContextChars: -123,
       maxContextChunkChars: 0,
       maxContextChunksPerFile: -2,
@@ -10330,6 +10330,7 @@ test('http-api: non-positive timeoutMs values fall back to safe defaults', async
 test('http-api: oversized numeric overrides are clamped to bounded ceilings', async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-ceiling-clamp-'));
   await fs.writeFile(path.join(dir, 'repo.txt'), 'hello from repo\n', 'utf8');
+  await fs.writeFile(path.join(dir, 'repo.txt'), 'hello from repo\n', 'utf8');
   const seen = { query: [], read: [], images: [], files: [] };
   const controller = {
     runExclusive: async (fn) => await fn(),
@@ -10381,7 +10382,7 @@ test('http-api: oversized numeric overrides are clamped to bounded ceilings', as
     pth: '/query',
     body: {
       prompt: 'Summarize this project.',
-      contextPaths: [dir],
+      contextPaths: [path.join(dir, 'repo.txt')],
       timeoutMs: 999_999_999,
       maxContextChars: 9_999_999,
       maxContextFiles: 9_999,

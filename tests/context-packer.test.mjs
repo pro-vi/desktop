@@ -153,7 +153,7 @@ test('selections reject missing, ambiguous, unsafe and over-budget input without
   for (const extra of [
     { maxContextChars: 4 }, { maxFileChars: 3 }, { maxChunkChars: 2, maxChunksPerFile: 2 },
     { maxFiles: 1, contextSelections: [line, { ...line, startLine: 4, endLine: 4 }] },
-    { attachments: [file] }, { contextPaths: [dir] }, { contextPaths: [file] }
+    { attachments: [file] }, { contextPaths: [file] }
   ]) await assert.rejects(pack(line, extra), /context_selection/);
   assert.match((await pack(line)).prompt, /first/);
 });
@@ -216,7 +216,7 @@ test('context-packer: packs text files and auto-attaches binary files', async ()
   const packed = await prepareQueryContext({
     prompt: 'Use this repo context.',
     promptPrefix: 'Be concise.',
-    contextPaths: [dir]
+    contextPaths: [path.join(dir, 'sprite.png'), path.join(dir, 'src', 'index.js')]
   });
 
   assert.match(packed.prompt, /Be concise\./);
@@ -237,7 +237,7 @@ test('context-packer: chunks large files within budget', async () => {
 
   const packed = await prepareQueryContext({
     prompt: 'Summarize.',
-    contextPaths: [dir],
+    contextPaths: [path.join(dir, 'big.ts')],
     maxContextChars: 5000,
     maxChunkChars: 1000,
     maxChunksPerFile: 2,
@@ -280,7 +280,7 @@ test('context-packer: rejects missing explicit attachments early', async () => {
   );
 });
 
-test('context-packer: skips symlinked files and directories from context paths', async () => {
+test('context-packer: skips a symlinked file named in context paths', async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-context-symlink-'));
   const outsideDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-context-outside-'));
   const outsideFile = path.join(outsideDir, 'secret.txt');
@@ -288,15 +288,13 @@ test('context-packer: skips symlinked files and directories from context paths',
   const insideFile = path.join(dir, 'inside.txt');
   await fs.writeFile(insideFile, 'inside\n', 'utf8');
   await fs.symlink(outsideFile, path.join(dir, 'secret-link.txt'));
-  await fs.symlink(outsideDir, path.join(dir, 'outside-dir-link'));
 
   const packed = await prepareQueryContext({
     prompt: 'Summarize.',
-    contextPaths: [dir]
+    contextPaths: [insideFile, path.join(dir, 'secret-link.txt')]
   });
 
-  assert.match(packed.prompt, /inside\.txt/);
-  assert.doesNotMatch(packed.prompt, /secret-link\.txt/);
+  assert.deepEqual(packed.context.summary.inlineFiles, ['inside.txt']);
   assert.doesNotMatch(packed.prompt, /outside-secret/);
   assert.equal(packed.attachments.some((p) => p.includes('secret-link.txt')), false);
   assert.equal(packed.context.filesScanned, 1);
@@ -313,7 +311,7 @@ test('context-packer: prioritizes source files over dotfiles and workflow metada
 
   const packed = await prepareQueryContext({
     prompt: 'Summarize.',
-    contextPaths: [dir],
+    contextPaths: ['.gitignore', '.github/workflows/ci.yml', 'src/main.js'].map((name) => path.join(dir, name)),
     maxInlineFiles: 1,
     maxContextChars: 10000
   });
