@@ -2310,7 +2310,8 @@ test('mcp status prints no tab line when the status names no tab', async (t) => 
   assert.equal(result.structuredContent.maxTabs, null);
 });
 
-test('mcp agentify_wait_run aborts its /runs/wait request when the caller cancels the call', { timeout: 10_000 }, async (t) => {
+// The limit covers the start of the server, which can take 8 s on a busy machine.
+test('mcp agentify_wait_run aborts its /runs/wait request when the caller cancels the call', { timeout: 60_000 }, async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-wait-cancel-'));
   const token = 'mcp-wait-cancel-token';
   const serverId = 'mcp-wait-cancel-server';
