@@ -139,9 +139,21 @@ function appEnvironment(env) {
   return { ...Object.fromEntries(shared), ...env };
 }
 
+// The app takes the folder it starts in as the workspace of a key that has
+// none, so that must be the caller's. A session can outlive its folder.
+async function startFolder(folder) {
+  try {
+    const cwd = folder();
+    return (await fileExists(cwd)) ? cwd : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function ensureDesktopRunning({
   stateDir,
   env = process.env,
+  folder = () => process.cwd(),
   signal: callerSignal,
   fetchImpl = fetchWithoutTimeLimit,
   spawnImpl = spawn,
@@ -166,12 +178,15 @@ export async function ensureDesktopRunning({
   const launch = await electronLaunch({ platform, env, allowFallback: spawnImpl !== spawn });
   if (!(await fileExists(entry))) throw new Error('missing_desktop_entry');
 
+  const cwd = await startFolder(folder);
   let spawned = false;
   let launcher;
+  let launchError;
   while (Date.now() < deadline) {
     const conn = await findApp();
     if (conn) return conn;
     callerSignal?.throwIfAborted();
+    if (launchError) throw launchError;
     if (signal.aborted || Date.now() >= deadline) break;
     // Lock denial exits normally. Retry after that launcher exits, since
     // shutdown can close HTTP before Electron releases its instance lock.
@@ -179,6 +194,7 @@ export async function ensureDesktopRunning({
       launcher = spawnImpl(launch.command, [...launch.argsPrefix, entry], {
         detached: true,
         stdio: 'ignore',
+        cwd,
         env: {
           ...appEnvironment(env),
           AGENTIFY_DESKTOP_STATE_DIR: stateDir,
@@ -187,6 +203,7 @@ export async function ensureDesktopRunning({
         shell: launch.shell
       });
       spawned = true;
+      launcher?.once?.('error', (error) => { launchError = error; });
       launcher?.unref?.();
     }
     await sleep(Math.max(0, Math.min(300, deadline - Date.now())), undefined, { signal: callerSignal });

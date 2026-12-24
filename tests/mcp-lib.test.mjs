@@ -342,6 +342,37 @@ test('mcp-lib: an app started for a caller gets that caller\'s AGENTIFY_* variab
   assert.equal(launch.env.PATH, process.env.PATH);
 });
 
+test('mcp-lib: a launcher that cannot start fails its own call', { timeout: 10_000 }, async (t) => {
+  const dir = await tempDir();
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  // Node reports this through an event, which ends the process if nobody listens.
+  await assert.rejects(ensureDesktopRunning({
+    stateDir: dir,
+    spawnImpl: () => spawn(path.join(dir, 'no-such-electron'))
+  }), { code: 'ENOENT' });
+});
+
+test('mcp-lib: an app starts in its caller\'s folder, or in this process\'s if that is gone', async (t) => {
+  const dir = await tempDir();
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  for (const [folder, expected] of [
+    [() => dir, dir],
+    [() => path.join(dir, 'deleted'), undefined],
+    [() => { throw new Error('uv_cwd'); }, undefined]
+  ]) {
+    let cwd = 'not launched';
+    await assert.rejects(ensureDesktopRunning({
+      stateDir: dir,
+      folder,
+      spawnImpl: (_command, _args, options) => {
+        cwd = options.cwd;
+        throw new Error('launched');
+      }
+    }), { message: 'launched' });
+    assert.equal(cwd, expected);
+  }
+});
+
 async function startServer(t, handler) {
   const requests = [];
   const server = http.createServer((req, res) => {

@@ -78,6 +78,7 @@ export function createToolServer(client, { stop } = {}) {
         const conn = await ensureDesktopRunning({
           stateDir: path.isAbsolute(stateDir) ? stateDir : path.resolve(client.folder, stateDir),
           env,
+          folder: () => client.folder,
           showTabs: argv.includes('--show-tabs'),
           signal: within(limit)
         });
