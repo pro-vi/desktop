@@ -70,10 +70,12 @@ export function createToolServer(client, { stop, onRun, onCall } = {}) {
       get signal() { return signal; },
       run: (runId) => onRun?.(requestId, runId),
       async connect({ signal: limit } = {}) {
-        const stateDir = defaultStateDir(env);
+        // The app may start in another folder than the caller's.
+        const inFolder = (file) => (path.isAbsolute(file) ? file : path.resolve(client.folder, file));
+        const chrome = env.AGENTIFY_DESKTOP_CHROME_BIN;    // a bare name is looked up on the PATH
         const conn = await ensureDesktopRunning({
-          stateDir: path.isAbsolute(stateDir) ? stateDir : path.resolve(client.folder, stateDir),
-          env,
+          stateDir: inFolder(defaultStateDir(env)),
+          env: chrome?.includes('/') ? { ...env, AGENTIFY_DESKTOP_CHROME_BIN: inFolder(chrome) } : env,
           showTabs: argv.includes('--show-tabs'),
           signal: within(limit)
         });

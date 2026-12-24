@@ -325,22 +325,24 @@ describe('the shared server with the shipped tools', { concurrency: 3, skip: pro
     res.end(JSON.stringify({ ok: true, serverId: String(process.pid), tabs: [] }));
   }).listen(0, '127.0.0.1', () => {
     fs.mkdirSync(folder, { recursive: true });
-    const started = { showTabs: env.AGENTIFY_DESKTOP_SHOW_TABS, token: env.AGENTIFY_DESKTOP_TOKEN, entry: process.argv[2] };
+    const started = { showTabs: env.AGENTIFY_DESKTOP_SHOW_TABS, token: env.AGENTIFY_DESKTOP_TOKEN, chrome: env.AGENTIFY_DESKTOP_CHROME_BIN, entry: process.argv[2] };
     fs.writeFileSync(path.join(folder, 'started.json'), JSON.stringify(started));
     fs.writeFileSync(path.join(folder, 'state.json'), JSON.stringify({ port: server.address().port, serverId: String(process.pid) }));
   });
   `, { mode: 0o755 });
     fs.writeFileSync(checkout.path('main.mjs'), '');
-    const start = async (name, args) => {
+    const start = async (name, args, chrome) => {
       const stateDir = path.join(checkout.top, `state-${name}`);
-      const client = await shared(t, checkout, { args, env: { AGENTIFY_DESKTOP_STATE_DIR: stateDir, AGENTIFY_DESKTOP_TOKEN: name } });
+      const client = await shared(t, checkout, { args, env: { AGENTIFY_DESKTOP_STATE_DIR: stateDir, AGENTIFY_DESKTOP_TOKEN: name, AGENTIFY_DESKTOP_CHROME_BIN: chrome } });
       assert.equal((await callTool(client, 'agentify_tabs', {})).isError, undefined, name);
       return { client, started: JSON.parse(fs.readFileSync(path.join(stateDir, 'started.json'), 'utf8')) };
     };
-    const [a, b] = await Promise.all([start('a', ['--show-tabs']), start('b', [])]);
+    // The app runs in the server's folder. A path is meant from the caller's, and a
+    // bare name is looked up on the PATH.
+    const [a, b] = await Promise.all([start('a', ['--show-tabs'], './tools/chrome'), start('b', [], 'chrome')]);
     const entry = checkout.path('main.mjs');
-    assert.deepEqual(a.started, { showTabs: 'true', token: 'a', entry });
-    assert.deepEqual(b.started, { token: 'b', entry });
+    assert.deepEqual(a.started, { showTabs: 'true', token: 'a', chrome: path.join(checkout.top, 'tools/chrome'), entry });
+    assert.deepEqual(b.started, { token: 'b', chrome: 'chrome', entry });
     // The app does not hold the lock of the server that started it.
     await checkout.kill();
     assert.equal((await callTool(a.client, 'agentify_tabs', {})).isError, undefined);
