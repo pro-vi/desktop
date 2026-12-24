@@ -69,6 +69,13 @@ ChatGPT now also serves a menu that is not merged with Work (`data-merged-picker
 
 [Evidence](../probes/2026-12-23-chat-only-model-menu.md).
 
+On 2026-12-24 UTC an account inferred to be limited got a menu with an "Add credits" row, two models disabled, and a slider that never named Pro or Medium ([evidence](../probes/2026-12-23-chat-only-model-menu.md#the-menu-of-a-limited-account)).
+
+- A row that sells credits is never returned as a model, so it cannot be asked for. A click in the model list is made only when a second read, with the pointer on the row, shows it in the same place. A credits row that appears after that read, before the button is released, would still take the click.
+- No text stating a limit was read from the menu. Discovery infers one (`accountLimited: true`) only when the menu both offers credits and has a model disabled; either alone has another reading. A model that menu turned off, or a level it does not offer, is then refused before Send as `account_limited`, with what was found open in `supported`.
+- A level the page names Instant is on Chat, whatever the menu, unless its model is Work-only.
+- `gpt-instant-fallback` answered while that menu read Instant (the query selected no level). It verifies as `instant`, so a Pro or Thinking request it answers is a mode mismatch, and it is a `mismatch` on the model axis, so a caller who asked for Instant sees the run marked `mode downgraded`. Being degraded, that run publishes no transcript (ADR 0011).
+
 ## Rationale
 
 - **Rejected — static whitelists or flat independent option arrays:** Static lists rot within days (ChatGPT sunsetting 3 models on Dec 23; Gemini Base UI migration), while flat arrays cannot represent ChatGPT's two `Medium` positions or model-dependent `Fast` / surface rules.

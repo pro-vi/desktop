@@ -1,9 +1,9 @@
 # Chat-Only Model Menu and Temporary Chat URLs
 
 - **Date:** 2026-12-23, UTC
-- **Status:** Fixed and checked live. The `extended-pro` message was sent before the second fix below, so no Pro run has finished `success` on the final code
+- **Status:** Fixed and checked live, except the changes for a limited account, which are checked by stub tests only. The `extended-pro` message was sent before the second fix below, so no Pro run has finished `success` on the final code
 - **Surface:** ChatGPT web UI in Agentify Desktop's Electron session. The menu was read over a local DevTools port (127.0.0.1 only) on a hand-started Electron, as in the [search-unit probe](2026-09-26-search-unit-markup-probe.md), with no run active. The app was then restarted without the port for the sends
-- **Consent:** one `extended-pro` and one `thinking` message, approved by the owner. The account's level and model were changed for the checks and put back on Latest, Medium
+- **Consent:** one `extended-pro` and one `thinking` message, approved by the owner. The one message to the limited account, with mode `none`, was approved by the owner separately. The account's level and model were changed for the checks and put back on Latest, Medium
 
 ## Question
 
@@ -46,8 +46,23 @@ The `extended-pro` message (run `d8ec2f98`) confirmed Pro, was sent, and then fa
 | `extended-pro` | Pro, 5 of 5 | `gpt-6-pro` | `d8ec2f98`, `error` after Send; slug read from the conversation's record afterwards |
 | `thinking` | Medium, 2 of 5 | `gpt-6-2-thinking` | `25f594c0`, `success`, `modeVerification: "observed"` |
 
+## The menu of a limited account
+
+On 2026-12-24 UTC (04:57 to 05:02), at `cac6799`, the same account got another menu. It was read once with `agentify_provider_options`, and four queries were tried. That ChatGPT was limiting the account is inferred from this menu and the answer's slug; no text saying so was read.
+
+What the page gave: an enabled row "Add credits" listed with the models, GPT-6.2 Sol selected, GPT-6.3 Astra and GPT-6.1 Terra disabled, no `Default` or `Latest`, and a slider of four positions whose status line named the current one Instant. `data-merged-picker` was not `"false"`; whether it was `"true"` or absent was not recorded. The levels that reading listed under each model came from Agentify's own table, not from the page.
+
+| Requested mode | Result at `cac6799` |
+|---|---|
+| `extended-pro`, `thinking` | Refused before Send, `level_not_on_slider`: the page never named Pro or Medium. That the slider stayed up while every position was tried is inferred from the time: 7 s or more longer than the `instant` refusal, which moves nothing |
+| `instant` | Refused before Send, `surface_incompatible_with_model`: Agentify assumed an unknown menu's levels are on Work, although Instant was selected |
+| `none` | Sent and answered; `model_slug`, `resolved_model_slug` and `requested_model_slug` all read `gpt-instant-fallback`, with no `thinking_effort` |
+
+The changes that followed are in [ADR 0021](../adr/0021-discoverable-multi-provider-picker-and-surface-control.md#amendment-2026-12-23) and are checked by stub tests only.
+
 ## Not checked
 
+- On the limited account's menu: the markup of the "Add credits" row and of the disabled rows, whether the page states the limit anywhere, what the closed slider positions do when clicked, and any query on the changed code.
 - The answer slug of High, Extra High and Instant on this menu.
 - How long a temporary URL can last. An answer that outlives the 15 s wait is saved with its mode unverified.
 - The merged six-level menu on the changed code, beyond its stub tests: the account no longer serves it.
