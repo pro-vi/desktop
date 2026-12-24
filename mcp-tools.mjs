@@ -1261,6 +1261,9 @@ registerTool(
     if (contextNotice) contentBlocks.push({ type: 'text', text: contextNotice });
     const deliveryNotice = promptDeliveryNotice(data.result?.meta?.promptDelivery);
     if (deliveryNotice) contentBlocks.push({ type: 'text', text: deliveryNotice });
+    const { degradedFrom } = data.result?.meta || {};
+    const answeredBy = degradedFrom?.model?.afterAnswer;
+    if (degradedFrom) contentBlocks.push({ type: 'text', text: `mode_downgraded${answeredBy ? ` answered_by=${answeredBy}` : ''}` });
     return {
       content: contentBlocks,
       structuredContent: {

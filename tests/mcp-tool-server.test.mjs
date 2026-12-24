@@ -548,3 +548,26 @@ test('detached queries started in the same millisecond get tabs of their own', a
   assert.equal(new Set(keys).size, 2, keys.join());
   for (const key of keys) assert.match(key, /^async-/);
 });
+
+test('a blocking query says when another model or mode answered', async (t) => {
+  // modelUsed can name the model that was confirmed before Send.
+  const metas = {
+    otherModel: { modelUsed: 'K3.1 Pro', degradedFrom: { model: { requested: 'K3.1 Pro', afterAnswer: 'K2.8' } } },
+    otherMode: { modelUsed: 'gpt-6-2', degradedFrom: { modeIntent: 'extended-pro' } },
+    asAsked: { modelUsed: 'gpt-6-2', degradedFrom: null }
+  };
+  const app = await startApp(t, { token: 'downgraded', reply: async ({ body }) => ({
+    body: { ok: true, runId: body.runId, result: { text: 'Answer', meta: metas[body.prompt] } }
+  }) });
+  const client = await connectCaller(t, { env: app.env });
+  const said = {};
+  for (const prompt of Object.keys(metas)) {
+    const { content } = await client.callTool({ name: 'agentify_query', arguments: { prompt } });
+    said[prompt] = content.map((block) => block.text);
+  }
+  assert.deepEqual(said, {
+    otherModel: ['Answer', 'mode_downgraded answered_by=K2.8'],
+    otherMode: ['Answer', 'mode_downgraded'],
+    asAsked: ['Answer']
+  });
+});

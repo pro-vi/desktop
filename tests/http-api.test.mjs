@@ -11873,6 +11873,8 @@ test('http-api: an Instant answer from the fallback model succeeds and says so, 
 
   const instant = await ask('instant');
   assert.equal(instant.res.status, 200, JSON.stringify(instant.data));
+  // agentify_query tells its caller from this field.
+  assert.equal(instant.data.result.meta.degradedFrom?.model?.afterAnswer, 'gpt-instant-fallback');
   const run = await readFinishedRun(t, port, instant.data.runId);
   assert.deepEqual([run.status, run.label, run.modeUsed, run.modelUsed], ['success', 'Response received (mode downgraded)', 'instant', 'gpt-instant-fallback']);
   assert.deepEqual(run.degradedFrom, { model: { afterAnswer: 'gpt-instant-fallback', source: 'response_metadata' } });
