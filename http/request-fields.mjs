@@ -88,8 +88,9 @@ export function trimOrNull(value) {
 }
 
 // Names for this machine or a private network: localhost (RFC 6761), home.arpa
-// (RFC 8375), local (RFC 6762), and the ones appendix G of RFC 6762 lists.
-const PRIVATE_HOST_NAME = /(?:^|\.)(?:localhost|home\.arpa|local|intranet|internal|private|corp|home|lan)$/;
+// (RFC 8375), local (RFC 6762), the ones appendix G of RFC 6762 lists, and
+// localdomain, a common default in routers and Linux hosts files.
+const PRIVATE_HOST_NAME = /(?:^|\.)(?:localhost|localdomain|home\.arpa|local|intranet|internal|private|corp|home|lan)$/;
 
 // Returns an address a caller may open in a signed-in window. It refuses kinds of
 // address and names no sites, because a sign-in can go through a company's own

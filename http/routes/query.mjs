@@ -388,8 +388,6 @@ export function createQueryRoutes({
         error.data = { vendorId: effectiveVendorId, field: 'projectUrl' };
         throw error;
       }
-      // The chat profile parses its project address; the image profile opens it as given.
-      if (imageGeneration && suppliedProjectUrl) parseWindowAddress(suppliedProjectUrl, { field: 'projectUrl' });
       let nonChatGptEntryTarget = null;
       if (!isChatGpt && suppliedChatUrl) {
         nonChatGptEntryTarget = parseEntryTarget(suppliedChatUrl);
@@ -436,7 +434,11 @@ export function createQueryRoutes({
         requestUrl: url
       });
       const savedMeta = getPersistedKeyMeta(requestedKey);
-      const projectUrl = chatProfile ? chatProfile.projectUrl : null;
+      // The chat profile parses its project address. The image profile passes on the
+      // caller's, or the default from settings, as it is.
+      const projectUrl = imageGeneration && chatProfile?.projectUrl
+        ? parseWindowAddress(chatProfile.projectUrl, { field: suppliedProjectUrl ? 'projectUrl' : 'defaultImageProjectUrl' })
+        : chatProfile?.projectUrl ?? null;
       const savedConversationUrl = chatProfile
         ? chatProfile.conversationUrl
         : (imageGeneration || suppliedChatUrl ? null : savedMeta?.conversationUrl || null);

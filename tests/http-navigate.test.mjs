@@ -8,7 +8,7 @@ import { startHttpApi } from '../http-api.mjs';
 import { createProviderTabOperationLeases } from '../provider-tab-operation-leases.mjs';
 
 // `opened` holds every address the signed-in window was sent to.
-async function startWithWindow(t) {
+async function startWithWindow(t, settings = {}) {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-navigate-'));
   const opened = [];
   let tabsMade = 0;
@@ -39,7 +39,8 @@ async function startWithWindow(t) {
     defaultTabId: 't1',
     serverId: 'sid-navigate',
     stateDir,
-    providerTabOperations: createProviderTabOperationLeases()
+    providerTabOperations: createProviderTabOperationLeases(),
+    getSettings: async () => settings
   });
   t.after(async () => {
     server.closeAllConnections();
@@ -82,8 +83,14 @@ const REFUSED = [
   ['https://[::ffff:127.0.0.1]/', 'private_host'],
   ['https://[fd00::1]/', 'private_host'],
   ['https://router/', 'private_host'],
-  ['https://macmini.local/', 'private_host'],
+  ['https://localhost.localdomain/', 'private_host'],
+  ['https://printer.local/', 'private_host'],
   ['https://db.internal/', 'private_host'],
+  ['https://wiki.intranet/', 'private_host'],
+  ['https://db.private/', 'private_host'],
+  ['https://mail.corp/', 'private_host'],
+  ['https://router.home/', 'private_host'],
+  ['https://router.lan/', 'private_host'],
   ['https://nas.home.arpa/', 'private_host'],
   ['https://user@localhost/', 'private_host']
 ];
@@ -122,13 +129,17 @@ test('/navigate opens supported sites, their sign-in pages, and a company sign-i
   assert.deepEqual(opened, allowed);
 });
 
-test('an image request cannot open a refused address as its project', async (t) => {
-  const { post, opened } = await startWithWindow(t);
-  const { status, data } = await post('/query', {
-    prompt: 'draw a circle', imageGeneration: true, projectUrl: 'file:///etc/hosts'
-  });
-  assert.deepEqual(opened, []);
-  assert.equal(status, 400);
-  assert.equal(data.error, 'address_not_allowed');
-  assert.deepEqual(data.data, { field: 'projectUrl', reason: 'unsupported_scheme' });
+test('an image request cannot open a refused address as its project, named or default', async (t) => {
+  const address = 'file:///etc/hosts';
+  for (const [field, settings, named] of [
+    ['projectUrl', {}, { projectUrl: address }],
+    ['defaultImageProjectUrl', { defaultImageProjectUrl: address }, {}]
+  ]) {
+    const { post, opened } = await startWithWindow(t, settings);
+    const { status, data } = await post('/query', { prompt: 'draw a circle', imageGeneration: true, ...named });
+    assert.deepEqual(opened, []);
+    assert.equal(status, 400);
+    assert.equal(data.error, 'address_not_allowed');
+    assert.deepEqual(data.data, { field, reason: 'unsupported_scheme' });
+  }
 });
