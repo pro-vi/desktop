@@ -41,6 +41,9 @@ async function httpJson({ port, method = 'POST', pth, body }) {
   return { status: res.status, data: await res.json().catch(() => ({})) };
 }
 
+// Call this once per test or subtest: node:test skips the hooks added after one
+// that fails (Node 24.14.0), so a failed folder removal here would leave a
+// second server open and the file running.
 async function startMultiProviderServer(t, {
   controllersByVendor,
   captureByUrl = new Map(),
@@ -209,7 +212,7 @@ test('run replies stay in the saved Gemini account slot and Kimi origin on retry
     ['kimi', 'kimi-main', 'https://www.kimi.com/chat/d5119f544a4282b90a070001',
       'https://www.kimi.ai/chat/d5119f544a4282b90a070001', 'profile-main:kimi-com']
   ];
-  for (const [vendor, key, target, wrong, scope] of cases) {
+  for (const [vendor, key, target, wrong, scope] of cases) await t.test(vendor, async t => {
     let current = target;
     const server = stubController(vendor, { getUrl: async () => current });
     const { port } = await startMultiProviderServer(t, { controllersByVendor: { [vendor]: server } });
@@ -236,7 +239,7 @@ test('run replies stay in the saved Gemini account slot and Kimi origin on retry
       assert.equal(call.effort, 0);
       assert.equal(call.fast, false);
     }
-  }
+  });
 });
 
 test('http-multi-provider: /provider-options, multi-axis /query, /send, and /read-conversation route cleanly across ChatGPT, Gemini, and Kimi', async (t) => {

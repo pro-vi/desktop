@@ -45,7 +45,8 @@ async function req({ port, token, method, pth, body, headers = {} }) {
 // Removes a test's state folder only after its server has stopped and written
 // its last usage count. Removed first, the folder can gain that write mid-removal
 // (ENOTEMPTY); node:test then skips the after hooks registered later, the server
-// close among them, and the file never exits (Node 24.14.0).
+// close among them, and the file never exits (Node 24.14.0). So no hook that
+// removes a folder may come before the one that closes another server.
 async function closeServer(server) {
   if (!server) return;
   server.closeAllConnections?.();
@@ -2061,46 +2062,50 @@ test('http-api: a live continuation refuses post-send route drift before recordi
 });
 
 test('http-api: generic queries preserve non-library behavior and provider failures never sync', async (t) => {
-  const generic = await startContinuationHttp(t, {
-    observedUrl: 'https://chatgpt.com/c/different-thread'
+  await t.test('a generic query beside a different thread', async (t) => {
+    const generic = await startContinuationHttp(t, {
+      observedUrl: 'https://chatgpt.com/c/different-thread'
+    });
+    const response = await req({
+      port: generic.port,
+      token: 'secret',
+      method: 'POST',
+      pth: '/query',
+      body: {
+        key: 'thread-key',
+        chatUrl: 'https://chatgpt.com/c/thread-123',
+        prompt: 'must stay exact'
+      }
+    });
+    assert.equal(response.res.status, 200);
+    assert.equal(generic.events.some(([kind]) => kind === 'list' || kind === 'sync'), false);
+    const genericRun = await req({
+      port: generic.port,
+      token: 'secret',
+      method: 'POST',
+      pth: '/runs/get',
+      body: { runId: response.data.runId }
+    });
+    assert.equal(Object.hasOwn(genericRun.data.run.logicalRequest, 'liveSourceId'), false);
   });
-  const response = await req({
-    port: generic.port,
-    token: 'secret',
-    method: 'POST',
-    pth: '/query',
-    body: {
-      key: 'thread-key',
-      chatUrl: 'https://chatgpt.com/c/thread-123',
-      prompt: 'must stay exact'
-    }
-  });
-  assert.equal(response.res.status, 200);
-  assert.equal(generic.events.some(([kind]) => kind === 'list' || kind === 'sync'), false);
-  const genericRun = await req({
-    port: generic.port,
-    token: 'secret',
-    method: 'POST',
-    pth: '/runs/get',
-    body: { runId: response.data.runId }
-  });
-  assert.equal(Object.hasOwn(genericRun.data.run.logicalRequest, 'liveSourceId'), false);
 
-  const providerError = new Error('timeout_waiting_for_response');
-  const failed = await startContinuationHttp(t, { queryError: providerError });
-  const failedResponse = await req({
-    port: failed.port,
-    token: 'secret',
-    method: 'POST',
-    pth: '/query',
-    body: {
-      key: 'thread-key',
-      chatUrl: 'https://chatgpt.com/c/thread-123',
-      prompt: 'provider failure'
-    }
+  await t.test('a provider failure', async (t) => {
+    const providerError = new Error('timeout_waiting_for_response');
+    const failed = await startContinuationHttp(t, { queryError: providerError });
+    const failedResponse = await req({
+      port: failed.port,
+      token: 'secret',
+      method: 'POST',
+      pth: '/query',
+      body: {
+        key: 'thread-key',
+        chatUrl: 'https://chatgpt.com/c/thread-123',
+        prompt: 'provider failure'
+      }
+    });
+    assert.equal(failedResponse.res.status, 408);
+    assert.equal(failed.events.some(([kind]) => kind === 'list' || kind === 'sync'), false);
   });
-  assert.equal(failedResponse.res.status, 408);
-  assert.equal(failed.events.some(([kind]) => kind === 'list' || kind === 'sync'), false);
 });
 
 test('http-api: post-query sync keeps its key reserved after releasing the provider slot', { timeout: 10_000 }, async (t) => {
@@ -11495,73 +11500,79 @@ test('http-api: a run without a provider answer ID can sync its chat but cannot 
 });
 
 test('http-api: transcript publication is answer-anchored and explicit about every state', { timeout: 20_000 }, async (t) => {
-  // The committed snapshot lacks the run's answer turn: `ready` is withheld
-  // with a named reason, and the run's success is untouched.
-  const anchored = await startContinuationHttp(t, { inspectTurnIds: ['message-other'] });
-  const query = await req({
-    port: anchored.port,
-    token: 'secret',
-    method: 'POST',
-    pth: '/query',
-    body: { liveSourceId: 'source-1', key: 'thread-key', chatUrl: 'https://chatgpt.com/c/thread-123', prompt: 'anchor check' }
+  await t.test('a snapshot without the answer turn', async (t) => {
+    // The committed snapshot lacks the run's answer turn: `ready` is withheld
+    // with a named reason, and the run's success is untouched.
+    const anchored = await startContinuationHttp(t, { inspectTurnIds: ['message-other'] });
+    const query = await req({
+      port: anchored.port,
+      token: 'secret',
+      method: 'POST',
+      pth: '/query',
+      body: { liveSourceId: 'source-1', key: 'thread-key', chatUrl: 'https://chatgpt.com/c/thread-123', prompt: 'anchor check' }
+    });
+    assert.equal(query.res.status, 200);
+    const absent = (await readFinishedRun(t, anchored.port, query.data.runId)).outputManifest.transcript;
+    assert.equal(absent.state, 'failed');
+    assert.equal(absent.reason, 'answer_turn_absent');
+    assert.equal(absent.providerMessageId, 'message-2');
+    assert.equal(absent.snapshotPath, undefined);
   });
-  assert.equal(query.res.status, 200);
-  const absent = (await readFinishedRun(t, anchored.port, query.data.runId)).outputManifest.transcript;
-  assert.equal(absent.state, 'failed');
-  assert.equal(absent.reason, 'answer_turn_absent');
-  assert.equal(absent.providerMessageId, 'message-2');
-  assert.equal(absent.snapshotPath, undefined);
 
-  // Publication still in flight: the record shows its durable `pending`
-  // state, and lands a terminal state once the sync settles.
-  const entered = Promise.withResolvers();
-  const gate = Promise.withResolvers();
-  const slow = await startContinuationHttp(t, {
-    syncImpl: async () => {
-      entered.resolve();
-      await gate.promise;
-      return { outcome: { kind: 'complete', snapshot: { hash: 'f'.repeat(64), contentHash: 'e'.repeat(64) } }, source: { key: 'thread-key' } };
+  await t.test('a publication still in flight', async (t) => {
+    // Publication still in flight: the record shows its durable `pending`
+    // state, and lands a terminal state once the sync settles.
+    const entered = Promise.withResolvers();
+    const gate = Promise.withResolvers();
+    const slow = await startContinuationHttp(t, {
+      syncImpl: async () => {
+        entered.resolve();
+        await gate.promise;
+        return { outcome: { kind: 'complete', snapshot: { hash: 'f'.repeat(64), contentHash: 'e'.repeat(64) } }, source: { key: 'thread-key' } };
+      }
+    });
+    const slowQuery = await req({
+      port: slow.port,
+      token: 'secret',
+      method: 'POST',
+      pth: '/query',
+      body: { liveSourceId: 'source-1', key: 'thread-key', chatUrl: 'https://chatgpt.com/c/thread-123', prompt: 'slow publication', fireAndForget: true }
+    });
+    assert.equal(slowQuery.res.status, 202);
+    try {
+      await entered.promise;
+      const run = await req({ port: slow.port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId: slowQuery.data.runId } });
+      assert.equal(run.data.run.status, 'success');
+      assert.equal(run.data.run.outputManifest.transcript.state, 'pending');
+      assert.equal(run.data.run.outputManifest.transcript.providerMessageId, 'message-2');
+    } finally {
+      gate.resolve();
     }
+    const published = await readFinishedRun(t, slow.port, slowQuery.data.runId);
+    assert.equal(published.outputManifest.transcript.state, 'ready');
   });
-  const slowQuery = await req({
-    port: slow.port,
-    token: 'secret',
-    method: 'POST',
-    pth: '/query',
-    body: { liveSourceId: 'source-1', key: 'thread-key', chatUrl: 'https://chatgpt.com/c/thread-123', prompt: 'slow publication', fireAndForget: true }
-  });
-  assert.equal(slowQuery.res.status, 202);
-  try {
-    await entered.promise;
-    const run = await req({ port: slow.port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId: slowQuery.data.runId } });
-    assert.equal(run.data.run.status, 'success');
-    assert.equal(run.data.run.outputManifest.transcript.state, 'pending');
-    assert.equal(run.data.run.outputManifest.transcript.providerMessageId, 'message-2');
-  } finally {
-    gate.resolve();
-  }
-  const published = await readFinishedRun(t, slow.port, slowQuery.data.runId);
-  assert.equal(published.outputManifest.transcript.state, 'ready');
 
-  // A canonical conversation with the answer turn present: pending at
-  // finalize, ready with the local path after publication.
-  const ready = await startContinuationHttp(t, {});
-  const tracked = await req({
-    port: ready.port,
-    token: 'secret',
-    method: 'POST',
-    pth: '/query',
-    body: { liveSourceId: 'source-1', key: 'thread-key', chatUrl: 'https://chatgpt.com/c/thread-123', prompt: 'ready check' }
+  await t.test('a snapshot with the answer turn', async (t) => {
+    // A canonical conversation with the answer turn present: pending at
+    // finalize, ready with the local path after publication.
+    const ready = await startContinuationHttp(t, {});
+    const tracked = await req({
+      port: ready.port,
+      token: 'secret',
+      method: 'POST',
+      pth: '/query',
+      body: { liveSourceId: 'source-1', key: 'thread-key', chatUrl: 'https://chatgpt.com/c/thread-123', prompt: 'ready check' }
+    });
+    assert.equal(tracked.res.status, 200);
+    assert.equal(tracked.data.providerMessageId, 'message-2');
+    assert.equal(tracked.data.transcript?.state, 'ready');
+    assert.equal(typeof tracked.data.transcript.snapshotPath, 'string');
+    const block = (await readFinishedRun(t, ready.port, tracked.data.runId)).outputManifest.transcript;
+    assert.equal(block.state, 'ready');
+    assert.equal(typeof block.snapshotPath, 'string');
+    assert.equal(block.providerMessageId, 'message-2');
+    assert.equal(block.turnCount, 1);
   });
-  assert.equal(tracked.res.status, 200);
-  assert.equal(tracked.data.providerMessageId, 'message-2');
-  assert.equal(tracked.data.transcript?.state, 'ready');
-  assert.equal(typeof tracked.data.transcript.snapshotPath, 'string');
-  const block = (await readFinishedRun(t, ready.port, tracked.data.runId)).outputManifest.transcript;
-  assert.equal(block.state, 'ready');
-  assert.equal(typeof block.snapshotPath, 'string');
-  assert.equal(block.providerMessageId, 'message-2');
-  assert.equal(block.turnCount, 1);
 });
 
 test('http-api: a run recorded as not_applicable is left alone by transcript publication', { timeout: 20_000 }, async (t) => {
@@ -11772,7 +11783,7 @@ test('http-api: a mode recheck verifies a finished unverified run from its saved
       getSettings: async () => ({ maxInflightQueries: 2, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
       getStatus: async ({ tabId }) => ({ ok: true, tabId, url: currentUrl, blocked: false, promptVisible: true, kind: null, tabs: tabs.listTabs() })
     });
-    t.after(() => closeServer(server));
+    t.after(() => closeServerAndRemoveState(server, stateDir));
     const port = server.address().port;
     return { navigations, reads, recheck: async (runId) => await req({ port, token: 'secret', method: 'POST', pth: '/runs/recheck-mode', body: { runId } }), get: async (runId) => await req({ port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId } }) };
   };
@@ -11780,7 +11791,6 @@ test('http-api: a mode recheck verifies a finished unverified run from its saved
 
   await t.test('a recovered answer takes precedence over the last page read', async (t) => {
     const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-recovered-mode-'));
-    t.after(() => fs.rm(stateDir, { recursive: true, force: true }));
     const transcript = { state: 'ready', providerMessageId: 'recovered-answer' };
     await seedRun(stateDir, 'recovered', { transcript, preSendProviderMessageId: 'answer-message' });
     const api = await startWith(t, stateDir, async () => {
@@ -11796,7 +11806,6 @@ test('http-api: a mode recheck verifies a finished unverified run from its saved
 
   await t.test('an explicitly unidentified reply cannot reuse a stale debug turn', async (t) => {
     const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-missing-mode-'));
-    t.after(() => fs.rm(stateDir, { recursive: true, force: true }));
     await seedRun(stateDir, 'unidentified', { transcript: { state: 'pending', providerMessageId: null } });
     const api = await startWith(t, stateDir, async () => evidence('gpt-5-6-pro'));
     const response = await api.recheck('unidentified');
@@ -12368,20 +12377,21 @@ async function runAfterRestart(t, save) {
   };
   const first = await startWaitKindsServer({ stateDir, controller });
   const runId = await first.submit();
+  let second = null;
   // The first app's run then fails and writes its final record; that write
-  // lands before its directory is removed.
+  // lands before its directory is removed. One hook closes both servers, for the
+  // reason given at closeServer.
   t.after(async () => {
     release();
     try {
       await waitFor(async () => (await first.runOf(runId))?.finishedAt, { timeoutMs: 5_000 });
     } finally {
-      await closeAndRemove(first, stateDir);
+      await Promise.all([closeAndRemove(first, stateDir), second && closeAndRemove(second, restartedDir)]);
     }
   });
   await reachedCut;
   await fs.cp(path.join(stateDir, 'runs'), path.join(restartedDir, 'runs'), { recursive: true });
-  const second = await startWaitKindsServer({ stateDir: restartedDir, controller: { getUrl: async () => 'https://chatgpt.com/' } });
-  t.after(() => closeAndRemove(second, restartedDir));
+  second = await startWaitKindsServer({ stateDir: restartedDir, controller: { getUrl: async () => 'https://chatgpt.com/' } });
   return { run: await second.runOf(runId), saved: await savedRun(restartedDir, runId) };
 }
 

@@ -60,6 +60,7 @@ async function closeStubApiAndRemoveDirs(api, dirs) {
     if (api?.listening) {
       await new Promise((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())));
     }
+    await api?.flushToolUsage?.();
   } finally {
     await Promise.all(
       dirs.map((dir) => fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }))
@@ -2477,6 +2478,10 @@ test('mcp query and research name the refused folder and what to pass instead', 
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-folder-'));
   const token = 'mcp-folder-token';
   const serverId = 'mcp-folder-server';
+  const client = new Client({ name: 'agentify-folder-test', version: '1.0.0' }, { capabilities: {} });
+  // Added before the server's hook: added after it, a failed folder removal there
+  // would skip this one and leave the client open (node:test, Node 24.14.0).
+  t.after(() => client.close().catch(() => {}));
   const api = await startHttpApi({
     providerTabOperations: createProviderTabOperationLeases(),
     port: 0,
@@ -2496,8 +2501,6 @@ test('mcp query and research name the refused folder and what to pass instead', 
     env: { ...process.env, AGENTIFY_DESKTOP_STATE_DIR: stateDir, AGENTIFY_DESKTOP_TOKEN: token },
     stderr: 'pipe'
   });
-  const client = new Client({ name: 'agentify-folder-test', version: '1.0.0' }, { capabilities: {} });
-  t.after(() => client.close());
   await client.connect(transport);
 
   for (const name of ['agentify_query', 'agentify_research']) {

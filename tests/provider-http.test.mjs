@@ -22,6 +22,10 @@ async function req({ port, method, pth, body }) {
   return { status: res.status, data: await res.json().catch(() => ({})) };
 }
 
+// startWithController and startWithGemini add this as a hook. Call one of them
+// once per test or subtest: node:test skips the hooks added after one that fails
+// (Node 24.14.0), so a failed removal would leave a second server open and the
+// file running.
 async function closeServerAndRemoveState(server, stateDir) {
   if (server.listening) {
     server.closeAllConnections?.();
@@ -582,16 +586,20 @@ test('oneshot-http: a latest-image download for Gemini is refused before any tab
 });
 
 test('oneshot-http: the latest-image refusal says Gemini saved its images in the run and Kimi makes none', async (t) => {
-  const gemini = engineController(async () => assert.fail('no query expected'));
-  const geminiServer = await startWithGemini(t, { gemini });
-  const geminiRefusal = await req({ port: geminiServer.port, method: 'POST', pth: '/download-images', body: { key: 'gemini-images' } });
-  assert.equal(geminiRefusal.data.error, 'image_download_unsupported');
-  assert.equal(PROVIDER_ERRORS.image_download_unsupported.detail(geminiRefusal.data.data),
-    'gemini saves its images during the image run (agentify_image_gen); its tab has no latest-image download.');
-  const kimi = engineController(async () => assert.fail('no query expected'));
-  const kimiServer = await startWithController(t, kimi);
-  const kimiRefusal = await req({ port: kimiServer.port, method: 'POST', pth: '/download-images', body: { key: 'bench-kimi' } });
-  assert.equal(kimiRefusal.data.error, 'image_download_unsupported');
-  assert.equal(PROVIDER_ERRORS.image_download_unsupported.detail(kimiRefusal.data.data),
-    'kimi does not generate images; its tab has no latest-image download.');
+  await t.test('gemini', async (t) => {
+    const gemini = engineController(async () => assert.fail('no query expected'));
+    const geminiServer = await startWithGemini(t, { gemini });
+    const geminiRefusal = await req({ port: geminiServer.port, method: 'POST', pth: '/download-images', body: { key: 'gemini-images' } });
+    assert.equal(geminiRefusal.data.error, 'image_download_unsupported');
+    assert.equal(PROVIDER_ERRORS.image_download_unsupported.detail(geminiRefusal.data.data),
+      'gemini saves its images during the image run (agentify_image_gen); its tab has no latest-image download.');
+  });
+  await t.test('kimi', async (t) => {
+    const kimi = engineController(async () => assert.fail('no query expected'));
+    const kimiServer = await startWithController(t, kimi);
+    const kimiRefusal = await req({ port: kimiServer.port, method: 'POST', pth: '/download-images', body: { key: 'bench-kimi' } });
+    assert.equal(kimiRefusal.data.error, 'image_download_unsupported');
+    assert.equal(PROVIDER_ERRORS.image_download_unsupported.detail(kimiRefusal.data.data),
+      'kimi does not generate images; its tab has no latest-image download.');
+  });
 });

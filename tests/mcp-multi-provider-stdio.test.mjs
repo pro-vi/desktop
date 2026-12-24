@@ -1502,7 +1502,6 @@ test('mcp stdio core (16 tools) and library (12 tools) expose multi-provider que
 
 test('mcp stdio library profile tracks, lists, syncs, and pages Gemini, Kimi, and v1/v2 ChatGPT transcripts with strict scope validation', async (t) => {
   const libStateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-mcp-lib-'));
-  t.after(async () => { await fs.rm(libStateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); });
 
   const blobs = createPrivateLibraryBlobStore({ stateDir: libStateDir });
   const store = createTranscriptStore({ stateDir: libStateDir, blobs });
@@ -1654,6 +1653,9 @@ test('mcp stdio library profile tracks, lists, syncs, and pages Gemini, Kimi, an
       return { status: 200, body: page };
     }
   });
+  // Added after the stub's own hook: added before it, a failed removal would skip
+  // that hook and leave the stub's server open (node:test, Node 24.14.0).
+  t.after(async () => { await fs.rm(libStateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); });
 
   const libraryClient = await connectMcp(t, { stateDir: stub.stateDir, profile: 'library', clients: stub.clients });
 
