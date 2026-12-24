@@ -3596,6 +3596,8 @@ test('http-api: response verification controls downgrade errors and saved-answer
     runExclusive: async (fn) => await fn(),
     query: async ({ modeIntent }) => {
       assert.equal(modeIntent, 'extended-pro');
+      // The address was read before Send, for the run's record.
+      urlReads = 0;
       const unavailable = scenario.unavailableReason
         ? { modeUsed: null, actualModeIntent: null, actualModeSource: null, modeVerification: 'unverified', modeVerificationReason: scenario.unavailableReason, degradedFrom: null, responseModeEvidence: null }
         : {};
@@ -4644,7 +4646,7 @@ test('http-api: runs open saved conversations and retry exact materialized repla
   const contextDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-runs-context-'));
   await fs.writeFile(path.join(contextDir, 'notes.txt'), 'context from disk\n', 'utf8');
 
-  let currentUrl = 'about:blank';
+  let currentUrl = 'https://chatgpt.com/c/thread-1';
   const queryCalls = [];
   const navigateCalls = [];
   const ensureReadyCalls = [];
@@ -4664,7 +4666,6 @@ test('http-api: runs open saved conversations and retry exact materialized repla
     },
     query: async (args) => {
       queryCalls.push(args);
-      currentUrl = `https://chatgpt.com/c/thread-${queryCalls.length}`;
       if (holdNextQuery) {
         holdNextQuery = false;
         markHeldQueryStarted();
@@ -12929,15 +12930,18 @@ test('http-api: retrying a run that packed a folder sends the saved prompt and f
   await fs.mkdir(folder);
   await fs.writeFile(picture, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00]));
   const prompt = '## Packed File Contents\n### File: project/a.js\n\nSummarize.';
+  const chatUrl = 'https://chatgpt.com/c/folder-chat';
   const store = createRunStore(stateDir);
   await store.create({
     id: 'folder-run', kind: 'query', status: 'running', key: 'wait-kinds', vendorId: 'chatgpt',
+    destination: { kind: 'conversation', url: chatUrl },
     logicalRequest: { prompt: 'Summarize.', contextPaths: [folder] },
     materializedReplay: { kind: 'query', prompt, attachments: [picture], timeoutMs: 60_000 }
   });
   await store.finalize('folder-run', { status: 'error', failure: { step: 'send', code: 'send_not_triggered', submission: 'not-submitted' } });
   const sent = [];
   const api = await startWaitKindsServer({ stateDir, controller: {
+    getUrl: async () => chatUrl,
     query: async (args) => {
       sent.push(args);
       return { text: 'ok', meta: { completionEvidence: { source: 'assistant-node', observedAt: 1 } } };

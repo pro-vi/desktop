@@ -196,7 +196,7 @@ test('a saved run cannot be retried or opened at a refused address', async (t) =
 test('a saved run with a conversation opens it, and leaves no refused project for the next request', async (t) => {
   for (const route of ['/runs/retry', '/runs/open']) {
     const { post, opened } = await startWithWindow(t, {}, [
-      savedRun('image', { imageGeneration: true, projectUrl: PROJECT, conversationUrl: CONVERSATION })
+      savedRun('image', { imageGeneration: true, projectUrl: PROJECT, conversationUrl: CONVERSATION, destination: { url: CONVERSATION } })
     ]);
     await post(route, { runId: 'image', confirmResend: true });
     await post('/query', { tabId: 't1', prompt: 'draw a square', imageGeneration: true });
@@ -206,7 +206,7 @@ test('a saved run with a conversation opens it, and leaves no refused project fo
 
 test('a saved Gemini run ignores its project, since only ChatGPT has projects', async (t) => {
   const { post, opened, queriedAt } = await startWithWindow(t, {}, [
-    savedRun('gemini', { vendorId: 'gemini', projectUrl: PROJECT })
+    savedRun('gemini', { vendorId: 'gemini', projectUrl: PROJECT, destination: { url: 'https://gemini.google.com/app' } })
   ], 'gemini');
   assert.equal((await post('/runs/open', { runId: 'gemini' })).status, 200);
   await post('/runs/retry', { runId: 'gemini', confirmResend: true });
