@@ -256,9 +256,6 @@ export async function ensureChat(
 ) {
   const runEnsureReady = ensureReadyFn || ((opts) => ensureReady(page, run, blockedState, opts));
   let ready = initialReady || await runEnsureReady({ timeoutMs });
-  let chatGptHost = false;
-  try { chatGptHost = new URL(ready?.url || '').hostname === 'chatgpt.com'; } catch {}
-  if (page.vendorId !== 'chatgpt' && !chatGptHost) return ready;
   if (ready?.chatSurface?.active === true) return ready;
   const startedAt = Date.now();
   const limit = Math.min(timeoutMs, 20_000);
@@ -288,9 +285,6 @@ export async function ensureChat(
 export async function assertChatBeforeSend(page, run) {
   run.throwIfStopRequested();
   const state = await detectChallenge(page);
-  let chatGptHost = false;
-  try { chatGptHost = new URL(state?.url || '').hostname === 'chatgpt.com'; } catch {}
-  if (page.vendorId !== 'chatgpt' && !chatGptHost) return;
   if (state?.chatSurface?.active !== true || state?.promptVisible !== true) {
     throw chatSurfaceActivationError(state?.chatSurface);
   }

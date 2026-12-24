@@ -6,6 +6,7 @@ import { artifactsRoot, assertArtifactFileReady } from '../artifact-store.mjs';
 import { assertWithin } from '../path-containment.mjs';
 import { identityFromOwnedLocation } from '../conversation-identity.mjs';
 import { conversationUrlForLocation, derivedChatKey, locationFromConversationUrl } from '../provider-location.mjs';
+import { assertQueryableSite } from '../providers/descriptors.mjs';
 import { scopedConversationKeyFromUrl } from './conversation-locations.mjs';
 import { runRecordPath } from '../run-store.mjs';
 import { answerWarnings, transcriptAnswerId, withoutAnswerPreview } from '../run-lifecycle.mjs';
@@ -164,6 +165,7 @@ export function createSavedRuns({
   const replyTarget = async runId => {
     if (typeof runId !== 'string' || !runId || runId.trim() !== runId) throw new Error('invalid_run_id');
     const parent = getRunRecordOrThrow(runId);
+    assertQueryableSite(parent);
     if (parent.archivedAt || !parent.vendorId || !parent.completionReceipt?.conversationUrl) {
       throw new Error('run_reply_unavailable');
     }

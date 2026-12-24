@@ -52,6 +52,7 @@ export const RUN_FAILURE_CODES = Object.freeze({
   provider_adapter_invalid: code('admission', 'Provider adapter invalid'),
   provider_adapter_not_registered: code('admission', 'Provider adapter missing'),
   unsupported_provider: code('admission', 'Provider unsupported'),
+  site_not_queryable: code('admission', 'Site cannot be queried'),
   tab_quarantined: code('admission', 'Tab quarantined'),
   stale_attempt_ignored: code('wait', 'Stale attempt ignored'),
   image_generation_unsupported: code('admission', 'Image generation unsupported'),

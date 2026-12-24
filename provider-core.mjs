@@ -35,7 +35,7 @@ import {
   sameConversationDocumentUrl
 } from './provider-location.mjs';
 import { TabMutex } from './provider-tab-operation-leases.mjs';
-import { getProviderDescriptor, isSupportedProviderId } from './providers/descriptors.mjs';
+import { assertQueryableSite, getProviderDescriptor, isSupportedProviderId } from './providers/descriptors.mjs';
 import {
   SUBMISSION_STAGES,
   createSubmissionAttempt,
@@ -676,8 +676,12 @@ export class ProviderCore {
     });
   }
 
-  #runAttempt(options) {
-    return this.runExclusive(() => this.#executeAttempt(options));
+  // Every query, research, image and send passes here. (Dot messages do not,
+  // and only a ChatGPT tab can hold a Dot recipient.) The routes refuse first;
+  // this stops a prompt they let through.
+  async #runAttempt(options) {
+    assertQueryableSite(this);
+    return await this.runExclusive(() => this.#executeAttempt(options));
   }
 
   async #executeAttempt({

@@ -90,7 +90,8 @@ test('provider-conformance: built-in adapters match descriptors, registry, and v
 
     const vendorEntry = vendorsById.get(adapter.id);
     assert.ok(vendorEntry, `vendors.json must contain ${adapter.id}`);
-    assert.equal(vendorEntry.status, 'supported');
+    assert.equal(vendorEntry.name, descriptor.name);
+    assert.equal(vendorEntry.url, descriptor.defaultUrl);
   }
 });
 

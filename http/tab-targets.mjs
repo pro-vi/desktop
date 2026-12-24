@@ -2,8 +2,8 @@ import crypto from 'node:crypto';
 import { parseChatGptRecipient } from '../chatgpt-recipient.mjs';
 import { normalizeChatGptModeIntent } from '../chatgpt-mode-intent.mjs';
 import { chatGptProjectIdFromUrl } from '../providers/chatgpt/location.mjs';
-import { detectProviderFromUrl } from '../providers/descriptors.mjs';
-import { getTabIdFromUrl, normalizeVendorToken, trimOrNull } from './request-fields.mjs';
+import { assertQueryableSite, detectProviderFromUrl } from '../providers/descriptors.mjs';
+import { getTabIdFromUrl, normalizeVendorToken, requestKey, trimOrNull } from './request-fields.mjs';
 import { assertServedLocation, scopedConversationKeyFromUrl } from './conversation-locations.mjs';
 
 // Chooses the vendor and tab for a request or a saved run, brings the tab to the
@@ -32,17 +32,21 @@ function builtinChatGPTVendor() {
   return { id: 'chatgpt', name: 'ChatGPT', url: 'https://chatgpt.com/' };
 }
 
-export function resolveVendor({ body, vendors = [] } = {}) {
-  const raw = String(body?.vendorId || body?.model || '').trim();
-  if (!raw) return null;
-  const token = normalizeVendorToken(raw);
+function findVendor(selector, vendors) {
+  const token = normalizeVendorToken(selector);
   const rows = Array.isArray(vendors) ? vendors : [];
   if (!rows.length && token === 'chatgpt') return builtinChatGPTVendor();
-  const found = rows.find((item) => {
+  return rows.find((item) => {
     const id = normalizeVendorToken(item?.id || '');
     const name = normalizeVendorToken(item?.name || '');
     return token && (token === id || token === name);
   });
+}
+
+export function resolveVendor({ body, vendors = [] } = {}) {
+  const raw = String(body?.vendorId || body?.model || '').trim();
+  if (!raw) return null;
+  const found = findVendor(raw, vendors);
   if (!found) {
     const err = new Error('invalid_vendor');
     err.data = { vendor: raw };
@@ -129,7 +133,7 @@ function listedTabMatchesVendor(tab, vendor) {
 export function advisoryTabIdForRequest({ tabs, defaultTabId, body, url, vendors = [], overrideKey = null }) {
   const explicitTabId = (body?.tabId ? String(body.tabId).trim() : '') || getTabIdFromUrl(url) || null;
   if (explicitTabId) return explicitTabId;
-  const key = trimOrNull(overrideKey) || trimOrNull(body?.key);
+  const key = trimOrNull(overrideKey) || requestKey(body);
   const rows = Array.isArray(tabs?.listTabs?.()) ? tabs.listTabs() : [];
   if (key) return rows.find((item) => item?.key === key)?.id || null;
   const explicitVendor = resolveVendor({ body, vendors });
@@ -140,11 +144,32 @@ export function advisoryTabIdForRequest({ tabs, defaultTabId, body, url, vendors
   return rows.find((item) => item?.key === vendorKey)?.id || null;
 }
 
+const siteHost = (value) => {
+  try { return new URL(value).hostname.replace(/^www\./, ''); } catch { return null; }
+};
+
+// Call this before a tab opens or a run is recorded. It checks every site the
+// request names, and the tab advisoryTabIdForRequest picks for it.
+export function assertQueryableRequest({ tabs, defaultTabId, body, url, vendors = [], overrideKey = null }) {
+  const chatHost = siteHost(body?.chatUrl);
+  const named = [
+    findVendor(body?.vendorId, vendors),
+    findVendor(body?.model, vendors),
+    chatHost && vendors?.find((item) => siteHost(item?.url) === chatHost)
+  ];
+  for (const site of named) if (site) assertQueryableSite({ vendorId: site.id, vendorName: site.name });
+  assertQueryableTab(tabs, advisoryTabIdForRequest({ tabs, defaultTabId, body, url, vendors, overrideKey }));
+}
+
+export function assertQueryableTab(tabs, tabId) {
+  assertQueryableSite(getTabMeta(tabs, tabId) ?? {});
+}
+
 // beforeEnsureTab(vendor) runs before resolveTab asks for a tab it may open,
 // so a caller can refuse a vendor without loading its page.
 export async function resolveTab({ tabs, defaultTabId, body, url, showTabsByDefault = false, createIfMissing = true, vendors = [], beforeEnsureTab = null }) {
   const tabId = (body?.tabId ? String(body.tabId).trim() : '') || getTabIdFromUrl(url) || null;
-  const key = (body?.key ? String(body.key).trim() : '') || null;
+  const key = requestKey(body);
   const name = (body?.name ? String(body.name).trim() : '') || null;
   const recipient = Object.hasOwn(body || {}, 'recipient') ? parseChatGptRecipient(body.recipient) : undefined;
   const explicitVendor = recipient?.kind === 'dot' ? builtinChatGPTVendor() : resolveVendor({ body, vendors });

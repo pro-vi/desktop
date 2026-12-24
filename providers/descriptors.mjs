@@ -44,6 +44,27 @@ export function isSupportedProviderId(value) {
   return typeof value === 'string' && Object.hasOwn(PROVIDER_DESCRIPTORS, value);
 }
 
+// The one place a site's level is set. A site in PROVIDER_DESCRIPTORS has an
+// adapter and takes prompts. Any other can only be opened, used by hand and read.
+export function siteSupport(vendorId) {
+  return isSupportedProviderId(vendorId) ? 'query' : 'manual';
+}
+
+// Without this, a prompt for a site with no adapter would run ChatGPT's page
+// steps there. A missing id is not refused: there may be no tab yet, or a saved
+// run may not name its site.
+export function assertQueryableSite({ vendorId = null, vendorName = null } = {}) {
+  if (!vendorId || siteSupport(vendorId) === 'query') return;
+  const error = new Error('site_not_queryable');
+  error.code = 'site_not_queryable';
+  error.data = {
+    vendorId,
+    vendor: vendorName || vendorId,
+    supported: SUPPORTED_PROVIDER_IDS.map((id) => PROVIDER_DESCRIPTORS[id].name)
+  };
+  throw error;
+}
+
 export function parseProviderId(value, { errorCode = 'invalid_provider_id' } = {}) {
   if (!isSupportedProviderId(value)) {
     const error = new Error(errorCode);

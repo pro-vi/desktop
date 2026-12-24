@@ -120,15 +120,6 @@ function setHidden(id, hidden) {
 function getBridge() {
   return window?.agentifyDesktop || null;
 }
-const fallbackVendors = [
-  { id: 'chatgpt', name: 'ChatGPT', status: 'supported' },
-  { id: 'gemini', name: 'Gemini', status: 'supported' },
-  { id: 'kimi', name: 'Kimi', status: 'supported' },
-  { id: 'perplexity', name: 'Perplexity', status: 'supported' },
-  { id: 'claude', name: 'Claude', status: 'supported' },
-  { id: 'grok', name: 'Grok', status: 'supported' },
-  { id: 'aistudio', name: 'Google AI Studio', status: 'supported' }
-];
 
 function hasApi(name) {
   const b = getBridge();
@@ -154,6 +145,7 @@ const SAFE_CONTROL_CENTER_ERROR_CODES = new Set([
   'run_location_mismatch',
   'max_tabs_reached',
   'key_vendor_mismatch',
+  'site_not_queryable',
   'missing_watch_folder_name',
   'missing_watch_folder_path',
   'watch_folder_cannot_be_filesystem_root',
@@ -724,7 +716,7 @@ async function callApi(name, args, { fallback = null, required = false } = {}) {
 function defaultState() {
   return {
     ok: false,
-    vendors: [...fallbackVendors],
+    vendors: [],
     tabs: [],
     defaultTabId: null,
     maxTabs: 50,
@@ -878,11 +870,11 @@ async function refresh() {
     const vendorSelect = el('vendorSelect');
     const prev = String(vendorSelect.value || '').trim();
     vendorSelect.innerHTML = '';
-    const vendors = Array.isArray(lastState.vendors) && lastState.vendors.length ? lastState.vendors : fallbackVendors;
+    const vendors = Array.isArray(lastState.vendors) ? lastState.vendors : [];
     for (const v of vendors) {
     const opt = document.createElement('option');
       opt.value = String(v.id || '').trim();
-    opt.textContent = `${v.name}${v.status && v.status !== 'supported' ? ` (${v.status})` : ''}`;
+    opt.textContent = `${v.name}${v.support === 'manual' ? ' (manual only)' : ''}`;
       if (prev && prev === opt.value) opt.selected = true;
       else if (!prev && v.id === 'chatgpt') opt.selected = true;
     vendorSelect.appendChild(opt);

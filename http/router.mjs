@@ -101,6 +101,8 @@ function mapErrorToHttp(error) {
   // A blocking caller reads this body and not the run record, and the code alone
   // does not say what is still open.
   if (msg === 'account_limited') return { code: PROVIDER_ERRORS[msg].status, body: { error: msg, detail: PROVIDER_ERRORS[msg].detail(safeData), data: safeData } };
+  // An MCP client shows its caller `message`, so the whole sentence goes there.
+  if (msg === 'site_not_queryable') return { code: PROVIDER_ERRORS[msg].status, body: { error: msg, message: `${msg}: ${PROVIDER_ERRORS[msg].detail(safeData)}`, data: safeData } };
   if (Object.hasOwn(PROVIDER_ERRORS, msg)) return { code: PROVIDER_ERRORS[msg].status, body: { error: msg, data: safeData } };
   if (msg === 'invalid_chatgpt_url') return { code: 400, body: { error: 'invalid_chatgpt_url', data: safeData } };
   if (msg === 'chatgpt_location_conflict') return { code: 400, body: { error: 'chatgpt_location_conflict', data: safeData } };

@@ -23,6 +23,7 @@ import { assertNoForbiddenSecrets } from '../../privacy-projection.mjs';
 import { derivedChatKey, parseEntryTarget } from '../../provider-location.mjs';
 import { extractConversationUrl } from '../conversation-locations.mjs';
 import {
+  assertQueryableRequest,
   chatGptTabMetaPatch,
   defaultVendor,
   getTabMeta,
@@ -69,6 +70,7 @@ export function createQueryRoutes({
     'POST /provider-options': async ({ req, res, url, governor }) => {
       const body = await parseBody(req);
       const timeoutMs = positiveIntOr(body?.timeoutMs, 30_000, 120_000);
+      assertQueryableRequest({ tabs, defaultTabId, body, url, vendors });
       const effectiveBody = resolveBodyWithChatUrlVendor({ body, url, tabs, defaultTabId, vendors });
       await assertChatTarget(effectiveBody, url);
       const { scope, scopes: initialScopes } = requestOperationScopes(effectiveBody, { requestUrl: url });
@@ -122,6 +124,8 @@ export function createQueryRoutes({
       const body = await parseBody(req, { maxBytes: 5_000_000 });
       if (body?.replyToRunId !== undefined) throw new Error('selector_conflict');
       if (url.pathname === '/research/compose' && body?.contextSelections === undefined) throw selectionError('missing_selection');
+      // Research that names no tab runs on ChatGPT, whatever the default tab holds.
+      assertQueryableRequest({ tabs, defaultTabId, body: { ...body, vendorId: body?.vendorId || 'chatgpt' }, url, vendors });
       await assertChatTarget(body, url);
       if (parseChatGptRecipient(body?.recipient).kind !== 'chat') throw new Error('recipient_conflict');
       const timeoutMs = researchTimeoutMs(body.timeoutMs, 45 * 60_000);
@@ -361,6 +365,7 @@ export function createQueryRoutes({
         });
         assertLiveContinuationTabInventory(liveContinuationSource);
       }
+      assertQueryableRequest({ tabs, defaultTabId, body, url, vendors });
       if (imageGeneration && suppliedChatUrl) throw new Error('chat_url_unsupported_for_image');
       body = resolveBodyWithChatUrlVendor({ body, url, tabs, defaultTabId, vendors });
       const tabKey = liveContinuationSource?.key || (body.key ? String(body.key).trim() : '') ||
@@ -429,6 +434,8 @@ export function createQueryRoutes({
         })
         : null;
       const requestedKey = chatProfile?.requestedKey || tabKey;
+      // An image request that names no key or tab goes to the tab of the default image key.
+      if (requestedKey !== tabKey) assertQueryableRequest({ tabs, defaultTabId, body, url, vendors, overrideKey: requestedKey });
       const { scope, scopes: initialScopes } = requestOperationScopes(body, {
         overrideKey: requestedKey,
         requestUrl: url
@@ -697,6 +704,7 @@ export function createQueryRoutes({
       await projectsReady;
       await runsReady;
       const body = await parseBody(req, { maxBytes: 5_000_000 });
+      assertQueryableRequest({ tabs, defaultTabId, body, url, vendors });
       await assertChatTarget(body, url);
       if (parseChatGptRecipient(body?.recipient).kind !== 'chat') throw new Error('recipient_conflict');
       const timeoutMs = positiveIntOr(body.timeoutMs, 3 * 60_000, 30 * 60_000);

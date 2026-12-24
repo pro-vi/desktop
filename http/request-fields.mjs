@@ -87,6 +87,11 @@ export function trimOrNull(value) {
   return typeof value === 'string' && value.trim() ? value.trim() : null;
 }
 
+// A request over plain HTTP can send its key as a number.
+export function requestKey(body) {
+  return (body?.key ? String(body.key).trim() : '') || null;
+}
+
 // Names for this machine or a private network: localhost (RFC 6761), home.arpa
 // (RFC 8375), local (RFC 6762), the ones appendix G of RFC 6762 lists, and
 // localdomain, a common default in routers and Linux hosts files.

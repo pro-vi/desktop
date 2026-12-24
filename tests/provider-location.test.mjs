@@ -28,15 +28,8 @@ import {
 } from '../conversation-identity.mjs';
 import { readProjects, writeProjects } from '../state.mjs';
 
-test('provider descriptors: vendors.json marks every registered provider supported', async () => {
-  const raw = JSON.parse(await fs.readFile(new URL('../vendors.json', import.meta.url), 'utf8'));
-  const supportedInVendors = new Set(
-    raw.vendors.filter((v) => v.status === 'supported').map((v) => v.id)
-  );
-  for (const id of SUPPORTED_PROVIDER_IDS) {
-    assert.equal(supportedInVendors.has(id), true, `expected ${id} supported in vendors.json`);
-    assert.equal(getProviderDescriptor(id).id, id);
-  }
+test('provider descriptors: an id finds its own descriptor and an unknown one is refused', () => {
+  for (const id of SUPPORTED_PROVIDER_IDS) assert.equal(getProviderDescriptor(id).id, id);
   assert.throws(() => parseProviderId('unknown-site'), /invalid_provider_id/);
   assert.throws(() => getProviderDescriptor('unknown-site'), /unsupported_provider/);
 });

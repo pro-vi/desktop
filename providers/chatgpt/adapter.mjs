@@ -295,7 +295,7 @@ async function readResponseMetadata(ctx, { pickerIntent, captured, conversationU
   let responseModeEvidence = null;
   let unverifiedReason = 'answer_message_id_missing';
   let modeReadFailures;
-  if (ctx.vendorId === 'chatgpt' && !imageGeneration && providerMessageId) {
+  if (!imageGeneration && providerMessageId) {
     const announce = () => ctx.emitProgress({ phase: 'verifying_response_mode' });
     await announce();
     ({ responseModeEvidence, unverifiedReason, modeReadFailures } = await ctx.core.readAnswerMode({
@@ -304,7 +304,7 @@ async function readResponseMetadata(ctx, { pickerIntent, captured, conversationU
   }
   const modeUsed = modeIntentForResponseModeEvidence(responseModeEvidence);
   const degradedFrom = modeShortfall(requestedMode, responseModeEvidence);
-  const modeVerification = ctx.vendorId === 'chatgpt' && !imageGeneration ? modeUsed ? 'observed' : 'unverified' : null;
+  const modeVerification = imageGeneration ? null : modeUsed ? 'observed' : 'unverified';
   await ctx.emitProgress({
     phase: degradedFrom?.modeIntent ? 'mode_intent_mismatch' : modeUsed ? 'response_mode_verified' : 'response_mode_unverified',
     modeUsed,

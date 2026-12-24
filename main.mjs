@@ -14,6 +14,7 @@ import {
   resolveChromeProfileName
 } from './browser-backend.mjs';
 import { createProviderControllerFactory } from './provider-controller-factory.mjs';
+import { siteSupport } from './providers/descriptors.mjs';
 import {
   loadChatGptCompatibilityProfile,
   serializeChatGptCompatibilityStatus
@@ -107,9 +108,8 @@ async function loadVendors() {
     const id = String(v.id || '').trim();
     const name = String(v.name || '').trim();
     const url = String(v.url || '').trim();
-    const status = String(v.status || 'planned').trim();
     if (!id || !name || !url) continue;
-    cleaned.push({ id, name, url, status });
+    cleaned.push({ id, name, url, support: siteSupport(id) });
   }
   return cleaned;
 }
@@ -343,7 +343,7 @@ async function main() {
   // Default tab for legacy callers (no tabId).
   const defaultVendor =
     vendors.find((v) => v.id === 'chatgpt') ||
-    vendors[0] || { id: 'chatgpt', name: 'ChatGPT', url: 'https://chatgpt.com/', status: 'supported' };
+    vendors[0] || { id: 'chatgpt', name: 'ChatGPT', url: 'https://chatgpt.com/' };
   const defaultTabId = await tabs.createTab({
     key: 'default',
     name: 'default',

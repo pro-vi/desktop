@@ -9,8 +9,8 @@ import { PROVIDER_ERRORS } from '../provider-errors.mjs';
 import { createProviderTabOperationLeases } from '../provider-tab-operation-leases.mjs';
 
 const VENDORS = [
-  { id: 'chatgpt', name: 'ChatGPT', url: 'https://chatgpt.com/', status: 'supported' },
-  { id: 'kimi', name: 'Kimi', url: 'https://www.kimi.ai/', status: 'planned' }
+  { id: 'chatgpt', name: 'ChatGPT', url: 'https://chatgpt.com/' },
+  { id: 'kimi', name: 'Kimi', url: 'https://www.kimi.ai/' }
 ];
 
 async function req({ port, method, pth, body }) {
@@ -369,7 +369,7 @@ async function startWithGemini(t, { gemini, chatgpt = null, geminiTab = true, tr
     token: 'secret',
     tabs,
     transcriptQuery,
-    vendors: [...VENDORS, { id: 'gemini', name: 'Gemini', url: 'https://gemini.google.com/', status: 'supported' }],
+    vendors: [...VENDORS, { id: 'gemini', name: 'Gemini', url: 'https://gemini.google.com/' }],
     defaultTabId: 't0',
     serverId: 'sid-test',
     stateDir,

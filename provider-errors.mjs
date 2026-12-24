@@ -6,6 +6,10 @@ export const hiddenWindowNote = (d) => (d?.pageVisibility === 'hidden'
   : '');
 
 export const PROVIDER_ERRORS = Object.freeze({
+  site_not_queryable: {
+    status: 400,
+    detail: (d) => `${d?.vendor || 'This site'} can be opened and read, but not queried.${d?.supported?.length ? ` Sites that can be queried: ${d.supported.join(', ')}.` : ''} No prompt was sent.`
+  },
   mode_intent_unsupported: {
     status: 400,
     detail: (d) => `${d?.vendorId || 'This site'} has no mode intent "${d?.modeIntent || ''}"${Array.isArray(d?.supported) ? ` (supported: ${d.supported.join(', ')})` : ''}. No prompt was sent.`

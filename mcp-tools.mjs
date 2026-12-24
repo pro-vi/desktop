@@ -58,6 +58,8 @@ import { parseSavedSearch, SAVED_SEARCH_CURSOR } from './saved-transcript-search
 import { CONTEXT_LIMIT_CAPS } from './context-packer.mjs';
 import { contextSelectionSchema } from './context-selections.mjs';
 
+const QUERYABLE_SITE_IDS = new Intl.ListFormat('en', { type: 'disjunction' }).format(SUPPORTED_PROVIDER_IDS);
+
 // As of MCP SDK 1.32.3 a refused argument shows only each issue's message and path.
 // For a missing or mistyped value inside a union, zod 3.25.76 says "Invalid input"
 // at the union's own path. List what each alternative refused instead.
@@ -1103,7 +1105,7 @@ registerTool(
     description:
       'Send a new prompt. Returns text and structured metadata with a JSON-transcript path when ready. For long work use fireAndForget then agentify_wait_run. See agentify_provider_options for live model controls.',
     inputSchema: z.object({
-      model: z.string().optional().describe('Vendor hint for tab selection. Use modelIntent for the picker.'),
+      model: z.string().optional().describe(`Site to ask when no tabId is given: ${QUERYABLE_SITE_IDS}. Use modelIntent for the picker.`),
       tabId: z.string().optional(),
       key: z.string().optional().describe('Stable tab key. Created if absent.'),
       chatUrl: z.string().optional().describe('Continue a ChatGPT, Gemini or Kimi chat. ChatGPT also accepts share links. Overrides defaults. Omit projectUrl.'),
@@ -2087,7 +2089,7 @@ registerTool(
   {
     description: 'Break-glass stop for a running query/send on a tab. Best-effort: requests cancellation and clicks the provider stop button if visible. With runId, stops only that run and ignores the tab fields; a run that has ended gives requested: false and its runStatus.',
     inputSchema: z.object({
-      model: z.string().optional().describe('Target vendor hint for tab selection (e.g., "chatgpt" or "claude"); does not switch the provider UI model picker.'),
+      model: z.string().optional().describe('Target vendor hint for tab selection (e.g., "chatgpt" or "gemini"); does not switch the provider UI model picker.'),
       tabId: z.string().optional().describe('Tab/session id to stop.'),
       runId: z.string().optional().describe('Durable run id to stop, including queued runs waiting for provider capacity.'),
       key: z.string().optional().describe('Stable tab key to stop.'),
@@ -2704,7 +2706,7 @@ registerTool(
     // The images have cost quota by the time they are saved, in a second request.
     finishAfterCancel: true,
     description:
-      'Generate images. Supported vendors: ChatGPT and Gemini. Kimi refuses image requests (`image_generation_unsupported`); the other vendors run ChatGPT\'s page steps best-effort, untested on them. ChatGPT (default): sends the prompt, then downloads the images of the latest assistant message (best-effort) and returns their paths; use a dedicated key/projectUrl if your normal ChatGPT project is pinned to a Pro model that cannot create images. Gemini (model "gemini"): opens a fresh chat, turns on and confirms the "Create image" tool, sends the prompt, waits for the generated image, and saves each full-size image through the page\'s own download into the run\'s artifacts; `files` lists each saved image with its pixel width and height read from the file, and a run that saved no image is an error (`image_not_generated` keeps the text Gemini answered with). Reference images go in `attachments` on either vendor.',
+      'Generate images. Supported vendors: ChatGPT and Gemini. Kimi refuses image requests (`image_generation_unsupported`); other sites take no prompts (`site_not_queryable`). ChatGPT (default): sends the prompt, then downloads the images of the latest assistant message (best-effort) and returns their paths; use a dedicated key/projectUrl if your normal ChatGPT project is pinned to a Pro model that cannot create images. Gemini (model "gemini"): opens a fresh chat, turns on and confirms the "Create image" tool, sends the prompt, waits for the generated image, and saves each full-size image through the page\'s own download into the run\'s artifacts; `files` lists each saved image with its pixel width and height read from the file, and a run that saved no image is an error (`image_not_generated` keeps the text Gemini answered with). Reference images go in `attachments` on either vendor.',
     inputSchema: {
       model: z.string().optional().describe('Vendor to generate with: "chatgpt" (default) or "gemini". Also selects the tab; does not switch the provider UI model picker.'),
       tabId: z.string().optional().describe('Tab/session id to use.'),
@@ -2781,7 +2783,7 @@ registerTool(
   'agentify_download_images',
   {
     description:
-      'Download images from the latest assistant message (best-effort). Supported vendor: ChatGPT; the other vendors on ChatGPT\'s page steps (Claude, Grok, Perplexity, AI Studio) are tried best-effort, untested. Useful if you generated images manually in the UI or via agentify_query. Gemini and Kimi tabs refuse it (`image_download_unsupported`): a Gemini image run from agentify_image_gen saves its full-size images itself and lists them in the run\'s outputManifest.images.',
+      'Download images from the latest assistant message (best-effort). Supported vendor: ChatGPT; sites that take no prompts are tried, untested. Useful if you generated images manually in the UI or via agentify_query. Gemini and Kimi tabs refuse it (`image_download_unsupported`): a Gemini image run from agentify_image_gen saves its full-size images itself and lists them in the run\'s outputManifest.images.',
     inputSchema: {
       model: z.string().optional().describe('Target vendor hint for tab selection (e.g., "chatgpt" or "claude"); does not switch the provider UI model picker.'),
       tabId: z.string().optional().describe('Tab/session id to use.'),
@@ -3077,7 +3079,7 @@ registerTool(
 registerTool(
   'agentify_tab_create',
   {
-    description: 'Create (or ensure) a tab/session for a given key.',
+    description: `Create (or ensure) a tab/session for a given key. Prompts go only to ${QUERYABLE_SITE_IDS}; a tab on another site can be read.`,
     inputSchema: {
       model: z.string().optional().describe('Target vendor hint for tab selection (e.g., "chatgpt" or "claude"); does not switch the provider UI model picker.'),
       key: z.string().optional(),

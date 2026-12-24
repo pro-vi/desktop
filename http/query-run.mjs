@@ -8,7 +8,7 @@ import { getBundle } from '../bundle-store.mjs';
 import { CONTEXT_LIMIT_CAPS, assertNoContextFolders, prepareQueryContext } from '../context-packer.mjs';
 import { identityFromOwnedLocation } from '../conversation-identity.mjs';
 import { locationFromConversationUrl } from '../provider-location.mjs';
-import { getProviderDescriptor } from '../providers/descriptors.mjs';
+import { assertQueryableSite, getProviderDescriptor } from '../providers/descriptors.mjs';
 import { trimPreview } from '../run-lifecycle.mjs';
 import {
   legacySubmissionFromStage,
@@ -25,6 +25,7 @@ import {
 } from './request-fields.mjs';
 import { extractConversationUrl, isCanonicalConversationUrl, scopedConversationKeyFromUrl } from './conversation-locations.mjs';
 import {
+  assertQueryableTab,
   chatGptTabMetaPatch,
   finalizeCompatibilityTerminal,
   getTabMeta,
@@ -55,15 +56,6 @@ export function contextBudgetForVendor(vendorId) {
       maxInlineFiles: 18,
       maxAttachmentFiles: 10
     },
-    claude: {
-      maxContextChars: 140_000,
-      maxFiles: 100,
-      maxFileChars: 22_000,
-      maxChunkChars: 7_500,
-      maxChunksPerFile: 3,
-      maxInlineFiles: 20,
-      maxAttachmentFiles: 12
-    },
     gemini: {
       maxContextChars: 90_000,
       maxFiles: 70,
@@ -72,33 +64,6 @@ export function contextBudgetForVendor(vendorId) {
       maxChunksPerFile: 3,
       maxInlineFiles: 16,
       maxAttachmentFiles: 10
-    },
-    aistudio: {
-      maxContextChars: 120_000,
-      maxFiles: 90,
-      maxFileChars: 20_000,
-      maxChunkChars: 6_500,
-      maxChunksPerFile: 3,
-      maxInlineFiles: 18,
-      maxAttachmentFiles: 12
-    },
-    perplexity: {
-      maxContextChars: 70_000,
-      maxFiles: 55,
-      maxFileChars: 12_000,
-      maxChunkChars: 4_500,
-      maxChunksPerFile: 2,
-      maxInlineFiles: 12,
-      maxAttachmentFiles: 8
-    },
-    grok: {
-      maxContextChars: 80_000,
-      maxFiles: 60,
-      maxFileChars: 14_000,
-      maxChunkChars: 5_000,
-      maxChunksPerFile: 2,
-      maxInlineFiles: 14,
-      maxAttachmentFiles: 8
     }
   };
   return presets[key] || presets.chatgpt;
@@ -759,6 +724,7 @@ export function createQueryRun({
   const retryRunAction = async ({ runId, timeoutMs = null, fireAndForget = false, show = false, modeIntent, confirmResend = false, source = 'ui' } = {}) => {
     await runsReady;
     const original = getRunRecordOrThrow(runId);
+    assertQueryableSite(original);
     const modeIntentOverride = retryModeIntentOverride(modeIntent, { vendorId: original.vendorId });
     if (original.recipient?.kind === 'dot') {
       const fields = parseDotRunFields(original);
@@ -886,6 +852,7 @@ export function createQueryRun({
       : original.tabId
         ? ((tabs.listTabs?.() || []).find((item) => String(item?.id || '') === String(original.tabId))?.id || null)
         : null;
+    assertQueryableTab(tabs, advisoryTabId);
     const initialScopes = distinctScopes(scope, scopesForListedTab(advisoryTabId));
     const op = {
       id: crypto.randomUUID(),

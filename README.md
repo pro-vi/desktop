@@ -9,17 +9,16 @@ Agentify Desktop is a local-first control center for AI work: connect your real,
 - `📎` **Practical I/O support**: upload files, save generated images/files locally, and reattach them in later prompts.
 
 ## Supported sites
-**Supported**
-- `chatgpt.com`
-- `perplexity.ai`
-- `claude.ai`
-- `aistudio.google.com`
-- `gemini.google.com`
-- `grok.com`
+**Queried and read:** Agentify sends your prompts and files, and reads the answers.
+- ChatGPT: `chatgpt.com`
+- Gemini: `gemini.google.com`
+- Kimi: `www.kimi.ai` (international accounts) and `www.kimi.com` (mainland China accounts), one app on two sites with separate sign-in. No Kimi run on the [current engine](#unified-multi-provider-engine-chatgpt-gemini-and-kimi) has answered yet.
 
-**Planned**
-- `www.kimi.ai` (international accounts) and `www.kimi.com` (mainland China accounts): one Kimi app on two sites with separate sign-in. Queries run on `ProviderCore` (see [Unified multi-provider engine](#unified-multi-provider-engine-chatgpt-gemini-and-kimi)). One Kimi probe answered on 2026-11-18 at `4797c63`; no Kimi run on the current `ProviderCore` engine has answered yet.
-- Additional vendor profiles via `vendors.json` + selector overrides.
+**Manual only:** open these in Agentify, sign in and use them by hand. Your MCP client can read the page with `agentify_read_page`; a prompt for one of them is refused with `site_not_queryable`.
+- Perplexity: `perplexity.ai`
+- Claude: `claude.ai`
+- Google AI Studio: `aistudio.google.com`
+- Grok: `grok.com`
 
 ## CAPTCHA policy (human-in-the-loop)
 Agentify Desktop does **not** attempt to bypass CAPTCHAs or use third-party solvers. If a human verification appears, the app pauses automation, brings the relevant window to the front, and waits for you to complete the check manually.
@@ -65,7 +64,7 @@ npm run start
 
 The Agentify Control Center opens. Use it to:
 - Show/hide tabs (each tab is a separate window)
-- Create tabs for ChatGPT, Perplexity, Claude, Google AI Studio, Gemini, Grok, and Kimi
+- Create tabs for any of the [supported sites](#supported-sites)
 - Tune automation safety limits (governor)
 
 Sign in to your target vendor in the tab window.
@@ -555,7 +554,7 @@ Use this when you keep sending the same files, screenshots, and instruction pref
 ```
 
 Good next workflow:
-- create separate keys like `cmp-chatgpt`, `cmp-claude`, `cmp-gemini`
+- create separate keys like `cmp-chatgpt`, `cmp-gemini`, `cmp-kimi`
 - send the same architecture prompt to each
 - compare answers before making changes
 
@@ -919,9 +918,9 @@ Prompt:
 Follow-up:
 "Now use key `plan-auth-v2` and generate step 1 implementation only, including tests."
 
-2. **Prompt all vendors and compare output quality before coding.**
+2. **Prompt several vendors and compare output quality before coding.**
 Prompt:
-"Create tabs for keys `cmp-chatgpt`, `cmp-claude`, `cmp-gemini`, and `cmp-perplexity`. Send the same architecture prompt to each. Then compare responses in a table by correctness, operational risk, implementation complexity, and testability."
+"Create ChatGPT, Gemini and Kimi tabs with keys `cmp-chatgpt`, `cmp-gemini` and `cmp-kimi`. Send the same architecture prompt to each. Then compare responses in a table by correctness, operational risk, implementation complexity, and testability."
 
 3. **Run incident triage with attached evidence.**
 Prompt:
@@ -933,10 +932,10 @@ Use explicit tool calls (`agentify_query`, `agentify_read_page`, `agentify_read_
 
 ChatGPT query, image, research, and direct-send requests require a **ChatGPT surface** — either **Chat** (`Ask ChatGPT` / `Message ChatGPT` or `New chat in <project>`) or unified **Work** (`Work with ChatGPT`) under a `ChatGPT` mode header. When the composer shows a legacy Chat/Work switch, a new conversation switches to Chat before setup, and legacy Composer-mode Work-only pages or Codex threads are rejected without replacing them. Deep Research stays Chat-only (refusing explicit `surface: "work"` or Work-only models). `modeIntent: "none"` skips picker selection while retaining this ChatGPT-surface requirement.
 - **Require Pro:** use `modeIntent: "extended-pro"`. After a text answer completes, Agentify reloads the conversation and reads the model metadata attached to that answer's message ID. A confirmed mode mismatch returns `mode_intent_activation_failed` while preserving the completed answer in `outputManifest`. The run remains `error`; `agentify_get_run` or `agentify_wait_run` can return its saved text. Unavailable or unknown model metadata produces `modeVerification: "unverified"`, a visible mode-unverified label, and `modeVerificationReason` in `outputManifest` and `metadata.json` naming why: where the last read stopped (for example `conversation_response_not_seen` or `debugger_unavailable`), or `model_slug_unrecognized` when it finished on a model Agentify does not map to a mode. A model slug that ends `-pro` maps to Pro, one that ends `-thinking` to Thinking, and one that ends `-instant` or is a generation with no suffix (`gpt-6-2`) to Instant. `gpt-instant-fallback`, seen on 2026-12-24 UTC answering for an account inferred to be limited, also counts as Instant, so a Pro or Thinking request it answers is a mismatch; a run that asked for Instant succeeds with a `mode downgraded` label notice, `modelUsed: "gpt-instant-fallback"` and the model in `degradedFrom.model`, and, being degraded, publishes no transcript. Numbered `-wm` Work slugs (`gpt-6.3-astra-wm`, `gpt-6-2-thinking-wm`, `gpt-6.1-terra-wm`) verify through `message.metadata.thinking_effort`: `outputManifest.pickerVerification.effort` observes all four effort tokens (`ultra` → `Pro`, `extended` → `High`, `standard`/`medium` → `Medium`, `min` → `Light`), while legacy `modeVerification` / `modeUsed` maps only `ultra` → `extended-pro` and `standard`/`medium` → `thinking` (leaving `extended`, `min`, and unknown or absent effort strings unmapped for `modeUsed` and `unverified` in `modeVerification`). A read that fails for a reason another read may cure (a browser step that failed, a conversation response not seen or not read, answer metadata not yet saved, a 429 or 5xx status) is made again after 2 seconds, up to three reads in all; a read whose browser commands did not stop by its deadline (`response_metadata_deadline`) is not repeated, and no read is repeated after a stop request. At the default 30-second read limit, an answer whose mode cannot be read is reported `unverified` about 94 seconds after it completes (three reads and two waits), or a few seconds later when the last read runs into its deadline, where the single read took up to 30. Every failed read is listed in order in `modeReadFailures` in `outputManifest` and `metadata.json`, as its `reason` and `detail` (the browser's error message, at most 200 characters, or `null`), also on a run whose later read named the mode; the key is absent when no read failed, and it is never evidence of a mode. `modeIntentProvenance` records the composer before sending and never sets `modeUsed`: a run confirmed on Instant was answered by `gpt-6-thinking` (ChatGPT web, 2026-10-17). A run whose mode, model, effort, surface, or Fast selection cannot be confirmed fails closed before typing with `failure.step: "mode"`, `submission: "not-submitted"`, one of the unified two-view picker error codes (`model_intent_unsupported`, `effort_intent_unsupported`, `picker_intent_ambiguous`, `surface_incompatible_with_model`, `fast_toggle_unsupported`, `account_limited`, `picker_confirmation_failed`), and live `availableOptions`; `agentify_retry_run` with `modeIntent` replays it at another mode. `agentify_recheck_run_mode` (`POST /runs/recheck-mode`) reads an unverified run's answer metadata again later, with the same repeats, from the conversation URL and provider message ID the run saved, and sends nothing; it keeps the run's `modeReadFailures`. When the read names a mode, it sets `modeUsed`, `modeVerification: "observed"`, `degradedFrom` and a `mode downgraded` label notice when it differs from `modeIntent` or a fallback model answered the requested mode (`modelUsed` keeps the value saved at completion; the run stays `success`, so a caller that requires Pro checks `modeUsed`), and `modeRecheck` (`checkedAt`, and `completionReason`, the last read's failure at completion; earlier failed reads stay in `modeReadFailures`) in the run record and `metadata.json`, and returns both files in `updatedPaths`; a copy of `metadata.json` taken earlier is stale. If every read fails, it returns the last read's `reason` and changes nothing.
-- **Use ChatGPT/Perplexity/Claude/AI Studio/Gemini/Grok normally (manual):** write a plan/spec in the UI, then in your MCP client call `agentify_read_page` to pull the visible page text into your workflow. For a complete long ChatGPT thread, call `agentify_read_conversation`; it scrolls through virtualized turns, saves the complete rendered capture as a private local artifact, and returns `transcriptPath`, `servedUrl` (the page the tab served), `totalChars`, SHA-256, capture status, and, when the capture is complete, a bounded inline preview. An incomplete read (`complete=false`) is an MCP error with no preview, only a line naming the saved capture, which can lack turns. Its text opens with `structuredCaptureReason=<reason>`, the reason the capture found; for `conversation_generation_active` and `conversation_leading_turn_missing` the next line says what to do, and `structuredContent.next` carries the same advice. Read the file at `transcriptPath` when the preview is shortened or absent. Pass `chatUrl` to read a specific conversation — Agentify navigates there and captures without sending anything, so reading a thread never adds a turn to it. When `chatUrl` names a conversation, the read fails with `read_location_mismatch` and saves nothing unless the tab ended on that conversation.
+- **Use any [supported site](#supported-sites) by hand:** write a plan/spec in the UI, then in your MCP client call `agentify_read_page` to pull the visible page text into your workflow. For a complete long ChatGPT thread, call `agentify_read_conversation`; it scrolls through virtualized turns, saves the complete rendered capture as a private local artifact, and returns `transcriptPath`, `servedUrl` (the page the tab served), `totalChars`, SHA-256, capture status, and, when the capture is complete, a bounded inline preview. An incomplete read (`complete=false`) is an MCP error with no preview, only a line naming the saved capture, which can lack turns. Its text opens with `structuredCaptureReason=<reason>`, the reason the capture found; for `conversation_generation_active` and `conversation_leading_turn_missing` the next line says what to do, and `structuredContent.next` carries the same advice. Read the file at `transcriptPath` when the preview is shortened or absent. Pass `chatUrl` to read a specific conversation — Agentify navigates there and captures without sending anything, so reading a thread never adds a turn to it. When `chatUrl` names a conversation, the read fails with `read_location_mismatch` and saves nothing unless the tab ended on that conversation.
 - **Download files attached anywhere in a ChatGPT conversation:** call `agentify_query_transcript` (or `agentify_read_conversation`), select `ca2_` file keys from per-turn `attachments[]`/`artifacts[]` (or legacy `ca1_` `artifactKey` values from `artifactInventory`), then pass those keys, the same `chatUrl`, and an optional `profileScopeId` (when targeting a non-default profile scope) to `agentify_download_conversation_artifacts`. For ChatGPT file cards, Agentify removes one leading `Open preview of ` from the button label. The filename supplied by the browser must still match. Agentify saves the verified files through the browser without opening a native Save dialog, applies per-file time and size limits, registers validated local files, and returns one terminal outcome per key. Transcript completeness and artifact-inventory completeness remain separate; do not treat a complete transcript as proof that the file inventory is complete.
   Canvas editor documents are not file cards and are not supported by this workflow. Keep them unsupported until a live Canvas surface can be probed and given its own explicit contract.
-- **Drive ChatGPT/Perplexity/Claude/AI Studio/Gemini/Grok/Kimi from your MCP client:** call `agentify_ensure_ready`, then `agentify_query` with a `prompt`. Use a stable `key` per project to keep parallel jobs isolated.
+- **Drive ChatGPT, Gemini or Kimi from your MCP client:** call `agentify_ensure_ready`, then `agentify_query` with a `prompt`. Use a stable `key` per project to keep parallel jobs isolated.
 - **Parallel jobs:** create/ensure a tab per project with `agentify_tab_create(key: ...)`, then use that `key` for `agentify_query`, `agentify_read_page`, and `agentify_download_images`.
 - **Upload files:** pass local paths via `attachments` to `agentify_query` or `agentify_image_gen` (best-effort; depends on the site UI).
 - **Generate/save/reuse artifacts:** use `agentify_image_gen` with optional reference attachments to generate and save images in one call. For general prompts, call `agentify_query`, then `agentify_save_artifacts` or `agentify_download_images`; reuse returned paths in the next `attachments` array.
@@ -969,7 +968,7 @@ Example `agentify_query` input:
 ```
 
 ## What's new
-- First-class multi-vendor tab support now includes Perplexity, Claude, Google AI Studio, Gemini, and Grok.
+- Perplexity, Claude, Google AI Studio and Grok no longer take prompts. They can still be opened and read ([supported sites](#supported-sites)).
 - Control Center reliability and UX were hardened (state/refresh wiring, tab actions, compact controls, clearer field guidance).
 - Local API hardening includes strict invalid JSON handling, key/vendor mismatch protection, and safer tab-key recovery.
 - Desktop runtime hardening includes Control Center sandboxing plus dependency security updates.
@@ -1000,7 +999,6 @@ Account-risk boundary: this project does not guarantee account safety or immunit
 
 ## Limitations / robustness notes
 - **ChatGPT UI changes:** follow the structured contract workflow above. `~/.agentify-desktop/selectors.override.json` remains a visible degraded legacy branch, not a silent repair or second authority.
-- **Perplexity selectors:** Perplexity support is best-effort and may require selector overrides in `~/.agentify-desktop/selectors.override.json` if UI changes.
 - **Gemini and Kimi page elements:** these providers run on `ProviderCore` with declarative profiles in `providers/<vendor>/profile.json` validated by `providers/profile-schema.mjs`; `selectors.override.json` does not apply to them.
 - **Completion detection:** waiting for “stop generating” to disappear + text stability works well, but can mis-detect on very long outputs or intermittent streaming pauses.
 - **Image-only transcript turns:** transcript capture never invents text from image pixels or changing image metadata. An otherwise structurally valid mapped message with no text makes sync partial (`conversation_message_text_unavailable`), so it cannot create or advance a complete tracked snapshot. Malformed, duplicate, or reordered provider structure still reports compatibility drift, and so does a fully served conversation of four or more messages in which none produced any text — that pattern means text extraction stopped matching ChatGPT's markup, not that the thread is entirely images.

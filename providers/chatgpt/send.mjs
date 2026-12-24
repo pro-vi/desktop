@@ -688,10 +688,8 @@ async function clickSendImpl(page, run, { submitReadyTimeoutMs = 180_000, assert
       const prompt = findChatGptPrompt();
       ${modeOptionLooksSelected.toString()}
       ${chatgptComposerSurface.toString()}
-      if (host === 'chatgpt.com') {
-        const chatSurface = chatgptComposerSurface({ document, prompt, visible, isSelected: modeOptionLooksSelected });
-        if (!chatSurface.active) return { ok: false, error: 'chat_surface_activation_failed', host, chatSurface };
-      }
+      const chatSurface = chatgptComposerSurface({ document, prompt, visible, isSelected: modeOptionLooksSelected });
+      if (!chatSurface.active) return { ok: false, error: 'chat_surface_activation_failed', host, chatSurface };
       const promptLen = prompt
         ? prompt.matches('textarea, input')
           ? String(prompt.value || '').trim().length
@@ -828,10 +826,8 @@ async function clickSendImpl(page, run, { submitReadyTimeoutMs = 180_000, assert
         const prompt = findChatGptPrompt();
         ${modeOptionLooksSelected.toString()}
         ${chatgptComposerSurface.toString()}
-        if (${page.vendorId === 'chatgpt'} || location.hostname === 'chatgpt.com') {
-          const chatSurface = chatgptComposerSurface({ document, prompt, visible, isSelected: modeOptionLooksSelected });
-          if (!chatSurface.active) return { error: 'chat_surface_activation_failed', chatSurface };
-        }
+        const chatSurface = chatgptComposerSurface({ document, prompt, visible, isSelected: modeOptionLooksSelected });
+        if (!chatSurface.active) return { error: 'chat_surface_activation_failed', chatSurface };
         const form = prompt?.closest?.('form') || null;
         if (!form || typeof form.requestSubmit !== 'function') return false;
         const submitBtn = Array.from(form.querySelectorAll(${sendSel})).find((n) =>
@@ -913,10 +909,8 @@ async function clickSendImpl(page, run, { submitReadyTimeoutMs = 180_000, assert
         const prompt = findChatGptPrompt() || document.activeElement;
         ${modeOptionLooksSelected.toString()}
         ${chatgptComposerSurface.toString()}
-        if (${page.vendorId === 'chatgpt'} || location.hostname === 'chatgpt.com') {
-          const chatSurface = chatgptComposerSurface({ document, prompt, visible, isSelected: modeOptionLooksSelected });
-          if (!chatSurface.active) return { error: 'chat_surface_activation_failed', chatSurface };
-        }
+        const chatSurface = chatgptComposerSurface({ document, prompt, visible, isSelected: modeOptionLooksSelected });
+        if (!chatSurface.active) return { error: 'chat_surface_activation_failed', chatSurface };
         const form = prompt?.closest?.('form') || null;
         if (form && typeof form.requestSubmit === 'function') {
           const submitBtn = Array.from(form.querySelectorAll(${sendSel})).find((n) =>
@@ -955,21 +949,11 @@ async function clickSendImpl(page, run, { submitReadyTimeoutMs = 180_000, assert
   }
 
   if (!sent) {
-    const host = String(res?.host || '');
-    const isMac = process.platform === 'darwin';
-    const combos = [];
-    if (host.includes('aistudio.google.com')) {
-      combos.push(['Enter', ['alt']]);
-      combos.push(['Enter', [isMac ? 'meta' : 'control']]);
-      combos.push(['Enter', []]);
-    } else if (host.includes('grok.com')) {
-      combos.push(['Enter', [isMac ? 'meta' : 'control']]);
-      combos.push(['Enter', []]);
-    } else {
-      combos.push(['Enter', []]);
-      combos.push(['Enter', [isMac ? 'meta' : 'control']]);
-      combos.push(['Enter', ['alt']]);
-    }
+    const combos = [
+      ['Enter', []],
+      ['Enter', [process.platform === 'darwin' ? 'meta' : 'control']],
+      ['Enter', ['alt']]
+    ];
 
     await page.eval(`(() => {
         ${buildFindChatGptPromptScript(page.selectors.promptTextarea, { defineVisible: true })}

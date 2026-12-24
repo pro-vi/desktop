@@ -3,22 +3,15 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import vm from 'node:vm';
 
-test('ui/control-center.js formats ChatGPT, Gemini, and Kimi scoped identities and includes all 3 in fallbackVendors', async () => {
+test('ui/control-center.js formats ChatGPT, Gemini, and Kimi scoped identities', async () => {
   const source = await fs.readFile(new URL('../ui/control-center.js', import.meta.url), 'utf8');
 
-  // Extract fallbackVendors and formatIdentity cleanly in an isolated sandbox without DOM execution.
-  const vendorsMatch = source.match(/const fallbackVendors = \[[\s\S]*?\];/);
-  assert.ok(vendorsMatch, 'fallbackVendors declaration missing');
+  // Run formatIdentity alone; the rest of the page script needs a DOM.
   const formatMatch = source.match(/const SUPPORTED_IDENTITY_PROVIDERS[\s\S]*?function formatIdentity\(identity\) \{[\s\S]*?\n\}/);
   assert.ok(formatMatch, 'formatIdentity declaration missing');
 
   const ctx = vm.createContext({});
-  vm.runInContext(`${vendorsMatch[0]}\n${formatMatch[0]}\nthis.fallbackVendors = fallbackVendors;\nthis.formatIdentity = formatIdentity;`, ctx);
-
-  const vendorIds = ctx.fallbackVendors.map((v) => v.id);
-  assert.ok(vendorIds.includes('chatgpt'));
-  assert.ok(vendorIds.includes('gemini'));
-  assert.ok(vendorIds.includes('kimi'));
+  vm.runInContext(`${formatMatch[0]}\nthis.formatIdentity = formatIdentity;`, ctx);
 
   assert.equal(
     ctx.formatIdentity({ provider: 'chatgpt', profileScopeId: 'profile-main', providerConversationId: 'conv-1' }),

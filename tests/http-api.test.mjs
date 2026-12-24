@@ -6133,7 +6133,7 @@ test('http-api: research without tab/key does not lock an unrelated default non-
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-research-multivendor-'));
   let releaseResearch = null;
   const listedTabs = [
-    { id: 't0', key: 'default', vendorId: 'claude', vendorName: 'Claude' },
+    { id: 't0', key: 'default', vendorId: 'gemini', vendorName: 'Gemini' },
     { id: 't-chatgpt', key: 'vendor:chatgpt', vendorId: 'chatgpt', vendorName: 'ChatGPT' }
   ];
   const controllers = {
@@ -6188,7 +6188,7 @@ test('http-api: research without tab/key does not lock an unrelated default non-
     defaultTabId: 't0',
     vendors: [
       { id: 'chatgpt', name: 'ChatGPT', url: 'https://chatgpt.com/' },
-      { id: 'claude', name: 'Claude', url: 'https://claude.ai/' }
+      { id: 'gemini', name: 'Gemini', url: 'https://gemini.google.com/' }
     ],
     serverId: 'sid-test',
     stateDir,
@@ -6209,7 +6209,7 @@ test('http-api: research without tab/key does not lock an unrelated default non-
   });
   assert.equal(started.res.status, 202);
 
-  const queryOnClaudeDefault = await req({
+  const queryOnGeminiDefault = await req({
     port,
     token: 'secret',
     method: 'POST',
@@ -6219,7 +6219,7 @@ test('http-api: research without tab/key does not lock an unrelated default non-
       prompt: 'plain query on the unrelated default tab'
     }
   });
-  assert.equal(queryOnClaudeDefault.res.status, 200);
+  assert.equal(queryOnGeminiDefault.res.status, 200);
 
   await waitFor(() => releaseResearch ? true : null, { timeoutMs: 3_000, intervalMs: 20 });
   releaseResearch?.();
@@ -10321,7 +10321,7 @@ test('http-api: query returns vendor-specific context budget', async (t) => {
     query: async () => ({ text: 'ok', codeBlocks: [], meta: { completionEvidence: { source: 'assistant-node', observedAt: 1 } } })
   };
   const tabs = {
-    listTabs: () => [{ id: 't0', key: 'default', vendorId: 'claude' }],
+    listTabs: () => [{ id: 't0', key: 'default', vendorId: 'gemini' }],
     ensureTab: async () => 't0',
     createTab: async () => 't0',
     closeTab: async () => true,
@@ -10349,7 +10349,7 @@ test('http-api: query returns vendor-specific context budget', async (t) => {
   });
 
   assert.equal(r.res.status, 200);
-  assert.equal(r.data.packedContextBudget.maxContextChars, 140000);
+  assert.equal(r.data.packedContextBudget.maxContextChars, 90000);
 });
 
 test('http-api: query returns effective override context budget metadata', async (t) => {
@@ -10360,7 +10360,7 @@ test('http-api: query returns effective override context budget metadata', async
     query: async () => ({ text: 'ok', codeBlocks: [], meta: { completionEvidence: { source: 'assistant-node', observedAt: 1 } } })
   };
   const tabs = {
-    listTabs: () => [{ id: 't0', key: 'default', vendorId: 'claude' }],
+    listTabs: () => [{ id: 't0', key: 'default', vendorId: 'gemini' }],
     ensureTab: async () => 't0',
     createTab: async () => 't0',
     closeTab: async () => true,
@@ -10465,7 +10465,7 @@ test('http-api: query ignores invalid non-positive context budget overrides', as
     query: async () => ({ text: 'ok', codeBlocks: [], meta: { completionEvidence: { source: 'assistant-node', observedAt: 1 } } })
   };
   const tabs = {
-    listTabs: () => [{ id: 't0', key: 'default', vendorId: 'claude' }],
+    listTabs: () => [{ id: 't0', key: 'default', vendorId: 'gemini' }],
     ensureTab: async () => 't0',
     createTab: async () => 't0',
     closeTab: async () => true,
@@ -10501,11 +10501,11 @@ test('http-api: query ignores invalid non-positive context budget overrides', as
   });
 
   assert.equal(r.res.status, 200);
-  assert.equal(r.data.packedContextBudget.maxContextChars, 140000);
-  assert.equal(r.data.packedContextBudget.maxChunkChars, 7500);
+  assert.equal(r.data.packedContextBudget.maxContextChars, 90000);
+  assert.equal(r.data.packedContextBudget.maxChunkChars, 5500);
   assert.equal(r.data.packedContextBudget.maxChunksPerFile, 3);
-  assert.equal(r.data.packedContextBudget.maxInlineFiles, 20);
-  assert.equal(r.data.packedContextBudget.maxAttachmentFiles, 12);
+  assert.equal(r.data.packedContextBudget.maxInlineFiles, 16);
+  assert.equal(r.data.packedContextBudget.maxAttachmentFiles, 10);
 });
 
 test('http-api: non-positive timeoutMs values fall back to safe defaults', async (t) => {
@@ -10606,7 +10606,7 @@ test('http-api: oversized numeric overrides are clamped to bounded ceilings', as
     }
   };
   const tabs = {
-    listTabs: () => [{ id: 't0', key: 'default', vendorId: 'claude' }],
+    listTabs: () => [{ id: 't0', key: 'default', vendorId: 'chatgpt' }],
     ensureTab: async () => 't0',
     createTab: async () => 't0',
     closeTab: async () => true,
@@ -10746,12 +10746,12 @@ test('http-api: query model hint routes to a vendor-scoped tab when default tab 
     listTabs: () => [{ id: 't0', key: 'default', vendorId: 'chatgpt', vendorName: 'ChatGPT' }],
     ensureTab: async (args) => {
       seenEnsure.push(args);
-      return 't-claude';
+      return 't-gemini';
     },
-    createTab: async () => 't-claude',
+    createTab: async () => 't-gemini',
     closeTab: async () => true,
     getControllerById: (id) => {
-      assert.equal(id, 't-claude');
+      assert.equal(id, 't-gemini');
       return controller;
     }
   };
@@ -10763,7 +10763,7 @@ test('http-api: query model hint routes to a vendor-scoped tab when default tab 
     defaultTabId: 't0',
     vendors: [
       { id: 'chatgpt', name: 'ChatGPT', url: 'https://chatgpt.com/' },
-      { id: 'claude', name: 'Claude', url: 'https://claude.ai/' }
+      { id: 'gemini', name: 'Gemini', url: 'https://gemini.google.com/' }
     ],
     serverId: 'sid-test',
     stateDir: dir,
@@ -10777,16 +10777,16 @@ test('http-api: query model hint routes to a vendor-scoped tab when default tab 
     token: 'secret',
     method: 'POST',
     pth: '/query',
-    body: { model: 'claude', prompt: 'hi' }
+    body: { model: 'gemini', prompt: 'hi' }
   });
 
   assert.equal(r.res.status, 200);
   assert.equal(seenEnsure.length, 1);
-  assert.equal(seenEnsure[0].key, 'vendor:claude');
-  assert.equal(seenEnsure[0].vendorId, 'claude');
-  assert.equal(seenEnsure[0].url, 'https://claude.ai/');
+  assert.equal(seenEnsure[0].key, 'vendor:gemini');
+  assert.equal(seenEnsure[0].vendorId, 'gemini');
+  assert.equal(seenEnsure[0].url, 'https://gemini.google.com/');
   assert.equal(seenQuery.length, 1);
-  assert.equal(r.data.tabId, 't-claude');
+  assert.equal(r.data.tabId, 't-gemini');
 });
 
 test('http-api: query rejects unknown vendor hint', async (t) => {

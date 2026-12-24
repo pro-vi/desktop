@@ -27,9 +27,9 @@ import { createTranscriptQueryService } from '../transcript-query-service.mjs';
 import { createTranscriptStore } from '../transcript-store.mjs';
 
 const VENDORS = [
-  { id: 'chatgpt', name: 'ChatGPT', url: 'https://chatgpt.com/', status: 'supported' },
-  { id: 'gemini', name: 'Gemini', url: 'https://gemini.google.com/', status: 'supported' },
-  { id: 'kimi', name: 'Kimi', url: 'https://www.kimi.ai/', status: 'supported' }
+  { id: 'chatgpt', name: 'ChatGPT', url: 'https://chatgpt.com/' },
+  { id: 'gemini', name: 'Gemini', url: 'https://gemini.google.com/' },
+  { id: 'kimi', name: 'Kimi', url: 'https://www.kimi.ai/' }
 ];
 
 async function httpJson({ port, method = 'POST', pth, body }) {

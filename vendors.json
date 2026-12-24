@@ -3,44 +3,37 @@
     {
       "id": "chatgpt",
       "name": "ChatGPT",
-      "url": "https://chatgpt.com/",
-      "status": "supported"
+      "url": "https://chatgpt.com/"
     },
     {
       "id": "perplexity",
       "name": "Perplexity",
-      "url": "https://www.perplexity.ai/",
-      "status": "supported"
+      "url": "https://www.perplexity.ai/"
     },
     {
       "id": "claude",
       "name": "Claude",
-      "url": "https://claude.ai/",
-      "status": "supported"
+      "url": "https://claude.ai/"
     },
     {
       "id": "gemini",
       "name": "Gemini",
-      "url": "https://gemini.google.com/",
-      "status": "supported"
+      "url": "https://gemini.google.com/"
     },
     {
       "id": "grok",
       "name": "Grok",
-      "url": "https://grok.com/",
-      "status": "supported"
+      "url": "https://grok.com/"
     },
     {
       "id": "aistudio",
       "name": "Google AI Studio",
-      "url": "https://aistudio.google.com/prompts/new_chat",
-      "status": "supported"
+      "url": "https://aistudio.google.com/prompts/new_chat"
     },
     {
       "id": "kimi",
       "name": "Kimi",
-      "url": "https://www.kimi.ai/",
-      "status": "supported"
+      "url": "https://www.kimi.ai/"
     }
   ]
 }

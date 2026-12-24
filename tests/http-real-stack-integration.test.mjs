@@ -23,9 +23,9 @@ import {
 import { createFakePage, el, FAST_TIMINGS } from './fixtures/provider-fake-dom.mjs';
 
 const VENDORS = [
-  { id: 'chatgpt', name: 'ChatGPT', url: 'https://chatgpt.com/', status: 'supported' },
-  { id: 'gemini', name: 'Gemini', url: 'https://gemini.google.com/', status: 'supported' },
-  { id: 'kimi', name: 'Kimi', url: 'https://www.kimi.ai/', status: 'supported' }
+  { id: 'chatgpt', name: 'ChatGPT', url: 'https://chatgpt.com/' },
+  { id: 'gemini', name: 'Gemini', url: 'https://gemini.google.com/' },
+  { id: 'kimi', name: 'Kimi', url: 'https://www.kimi.ai/' }
 ];
 
 const KIMI_PROFILE = JSON.parse(await fs.readFile(new URL('../providers/kimi/profile.json', import.meta.url), 'utf8'));
