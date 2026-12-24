@@ -4534,9 +4534,10 @@ test('chatgpt-controller: a project the provider served keeps the ordinary readi
   await assert.rejects(controller.ensureReady({ timeoutMs: 50 }), (error) => error.message === 'timeout_waiting_for_prompt');
 });
 
-async function surfaceSnapshot(options) {
+async function surfaceSnapshot({ hostname = 'chatgpt.com', ...options }) {
   modePickerNodes = [];
   const dom = buildModePickerDom(options);
+  dom.location.hostname = hostname;
   const controller = new ChatGPTController({
     page: { evaluate: async (js) => vm.runInNewContext(js, dom) },
     selectors: { promptTextarea: '#prompt-textarea', sendButton: 'button[data-testid="send-button"]' }
@@ -4723,7 +4724,7 @@ test('chatgpt-controller: a send never acknowledged records what the page showed
 // it". A submit opens it until it is answered; "Got it" sends unless
 // `confirmSends` is false (the page changed under the dialog), and a click
 // outside it closes it and cancels the send.
-function proUsageWarningPage({ gotItLabel = 'Got it', confirmSends = true } = {}) {
+function proUsageWarningPage({ gotItLabel = 'Got it', confirmSends = true, leavesBeforeScript = null } = {}) {
   modePickerNodes = [];
   const dom = buildModePickerDom({ headerMode: 'ChatGPT', composerLabel: 'New chat in Agentify' });
   dom.location.pathname = '/g/g-p-x/project';
@@ -4752,6 +4753,7 @@ function proUsageWarningPage({ gotItLabel = 'Got it', confirmSends = true } = {}
   // these as stop buttons; the page's buttons match no stop selector.
   modePickerNodes.push(form, send, dialog, adjust, gotIt);
   const events = [];
+  let sendScripts = 0;
   const submit = (route) => {
     events.push(route);
     if (!open) open = true;
@@ -4768,6 +4770,15 @@ function proUsageWarningPage({ gotItLabel = 'Got it', confirmSends = true } = {}
   const originalMouseUp = harness.page.mouseUp;
   harness.page.evaluate = async (js) => {
     if (js.includes('const hasTurnstile') || js.includes('already_generating') || js.includes('form.requestSubmit(submitBtn);') || js.includes('prompt?.focus?.();') || js.includes('freshStopCount')) {
+      if (js.includes('already_generating') || js.includes('form.requestSubmit(submitBtn);')) {
+        sendScripts += 1;
+        if (sendScripts === leavesBeforeScript) {
+          dom.location.hostname = 'grok.com';
+          events.push('left');
+        } else if (events.includes('left')) {
+          events.push('another send script');
+        }
+      }
       return vm.runInNewContext(js, dom);
     }
     return await originalEvaluate(js);
@@ -4841,6 +4852,32 @@ for (const shape of [
     }
   });
 }
+
+for (const [index, script] of ['choose Send', 'submit', 'submit again after a click'].entries()) {
+  test(`chatgpt-controller: a tab that leaves ChatGPT before the script to ${script} sends nothing there`, async () => {
+    const realNow = Date.now;
+    let fakeNow = 16_000_000;
+    Date.now = () => { fakeNow += 1_000; return fakeNow; };
+    const { controller, events } = proUsageWarningPage({ gotItLabel: 'Continue', leavesBeforeScript: index + 1 });
+    try {
+      await assert.rejects(controller.send({ text: 'probe', timeoutMs: 10_000 }), (error) => {
+        assert.equal(error.message, 'chat_surface_activation_failed');
+        assert.equal(error.data.reason, 'page_not_on_chatgpt');
+        return true;
+      });
+      assert.equal(events.at(-1), 'left');
+    } finally {
+      Date.now = realNow;
+    }
+  });
+}
+
+test('chatgpt-controller: readiness finds no ChatGPT surface on another site with the same composer', async () => {
+  const composer = { composerLabel: 'Ask anything', headerMode: 'ChatGPT' };
+  assert.equal((await surfaceSnapshot(composer)).active, true);
+  const elsewhere = await surfaceSnapshot({ ...composer, hostname: 'grok.com' });
+  assert.deepEqual([elsewhere.active, elsewhere.reason], [false, 'page_not_on_chatgpt']);
+});
 
 test('chatgpt-controller: readiness identifies a Work homepage and its Chat switch', async () => {
   const snap = await surfaceSnapshot({ composerMode: 'work', surfaceSwitcher: true, slider: true });

@@ -1,10 +1,9 @@
 import { parseChatGptEntryTarget } from './location.mjs';
 import {
+  READ_CHAT_SURFACE_JS,
   buildFindChatGptPromptScript,
   chatSurfaceActivationError,
-  chatgptComposerSurface,
   clipText,
-  modeOptionLooksSelected,
   sleep
 } from './page.mjs';
 
@@ -113,11 +112,7 @@ export async function detectChallenge(page) {
       const prompt = findChatGptPrompt();
 
       const rawPromptVisible = !!prompt;
-      ${modeOptionLooksSelected.toString()}
-      ${chatgptComposerSurface.toString()}
-      const chatSurface = location.hostname === 'chatgpt.com'
-        ? chatgptComposerSurface({ document, prompt, visible, isSelected: modeOptionLooksSelected })
-        : null;
+      ${READ_CHAT_SURFACE_JS}
 
       const sendVisible = (() => {
         const labelOf = (n) =>

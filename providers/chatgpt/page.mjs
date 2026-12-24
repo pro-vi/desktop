@@ -129,7 +129,18 @@ async function expandChatGptUserMessages(nodes) {
   return { ok: nodes.every((node) => node.isConnected !== false), expanded: true };
 }
 
-export { chatgptComposerSurface, expandChatGptUserMessages, modeOptionLooksSelected };
+export { expandChatGptUserMessages, modeOptionLooksSelected };
+
+// Page code that reads the composer's surface. It expects `prompt` and `visible`
+// in scope. Each script that chooses or submits a send runs it again, because
+// the tab can leave ChatGPT after the last check, and another site's composer
+// can carry a label that passes for ChatGPT's.
+export const READ_CHAT_SURFACE_JS = `
+      ${modeOptionLooksSelected.toString()}
+      ${chatgptComposerSurface.toString()}
+      const chatSurface = location.hostname === 'chatgpt.com'
+        ? chatgptComposerSurface({ document, prompt, visible, isSelected: modeOptionLooksSelected })
+        : { active: false, reason: 'page_not_on_chatgpt' };`;
 
 // Stop controls already visible before a send are recorded by element, and
 // later counted as this send's own only if they are new elements or carry a
