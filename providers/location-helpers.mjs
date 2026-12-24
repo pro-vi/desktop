@@ -34,7 +34,8 @@ export function parseHttpsProviderUrl(value, {
   ) {
     throw locationHelperError(errorCode, { provider, field, reason: 'unsupported_origin' });
   }
-  const pathname = parsed.pathname.replace(/\/+$/, '') || '/';
+  // Looks at a row of slashes from its first one only, and not again from each.
+  const pathname = parsed.pathname.replace(/(?<!\/)\/+$/, '') || '/';
   return { origin, pathname, url: `${origin}${pathname}` };
 }
 
