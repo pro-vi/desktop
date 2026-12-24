@@ -1,6 +1,6 @@
 # ADR 0003: Profile MCP Tools at Server Startup
 
-- **Status:** Accepted; amended 2026-12-24 by [ADR 0023](0023-share-one-mcp-server-between-agent-sessions.md): the list of a session's profile can change while the session is open. A client of the shared server is told when a new server has other tools. The profile itself is still fixed at startup
+- **Status:** Accepted; amended 2026-12-24 by [ADR 0023](0023-share-one-mcp-server-between-agent-sessions.md): the tools of an open session can change. A client of the shared server is told when a new server has others. The profile itself is still fixed at startup
 - **Date:** 2026-07-12
 - **Deciders:** Agentify Desktop maintainers and Codex build session
 

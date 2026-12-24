@@ -890,7 +890,7 @@ In the client's settings, only the command changes. Options such as `--tool-prof
 
 | Client | Change |
 |---|---|
-| Claude Code, Codex, agy, OpenCode | The command is `/ABS/PATH/TO/desktop/bin/agentify-mcp` in place of `node`, and `mcp-server.mjs` leaves the arguments. |
+| Claude Code, Codex, agy, OpenCode | The command is `/ABS/PATH/TO/desktop/bin/agentify-mcp` in place of `node`, and `mcp-server.mjs` is removed from the arguments. |
 | agy | Also set `"timeoutSeconds": 7200`. Without it agy 1.6.4 ends any call after 180 seconds, with `mcp-server.mjs` too. |
 | Codex | Keep [`tool_timeout_sec`](#codex). |
 
@@ -901,12 +901,12 @@ claude mcp add --transport stdio agentify-desktop -- /ABS/PATH/TO/desktop/bin/ag
 codex mcp add agentify-desktop -- /ABS/PATH/TO/desktop/bin/agentify-mcp --tool-profile core
 ```
 
-- **After every update of the checkout, run `npm run mcp:stop`.** The next call starts the new code, also in sessions that are already open. A call in progress ends with a message that names its run; the run itself goes on.
-- **When the server cannot start,** the client shows the connection as working, with one tool, `agentify_status`. Its description and its reply give the reason. Once the cause is repaired, calling it brings all the tools back in the same session.
+- **After every update of the checkout, run `npm run mcp:stop`.** The next call starts the new code, also in sessions that are already open. A call in progress ends with an error that says what to do next, with the run ID where it is known. The run itself goes on.
+- **When the server cannot start,** the client shows the connection as working, with one tool, `agentify_status`. Its description and its reply give the reason. Once the cause is repaired, calling it brings all the tools back in the same session. A wrong start option shows in the same way, and needs a new session.
 - **When calls hang,** run `npm run mcp:stop`. It also ends a server that no longer answers.
-- **Files:** each checkout has a folder of its own in `~/.agentify-mcp`, or in `AGENTIFY_MCP_DIR`, which must be a full path. `server.log` in it holds tool names, durations and error codes, and no prompts, paths or replies.
+- **Files:** each checkout has a folder of its own in `~/.agentify-mcp`, or in `AGENTIFY_MCP_DIR`, which must be a full path. `npm run mcp:stop` needs the same value. `server.log` in it holds tool names, durations and error codes, and no prompts, paths or replies.
 - **Node.js** need not be on the client's `PATH`. The start script also looks in Homebrew's folder, `/usr/local/bin`, `/usr/bin` and `~/.nvm`. Set `AGENTIFY_MCP_NODE` to a full path to choose one.
-- **Linux** needs the full `perl` package, because the base images of Debian and Ubuntu lack `JSON::PP`. Without it everything works except the message of a server that cannot start: that reason is then only on stderr, and the client shows a failed connection.
+- **Linux** needs the full `perl` package, because the base image of Debian 12 lacks `JSON::PP`. Without it everything works except the message of a server that cannot start: that reason is then only on stderr, and the client shows a failed connection.
 - **To go back,** restore the old command and start a new session.
 
 ### MCP tool profiles

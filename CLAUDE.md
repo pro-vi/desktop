@@ -11,7 +11,7 @@ The app and the MCP server are long-lived processes, and neither hot-reloads. Kn
 | Start script (`bin/agentify-mcp-start`) | Nothing: it is read afresh for every connection |
 | Connector (`bin/agentify-mcp`) | Only new sessions load it. A fault in it cannot be repaired in open ones, so it must know as little as it does now (ADR 0023) |
 
-**After every update of a checkout that sessions use, run `npm run mcp:stop` in it.** It ends waits in progress with a message that names their run; runs go on. It also ends a server that hangs.
+**After every update of a checkout that sessions use, run `npm run mcp:stop` in it.** It ends every call in progress with an error that says what to do next; runs go on. It also ends a server that hangs.
 
 ### Why
 
@@ -78,7 +78,7 @@ Counts start from the instance's first run on a build that has the counter (2026
 
 `npm test` is the fast local command — the full stub-based suite, no Electron launch, minutes. The check of record is the Tart CI run: every push to `main` fires `.github/workflows/ci.yml` on the household Linux VM (`[self-hosted, Linux, ARM64, tart]`, Node 24, `npm ci && npm test`, 30-min timeout). Jobs queue up to 24h while the laptop sleeps — a queued run is not a missing one.
 
-`npm run test:mcp-defects` is not part of `npm test`. It plants about a hundred defects in copies of the connector, its start script and the shared server, one at a time, and expects the matching check to fail for the reason named beside it. Run it after a change to any of those files or to `tests/fixtures/mcp-connector/`. It took 9 minutes on the maintainer's Mac at a load average of 100 to 140.
+`npm run test:mcp-defects` is not part of `npm test`. It plants about 130 defects in copies of the connector, its start script and the shared server, one at a time, and expects the matching check to fail for the reason named beside it. Run it after a change to any of those files or to `tests/fixtures/mcp-connector/`. It takes 10 to 20 minutes.
 
 **Verification contract:** a revision is verified only by a successful CI run for its exact SHA; missing, queued, canceled, or overdue evidence does not verify it. After pushing to `main`, work that depends on the push is not done until the run for that SHA is green (`gh run list -R pro-vi/desktop --branch main`, or the SHA-scoped `actions/runs?head_sha=` API) or the push is explicitly recorded as unresolved. `workflow_dispatch` is also armed — `gh workflow run ci.yml -R pro-vi/desktop --ref main` — and doubles as the diagnostic path when a push does not seem to fire (dispatch works even when push delivery does not, separating trigger delivery from runner pickup).
 

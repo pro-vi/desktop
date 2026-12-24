@@ -18,7 +18,7 @@ Each session starts a **small connector**, `bin/agentify-mcp`, in place of `mcp-
 
 **The connector is kept ignorant on purpose.** It runs unchanged for as long as its session, often days, so a fault in it cannot be repaired where it is running. A fault in the server or in the start script can: the repair reaches every session at its next call, with two exceptions. A session that calls while the start script itself is broken loses its connector after about 4 seconds, and so does one that a server sends something its connector cannot read. So everything that could need a repair lives in those two:
 
-1. **The connector reads no message.** It holds no JSON parser and matches no text. It keeps the client's bytes until the server says it has **taken** them, and sends what was not taken to the next server.
+1. **The connector reads no message.** It holds no JSON parser and looks for nothing in a message. It keeps the client's bytes until the server says it has **taken** them, and sends what was not taken to the next server.
 2. **A tool call reaches at most one server.** The server takes a call before it acts on it, and acts only once that message has left its process. A call that was not taken was not acted on, and goes to the next server. A call that was taken is never sent again.
 3. **The server writes its own last words.** For each open call it gives the connector a finished reply to print if the connection ends. It replaces the reply when it learns the run ID, and withdraws it when the call is answered or cancelled.
 4. **The server leaves a note.** It holds what the client said when it opened. The connector gives it to the next server unread, so a new server knows the client, and announces its tools only if they changed.
