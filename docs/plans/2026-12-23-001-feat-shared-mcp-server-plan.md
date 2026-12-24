@@ -2,7 +2,7 @@
 title: One MCP server for every agent session
 objective: Agent sessions use one Agentify MCP server, so memory stops growing by 34 MB with each session and a fixed tool reaches sessions that are already open.
 type: feat
-status: active
+status: completed
 builder: cold
 date: 2026-12-23
 origin: docs/adr/0023-share-one-mcp-server-between-agent-sessions.md

@@ -32,7 +32,7 @@ Claude Code session
 - No bundling — all pure `.mjs` loaded directly from disk.
 - ~95% of changes are Electron-side, so `agentify_shutdown` covers most cases.
 
-Changes to an MCP tool schema (for example, adding `chatUrl` to `agentify_query` or `agentify_read_conversation`) require both reloads: restart the MCP server (`npm run mcp:stop` for the shared one) so the client sees the new tool schema, then run `agentify_shutdown` so Electron reloads the HTTP routing/controller implementation.
+Changes to an MCP tool schema (for example, adding `chatUrl` to `agentify_query` or `agentify_read_conversation`) require both reloads: restart the MCP server (`npm run mcp:stop` for the shared one) so the client sees the new tool schema, then run `agentify_shutdown` so Electron reloads the HTTP routing/controller implementation. So does a change to a file both processes load, such as `providers/descriptors.mjs`, `run-failure.mjs` or `transcript-query.mjs`.
 
 One Electron app serves every MCP client, and `agentify_shutdown` ends all of their in-flight runs as `interrupted`. Before a reload, check `runtime.activeQueries` in `/status` and all active runs via `agentify_list_runs({ status: "active", includeArchived: true })`. Check `activeCount` even if the page is short. `npm run check-modes` is never in the run list, and between two of its tabs it is not in `activeQueries` either, so `runtime.inflightQueries` must be 0 too: a reload then would leave the account on another model or level. On an older app, check `/runs/list` for queued, running or blocked runs. Treat an entry in either place as ongoing work and wait for it before reloading.
 
@@ -76,7 +76,7 @@ Counts start from the instance's first run on a build that has the counter (2026
 
 ## Canonical gate (2026-09-18)
 
-`npm test` is the fast local command — the full stub-based suite, no Electron launch, minutes. The check of record is the Tart CI run: every push to `main` fires `.github/workflows/ci.yml` on the household Linux VM (`[self-hosted, Linux, ARM64, tart]`, Node 24, `npm ci && npm test`, 30-min timeout). Jobs queue up to 24h while the laptop sleeps — a queued run is not a missing one.
+`npm test` is the fast local command — the full stub-based suite, minutes. It launches Electron only for the Transcript Library's visual proof, on a machine with a display. The check of record is the Tart CI run: every push to `main` fires `.github/workflows/ci.yml` on the household Linux VM (`[self-hosted, Linux, ARM64, tart]`, Node 24, `npm ci && npm test`, 30-min timeout). Jobs queue up to 24h while the laptop sleeps — a queued run is not a missing one.
 
 `npm run test:mcp-defects` is not part of `npm test`. It plants more than 130 defects in copies of the connector, its start script and the shared server, one at a time, and expects the matching check to fail for the reason named beside it. Run it after a change to any of those files or to `tests/fixtures/mcp-connector/`. It takes 10 to 20 minutes.
 
@@ -100,7 +100,7 @@ Probes against the real ChatGPT surface need explicit scoped consent from the us
 
 - Raw HTTP `/runs/wait` waits until the run's revision passes the body's `afterRevision`, the run ends, or `waitTimeoutMs` runs out (not `timeoutMs`; default 25 s, at most 30 s). Pass back the `run.revision` from the last response as `afterRevision`: without it, or with an older one, the call returns at once and a loop around it spins. Loop until the run is terminal, as `run-waiter.mjs` does.
 - For long queries, use `fireAndForget` and call `agentify_wait_run({ runId, answerOnly: true })` once for a verified excerpt. Omit `answerOnly` for paths and the full status. If the client times out, resume the same ID or use `npm run wait-run -- <runId>`. A caller timeout leaves the run alone. If you need the rest of a long answer, request it with `agentify_get_run({ runId, answerOnly: true, textStart: end, maxOutputChars: 1_000_000 })`. Each read checks the entire file.
-- An unused non-default tab closes after 15 minutes (`closeIdleTabs()` in `http/active-queries.mjs`): a hidden Electron window renders at the display's refresh rate with or without background throttling, so idle tabs cost GPU until closed. The key's conversation URL is persisted and a later call on that key reopens it; a stale `tabId` returns `tab_not_found`.
+- An unused non-default tab closes after 15 minutes (`closeIdleTabs()` in `http/active-queries.mjs`): a hidden Electron window renders at the display's refresh rate with or without background throttling, so idle tabs cost GPU until closed. The key's conversation URL is persisted and the next `agentify_query` on that key reopens it (for Gemini or Kimi pass `model` too). `agentify_read_conversation` does not, so give it `chatUrl`; a stale `tabId` returns `tab_not_found`.
 - `gh` in this fork resolves to the upstream `agentify-sh/desktop` by default; a bare `gh run watch <id>` 404s against it. Use `-R pro-vi/desktop` on every command, or `gh repo set-default pro-vi/desktop` once per clone (done on this machine; fresh clones are not).
 
 ## Chat location
