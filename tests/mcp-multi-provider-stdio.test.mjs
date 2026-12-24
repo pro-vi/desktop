@@ -138,6 +138,21 @@ test('MCP replies use a run ID as the sole destination, including in detached mo
   assert.equal(stub.received.length, 1);
 });
 
+test('a refused argument names the wrong field inside a union', async t => {
+  const stub = await startStubDesktop(t, {});
+  const client = await connectMcp(t, { ...stub, profile: 'core' });
+  for (const [name, args, field] of [
+    ['agentify_query', { prompt: { replyToRunId: 'saved' } }, 'prompt.text'],
+    ['agentify_query', { prompt: { text: 'Read', contextSelections: [{ startLine: 3 }] } }, 'prompt.contextSelections.0.path'],
+    ['agentify_get_run', { runId: 'saved', answerOnly: { search: 5 } }, 'answerOnly.search']
+  ]) {
+    const refused = await client.callTool({ name, arguments: args });
+    assert.equal(refused.isError, true);
+    assert.ok(refused.content[0].text.includes(field), refused.content[0].text);
+  }
+  assert.equal(stub.received.length, 0);
+});
+
 test('MCP sends selected context only over routes that understand required selections', async t => {
   const ok = async () => ({ body: { ok: true, runId: 'record', result: { text: 'Done' } } });
   const stub = await startStubDesktop(t, {

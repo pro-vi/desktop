@@ -62,6 +62,14 @@ import { parseSavedSearch, SAVED_SEARCH_CURSOR } from './saved-transcript-search
 import { CONTEXT_LIMIT_CAPS } from './context-packer.mjs';
 import { contextSelectionSchema } from './context-selections.mjs';
 
+// As of MCP SDK 1.32.3 a refusal shows only the message and path of each issue.
+// A union reports one issue at its own path, so its message names the fields.
+z.setErrorMap((issue, { defaultError }) => ({
+  message: issue.code === 'invalid_union'
+    ? issue.unionErrors.flatMap(error => error.issues).map(({ message, path }) => `${message} at ${path.join('.')}`).join(', or ')
+    : defaultError
+}));
+
 const server = new McpServer({ name: 'agentify-desktop', version: '0.1.0' });
 const stateDir = defaultStateDir();
 const showTabs = process.argv.includes('--show-tabs');
