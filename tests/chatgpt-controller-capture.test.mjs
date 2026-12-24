@@ -1,0 +1,4247 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import vm from 'node:vm';
+
+import {
+  ChatGPTController,
+  chatgptFileCardName,
+  chatgptMessageId,
+  chatgptMessageRole
+} from '../chatgpt-controller.mjs';
+import { normalizeLiveCapture } from '../transcript-contract.mjs';
+import { createConversationArtifactDescriptor } from '../conversation-artifact-contract.mjs';
+import { createProviderCompatibilityBridge, loadChatGptCompatibilityProfile } from '../chatgpt-compatibility.mjs';
+import { collapsedUserMessage, LONG_DELIVERY_PROMPT } from './fixtures/chatgpt-controller.mjs';
+
+function virtualizedConversationPage(messages, {
+  initialStart = 0,
+  initialEnd = messages.length,
+  initialScrollTop = 100,
+  loadDelayMs = null,
+  trailingLoadDelayMs = null,
+  loadOnMessageScroll = true,
+  scrollerMovable = true,
+  providerIds = true,
+  providerOrdinals = true,
+  generationSignal = null
+} = {}) {
+  let loadedStart = initialStart;
+  let visibleEnd = initialEnd;
+  let extentEnd = initialEnd;
+  let scrollTop = initialScrollTop;
+  let now = 0;
+  let earlierLoadAt = null;
+  let trailingLoadAt = null;
+  let generationIndicatorReads = 0;
+  let scroller;
+
+  const scheduleEarlierMessages = () => {
+    if (loadedStart <= 0 || loadDelayMs === null || earlierLoadAt !== null) return;
+    earlierLoadAt = now + loadDelayMs;
+  };
+  const advanceClock = (ms) => {
+    now += ms;
+    if (earlierLoadAt !== null && now >= earlierLoadAt) {
+      loadedStart -= 1;
+      earlierLoadAt = null;
+    }
+    if (trailingLoadAt !== null && now >= trailingLoadAt) {
+      extentEnd = Math.min(messages.length, extentEnd + 1);
+      if (!scrollerMovable) visibleEnd = extentEnd;
+      trailingLoadAt = null;
+    }
+  };
+
+  const nodes = messages.map(({ role, text, artifacts = [] }, index) => {
+    const node = {
+      innerText: text,
+      textContent: text,
+      get isConnected() {
+        return index >= loadedStart && index < visibleEnd;
+      },
+      get parentElement() {
+        return scroller;
+      },
+      getAttribute(name) {
+        if (name === 'data-message-author-role') return role;
+        if (name === 'data-message-id') return providerIds ? `message-${index}` : null;
+        if (name === 'data-testid') return providerOrdinals ? `conversation-turn-${index + 1}` : null;
+        return null;
+      },
+      closest(selector) {
+        if (selector === '[data-message-id]') return providerIds ? this : null;
+        if (selector === '[data-testid^="conversation-turn-"]') return providerOrdinals ? this : null;
+        return null;
+      },
+      getBoundingClientRect() {
+        return { top: (index - loadedStart) * 80 };
+      },
+      scrollIntoView({ block } = {}) {
+        if (block === 'start') {
+          if (!loadOnMessageScroll || index !== visibleEnd - 1 || visibleEnd >= messages.length) return;
+          if (trailingLoadDelayMs === null) visibleEnd += 1;
+          else if (trailingLoadAt === null) trailingLoadAt = now + trailingLoadDelayMs;
+          return;
+        }
+        scrollTop = 0;
+        if (!loadOnMessageScroll || index !== loadedStart || loadedStart <= 0) return;
+        if (loadDelayMs === null) loadedStart -= 1;
+        else scheduleEarlierMessages();
+      }
+    };
+    const rows = artifacts.map((name) => {
+      const row = {
+        parentElement: node,
+        querySelectorAll(selector) {
+          return selector === 'button[aria-label]' ? [nameButton, downloadButton] : [];
+        }
+      };
+      const makeButton = (ariaLabel) => ({
+        parentElement: row,
+        get isConnected() {
+          return node.isConnected;
+        },
+        getAttribute(attribute) {
+          return attribute === 'aria-label' ? ariaLabel : null;
+        },
+        getClientRects() {
+          return [{}];
+        },
+        checkVisibility() {
+          return true;
+        },
+        closest() {
+          return null;
+        }
+      });
+      const nameButton = makeButton(name);
+      const downloadButton = makeButton('Download file');
+      return { nameButton, downloadButton };
+    });
+    node.querySelectorAll = (selector) => {
+      if (selector === 'button[aria-label="Download file"]') {
+        return rows.map((row) => row.downloadButton);
+      }
+      if (selector === 'button[aria-label]') {
+        return rows.flatMap((row) => [row.nameButton, row.downloadButton]);
+      }
+      return [];
+    };
+    return node;
+  });
+  const generationNode = {
+    textContent: generationSignal === 'thinking' ? 'Thinking' : 'Stop generating',
+    getAttribute(name) {
+      return name === 'aria-label' ? this.textContent : null;
+    },
+    getBoundingClientRect() {
+      return { top: 0, width: 24, height: 24 };
+    }
+  };
+  const queryNodes = (selector) => {
+    if (selector === '[data-message-author-role]') return nodes.slice(loadedStart, visibleEnd);
+    if (generationSignal === 'stop' && String(selector).includes('stop-button')) return [generationNode];
+    if (String(selector).includes('[role="status"]')) {
+      generationIndicatorReads += 1;
+      const thinkingActive = generationSignal === 'thinking' ||
+        (generationSignal === 'thinking-before' && generationIndicatorReads === 1) ||
+        (generationSignal === 'thinking-after' && generationIndicatorReads >= 2);
+      if (thinkingActive) return [generationNode];
+    }
+    return [];
+  };
+
+  const documentElement = {
+    clientHeight: 100,
+    scrollHeight: 100,
+    scrollTop: 0,
+    parentElement: null,
+    contains: () => true,
+    querySelectorAll: queryNodes
+  };
+  scroller = {
+    clientHeight: 100,
+    get scrollHeight() {
+      const height = trailingLoadDelayMs === null ? 300 : Math.max(300, extentEnd * 100);
+      if (
+        trailingLoadDelayMs !== null && extentEnd < messages.length && trailingLoadAt === null &&
+        scrollTop >= height - this.clientHeight - 1
+      ) {
+        trailingLoadAt = now + trailingLoadDelayMs;
+      }
+      return height;
+    },
+    parentElement: documentElement,
+    contains: () => true,
+    querySelectorAll: queryNodes,
+    get scrollTop() {
+      return scrollTop;
+    },
+    set scrollTop(value) {
+      if (!scrollerMovable) return;
+      const maximum = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      scrollTop = Math.max(0, Math.min(maximum, Number(value) || 0));
+      if (scrollTop >= maximum - 1 && visibleEnd < extentEnd) visibleEnd = extentEnd;
+      if (scrollTop === 0) scheduleEarlierMessages();
+    }
+  };
+  const body = {
+    clientHeight: 100,
+    scrollHeight: 100,
+    scrollTop: 0,
+    parentElement: documentElement,
+    contains: () => true,
+    querySelectorAll: queryNodes
+  };
+  const document = {
+    documentElement,
+    scrollingElement: documentElement,
+    body,
+    querySelector: (selector) => selector === 'main' ? scroller : null,
+    querySelectorAll: queryNodes
+  };
+  const window = {
+    innerHeight: 100,
+    scrollY: 0,
+    scrollTo(_x, value) {
+      this.scrollY = value;
+    }
+  };
+
+  return {
+    async navigate() {},
+    async evaluate(js) {
+      return await vm.runInNewContext(js, {
+        document,
+        window,
+        getComputedStyle: (node) => ({ overflowY: node === scroller ? 'auto' : 'visible' }),
+        performance: { now: () => now },
+        setTimeout: (callback, ms) => {
+          advanceClock(Number(ms) || 0);
+          callback();
+        }
+      });
+    },
+    async getUrl() {
+      return 'https://chatgpt.com/c/virtualized-thread';
+    },
+    async sendKey() {},
+    async insertText() {},
+    async moveMouse() {},
+    async mouseDown() {},
+    async mouseUp() {},
+    async setFileInputFiles() {}
+  };
+}
+
+function slidingConversationPage(messages, {
+  windowSize = 4,
+  rowHeight = 80,
+  clientHeight = 240,
+  initialStart = 4,
+  anchorScroll = true,
+  providerIds = true,
+  providerIdForMessage = (_message, index) => `sliding-${index}`,
+  providerOrdinals = true,
+  providerOrdinalForMessage = (_message, index) => index + 1,
+  turnOwnerForMessage = null,
+  visibleIndicesForTop = null,
+  scrollTopForRequest = null,
+  textForMessage = (message) => message.text,
+  lazyTextForMessage = false,
+  rectangleForMessage = null,
+  childNodesForMessage = null,
+  computedStyleForNode = null,
+  turnOwnerNodesForTop = null,
+  onAnimationFrame = null,
+  scrollTopAfterAnimationFrame = null,
+  performanceNow = () => 0,
+  buttonsForMessage = () => []
+} = {}) {
+  let scrollTop = initialStart * rowHeight;
+  let visibleStart = initialStart;
+  let scroller;
+  const visibleIndices = () => typeof visibleIndicesForTop === 'function'
+    ? visibleIndicesForTop({ scrollTop, visibleStart, messages }).filter((index) => index >= 0 && index < messages.length)
+    : Array.from({ length: Math.min(windowSize, messages.length - visibleStart) }, (_, offset) => visibleStart + offset);
+  const visibleNodes = () => visibleIndices()
+    .map((index, offset) => {
+      const message = messages[index];
+      const eagerText = lazyTextForMessage
+        ? null
+        : textForMessage(message, index, visibleStart);
+      const readText = () => lazyTextForMessage
+        ? textForMessage(message, index, visibleStart)
+        : eagerText;
+      return {
+        get innerText() {
+          return readText();
+        },
+        get textContent() {
+          return readText();
+        },
+        nodeType: 1,
+        tagName: 'ARTICLE',
+        get childNodes() {
+          return typeof childNodesForMessage === 'function'
+            ? childNodesForMessage(message, index, visibleStart)
+            : undefined;
+        },
+        get isConnected() {
+          return visibleIndices().includes(index);
+        },
+        matches(selector) {
+          return selector === '[data-message-author-role]';
+        },
+        querySelectorAll(selector) {
+          return selector.startsWith('button') ? buttonsForMessage(message, index) : [];
+        },
+        get parentElement() {
+          return scroller;
+        },
+        getAttribute(name) {
+          if (name === 'data-message-author-role') return message.role;
+          if (name === 'data-message-id') return providerIds
+            ? providerIdForMessage(message, index, visibleStart)
+            : null;
+          if (name === 'data-testid') {
+            const ordinal = providerOrdinalForMessage(message, index, visibleStart);
+            return providerOrdinals && ordinal !== null && ordinal !== undefined
+              ? `conversation-turn-${ordinal}`
+              : null;
+          }
+          return null;
+        },
+        closest(selector) {
+          if (selector === '[data-message-id]') return providerIds ? this : null;
+          if (selector === '[data-testid^="conversation-turn-"]') {
+            if (!providerOrdinals) return null;
+            return typeof turnOwnerForMessage === 'function'
+              ? turnOwnerForMessage(message, index, visibleStart, { scrollTop, rowHeight, clientHeight }) || this
+              : this;
+          }
+          return null;
+        },
+        getBoundingClientRect() {
+          if (typeof rectangleForMessage === 'function') {
+            return rectangleForMessage({ index, offset, scrollTop, visibleStart, rowHeight, clientHeight });
+          }
+          return { top: offset * rowHeight };
+        },
+        scrollIntoView({ block } = {}) {
+          if (!anchorScroll) {
+            if (index === 0) scrollTop = 0;
+            return;
+          }
+          scroller.scrollTop = block === 'end'
+            ? ((index + 1) * rowHeight) - clientHeight
+            : index * rowHeight;
+        }
+      };
+    });
+  const queryVisibleNodes = (selector) => {
+    if (selector === '[data-message-author-role]') return visibleNodes();
+    if (
+      selector === '[data-testid^="conversation-turn-"]' &&
+      typeof turnOwnerNodesForTop === 'function'
+    ) {
+      const messageNodes = visibleNodes();
+      return turnOwnerNodesForTop({
+        scrollTop,
+        visibleStart,
+        messages,
+        messageNodes,
+        rowHeight,
+        clientHeight
+      });
+    }
+    return [];
+  };
+  const documentElement = {
+    clientHeight,
+    scrollHeight: messages.length * rowHeight,
+    scrollTop: 0,
+    parentElement: null,
+    contains: () => true,
+    querySelectorAll: queryVisibleNodes
+  };
+  scroller = {
+    clientHeight,
+    scrollHeight: messages.length * rowHeight,
+    parentElement: documentElement,
+    contains: () => true,
+    querySelectorAll: queryVisibleNodes,
+    get scrollTop() {
+      return scrollTop;
+    },
+    set scrollTop(value) {
+      const maximum = Math.max(0, this.scrollHeight - this.clientHeight);
+      const requested = Math.max(0, Math.min(maximum, Number(value) || 0));
+      const adjusted = typeof scrollTopForRequest === 'function'
+        ? scrollTopForRequest({ requested, previous: scrollTop, maximum })
+        : requested;
+      scrollTop = Math.max(0, Math.min(maximum, Number(adjusted) || 0));
+      visibleStart = Math.min(Math.max(0, messages.length - windowSize), Math.floor(scrollTop / rowHeight));
+    }
+  };
+  const body = {
+    clientHeight,
+    scrollHeight: messages.length * rowHeight,
+    scrollTop: 0,
+    parentElement: documentElement,
+    contains: () => true,
+    querySelectorAll: queryVisibleNodes
+  };
+  const document = {
+    documentElement,
+    scrollingElement: documentElement,
+    body,
+    querySelector: (selector) => selector === 'main' ? scroller : null,
+    querySelectorAll: queryVisibleNodes
+  };
+  const window = {
+    innerHeight: clientHeight,
+    scrollY: 0,
+    scrollTo(_x, value) {
+      scroller.scrollTop = value;
+      this.scrollY = scroller.scrollTop;
+    }
+  };
+  const getComputedStyleForTest = (node) => ({
+    overflowY: node === scroller ? 'auto' : 'visible',
+    ...(typeof computedStyleForNode === 'function' ? computedStyleForNode(node) : {})
+  });
+  window.getComputedStyle = getComputedStyleForTest;
+  return {
+    async navigate() {},
+    async evaluate(js) {
+      return await vm.runInNewContext(js, {
+        document,
+        window,
+        getComputedStyle: getComputedStyleForTest,
+        performance: { now: performanceNow },
+        setTimeout: (callback) => callback(),
+        requestAnimationFrame: typeof onAnimationFrame === 'function'
+          ? (callback) => {
+              onAnimationFrame({ scrollTop });
+              if (typeof scrollTopAfterAnimationFrame === 'function') {
+                const maximum = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+                const adjusted = scrollTopAfterAnimationFrame({ scrollTop, maximum });
+                scrollTop = Math.max(0, Math.min(maximum, Number(adjusted) || 0));
+                visibleStart = Math.min(
+                  Math.max(0, messages.length - windowSize),
+                  Math.floor(scrollTop / rowHeight)
+                );
+              }
+              callback();
+            }
+          : undefined
+      });
+    },
+    async getUrl() {
+      return 'https://chatgpt.com/c/sliding-thread';
+    },
+    async sendKey() {},
+    async insertText() {},
+    async moveMouse() {},
+    async mouseDown() {},
+    async mouseUp() {},
+    async setFileInputFiles() {}
+  };
+}
+
+test('chatgpt-controller: readConversationText returns the complete virtualized transcript', async () => {
+  const evaluations = [];
+  const page = {
+    async navigate() {},
+    async evaluate(js) {
+      evaluations.push(js);
+      if (js.includes('first-message probe')) return { count: 3 };
+      const rawTurns = [
+        { ordinal: 0, providerMessageId: 'm-1', role: 'user', text: 'First turn' },
+        { ordinal: 1, providerMessageId: 'm-2', role: 'assistant', text: 'First reply' },
+        { ordinal: 2, providerMessageId: 'm-3', role: 'user', text: 'Final turn' }
+      ];
+      return {
+        status: 'complete',
+        rawTurns,
+        evidence: {
+          topBoundary: true,
+          bottomBoundary: true,
+          orderedWindowStitching: true,
+          messageCount: 3,
+          providerIdCount: 3,
+          byteCount: rawTurns.reduce((total, turn) =>
+            total + Buffer.byteLength(turn.role) + Buffer.byteLength(turn.text) + Buffer.byteLength(turn.providerMessageId), 0),
+          windowCount: 3,
+          scrollPasses: 4
+        }
+      };
+    },
+    async getUrl() {
+      return 'https://chatgpt.com/c/virtualized-thread';
+    },
+    async sendKey() {},
+    async insertText() {},
+    async moveMouse() {},
+    async mouseDown() {},
+    async mouseUp() {},
+    async setFileInputFiles() {}
+  };
+
+  const controller = new ChatGPTController({
+    page,
+    selectors: {
+      promptTextarea: '#prompt-textarea',
+      sendButton: 'button[data-testid="send-button"]',
+      stopButton: 'button[data-testid="stop-button"]',
+      assistantMessage: '[data-message-author-role="assistant"]'
+    }
+  });
+
+  const result = await controller.readConversationText({ maxChars: 500 });
+  assert.deepEqual(result, {
+    text: 'User\nFirst turn\n\nAssistant\nFirst reply\n\nUser\nFinal turn',
+    totalChars: 55,
+    complete: true,
+    truncated: false,
+    previewTruncated: false,
+    captureReason: null,
+    reason: null,
+    messageCount: 3,
+    scrollPasses: 4,
+    structuredCaptureReason: null,
+    artifactInventory: { status: 'complete', items: [] }
+  });
+  assert.equal(evaluations.length, 2);
+  assert.match(evaluations[0], /first-message probe/);
+  assert.match(evaluations[1], /data-message-author-role/);
+  assert.match(evaluations[1], /scrollTop/);
+  assert.match(evaluations[1], /const cap = 16777216/);
+});
+
+test('chatgpt-controller: a hydrating conversation read waits for the first message before capturing', async () => {
+  // The 2026-08-03 cold-start shape: readConversationText ~3s after the page
+  // loads found zero mounted messages and reported conversation_messages_
+  // not_found immediately; the warm rerun captured everything. On a canonical
+  // conversation the capture now polls (bounded) for the first message.
+  let probeCalls = 0;
+  let bundleRan = false;
+  const rawTurns = [
+    { ordinal: 0, providerMessageId: 'm-1', role: 'user', text: 'Question' },
+    { ordinal: 1, providerMessageId: 'm-2', role: 'assistant', text: 'Answer' }
+  ];
+  const page = {
+    async navigate() {},
+    async evaluate(js) {
+      if (js.includes('first-message probe')) {
+        probeCalls += 1;
+        return { count: probeCalls >= 3 ? 2 : 0 };
+      }
+      bundleRan = true;
+      return {
+        status: 'complete',
+        rawTurns,
+        evidence: {
+          topBoundary: true,
+          bottomBoundary: true,
+          orderedWindowStitching: true,
+          messageCount: 2,
+          providerIdCount: 2,
+          byteCount: rawTurns.reduce((total, turn) =>
+            total + Buffer.byteLength(turn.role) + Buffer.byteLength(turn.text) + Buffer.byteLength(turn.providerMessageId), 0),
+          windowCount: 2,
+          scrollPasses: 2
+        }
+      };
+    },
+    async getUrl() { return 'https://chatgpt.com/c/hydrating-thread'; },
+    async sendKey() {},
+    async insertText() {},
+    async moveMouse() {},
+    async mouseDown() {},
+    async mouseUp() {},
+    async setFileInputFiles() {}
+  };
+  const controller = new ChatGPTController({
+    page,
+    selectors: {
+      promptTextarea: '#prompt-textarea',
+      sendButton: 'button[data-testid="send-button"]',
+      stopButton: 'button[data-testid="stop-button"]',
+      assistantMessage: '[data-message-author-role="assistant"]'
+    }
+  });
+
+  const result = await controller.readConversationText({ firstMessageWaitMs: 2_000, firstMessagePollMs: 5 });
+  assert.equal(probeCalls, 3);
+  assert.equal(bundleRan, true);
+  assert.equal(result.messageCount, 2);
+  assert.equal(result.complete, true);
+});
+
+test('chatgpt-controller: a conversation read waits while its mounted messages have no text yet', async () => {
+  // Live 2026-12-13: a read found 6 message nodes while the page held only
+  // 117 characters of composer chrome, and failed as drift. Mounted nodes
+  // without text are not yet a conversation to capture.
+  let probeCalls = 0;
+  let bundleRanAfterProbe = 0;
+  const rawTurns = [
+    { ordinal: 0, providerMessageId: 'm-1', role: 'user', text: 'Question' },
+    { ordinal: 1, providerMessageId: 'm-2', role: 'assistant', text: 'Answer' }
+  ];
+  const page = {
+    async navigate() {},
+    async evaluate(js) {
+      if (js.includes('first-message probe')) {
+        probeCalls += 1;
+        return { count: 6, hasText: probeCalls >= 3 };
+      }
+      bundleRanAfterProbe = probeCalls;
+      return {
+        status: 'complete',
+        rawTurns,
+        evidence: {
+          topBoundary: true,
+          bottomBoundary: true,
+          orderedWindowStitching: true,
+          messageCount: 2,
+          providerIdCount: 2,
+          byteCount: rawTurns.reduce((total, turn) =>
+            total + Buffer.byteLength(turn.role) + Buffer.byteLength(turn.text) + Buffer.byteLength(turn.providerMessageId), 0),
+          windowCount: 2,
+          scrollPasses: 2
+        }
+      };
+    },
+    async getUrl() { return 'https://chatgpt.com/c/text-hydrating-thread'; },
+    async sendKey() {},
+    async insertText() {},
+    async moveMouse() {},
+    async mouseDown() {},
+    async mouseUp() {},
+    async setFileInputFiles() {}
+  };
+  const controller = new ChatGPTController({
+    page,
+    selectors: {
+      promptTextarea: '#prompt-textarea',
+      sendButton: 'button[data-testid="send-button"]',
+      stopButton: 'button[data-testid="stop-button"]',
+      assistantMessage: '[data-message-author-role="assistant"]'
+    }
+  });
+
+  const result = await controller.readConversationText({ firstMessageWaitMs: 2_000, firstMessagePollMs: 5 });
+  assert.equal(probeCalls, 3);
+  assert.equal(bundleRanAfterProbe, 3);
+  assert.equal(result.complete, true);
+});
+
+test('chatgpt-controller: a conversation whose messages never mount still reports not-found after the wait', async () => {
+  let probeCalls = 0;
+  let diagnosticCalls = 0;
+  // The clock moves one poll interval per probe and not otherwise, so the
+  // wait's window passes in the same number of probes however slowly the
+  // machine runs them.
+  const pollMs = 10;
+  let fakeNow = 3_000_000;
+  const page = {
+    async navigate() {},
+    async evaluate(js) {
+      if (js.includes('first-message probe')) {
+        probeCalls += 1;
+        fakeNow += pollMs;
+        return { count: 0 };
+      }
+      if (js.includes('capture-read-diagnostics')) {
+        diagnosticCalls += 1;
+        return {
+          pageTextChars: 46003,
+          blocked: { looks403: false, loginLike: false, promptVisible: true },
+          selectorCounts: {
+            messageSelector: 0,
+            assistantMessage: 0,
+            dataMessageAuthorRole: 0,
+            dataMessageId: 0,
+            conversationTurn: 0,
+            modelResponse: 0,
+            article: 0,
+            dataTestidAnswer: 0,
+            chatMessage: 0,
+            dataIsAssistant: 0
+          },
+          structureSample: ['div[data-message-author-role]{class,data-message-author-role}']
+        };
+      }
+      return {
+        status: 'partial',
+        reason: 'conversation_messages_not_found',
+        rawTurns: [],
+        evidence: {
+          topBoundary: false,
+          bottomBoundary: false,
+          orderedWindowStitching: false,
+          messageCount: 0,
+          providerIdCount: 0,
+          byteCount: 0,
+          windowCount: 1,
+          scrollPasses: 0
+        }
+      };
+    },
+    async getUrl() { return 'https://chatgpt.com/c/never-mounts'; },
+    async sendKey() {},
+    async insertText() {},
+    async moveMouse() {},
+    async mouseDown() {},
+    async mouseUp() {},
+    async setFileInputFiles() {}
+  };
+  const controller = new ChatGPTController({
+    page,
+    selectors: {
+      promptTextarea: '#prompt-textarea',
+      sendButton: 'button[data-testid="send-button"]',
+      stopButton: 'button[data-testid="stop-button"]',
+      assistantMessage: '[data-message-author-role="assistant"]'
+    }
+  });
+
+  const realNow = Date.now;
+  Date.now = () => fakeNow;
+  let result;
+  let waitedMs;
+  try {
+    const startedAt = Date.now();
+    result = await controller.readConversationText({ firstMessageWaitMs: 60, firstMessagePollMs: pollMs });
+    waitedMs = Date.now() - startedAt;
+  } finally {
+    Date.now = realNow;
+  }
+  assert.equal(probeCalls >= 2, true);
+  assert.equal(waitedMs >= 60, true);
+  assert.equal(result.complete, false);
+  assert.equal(result.captureReason, 'conversation_messages_not_found');
+  // The empty capture says what the page held, so drift and blocked pages are
+  // distinguishable from a read that found nothing at all.
+  assert.equal(diagnosticCalls, 1);
+  assert.equal(result.captureDiagnostics.pageTextChars, 46003);
+  assert.equal(result.captureDiagnostics.blocked.looks403, false);
+  assert.equal(result.captureDiagnostics.selectorCounts.dataMessageAuthorRole, 0);
+  assert.equal(Array.isArray(result.captureDiagnostics.structureSample), true);
+});
+
+test('chatgpt-controller: a non-conversation read does not wait for messages', async () => {
+  const evaluations = [];
+  const page = {
+    async navigate() {},
+    async evaluate(js) {
+      evaluations.push(js);
+      return {
+        status: 'partial',
+        reason: 'conversation_messages_not_found',
+        rawTurns: [],
+        evidence: {
+          topBoundary: false,
+          bottomBoundary: false,
+          orderedWindowStitching: false,
+          messageCount: 0,
+          providerIdCount: 0,
+          byteCount: 0,
+          windowCount: 1,
+          scrollPasses: 0
+        }
+      };
+    },
+    async getUrl() { return 'https://chatgpt.com/'; },
+    async sendKey() {},
+    async insertText() {},
+    async moveMouse() {},
+    async mouseDown() {},
+    async mouseUp() {},
+    async setFileInputFiles() {}
+  };
+  const controller = new ChatGPTController({
+    page,
+    selectors: {
+      promptTextarea: '#prompt-textarea',
+      sendButton: 'button[data-testid="send-button"]',
+      stopButton: 'button[data-testid="stop-button"]',
+      assistantMessage: '[data-message-author-role="assistant"]'
+    }
+  });
+
+  const result = await controller.readConversationText({ firstMessageWaitMs: 60, firstMessagePollMs: 10 });
+  assert.equal(evaluations.some((js) => js.includes('first-message probe')), false);
+  assert.equal(result.complete, false);
+});
+
+test('chatgpt-controller: conversation inventory collects files from earlier virtualized windows', async () => {
+  const page = virtualizedConversationPage([
+    { role: 'user', text: 'First prompt' },
+    { role: 'assistant', text: 'First reply', artifacts: ['shared.md', 'source.yaml'] },
+    { role: 'user', text: 'Second prompt' },
+    { role: 'assistant', text: 'Second reply' },
+    { role: 'user', text: 'Final prompt' },
+    { role: 'assistant', text: 'Final reply', artifacts: ['shared.md'] }
+  ], {
+    initialStart: 3,
+    initialEnd: 6
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const result = await controller.readConversationText({ maxChars: 5_000 });
+
+  assert.equal(result.complete, true);
+  assert.equal(result.artifactInventory.status, 'complete');
+  assert.deepEqual(
+    result.artifactInventory.items.map((item) => [
+      item.providerMessageId,
+      item.occurrenceWithinMessage,
+      item.name
+    ]),
+    [
+      ['message-1', 0, 'shared.md'],
+      ['message-1', 1, 'source.yaml'],
+      ['message-5', 0, 'shared.md']
+    ]
+  );
+  assert.equal(new Set(result.artifactInventory.items.map((item) => item.artifactKey)).size, 3);
+});
+
+test('chatgpt-controller: preview labels without titles yield the same inventory as bare filenames', async () => {
+  const names = ['first report.html', 'notes-3D.pdf', 'sample.md'];
+  const inventory = async (artifacts) => {
+    const page = virtualizedConversationPage([
+      { role: 'user', text: 'Prepare files' },
+      { role: 'assistant', text: 'Files ready', artifacts }
+    ]);
+    const result = await new ChatGPTController({ page, selectors: {} }).readConversationText();
+    assert.equal(result.artifactInventory.status, 'complete');
+    return result.artifactInventory.items;
+  };
+  const bare = await inventory(names);
+  const preview = await inventory(names.map((name) => 'Open preview of ' + name));
+  assert.deepEqual(preview.map((item) => item.name), names);
+  assert.deepEqual(preview, bare);
+});
+
+test('chatgpt-controller: a preview names the whole file even with duplicate or shorter titles', () => {
+  const card = (...titles) => ({ querySelectorAll: () => titles.map((title) => ({ getAttribute: () => title })) });
+  assert.equal(chatgptFileCardName('Open preview of final report.md', card('report.md')), 'final report.md');
+  assert.equal(chatgptFileCardName('Open preview of notes.md', card('notes.md', 'notes.md')), 'notes.md');
+  assert.equal(chatgptFileCardName('Open preview of notes.md', card('notes.md')), 'notes.md');
+  assert.equal(chatgptFileCardName('Open preview of Open preview of sample.md', card()), 'Open preview of sample.md');
+  assert.equal(chatgptFileCardName('My Open preview of notes.md', card()), 'My Open preview of notes.md');
+});
+
+test('chatgpt-controller: inventory completeness remains independent from transcript completeness', async () => {
+  const page = virtualizedConversationPage([
+    { role: 'assistant', text: 'Provider omitted the leading user turn', artifacts: ['result.md'] }
+  ]);
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const result = await controller.readConversationText({ maxChars: 5_000 });
+
+  assert.equal(result.complete, false);
+  assert.equal(result.reason, 'leading_turn_missing');
+  assert.equal(result.artifactInventory.status, 'complete');
+  assert.deepEqual(result.artifactInventory.items.map((item) => item.name), ['result.md']);
+});
+
+test('chatgpt-controller: conversation download arms capture before clicking and strips provider source', async (t) => {
+  const outDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-conversation-download-'));
+  t.after(async () => await fs.rm(outDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const descriptor = createConversationArtifactDescriptor({
+    providerConversationId: 'conversation-download',
+    providerMessageId: 'message-download',
+    providerTurnIndex: 4,
+    occurrenceWithinMessage: 0,
+    name: 'report.md'
+  });
+  const order = [];
+  const locatorScripts = [];
+  let resolveDownload;
+  let downloadOutcome = new Promise((resolve) => { resolveDownload = resolve; });
+  let downloadedPath = path.join(outDir, 'report.md');
+  let downloadedSuggestedName = 'report.md';
+  const page = {
+    async getUrl() {
+      return 'https://chatgpt.com/c/conversation-download';
+    },
+    async evaluate(js) {
+      if (js.includes('locate-conversation-artifact')) {
+        order.push('locate');
+        locatorScripts.push(js);
+        return { status: 'found', x: 100, y: 200 };
+      }
+      return {
+        captureWindow: {
+          status: 'complete',
+          rawTurns: [
+            { ordinal: 0, providerMessageId: 'message-user', role: 'user', text: 'Prompt' },
+            { ordinal: 1, providerMessageId: 'message-download', role: 'assistant', text: 'Reply' }
+          ],
+          evidence: {
+            topBoundary: true,
+            bottomBoundary: true,
+            orderedWindowStitching: true,
+            scrollPasses: 2,
+            windowCount: 1,
+            messageCount: 2,
+            providerIdCount: 2,
+            byteCount: Buffer.byteLength('user') + Buffer.byteLength('Prompt') + Buffer.byteLength('message-user') +
+              Buffer.byteLength('assistant') + Buffer.byteLength('Reply') + Buffer.byteLength('message-download')
+          }
+        },
+        artifactInventory: {
+          status: 'complete',
+          items: [{
+            providerMessageId: descriptor.providerMessageId,
+            providerTurnIndex: descriptor.providerTurnIndex,
+            occurrenceWithinMessage: descriptor.occurrenceWithinMessage,
+            name: descriptor.name,
+            kind: descriptor.kind
+          }]
+        }
+      };
+    },
+    beginDownloadCapture() {
+      order.push('capture');
+      return { ready: Promise.resolve(true), outcome: downloadOutcome, cancel() {} };
+    },
+    async moveMouse() {},
+    async mouseDown() {
+      order.push('mouseDown');
+    },
+    async mouseUp() {
+      order.push('mouseUp');
+      await fs.writeFile(downloadedPath, '# report\n', 'utf8');
+      resolveDownload({
+        status: 'completed',
+        path: downloadedPath,
+        name: downloadedSuggestedName,
+        suggestedName: downloadedSuggestedName,
+        mime: 'text/markdown',
+        source: 'https://chatgpt.com/backend-api/estuary/content?signed=private'
+      });
+    }
+  };
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const outcomes = await controller.downloadConversationArtifacts({
+    artifactKeys: [descriptor.artifactKey],
+    maxFiles: 1,
+    maxBytesPerFile: 1_024,
+    timeoutMs: 2_000,
+    outDir
+  });
+
+  assert.equal(outcomes.length, 1);
+  assert.equal(outcomes[0].status, 'downloaded');
+  assert.equal(outcomes[0].artifactKey, descriptor.artifactKey);
+  assert.equal(outcomes[0].originalName, 'report.md');
+  assert.equal(JSON.stringify(outcomes).includes('signed=private'), false);
+  assert.equal(order.indexOf('capture') < order.indexOf('mouseDown'), true);
+  assert.equal(order.filter((entry) => entry === 'locate').length, 2);
+  assert.equal(locatorScripts.every((script) => script.includes('messageId(node) === target.providerMessageId')), true);
+  assert.equal(locatorScripts.every((script) => script.includes('exactMessages[0]?.closest')), true);
+
+  const outsideDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-conversation-download-outside-'));
+  t.after(async () => await fs.rm(outsideDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  downloadedPath = path.join(outsideDir, 'outside.md');
+  downloadedSuggestedName = 'wrong.md';
+  downloadOutcome = new Promise((resolve) => { resolveDownload = resolve; });
+
+  const rejected = await controller.downloadConversationArtifacts({
+    artifactKeys: [descriptor.artifactKey],
+    maxFiles: 1,
+    maxBytesPerFile: 1_024,
+    timeoutMs: 2_000,
+    outDir
+  });
+
+  assert.deepEqual(rejected, [{
+    status: 'download_failed',
+    artifactKey: descriptor.artifactKey,
+    reason: 'name_mismatch'
+  }]);
+  assert.equal(await fs.readFile(downloadedPath, 'utf8'), '# report\n');
+
+  const clicks = order.filter((event) => event === 'mouseDown').length;
+  let closed = false;
+  const expired = Promise.withResolvers();
+  page.beginDownloadCapture = () => ({
+    ready: Promise.resolve(true), outcome: expired.promise, get closed() { return closed; }
+  });
+  page.moveMouse = async () => {
+    closed = true;
+    expired.resolve({ status: 'timeout' });
+  };
+  const [late] = await controller.downloadConversationArtifacts({
+    artifactKeys: [descriptor.artifactKey], maxFiles: 1, maxBytesPerFile: 1_024, timeoutMs: 2_000, outDir
+  });
+  assert.equal(late.reason, 'timeout');
+  assert.equal(order.filter((event) => event === 'mouseDown').length, clicks);
+});
+
+test('chatgpt-controller: legacy transcript projection reads DOM windows while library capture stays canonical-only', async (t) => {
+  const routes = [
+    ['share', 'https://chatgpt.com/share/shared-thread'],
+    ['custom GPT', 'https://chatgpt.com/g/g-custom-assistant']
+  ];
+  for (const [name, route] of routes) {
+    await t.test(name, async () => {
+      let evaluations = 0;
+      let routeReads = 0;
+      const rawTurns = [
+        { ordinal: 0, providerMessageId: 'legacy-1', role: 'user', text: 'Visible prompt' },
+        { ordinal: 1, providerMessageId: 'legacy-2', role: 'assistant', text: 'Visible reply' }
+      ];
+      const page = {
+        async evaluate(js) {
+          evaluations += 1;
+          assert.match(js, /data-message-author-role/);
+          return {
+            status: 'complete',
+            rawTurns,
+            evidence: {
+              topBoundary: true,
+              bottomBoundary: true,
+              orderedWindowStitching: true,
+              messageCount: rawTurns.length,
+              providerIdCount: rawTurns.length,
+              byteCount: rawTurns.reduce((total, turn) =>
+                total + Buffer.byteLength(turn.role) + Buffer.byteLength(turn.text) + Buffer.byteLength(turn.providerMessageId), 0),
+              windowCount: 1,
+              scrollPasses: 0
+            }
+          };
+        },
+        async getUrl() {
+          routeReads += 1;
+          return route;
+        }
+      };
+      const controller = new ChatGPTController({ page, selectors: {} });
+
+      const result = await controller.readConversationText({ maxChars: 500 });
+
+      assert.deepEqual(result, {
+        text: 'User\nVisible prompt\n\nAssistant\nVisible reply',
+        totalChars: 44,
+        complete: true,
+        truncated: false,
+        previewTruncated: false,
+        captureReason: null,
+        reason: null,
+        messageCount: 2,
+        scrollPasses: 0,
+        structuredCaptureReason: null,
+        artifactInventory: {
+          status: 'partial',
+          reason: 'artifact_identity_unavailable',
+          items: []
+        }
+      });
+      assert.equal(evaluations, 1);
+      assert.equal(routeReads, 1);
+
+      const libraryCapture = await controller.captureConversation({ maxCaptureBytes: 10_000 });
+
+      assert.equal(libraryCapture.status, 'partial');
+      assert.equal(libraryCapture.reason, 'compatibility_drift');
+      assert.equal(libraryCapture.conversationUrl, null);
+      assert.equal(evaluations, 1);
+      assert.equal(routeReads, 3);
+    });
+  }
+});
+
+test('chatgpt-controller: captureConversation stitches a long virtualized thread with repeated text by provider id', async () => {
+  const messages = Array.from({ length: 120 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: index === 20 || index === 22 ? 'Repeated identical turn' : `Turn ${index}`
+  }));
+  const page = virtualizedConversationPage(messages, { initialStart: 20 });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const captures = [];
+  for (let index = 0; index < 3; index += 1) {
+    captures.push(await controller.captureConversation({ maxCaptureBytes: 100_000 }));
+  }
+  const hashes = captures.map((capture) => normalizeLiveCapture(capture).contentHash);
+
+  assert.deepEqual(captures.map(({ status }) => status), ['complete', 'complete', 'complete']);
+  assert.equal(captures[0].rawTurns.length, 120);
+  assert.deepEqual(Object.keys(captures[0].rawTurns[0]).sort(),
+    ['ordinal', 'providerMessageId', 'role', 'text']);
+  assert.equal(Object.hasOwn(captures[0].rawTurns[0], 'providerTurnIndex'), false);
+  assert.equal(captures[0].rawTurns[20].text, captures[0].rawTurns[22].text);
+  assert.notEqual(captures[0].rawTurns[20].providerMessageId, captures[0].rawTurns[22].providerMessageId);
+  assert.equal(new Set(hashes).size, 1);
+});
+
+test('chatgpt-controller: captureConversation top-anchors a tall virtualized thread before its bounded walk', async () => {
+  const messages = Array.from({ length: 128 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `Tall virtualized turn ${index}`
+  }));
+  const page = slidingConversationPage(messages, {
+    windowSize: 4,
+    rowHeight: 4_344,
+    clientHeight: 900,
+    initialStart: messages.length - 1
+  });
+  const geometry = await page.evaluate(`(() => {
+    const scroller = document.querySelector('main');
+    const initialScrollTop = scroller.scrollTop;
+    scroller.scrollTop = 0;
+    const first = document.querySelectorAll('[data-message-author-role]')[0];
+    const firstTestId = first?.closest('[data-testid^="conversation-turn-"]')?.getAttribute('data-testid') || '';
+    const match = /^conversation-turn-(\\d+)$/.exec(firstTestId);
+    const firstProviderTurnIndex = match ? Number(match[1]) : null;
+    scroller.scrollTop = initialScrollTop;
+    return {
+      scrollHeight: scroller.scrollHeight,
+      clientHeight: scroller.clientHeight,
+      initialScrollTop,
+      firstProviderTurnIndex
+    };
+  })()`);
+  assert.equal(geometry.scrollHeight, 556_032);
+  assert.equal(geometry.clientHeight, 900);
+  assert.equal(geometry.initialScrollTop, 551_688);
+  assert.equal(geometry.firstProviderTurnIndex, 1);
+
+  const controller = new ChatGPTController({ page, selectors: {} });
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'complete');
+  assert.equal(capture.rawTurns.length, messages.length);
+});
+
+test('chatgpt-controller: captureConversation can traverse more than 1200 bounded tall-turn windows', async () => {
+  const messages = Array.from({ length: 720 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `Single-window tall turn ${index}`
+  }));
+  const page = slidingConversationPage(messages, {
+    windowSize: 1,
+    rowHeight: 800,
+    clientHeight: 600,
+    initialStart: messages.length - 1
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 250_000 });
+
+  assert.deepEqual(
+    { status: capture.status, reason: capture.reason || null },
+    { status: 'complete', reason: null }
+  );
+  assert.equal(capture.rawTurns.length, messages.length);
+  assert.ok(capture.evidence.scrollPasses > 1_200);
+  assert.ok(capture.evidence.scrollPasses <= 1_610);
+});
+
+test('chatgpt-controller: downward capture uses the retained provider-turn frontier across tall owner chrome', async () => {
+  const rowHeight = 50_000;
+  const messages = Array.from({ length: 24 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `Tall provider owner turn ${index}`
+  }));
+  const page = slidingConversationPage(messages, {
+    windowSize: 1,
+    rowHeight,
+    clientHeight: 900,
+    initialStart: messages.length - 1,
+    rectangleForMessage: ({ index, scrollTop }) => {
+      const top = (index * rowHeight) - scrollTop;
+      return { top, bottom: top + 100, width: 640, height: 100 };
+    },
+    turnOwnerForMessage: (_message, index, _visibleStart, { scrollTop }) => ({
+      getAttribute(name) {
+        return name === 'data-testid' ? `conversation-turn-${index + 1}` : null;
+      },
+      getBoundingClientRect() {
+        const top = (index * rowHeight) - scrollTop;
+        return { top, bottom: top + rowHeight, width: 640, height: rowHeight };
+      }
+    })
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 250_000 });
+
+  assert.deepEqual(
+    { status: capture.status, reason: capture.reason || null },
+    { status: 'complete', reason: null }
+  );
+  assert.equal(capture.rawTurns.length, messages.length);
+  assert.ok(capture.evidence.scrollPasses < 40, `unexpected scroll passes: ${capture.evidence.scrollPasses}`);
+});
+
+test('chatgpt-controller: downward capture scans an overshot provider ordinal before publication', async () => {
+  const rowHeight = 1_000;
+  const messages = Array.from({ length: 8 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `Overshoot recovery turn ${index}`
+  }));
+  const page = slidingConversationPage(messages, {
+    windowSize: 1,
+    rowHeight,
+    clientHeight: 600,
+    initialStart: messages.length - 1,
+    rectangleForMessage: ({ index, scrollTop }) => {
+      const top = (index * rowHeight) - scrollTop;
+      return { top, bottom: top + 100, width: 640, height: 100 };
+    },
+    turnOwnerForMessage: (_message, index, _visibleStart, { scrollTop }) => ({
+      getAttribute(name) {
+        return name === 'data-testid' ? `conversation-turn-${index + 1}` : null;
+      },
+      getBoundingClientRect() {
+        const top = (index * rowHeight) - scrollTop;
+        const height = index === 1 ? rowHeight * 2 : rowHeight;
+        return { top, bottom: top + height, width: 640, height };
+      }
+    })
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.deepEqual(capture.rawTurns.map(({ providerMessageId }) => providerMessageId),
+    messages.map((_, index) => `sliding-${index}`));
+  assert.equal(capture.status, 'complete');
+});
+
+test('chatgpt-controller: overshoot recovery anchors an offscreen retained frontier node', async () => {
+  const rowHeight = 1_000;
+  const messages = Array.from({ length: 8 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `Retained frontier recovery turn ${index}`
+  }));
+  const page = slidingConversationPage(messages, {
+    windowSize: 1,
+    rowHeight,
+    clientHeight: 600,
+    initialStart: messages.length - 1,
+    visibleIndicesForTop: ({ scrollTop }) => {
+      const start = Math.min(messages.length - 1, Math.floor(scrollTop / rowHeight));
+      return start >= 3 ? [1, start] : [start];
+    },
+    rectangleForMessage: ({ index, scrollTop }) => {
+      const top = (index * rowHeight) - scrollTop;
+      return { top, bottom: top + 100, width: 640, height: 100 };
+    },
+    turnOwnerForMessage: (_message, index, _visibleStart, { scrollTop }) => ({
+      getAttribute(name) {
+        return name === 'data-testid' ? `conversation-turn-${index + 1}` : null;
+      },
+      getBoundingClientRect() {
+        const top = (index * rowHeight) - scrollTop;
+        const height = index === 0 ? rowHeight * 3 : rowHeight;
+        return { top, bottom: top + height, width: 640, height };
+      }
+    })
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'complete');
+  assert.deepEqual(capture.rawTurns.map(({ providerMessageId }) => providerMessageId),
+    messages.map((_, index) => `sliding-${index}`));
+});
+
+test('chatgpt-controller: captureConversation advances a contiguous frontier past a retained sparse final turn', async () => {
+  const rowHeight = 1_376;
+  const messages = Array.from({ length: 407 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `Sparse-tail turn ${index}`
+  }));
+  const finalIndex = messages.length - 1;
+  let observedWindows = 0;
+  let windowsWithoutFinal = 0;
+  let lastObservedScrollTop = null;
+  let previousLocalStart = null;
+  let previousLocalFrontier = null;
+  let advancingSeams = 0;
+  let seamsWithoutVisibleFrontier = 0;
+  const page = slidingConversationPage(messages, {
+    windowSize: 8,
+    rowHeight,
+    clientHeight: 900,
+    initialStart: finalIndex,
+    visibleIndicesForTop: ({ scrollTop }) => {
+      const localStart = Math.min(finalIndex, Math.floor(scrollTop / rowHeight));
+      const cluster = Array.from(
+        { length: Math.min(8, messages.length - localStart) },
+        (_, offset) => localStart + offset
+      );
+      const indices = [...new Set([...cluster, finalIndex])].sort((left, right) => left - right);
+      observedWindows += 1;
+      if (!indices.includes(finalIndex)) windowsWithoutFinal += 1;
+      if (scrollTop !== lastObservedScrollTop) {
+        if (previousLocalStart !== null && localStart > previousLocalStart) {
+          advancingSeams += 1;
+          const frontierTop = (previousLocalFrontier * rowHeight) - scrollTop;
+          const frontierVisible = cluster.includes(previousLocalFrontier) &&
+            frontierTop < 900 && frontierTop + 120 > 0;
+          if (!frontierVisible) seamsWithoutVisibleFrontier += 1;
+        }
+        lastObservedScrollTop = scrollTop;
+        previousLocalStart = localStart;
+        previousLocalFrontier = cluster[cluster.length - 1];
+      }
+      return indices;
+    },
+    textForMessage: (message, index, visibleStart) => index === finalIndex && visibleStart < 100
+      ? `Hydrating sparse-tail turn ${Math.floor(visibleStart / 20)}`
+      : message.text,
+    rectangleForMessage: ({ index, scrollTop }) => {
+      const top = (index * rowHeight) - scrollTop;
+      return { top, bottom: top + 120, width: 640, height: 120 };
+    }
+  });
+  assert.equal(messages.length * rowHeight, 560_032);
+
+  const controller = new ChatGPTController({ page, selectors: {} });
+  const capture = await controller.captureConversation({ maxCaptureBytes: 250_000 });
+
+  assert.deepEqual(
+    { status: capture.status, reason: capture.reason || null },
+    { status: 'complete', reason: null }
+  );
+  assert.deepEqual(capture.rawTurns, messages.map((message, index) => ({
+    ordinal: index,
+    providerMessageId: `sliding-${index}`,
+    ...message
+  })));
+  assert.ok(observedWindows > 50);
+  assert.equal(windowsWithoutFinal, 0);
+  assert.ok(advancingSeams > 50);
+  assert.equal(seamsWithoutVisibleFrontier, 0);
+  assert.ok(capture.evidence.scrollPasses <= 70, `unexpected scroll passes: ${capture.evidence.scrollPasses}`);
+});
+
+test('chatgpt-controller: captureConversation requires generation inactive before and after stable capture', async () => {
+  for (const generationSignal of ['stop', 'thinking-before', 'thinking-after']) {
+    const page = virtualizedConversationPage([
+      { role: 'user', text: 'Stable prompt' },
+      { role: 'assistant', text: 'Stable response text during a slow generation pause' }
+    ], { generationSignal });
+    const controller = new ChatGPTController({
+      page,
+      selectors: { stopButton: 'button[data-testid="stop-button"]' },
+      uiContract: {
+        kind: 'chatgpt',
+        profile: {
+          exemptions: [
+            { dependency: 'transcript-message-id', selector: '[data-message-id]' },
+            { dependency: 'transcript-message', selector: '[data-message-author-role]' },
+            { dependency: 'transcript-turn-ordinal', selector: '[data-testid^="conversation-turn-"]' },
+            { dependency: 'transcript-generation-indicator', selector: '[role="status"], [aria-live]' }
+          ]
+        }
+      }
+    });
+
+    const capture = await controller.captureConversation({ maxCaptureBytes: 10_000 });
+
+    assert.equal(capture.status, 'partial', generationSignal);
+    assert.equal(capture.reason, 'conversation_generation_active', generationSignal);
+    assert.equal(capture.rawTurns.length, 2, generationSignal);
+    assert.equal(capture.evidence.topBoundary, true, generationSignal);
+    assert.equal(capture.evidence.bottomBoundary, true, generationSignal);
+  }
+});
+
+test('chatgpt-controller: captureConversation stitches overlapping remounted sliding windows', async () => {
+  const messages = Array.from({ length: 12 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: index === 4 || index === 6 ? 'Repeated visible text' : `Sliding turn ${index}`
+  }));
+  const controller = new ChatGPTController({ page: slidingConversationPage(messages), selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'complete');
+  assert.deepEqual(capture.rawTurns.map(({ providerMessageId }) => providerMessageId),
+    messages.map((_, index) => `sliding-${index}`));
+  assert.equal(capture.evidence.orderedWindowStitching, true);
+  assert.ok(capture.evidence.windowCount > 4);
+});
+
+test('chatgpt-controller: captureConversation reacquires a provider-id bridge across disjoint remounted windows', async () => {
+  const messages = Array.from({ length: 24 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: index === 8 || index === 10 ? 'Repeated bridge text' : `Disjoint turn ${index}`
+  }));
+  const page = slidingConversationPage(messages, {
+    windowSize: 3,
+    rowHeight: 200,
+    clientHeight: 600,
+    initialStart: 10
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const captures = [];
+  for (let index = 0; index < 3; index += 1) {
+    captures.push(await controller.captureConversation({ maxCaptureBytes: 100_000 }));
+  }
+
+  assert.deepEqual(captures.map(({ status }) => status), ['complete', 'complete', 'complete']);
+  assert.deepEqual(captures[0].rawTurns.map(({ providerMessageId }) => providerMessageId),
+    messages.map((_, index) => `sliding-${index}`));
+  assert.equal(captures[0].evidence.orderedWindowStitching, true);
+  assert.equal(new Set(captures.map((capture) => normalizeLiveCapture(capture).contentHash)).size, 1);
+});
+
+test('chatgpt-controller: captureConversation refuses disjoint provider-id windows when no bridge can be acquired', async () => {
+  const messages = Array.from({ length: 12 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `Unbridgeable turn ${index}`
+  }));
+  const page = slidingConversationPage(messages, {
+    windowSize: 1,
+    rowHeight: 800,
+    clientHeight: 600,
+    initialStart: 6,
+    anchorScroll: false,
+    providerOrdinals: false
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'partial');
+  assert.equal(capture.reason, 'ambiguous_message_overlap');
+  assert.equal(capture.evidence.orderedWindowStitching, false);
+  assert.equal(capture.evidence.providerIdCount, 1);
+});
+
+test('chatgpt-controller: captureConversation accepts an ordered provider-id subset without inventing a seam', async () => {
+  const messages = Array.from({ length: 8 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `Ordered subset turn ${index}`
+  }));
+  const page = slidingConversationPage(messages, {
+    windowSize: 4,
+    rowHeight: 80,
+    clientHeight: 240,
+    initialStart: 5,
+    visibleIndicesForTop: ({ scrollTop }) => {
+      if (scrollTop <= 1) return [0, 1, 2, 3, 4];
+      if (scrollTop < 200) return [4, 6, 7];
+      if (scrollTop < 400) return [3, 4, 5, 6];
+      return [4, 5, 6, 7];
+    }
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'complete');
+  assert.deepEqual(capture.rawTurns.map(({ providerMessageId }) => providerMessageId),
+    messages.map((_, index) => `sliding-${index}`));
+  assert.equal(capture.evidence.orderedWindowStitching, true);
+});
+
+test('chatgpt-controller: captureConversation accepts a provider ordinal gap only after an overlapping served-range scan', async () => {
+  const animationFramesByTop = new Map();
+  const messages = Array.from({ length: 8 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `Ordinal gap turn ${index}`
+  }));
+  const page = slidingConversationPage(messages, {
+    windowSize: 4,
+    rowHeight: 80,
+    clientHeight: 240,
+    initialStart: 5,
+    visibleIndicesForTop: ({ scrollTop }) => {
+      if (scrollTop <= 1) return [0, 1, 3, 4];
+      if (scrollTop < 320) return [3, 4, 5, 6];
+      return [4, 5, 6, 7];
+    },
+    rectangleForMessage: ({ offset, rowHeight }) => ({
+      top: offset * rowHeight,
+      bottom: (offset + 1) * rowHeight,
+      width: 640,
+      height: rowHeight
+    }),
+    onAnimationFrame: ({ scrollTop }) => {
+      animationFramesByTop.set(scrollTop, (animationFramesByTop.get(scrollTop) || 0) + 1);
+    }
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.deepEqual(
+    { status: capture.status, reason: capture.reason || null },
+    { status: 'complete', reason: null }
+  );
+  assert.equal(capture.rawTurns.some(({ text }) => text === 'Ordinal gap turn 2'), false);
+  assert.equal(capture.evidence.orderedWindowStitching, true);
+  assert.equal(animationFramesByTop.get(100), 2, 'a stable gap pixel receives a second-frame absence check');
+});
+
+test('chatgpt-controller: captureConversation proves one bounded consecutive leading ordinal gap in one scan', async () => {
+  const animationFramesByTop = new Map();
+  const messages = Array.from({ length: 6 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `Leading gap turn ${index}`
+  }));
+  const page = slidingConversationPage(messages, {
+    windowSize: 4,
+    rowHeight: 80,
+    clientHeight: 240,
+    initialStart: 5,
+    providerOrdinalForMessage: (_message, index) => index + 3,
+    rectangleForMessage: ({ offset, rowHeight }) => ({
+      top: offset * rowHeight,
+      bottom: (offset + 1) * rowHeight,
+      width: 640,
+      height: rowHeight
+    }),
+    onAnimationFrame: ({ scrollTop }) => {
+      animationFramesByTop.set(scrollTop, (animationFramesByTop.get(scrollTop) || 0) + 1);
+    }
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'complete');
+  assert.deepEqual(capture.rawTurns.map(({ providerMessageId }) => providerMessageId),
+    messages.map((_, index) => `sliding-${index}`));
+  assert.equal(animationFramesByTop.get(50), 2, 'both missing leading ordinals share one exact two-frame scan');
+});
+
+test('chatgpt-controller: captureConversation rejects an unproved leading ordinal gap', async () => {
+  const messages = Array.from({ length: 6 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `Unproved leading gap turn ${index}`
+  }));
+  const page = slidingConversationPage(messages, {
+    windowSize: 4,
+    rowHeight: 80,
+    clientHeight: 240,
+    initialStart: 5,
+    providerOrdinalForMessage: (_message, index) => index + 3,
+    rectangleForMessage: () => ({
+      top: -1_000,
+      bottom: -920,
+      width: 640,
+      height: 80
+    })
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'partial');
+  assert.equal(capture.reason, 'ambiguous_message_overlap');
+});
+
+test('chatgpt-controller: captureConversation does not prove a leading gap batch when one candidate mounts narrowly', async () => {
+  const messages = Array.from({ length: 7 }, (_, index) => ({
+    role: index <= 1 || index % 2 === 1 ? 'user' : 'assistant',
+    text: `Leading narrow candidate ${index}`
+  }));
+  const page = slidingConversationPage(messages, {
+    windowSize: 5,
+    rowHeight: 80,
+    clientHeight: 240,
+    initialStart: 5,
+    providerOrdinalForMessage: (_message, index) => index + 2,
+    visibleIndicesForTop: ({ scrollTop }) => {
+      if (scrollTop <= 1) return [1, 2, 3, 4];
+      if (scrollTop >= 31 && scrollTop <= 33) return [0, 1, 2, 3, 4];
+      if (scrollTop < 320) return [1, 2, 3, 4, 5];
+      return [2, 3, 4, 5, 6];
+    },
+    rectangleForMessage: ({ offset, rowHeight }) => ({
+      top: offset * rowHeight,
+      bottom: (offset + 1) * rowHeight,
+      width: 640,
+      height: rowHeight
+    })
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'partial');
+  assert.equal(capture.reason, 'ambiguous_message_overlap');
+  assert.equal(capture.rawTurns.some(({ providerMessageId }) => providerMessageId === 'sliding-0'), true);
+});
+
+test('chatgpt-controller: captureConversation preserves consecutive messages owned by one provider turn', async () => {
+  const sharedTurnOwner = {
+    getAttribute(name) {
+      return name === 'data-testid' ? 'conversation-turn-2' : null;
+    }
+  };
+  const messages = [
+    { role: 'user', text: 'Opening prompt' },
+    { role: 'assistant', text: 'First exact message in the shared turn' },
+    { role: 'assistant', text: 'Second exact message in the shared turn' },
+    { role: 'user', text: 'Follow-up prompt' },
+    { role: 'assistant', text: 'Final reply' }
+  ];
+  const page = slidingConversationPage(messages, {
+    windowSize: messages.length,
+    rowHeight: 80,
+    clientHeight: 240,
+    initialStart: 0,
+    providerOrdinalForMessage: (_message, index) => index <= 1 ? index + 1 : index,
+    turnOwnerForMessage: (_message, index) => index === 1 || index === 2 ? sharedTurnOwner : null
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.deepEqual(
+    { status: capture.status, reason: capture.reason || null },
+    { status: 'complete', reason: null }
+  );
+  assert.deepEqual(capture.rawTurns, messages.map((message, index) => ({
+    ordinal: index,
+    providerMessageId: `sliding-${index}`,
+    ...message
+  })));
+});
+
+test('chatgpt-controller: empty mapped messages remain partial without reporting compatibility drift', async (t) => {
+  for (const emptyIndex of [1, 2]) {
+    await t.test(emptyIndex === 1 ? 'leading compound part' : 'trailing compound part', async () => {
+      const sharedTurnOwner = {
+        getAttribute(name) {
+          return name === 'data-testid' ? 'conversation-turn-2' : null;
+        }
+      };
+      const messages = [
+        { role: 'user', text: 'Opening prompt' },
+        { role: 'assistant', text: 'First exact message in the shared turn' },
+        { role: 'assistant', text: 'Second exact message in the shared turn' },
+        { role: 'user', text: 'Follow-up prompt' },
+        { role: 'assistant', text: 'Final reply' }
+      ];
+      const page = slidingConversationPage(messages, {
+        windowSize: messages.length,
+        rowHeight: 80,
+        clientHeight: 240,
+        initialStart: 0,
+        providerOrdinalForMessage: (_message, index) => index <= 1 ? index + 1 : index,
+        turnOwnerForMessage: (_message, index) => index === 1 || index === 2 ? sharedTurnOwner : null,
+        childNodesForMessage: (_message, index) => index === emptyIndex
+          ? [{
+              nodeType: 1,
+              tagName: 'IMG',
+              childNodes: [],
+              hidden: false,
+              getAttribute(name) {
+                return name === 'alt' ? 'Changing image metadata is not transcript text' : null;
+              }
+            }]
+          : undefined
+      });
+      const controller = new ChatGPTController({ page, selectors: {} });
+
+      const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+      assert.equal(capture.status, 'partial');
+      assert.equal(capture.reason, 'conversation_message_text_unavailable');
+      assert.equal(capture.evidence.orderedWindowStitching, true);
+      assert.equal(capture.rawTurns.some(({ text }) => text.length === 0), false);
+    });
+  }
+});
+
+test('chatgpt-controller: an all-image mapped window reports unavailable text instead of missing messages', async () => {
+  const page = slidingConversationPage([
+    { role: 'user', text: 'Layout fallback must not become transcript evidence' }
+  ], {
+    windowSize: 1,
+    initialStart: 0,
+    childNodesForMessage: () => [{
+      nodeType: 1,
+      tagName: 'IMG',
+      childNodes: [],
+      hidden: false,
+      getAttribute(name) {
+        return name === 'alt' ? 'Changing image metadata is not transcript text' : null;
+      }
+    }]
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000, firstMessageWaitMs: 60, firstMessagePollMs: 10 });
+
+  assert.equal(capture.status, 'partial');
+  assert.equal(capture.reason, 'conversation_message_text_unavailable');
+  assert.deepEqual(capture.rawTurns, []);
+});
+
+const imageOnlyChildNodes = () => [{
+  nodeType: 1,
+  tagName: 'IMG',
+  childNodes: [],
+  hidden: false,
+  getAttribute(name) {
+    return name === 'alt' ? 'Changing image metadata is not transcript text' : null;
+  }
+}];
+
+const textlessConversation = (length) => Array.from({ length }, (_, index) => (
+  index % 2 === 0
+    ? { role: 'user', text: `Prompt ${index}` }
+    : { role: 'assistant', text: `Reply ${index}` }
+));
+
+test('chatgpt-controller: a fully served conversation with no transcript text anywhere reports compatibility drift', async () => {
+  const messages = textlessConversation(4);
+  const page = slidingConversationPage(messages, {
+    windowSize: messages.length,
+    initialStart: 0,
+    childNodesForMessage: imageOnlyChildNodes
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000, firstMessageWaitMs: 60, firstMessagePollMs: 10 });
+
+  assert.equal(capture.status, 'partial');
+  assert.equal(capture.reason, 'compatibility_drift');
+  assert.deepEqual(capture.rawTurns, []);
+});
+
+test('chatgpt-controller: assistant-first textless capture still reports compatibility drift', async () => {
+  const messages = Array.from({ length: 4 }, (_, index) => (
+    index % 2 === 0
+      ? { role: 'assistant', text: `Reply ${index}` }
+      : { role: 'user', text: `Prompt ${index}` }
+  ));
+  const page = slidingConversationPage(messages, {
+    windowSize: messages.length,
+    initialStart: 0,
+    childNodesForMessage: imageOnlyChildNodes
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000, firstMessageWaitMs: 60, firstMessagePollMs: 10 });
+
+  assert.equal(capture.status, 'partial');
+  assert.equal(capture.reason, 'compatibility_drift');
+  assert.equal(capture.evidence.topBoundary, true);
+  assert.equal(capture.evidence.bottomBoundary, true);
+  assert.equal(capture.evidence.orderedWindowStitching, false);
+  assert.deepEqual(capture.rawTurns, []);
+});
+
+test('chatgpt-controller: assistant-first missing text reports unavailable text before leading turn', async () => {
+  const messages = [
+    { role: 'assistant', text: 'First reply' },
+    { role: 'user', text: 'Image-only prompt' },
+    { role: 'assistant', text: 'Final reply' }
+  ];
+  const page = slidingConversationPage(messages, {
+    windowSize: messages.length,
+    initialStart: 0,
+    childNodesForMessage: (_message, index) => index === 1 ? imageOnlyChildNodes() : undefined
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'partial');
+  assert.equal(capture.reason, 'conversation_message_text_unavailable');
+  assert.equal(capture.evidence.topBoundary, true);
+  assert.equal(capture.evidence.bottomBoundary, true);
+  assert.equal(capture.evidence.orderedWindowStitching, true);
+  assert.deepEqual(capture.rawTurns.map(({ text }) => text), ['First reply', 'Final reply']);
+});
+
+for (const length of [2, 3]) {
+  test(`chatgpt-controller: a ${length}-message textless conversation stays unavailable text rather than drift`, async () => {
+    const messages = textlessConversation(length);
+    const page = slidingConversationPage(messages, {
+      windowSize: messages.length,
+      initialStart: 0,
+      childNodesForMessage: imageOnlyChildNodes
+    });
+    const controller = new ChatGPTController({ page, selectors: {} });
+
+    const capture = await controller.captureConversation({ maxCaptureBytes: 100_000, firstMessageWaitMs: 60, firstMessagePollMs: 10 });
+
+    assert.equal(capture.status, 'partial');
+    assert.equal(capture.reason, 'conversation_message_text_unavailable');
+    assert.deepEqual(capture.rawTurns, []);
+  });
+}
+
+test('chatgpt-controller: one surviving text turn keeps image-only turns out of compatibility drift', async () => {
+  const messages = textlessConversation(6);
+  const page = slidingConversationPage(messages, {
+    windowSize: messages.length,
+    initialStart: 0,
+    childNodesForMessage: (_message, index) => index === 0 ? undefined : imageOnlyChildNodes()
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'partial');
+  assert.equal(capture.reason, 'conversation_message_text_unavailable');
+  assert.deepEqual(capture.rawTurns.map(({ text }) => text), ['Prompt 0']);
+});
+
+test('chatgpt-controller: image-only input without provider positions remains compatibility drift', async () => {
+  const page = slidingConversationPage([
+    { role: 'user', text: 'Layout fallback must not become transcript evidence' }
+  ], {
+    windowSize: 1,
+    initialStart: 0,
+    providerOrdinals: false,
+    childNodesForMessage: () => [{
+      nodeType: 1,
+      tagName: 'IMG',
+      childNodes: [],
+      hidden: false,
+      getAttribute() { return null; }
+    }]
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000, firstMessageWaitMs: 60, firstMessagePollMs: 10 });
+
+  assert.equal(capture.status, 'partial');
+  assert.equal(capture.reason, 'compatibility_drift');
+  assert.equal(capture.evidence.orderedWindowStitching, false);
+});
+
+test('chatgpt-controller: empty mapped messages cannot hide duplicate or reordered provider structure', async (t) => {
+  const cases = [
+    ['duplicate provider id', (_message, index) => index === 1 || index === 2 ? 'duplicate-id' : `message-${index}`, (_message, index) => index + 1],
+    ['duplicate provider position', (_message, index) => `message-${index}`, (_message, index) => index === 2 ? 2 : index + 1],
+    ['duplicate provider id and position', (_message, index) => index === 1 || index === 2 ? 'duplicate-id' : `message-${index}`, (_message, index) => index === 2 ? 2 : index + 1],
+    ['reordered provider position', (_message, index) => `message-${index}`, (_message, index) => index === 1 ? 3 : index === 2 ? 2 : index + 1]
+  ];
+  for (const [name, providerIdForMessage, providerOrdinalForMessage] of cases) {
+    await t.test(name, async () => {
+      const page = slidingConversationPage([
+        { role: 'user', text: 'Opening prompt' },
+        { role: 'assistant', text: 'Image-only turn' },
+        { role: 'user', text: 'Follow-up prompt' },
+        { role: 'assistant', text: 'Final reply' }
+      ], {
+        windowSize: 4,
+        initialStart: 0,
+        providerIdForMessage,
+        providerOrdinalForMessage,
+        childNodesForMessage: (_message, index) => index === 1
+          ? [{ nodeType: 1, tagName: 'IMG', childNodes: [], hidden: false, getAttribute() { return null; } }]
+          : undefined
+      });
+      const controller = new ChatGPTController({ page, selectors: {} });
+
+      const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+      assert.equal(capture.status, 'partial');
+      assert.equal(capture.reason, 'compatibility_drift');
+    });
+  }
+});
+
+test('chatgpt-controller: an empty mapped position cannot hydrate under a different provider id', async () => {
+  let emptyTurnObservations = 0;
+  const page = slidingConversationPage([
+    { role: 'user', text: 'Opening prompt' },
+    { role: 'assistant', text: 'Hydrated visual reply' },
+    { role: 'user', text: 'Follow-up prompt' },
+    { role: 'assistant', text: 'Final reply' }
+  ], {
+    windowSize: 4,
+    initialStart: 0,
+    providerIdForMessage: (_message, index) => {
+      if (index !== 1) return `message-${index}`;
+      emptyTurnObservations += 1;
+      return emptyTurnObservations === 1 ? 'image-before-hydration' : 'image-after-hydration';
+    },
+    childNodesForMessage: (message, index) => index !== 1
+      ? undefined
+      : emptyTurnObservations === 0
+        ? [{ nodeType: 1, tagName: 'IMG', childNodes: [], hidden: false, getAttribute() { return null; } }]
+        : [{ nodeType: 3, nodeValue: message.text }]
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.ok(emptyTurnObservations > 1);
+  assert.equal(capture.status, 'partial');
+  assert.equal(capture.reason, 'compatibility_drift');
+});
+
+test('chatgpt-controller: empty mapped fingerprints clear only after exact identified hydration', async (t) => {
+  await t.test('exact hydration completes', async () => {
+    let imageObservations = 0;
+    const messages = [
+      { role: 'user', text: 'Opening prompt' },
+      { role: 'assistant', text: 'Hydrated visual reply' },
+      { role: 'user', text: 'Follow-up prompt' },
+      { role: 'assistant', text: 'Final reply' }
+    ];
+    const page = slidingConversationPage(messages, {
+      windowSize: 4,
+      initialStart: 0,
+      providerIdForMessage: (_message, index) => {
+        if (index === 1) imageObservations += 1;
+        return `message-${index}`;
+      },
+      childNodesForMessage: (message, index) => index !== 1
+        ? undefined
+        : imageObservations === 0
+          ? [{ nodeType: 1, tagName: 'IMG', childNodes: [], hidden: false, getAttribute() { return null; } }]
+          : [{ nodeType: 3, nodeValue: message.text }]
+    });
+    const controller = new ChatGPTController({ page, selectors: {} });
+
+    const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+    assert.equal(capture.status, 'complete');
+    assert.deepEqual(capture.rawTurns.map(({ text }) => text), messages.map(({ text }) => text));
+  });
+
+  await t.test('exact hydration completes after the empty position locks', async () => {
+    let imageObservations = 0;
+    const messages = [
+      { role: 'user', text: 'Opening prompt' },
+      { role: 'assistant', text: 'Late hydrated visual reply' },
+      { role: 'user', text: 'Follow-up prompt' },
+      { role: 'assistant', text: 'Final reply' }
+    ];
+    const page = slidingConversationPage(messages, {
+      windowSize: 4,
+      initialStart: 0,
+      providerIdForMessage: (_message, index) => {
+        if (index === 1) imageObservations += 1;
+        return `message-${index}`;
+      },
+      childNodesForMessage: (message, index) => index !== 1
+        ? undefined
+        : imageObservations <= 10
+          ? [{ nodeType: 1, tagName: 'IMG', childNodes: [], hidden: false, getAttribute() { return null; } }]
+          : [{ nodeType: 3, nodeValue: message.text }]
+    });
+    const controller = new ChatGPTController({ page, selectors: {} });
+
+    const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+    assert.ok(imageObservations > 10);
+    assert.equal(capture.status, 'complete');
+    assert.deepEqual(capture.rawTurns.map(({ text }) => text), messages.map(({ text }) => text));
+  });
+
+  await t.test('changed provider position remains drift', async () => {
+    let imageObservations = 0;
+    const page = slidingConversationPage([
+      { role: 'user', text: 'Opening prompt' },
+      { role: 'assistant', text: 'Hydrated visual reply' },
+      { role: 'user', text: 'Follow-up prompt' },
+      { role: 'assistant', text: 'Final reply' }
+    ], {
+      windowSize: 4,
+      initialStart: 0,
+      providerIdForMessage: (_message, index) => {
+        if (index === 1) imageObservations += 1;
+        return `message-${index}`;
+      },
+      providerOrdinalForMessage: (_message, index) => index === 1
+        ? imageObservations === 0 ? 2 : 3
+        : index === 0 ? 1 : index + 2,
+      childNodesForMessage: (message, index) => index !== 1
+        ? undefined
+        : imageObservations === 0
+          ? [{ nodeType: 1, tagName: 'IMG', childNodes: [], hidden: false, getAttribute() { return null; } }]
+          : [{ nodeType: 3, nodeValue: message.text }]
+    });
+    const controller = new ChatGPTController({ page, selectors: {} });
+
+    const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+    assert.equal(capture.status, 'partial');
+    assert.equal(capture.reason, 'compatibility_drift');
+  });
+
+  await t.test('identified unmount stays sticky partial', async () => {
+    let imageObservations = 0;
+    const page = slidingConversationPage([
+      { role: 'user', text: 'Opening prompt' },
+      { role: 'assistant', text: 'Image-only reply' },
+      { role: 'user', text: 'Follow-up prompt' },
+      { role: 'assistant', text: 'Final reply' }
+    ], {
+      windowSize: 4,
+      initialStart: 0,
+      providerIdForMessage: (_message, index) => {
+        if (index === 1) imageObservations += 1;
+        return `message-${index}`;
+      },
+      visibleIndicesForTop: () => imageObservations === 0 ? [0, 1, 2, 3] : [0, 2, 3],
+      childNodesForMessage: (_message, index) => index === 1
+        ? [{ nodeType: 1, tagName: 'IMG', childNodes: [], hidden: false, getAttribute() { return null; } }]
+        : undefined
+    });
+    const controller = new ChatGPTController({ page, selectors: {} });
+
+    const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+    assert.equal(capture.status, 'partial');
+    assert.equal(capture.reason, 'conversation_message_text_unavailable');
+    assert.equal(capture.rawTurns.some(({ providerMessageId }) => providerMessageId === 'message-1'), false);
+  });
+});
+
+test('chatgpt-controller: a newly reached compound part settles before its provider position locks', async () => {
+  const messages = Array.from({ length: 24 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `Settled compound-window turn ${index}`
+  }));
+  const sharedTurnOwner = {
+    getAttribute(name) {
+      return name === 'data-testid' ? 'conversation-turn-11' : null;
+    }
+  };
+  let compoundPartReads = 0;
+  const page = slidingConversationPage(messages, {
+    windowSize: 6,
+    rowHeight: 200,
+    clientHeight: 600,
+    initialStart: messages.length - 1,
+    providerOrdinalForMessage: (_message, index) => index <= 10 ? index + 1 : index,
+    turnOwnerForMessage: (_message, index) => index === 10 || index === 11 ? sharedTurnOwner : null,
+    visibleIndicesForTop: ({ scrollTop }) => {
+      const start = Math.min(messages.length - 1, Math.floor(scrollTop / 200));
+      const cluster = Array.from(
+        { length: Math.min(6, messages.length - start) },
+        (_, offset) => start + offset
+      );
+      return cluster.includes(10) || cluster.includes(11)
+        ? [...new Set([...cluster, 10, 11])].sort((left, right) => left - right)
+        : cluster;
+    },
+    textForMessage: (message, index) => {
+      if (index !== 11) return message.text;
+      compoundPartReads += 1;
+      return compoundPartReads <= 3 ? `Hydrating compound part ${compoundPartReads}` : message.text;
+    }
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'complete');
+  assert.equal(capture.rawTurns[11].text, messages[11].text);
+  assert.ok(compoundPartReads > 3);
+});
+
+test('chatgpt-controller: malformed provider turn ordinal variants fail closed', async (t) => {
+  const messages = Array.from({ length: 8 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `Ordinal contract turn ${index}`
+  }));
+  let changedReads = 0;
+  const cases = [
+    ['malformed', (_message, index) => index === 2 ? 'bad' : index + 1],
+    ['zero', (_message, index) => index === 2 ? 0 : index + 1],
+    ['duplicate', (_message, index) => index === 2 ? 2 : index + 1],
+    ['reordered', (_message, index) => index === 2 ? 4 : index === 3 ? 3 : index + 1],
+    ['partially-missing', (_message, index) => index === 2 ? null : index + 1],
+    ['changed', (_message, index) => index === 3 && changedReads++ > 1 ? 5 : index + 1]
+  ];
+
+  for (const [name, providerOrdinalForMessage] of cases) {
+    await t.test(name, async () => {
+      const page = slidingConversationPage(messages, {
+        initialStart: 4,
+        providerOrdinalForMessage
+      });
+      const controller = new ChatGPTController({ page, selectors: {} });
+
+      const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+      assert.equal(capture.status, 'partial');
+      assert.equal(capture.reason, 'compatibility_drift');
+      assert.equal(capture.evidence.orderedWindowStitching, false);
+    });
+  }
+});
+
+test('chatgpt-controller: captureConversation rejects a message owned by a hidden provider turn', async () => {
+  const hiddenOwner = {
+    isConnected: true,
+    hidden: false,
+    getAttribute(name) {
+      if (name === 'data-testid') return 'conversation-turn-3';
+      if (name === 'aria-hidden') return 'true';
+      return null;
+    },
+    hasAttribute() {
+      return false;
+    },
+    closest(selector) {
+      return selector === '[aria-hidden="true"], [inert]' ? this : null;
+    },
+    getBoundingClientRect() {
+      return { top: 80, bottom: 160, width: 640, height: 80 };
+    }
+  };
+  const messages = Array.from({ length: 6 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `Hidden owner turn ${index}`
+  }));
+  const page = slidingConversationPage(messages, {
+    windowSize: messages.length,
+    initialStart: 0,
+    turnOwnerForMessage: (_message, index) => index === 2 ? hiddenOwner : null
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'partial');
+  assert.equal(capture.reason, 'compatibility_drift');
+  assert.equal(capture.rawTurns.length, 0);
+});
+
+test('chatgpt-controller: captureConversation rejects a provider turn without a rendered client rectangle', async () => {
+  const cssHiddenOwner = {
+    isConnected: true,
+    hidden: false,
+    getAttribute(name) {
+      return name === 'data-testid' ? 'conversation-turn-3' : null;
+    },
+    hasAttribute() {
+      return false;
+    },
+    closest() {
+      return null;
+    },
+    getClientRects() {
+      return [];
+    },
+    getBoundingClientRect() {
+      return { top: 0, bottom: 0, width: 0, height: 0 };
+    }
+  };
+  const messages = Array.from({ length: 6 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `CSS hidden owner turn ${index}`
+  }));
+  const page = slidingConversationPage(messages, {
+    windowSize: messages.length,
+    initialStart: 0,
+    turnOwnerForMessage: (_message, index) => index === 2 ? cssHiddenOwner : null
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'partial');
+  assert.equal(capture.reason, 'compatibility_drift');
+  assert.equal(capture.rawTurns.length, 0);
+});
+
+test('chatgpt-controller: captureConversation rejects a transparent provider turn', async () => {
+  const transparentOwner = {
+    isConnected: true,
+    hidden: false,
+    getAttribute(name) {
+      return name === 'data-testid' ? 'conversation-turn-3' : null;
+    },
+    hasAttribute() {
+      return false;
+    },
+    closest() {
+      return null;
+    },
+    getClientRects() {
+      return [{ top: 80, bottom: 160, width: 640, height: 80 }];
+    },
+    getBoundingClientRect() {
+      return { top: 80, bottom: 160, width: 640, height: 80 };
+    }
+  };
+  const messages = Array.from({ length: 6 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `Transparent owner turn ${index}`
+  }));
+  const page = slidingConversationPage(messages, {
+    windowSize: messages.length,
+    initialStart: 0,
+    turnOwnerForMessage: (_message, index) => index === 2 ? transparentOwner : null,
+    computedStyleForNode: (node) => node === transparentOwner ? { opacity: '0' } : {}
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'partial');
+  assert.equal(capture.reason, 'compatibility_drift');
+  assert.equal(capture.rawTurns.length, 0);
+});
+
+test('chatgpt-controller: a reordered discovery-only initial window does not poison later exact capture', async () => {
+  const messages = Array.from({ length: 8 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `Initial order turn ${index}`
+  }));
+  let ordinalReads = 0;
+  const page = slidingConversationPage(messages, {
+    initialStart: 4,
+    providerOrdinalForMessage: (_message, index) => {
+      ordinalReads += 1;
+      if (ordinalReads <= 4 && index === 5) return 7;
+      if (ordinalReads <= 4 && index === 6) return 6;
+      return index + 1;
+    }
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'complete');
+  assert.deepEqual(capture.rawTurns.map(({ providerMessageId }) => providerMessageId),
+    messages.map((_, index) => `sliding-${index}`));
+  assert.equal(capture.evidence.orderedWindowStitching, true);
+});
+
+test('chatgpt-controller: captureConversation rejects a reordered provider-id subset', async () => {
+  const messages = Array.from({ length: 8 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `Reordered subset turn ${index}`
+  }));
+  const page = slidingConversationPage(messages, {
+    windowSize: 4,
+    rowHeight: 80,
+    clientHeight: 240,
+    initialStart: 5,
+    visibleIndicesForTop: ({ scrollTop }) => scrollTop < 200 ? [6, 4, 7] : [4, 5, 6, 7]
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'partial');
+  assert.equal(capture.reason, 'compatibility_drift');
+  assert.equal(capture.evidence.orderedWindowStitching, false);
+});
+
+test('chatgpt-controller: captureConversation settles one top-boundary text hydration before publication', async () => {
+  const partialText = 'Hydrating first turn';
+  const finalText = 'Stable first turn';
+  let firstTurnReads = 0;
+  const messages = [
+    { role: 'user', text: finalText },
+    { role: 'assistant', text: 'Stable reply' }
+  ];
+  const page = slidingConversationPage(messages, {
+    windowSize: 2,
+    rowHeight: 300,
+    clientHeight: 240,
+    initialStart: 0,
+    textForMessage: (message, index) => {
+      if (index !== 0) return message.text;
+      firstTurnReads += 1;
+      return firstTurnReads <= 8 ? partialText : finalText;
+    }
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'complete');
+  assert.deepEqual(capture.rawTurns[0], {
+    ordinal: 0,
+    providerMessageId: 'sliding-0',
+    role: 'user',
+    text: finalText
+  });
+  assert.ok(firstTurnReads > 8);
+});
+
+test('chatgpt-controller: captureConversation rejects a provider id whose content changes across a seam', async () => {
+  const messages = Array.from({ length: 8 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `Stable ${index}`
+  }));
+  const page = slidingConversationPage(messages, {
+    textForMessage: (message, index, visibleStart) => index === 3 && visibleStart >= 3 ? 'Changed mid-capture' : message.text
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'partial');
+  assert.equal(capture.reason, 'compatibility_drift');
+});
+
+test('chatgpt-controller: captureConversation refuses to bind turns across a route identity change', async () => {
+  const page = virtualizedConversationPage([
+    { role: 'user', text: 'Prompt' },
+    { role: 'assistant', text: 'Reply' }
+  ]);
+  let reads = 0;
+  page.getUrl = async () => reads++ === 0
+    ? 'https://chatgpt.com/c/before-thread'
+    : 'https://chatgpt.com/c/after-thread';
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 10_000 });
+
+  assert.equal(capture.status, 'partial');
+  assert.equal(capture.reason, 'compatibility_drift');
+  assert.equal(capture.conversationUrl, null);
+});
+
+test('chatgpt-controller: captureConversation refuses an observed A-to-B-to-A route transition', async () => {
+  const routeA = 'https://chatgpt.com/c/route-a';
+  const routeB = 'https://chatgpt.com/c/route-b';
+  const page = virtualizedConversationPage([
+    { role: 'user', text: 'Prompt' },
+    { role: 'assistant', text: 'Reply' }
+  ]);
+  const evaluatedSources = [];
+  const evaluate = page.evaluate.bind(page);
+  let observeRoute = null;
+  page.getUrl = async () => routeA;
+  page.beginNavigationGuard = async (matchesUrl) => {
+    let stable = matchesUrl(routeA);
+    observeRoute = (url) => {
+      if (!matchesUrl(url)) stable = false;
+    };
+    return {
+      isStable: () => stable,
+      dispose() {}
+    };
+  };
+  page.evaluate = async (js) => {
+    evaluatedSources.push(js);
+    if (js.includes('const cap =')) {
+      observeRoute?.(routeB);
+      observeRoute?.(routeA);
+    }
+    return await evaluate(js);
+  };
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 10_000 });
+
+  assert.equal(capture.status, 'partial');
+  assert.equal(capture.reason, 'compatibility_drift');
+  assert.equal(capture.conversationUrl, null);
+  assert.equal(evaluatedSources.some((source) => source.includes('route-a')), false);
+  assert.equal(evaluatedSources.some((source) => source.includes('route-b')), false);
+});
+
+test('chatgpt-controller: captureConversation preserves repeated id-less turns observed in one ordered window', async () => {
+  const page = virtualizedConversationPage([
+    { role: 'user', text: 'Prompt' },
+    { role: 'assistant', text: 'Repeated' },
+    { role: 'assistant', text: 'Repeated' }
+  ], { providerIds: false });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 10_000 });
+
+  assert.equal(capture.status, 'complete');
+  assert.equal(capture.rawTurns.length, 3);
+  assert.equal(capture.rawTurns[1].text, capture.rawTurns[2].text);
+  assert.equal(capture.rawTurns[1].providerMessageId, null);
+});
+
+test('chatgpt-controller: provider turn ordinals preserve repeated id-less exchanges across remounted windows', async () => {
+  const messages = Array.from({ length: 12 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: index >= 8 ? `Repeated exchange ${index % 2}` : `Distinct ${index}`
+  }));
+  const page = slidingConversationPage(messages, {
+    initialStart: 6,
+    providerIds: false
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'complete');
+  assert.equal(capture.rawTurns.length, messages.length);
+  assert.deepEqual(capture.rawTurns.map(({ providerMessageId }) => providerMessageId),
+    Array(messages.length).fill(null));
+  assert.deepEqual(capture.rawTurns.slice(8).map(({ text }) => text),
+    ['Repeated exchange 0', 'Repeated exchange 1', 'Repeated exchange 0', 'Repeated exchange 1']);
+});
+
+test('chatgpt-controller: captureConversation fails closed when repeated id-less turns make a seam ambiguous', async () => {
+  const page = virtualizedConversationPage([
+    { role: 'user', text: 'Same' },
+    { role: 'user', text: 'Same' },
+    { role: 'user', text: 'Same' }
+  ], { initialStart: 1, loadDelayMs: 400, providerIds: false, providerOrdinals: false });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 10_000 });
+
+  assert.equal(capture.status, 'partial');
+  assert.equal(capture.reason, 'ambiguous_message_overlap');
+  assert.equal(capture.evidence.orderedWindowStitching, false);
+});
+
+test('chatgpt-controller: captureConversation enforces the byte boundary before publication', async () => {
+  const page = virtualizedConversationPage([{ role: 'user', text: '😀'.repeat(100) }]);
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 32 });
+
+  assert.equal(capture.status, 'partial');
+  assert.equal(capture.reason, 'max_capture_bytes');
+  assert.equal(capture.rawTurns.length, 0);
+  assert.equal(capture.evidence.byteCount, 0);
+});
+
+test('chatgpt-controller: review regression does not prove a narrowly served provider ordinal absent', async () => {
+  const sampledTops = [];
+  const animationFramesByTop = new Map();
+  const messages = Array.from({ length: 8 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `Narrow ordinal turn ${index}`
+  }));
+  const page = slidingConversationPage(messages, {
+    windowSize: 4,
+    rowHeight: 80,
+    clientHeight: 240,
+    initialStart: 5,
+    visibleIndicesForTop: ({ scrollTop }) => {
+      sampledTops.push(scrollTop);
+      if (scrollTop <= 1) return [0, 1, 3, 4];
+      if (scrollTop >= 31 && scrollTop <= 33) return [1, 2, 3, 4];
+      if (scrollTop < 320) return [3, 4, 5, 6];
+      return [4, 5, 6, 7];
+    },
+    rectangleForMessage: ({ offset, rowHeight }) => ({
+      top: offset * rowHeight,
+      bottom: (offset + 1) * rowHeight,
+      width: 640,
+      height: rowHeight
+    }),
+    onAnimationFrame: ({ scrollTop }) => {
+      animationFramesByTop.set(scrollTop, (animationFramesByTop.get(scrollTop) || 0) + 1);
+    }
+  });
+  const servedOrdinals = await page.evaluate(`(() => {
+    const scroller = document.querySelector('main');
+    const initialScrollTop = scroller.scrollTop;
+    scroller.scrollTop = 32;
+    const ordinals = Array.from(document.querySelectorAll('[data-message-author-role]'))
+      .map((node) => node.closest('[data-testid^="conversation-turn-"]')?.getAttribute('data-testid'));
+    scroller.scrollTop = initialScrollTop;
+    return ordinals;
+  })()`);
+  assert.ok(servedOrdinals.includes('conversation-turn-3'));
+  sampledTops.length = 0;
+
+  const controller = new ChatGPTController({ page, selectors: {} });
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'complete');
+  assert.deepEqual(capture.rawTurns.map(({ providerMessageId }) => providerMessageId),
+    messages.map((_, index) => `sliding-${index}`));
+  assert.equal(sampledTops.some((top) => top >= 31 && top <= 33), true);
+  assert.ok(
+    (animationFramesByTop.get(31) || 0) >= 4,
+    'a provider turn first mounted at a narrow gap pixel still receives stability observations'
+  );
+});
+
+test('chatgpt-controller: review regression waits for a second-frame narrow provider turn mount', async () => {
+  const animationFramesByTop = new Map();
+  const messages = Array.from({ length: 8 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `Delayed narrow ordinal turn ${index}`
+  }));
+  const page = slidingConversationPage(messages, {
+    windowSize: 4,
+    rowHeight: 80,
+    clientHeight: 240,
+    initialStart: 5,
+    visibleIndicesForTop: ({ scrollTop }) => {
+      if (scrollTop <= 1) return [0, 1, 3, 4];
+      if (
+        scrollTop >= 31 &&
+        scrollTop <= 33 &&
+        (animationFramesByTop.get(scrollTop) || 0) >= 2
+      ) return [1, 2, 3, 4];
+      if (scrollTop < 320) return [3, 4, 5, 6];
+      return [4, 5, 6, 7];
+    },
+    rectangleForMessage: ({ offset, rowHeight }) => ({
+      top: offset * rowHeight,
+      bottom: (offset + 1) * rowHeight,
+      width: 640,
+      height: rowHeight
+    }),
+    onAnimationFrame: ({ scrollTop }) => {
+      animationFramesByTop.set(scrollTop, (animationFramesByTop.get(scrollTop) || 0) + 1);
+    }
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'complete');
+  assert.deepEqual(capture.rawTurns.map(({ providerMessageId }) => providerMessageId),
+    messages.map((_, index) => `sliding-${index}`));
+  assert.ok((animationFramesByTop.get(31) || 0) >= 4);
+});
+
+test('chatgpt-controller: review regression samples the exact inclusive upper gap-scan edge', async () => {
+  const sampledTops = [];
+  const messages = Array.from({ length: 8 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `Upper-edge ordinal turn ${index}`
+  }));
+  const page = slidingConversationPage(messages, {
+    windowSize: 4,
+    rowHeight: 80,
+    clientHeight: 240,
+    initialStart: 5,
+    visibleIndicesForTop: ({ scrollTop }) => {
+      sampledTops.push(scrollTop);
+      if (scrollTop <= 1) return [0, 1, 3, 4];
+      if (scrollTop === 159) return [1, 2, 3, 4];
+      if (scrollTop < 320) return [3, 4, 5, 6];
+      return [4, 5, 6, 7];
+    },
+    rectangleForMessage: ({ offset, rowHeight }) => ({
+      top: offset * rowHeight,
+      bottom: (offset + 1) * rowHeight,
+      width: 640,
+      height: rowHeight
+    })
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'complete');
+  assert.deepEqual(capture.rawTurns.map(({ providerMessageId }) => providerMessageId),
+    messages.map((_, index) => `sliding-${index}`));
+  assert.equal(sampledTops.includes(159), true);
+});
+
+test('chatgpt-controller: review regression retries an anchored gap pixel without skipping its served turn', async () => {
+  let requestedGapPixel = 0;
+  const messages = Array.from({ length: 8 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `Anchored gap turn ${index}`
+  }));
+  const page = slidingConversationPage(messages, {
+    windowSize: 4,
+    rowHeight: 80,
+    clientHeight: 240,
+    initialStart: 5,
+    scrollTopForRequest: ({ requested }) => {
+      if (requested !== 32) return requested;
+      requestedGapPixel += 1;
+      return requestedGapPixel === 1 ? 33 : 32;
+    },
+    visibleIndicesForTop: ({ scrollTop }) => {
+      if (scrollTop <= 1) return [0, 1, 3, 4];
+      if (scrollTop === 32) return [1, 2, 3, 4];
+      if (scrollTop < 320) return [3, 4, 5, 6];
+      return [4, 5, 6, 7];
+    },
+    rectangleForMessage: ({ offset, rowHeight }) => ({
+      top: offset * rowHeight,
+      bottom: (offset + 1) * rowHeight,
+      width: 640,
+      height: rowHeight
+    })
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.deepEqual(capture.rawTurns.map(({ providerMessageId }) => providerMessageId),
+    messages.map((_, index) => `sliding-${index}`));
+  assert.equal(capture.status, 'complete');
+  assert.ok(requestedGapPixel >= 2);
+});
+
+test('chatgpt-controller: review regression lets a bounded gap pixel outlast six scroll-anchor nudges', async () => {
+  let framesAtGapPixel = 0;
+  let nudgeCount = 0;
+  const messages = Array.from({ length: 8 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `Repeatedly anchored gap turn ${index}`
+  }));
+  const page = slidingConversationPage(messages, {
+    windowSize: 4,
+    rowHeight: 80,
+    clientHeight: 240,
+    initialStart: 5,
+    scrollTopForRequest: ({ requested }) => {
+      if (requested === 32) framesAtGapPixel = 0;
+      return requested;
+    },
+    visibleIndicesForTop: ({ scrollTop }) => {
+      if (scrollTop <= 1) return [0, 1, 3, 4];
+      if (scrollTop === 32) return [1, 2, 3, 4];
+      if (scrollTop < 320) return [3, 4, 5, 6];
+      return [4, 5, 6, 7];
+    },
+    rectangleForMessage: ({ offset, rowHeight }) => ({
+      top: offset * rowHeight,
+      bottom: (offset + 1) * rowHeight,
+      width: 640,
+      height: rowHeight
+    }),
+    onAnimationFrame: () => {},
+    scrollTopAfterAnimationFrame: ({ scrollTop }) => {
+      if (scrollTop !== 32) return scrollTop;
+      framesAtGapPixel += 1;
+      if (framesAtGapPixel >= 2 && nudgeCount < 8) {
+        nudgeCount += 1;
+        return 33;
+      }
+      return scrollTop;
+    }
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'complete');
+  assert.deepEqual(capture.rawTurns.map(({ providerMessageId }) => providerMessageId),
+    messages.map((_, index) => `sliding-${index}`));
+  assert.equal(nudgeCount, 8);
+});
+
+test('chatgpt-controller: review regression fails closed when a gap pixel never settles', async () => {
+  let requestedGapPixel = 0;
+  const messages = Array.from({ length: 8 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `Unsettled gap turn ${index}`
+  }));
+  const page = slidingConversationPage(messages, {
+    windowSize: 4,
+    rowHeight: 80,
+    clientHeight: 240,
+    initialStart: 5,
+    scrollTopForRequest: ({ requested }) => {
+      if (requested !== 32) return requested;
+      requestedGapPixel += 1;
+      return 33;
+    },
+    visibleIndicesForTop: ({ scrollTop }) => {
+      if (scrollTop <= 1) return [0, 1, 3, 4];
+      if (scrollTop === 32) return [1, 2, 3, 4];
+      if (scrollTop < 320) return [3, 4, 5, 6];
+      return [4, 5, 6, 7];
+    },
+    rectangleForMessage: ({ offset, rowHeight }) => ({
+      top: offset * rowHeight,
+      bottom: (offset + 1) * rowHeight,
+      width: 640,
+      height: rowHeight
+    })
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'partial');
+  assert.equal(capture.reason, 'ambiguous_message_overlap');
+  assert.ok(requestedGapPixel >= 2 && requestedGapPixel <= 8);
+});
+
+test('chatgpt-controller: review regression keeps gap-proof samples outside the navigation pass budget', async () => {
+  const messages = Array.from({ length: 8 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `Bounded gap proof turn ${index}`
+  }));
+  const page = slidingConversationPage(messages, {
+    windowSize: 5,
+    rowHeight: 1_000,
+    clientHeight: 4_000,
+    initialStart: 5,
+    visibleIndicesForTop: ({ scrollTop }) => scrollTop < 4_000
+      ? [0, 1, 3, 4]
+      : [3, 4, 5, 6, 7],
+    rectangleForMessage: () => ({
+      top: 0,
+      bottom: 5_000,
+      width: 640,
+      height: 5_000
+    })
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'complete');
+  assert.equal(capture.rawTurns.some(({ providerMessageId }) => providerMessageId === 'sliding-2'), false);
+  assert.ok(capture.evidence.scrollPasses > 4_000);
+});
+
+test('chatgpt-controller: six long-thread gap proofs stay inside a 60 Hz capture deadline', async () => {
+  const skippedBeforeIndices = new Set([30, 65, 100, 135, 170, 205]);
+  const providerOrdinals = [];
+  let providerOrdinal = 0;
+  const messages = Array.from({ length: 240 }, (_, index) => {
+    providerOrdinal += skippedBeforeIndices.has(index) ? 2 : 1;
+    providerOrdinals.push(providerOrdinal);
+    return {
+      role: index % 2 === 0 ? 'user' : 'assistant',
+      text: `Long sparse turn ${index}`
+    };
+  });
+  let virtualNow = 0;
+  const page = slidingConversationPage(messages, {
+    windowSize: 16,
+    rowHeight: 100,
+    clientHeight: 1_311,
+    initialStart: 224,
+    providerOrdinalForMessage: (_message, index) => providerOrdinals[index],
+    rectangleForMessage: ({ offset, rowHeight }) => ({
+      top: offset * rowHeight,
+      bottom: (offset + 1) * rowHeight,
+      width: 640,
+      height: rowHeight
+    }),
+    onAnimationFrame: () => {
+      virtualNow += 1_000 / 60;
+    },
+    performanceNow: () => virtualNow
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 1_000_000 });
+
+  assert.deepEqual(
+    { status: capture.status, reason: capture.reason || null },
+    { status: 'complete', reason: null }
+  );
+  assert.equal(capture.rawTurns.length, messages.length);
+  assert.ok(
+    capture.evidence.scrollPasses > 6_000 && capture.evidence.scrollPasses < 10_000,
+    `unexpected exact gap-scan count ${capture.evidence.scrollPasses}`
+  );
+  assert.ok(
+    virtualNow > 200_000 && virtualNow < 300_000,
+    `virtual capture fell outside its 60 Hz proof window at ${virtualNow}ms`
+  );
+});
+
+test('chatgpt-controller: review regression rejects an offscreen retained node as provider-gap endpoint evidence', async () => {
+  const messages = Array.from({ length: 8 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `Retained endpoint turn ${index}`
+  }));
+  const page = slidingConversationPage(messages, {
+    windowSize: 5,
+    rowHeight: 80,
+    clientHeight: 240,
+    initialStart: 5,
+    visibleIndicesForTop: ({ scrollTop }) => scrollTop < 320
+      ? [0, 1, 3, 4]
+      : [3, 4, 5, 6, 7],
+    rectangleForMessage: ({ index, offset, rowHeight }) => {
+      if (index === 1) return { top: -1_000, bottom: -920, width: 640, height: 80 };
+      if (index === 3) return { top: 100, bottom: 180, width: 640, height: 80 };
+      return {
+        top: offset * rowHeight,
+        bottom: (offset + 1) * rowHeight,
+        width: 640,
+        height: rowHeight
+      };
+    }
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'partial');
+  assert.equal(capture.reason, 'ambiguous_message_overlap');
+});
+
+test('chatgpt-controller: review regression settles every new provider position through a fourth-read newline change', async () => {
+  const observationReads = Array(10).fill(0);
+  const finalTexts = Array.from({ length: observationReads.length }, (_, index) =>
+    `Settled virtual turn ${index}\nwith interior newline`);
+  const messages = finalTexts.map((text, index) => ({
+    get role() {
+      observationReads[index] += 1;
+      return index % 2 === 0 ? 'user' : 'assistant';
+    },
+    text
+  }));
+  const page = slidingConversationPage(messages, {
+    windowSize: 1,
+    rowHeight: 800,
+    clientHeight: 600,
+    initialStart: messages.length - 1,
+    textForMessage: (message, index) => observationReads[index] < 3
+      ? `Settled virtual turn ${index} with interior newline`
+      : message.text,
+    rectangleForMessage: ({ index, scrollTop }) => {
+      const top = (index * 800) - scrollTop;
+      return { top, bottom: top + 120, width: 640, height: 120 };
+    }
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.ok(
+    capture.status === 'partial' ||
+      (
+        capture.rawTurns.every((turn, index) => turn.text === finalTexts[index]) &&
+        observationReads.every((count) => count >= 7)
+      ),
+    'a complete capture must include the fourth-read change and observe that value four identical times'
+  );
+});
+
+test('chatgpt-controller: review regression never discards the terminal provider-stability observation', async () => {
+  let casesThatServedFinalText = 0;
+  for (let changeAfterReads = 0; changeAfterReads <= 10; changeAfterReads += 1) {
+    const observationReads = Array(5).fill(0);
+    const finalTexts = Array.from({ length: observationReads.length }, (_, index) =>
+      `Terminal observation ${index}\nwith final newline`);
+    const staleText = 'Terminal observation 2 with final newline';
+    let servedFinalText = false;
+    const messages = finalTexts.map((text, index) => ({
+      get role() {
+        observationReads[index] += 1;
+        return index % 2 === 0 ? 'user' : 'assistant';
+      },
+      text
+    }));
+    const page = slidingConversationPage(messages, {
+      windowSize: 1,
+      rowHeight: 800,
+      clientHeight: 600,
+      initialStart: messages.length - 1,
+      lazyTextForMessage: true,
+      textForMessage: (message, index) => {
+        if (index !== 2 || observationReads[index] < changeAfterReads) return index === 2 ? staleText : message.text;
+        servedFinalText = true;
+        return message.text;
+      },
+      rectangleForMessage: ({ index, scrollTop }) => {
+        const top = (index * 800) - scrollTop;
+        return { top, bottom: top + 120, width: 640, height: 120 };
+      }
+    });
+    const controller = new ChatGPTController({ page, selectors: {} });
+
+    const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+    if (!servedFinalText) continue;
+    casesThatServedFinalText += 1;
+    assert.ok(
+      capture.status === 'partial' || capture.rawTurns[2]?.text === finalTexts[2],
+      `a complete capture discarded an observed provider change at threshold ${changeAfterReads}`
+    );
+  }
+  assert.ok(casesThatServedFinalText > 0);
+});
+
+test('chatgpt-controller: review regression derives stable text from semantic DOM instead of volatile layout text', async () => {
+  let layoutReads = 0;
+  const messages = Array.from({ length: 6 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `Layout-only fallback ${index}`
+  }));
+  const textNode = (value) => ({ nodeType: 3, nodeValue: value });
+  const element = (tagName, childNodes, attributes = {}) => ({
+    nodeType: 1,
+    tagName,
+    childNodes,
+    hidden: false,
+    getAttribute(name) {
+      return attributes[name] || null;
+    }
+  });
+  const expected = messages.map((_, index) => `Stable line ${index}\nStable detail ${index}`);
+  const page = slidingConversationPage(messages, {
+    initialStart: messages.length - 1,
+    textForMessage: (_message, index) => {
+      layoutReads += 1;
+      return layoutReads % 2 === 0
+        ? `Stable line ${index}Stable detail ${index}`
+        : `Stable line ${index}\nStable detail ${index}`;
+    },
+    childNodesForMessage: (_message, index) => [
+      element('DIV', [
+        element('P', [textNode(`Stable line ${index}`)]),
+        element('P', [textNode(`Stable detail ${index}`)]),
+        element('BUTTON', [textNode('Volatile control')]),
+        element('SPAN', [textNode('Hidden duplicate')], { 'aria-hidden': 'true' })
+      ])
+    ]
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const captures = [];
+  for (let index = 0; index < 3; index += 1) {
+    captures.push(await controller.captureConversation({ maxCaptureBytes: 100_000 }));
+  }
+
+  assert.deepEqual(captures.map(({ status }) => status), ['complete', 'complete', 'complete']);
+  assert.deepEqual(captures[0].rawTurns.map(({ text }) => text), expected);
+  assert.equal(new Set(captures.map((capture) => normalizeLiveCapture(capture).contentHash)).size, 1);
+  assert.ok(layoutReads > 6);
+});
+
+test('chatgpt-controller: review regression excludes lazy image alt metadata from transcript text', async () => {
+  const messages = Array.from({ length: 8 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `Stable visual turn ${index}`
+  }));
+  const textNode = (value) => ({ nodeType: 3, nodeValue: value });
+  const element = (tagName, childNodes, attributes = {}) => ({
+    nodeType: 1,
+    tagName,
+    childNodes,
+    hidden: false,
+    getAttribute(name) {
+      return attributes[name] || null;
+    }
+  });
+  const page = slidingConversationPage(messages, {
+    childNodesForMessage: (message, index, visibleStart) => [
+      element('P', [textNode(message.text)]),
+      ...(index === 3
+        ? [element('IMG', [], {
+            alt: visibleStart >= 3 ? 'Late virtualized image metadata' : 'Early image metadata'
+          })]
+        : [])
+    ]
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'complete');
+  assert.deepEqual(capture.rawTurns.map(({ text }) => text), messages.map(({ text }) => text));
+});
+
+test('chatgpt-controller: review regression excludes CSS-hidden transcript descendants', async () => {
+  const textNode = (value) => ({ nodeType: 3, nodeValue: value });
+  const element = (tagName, childNodes, { cssHidden = false } = {}) => ({
+    nodeType: 1,
+    tagName,
+    childNodes,
+    cssHidden,
+    hidden: false,
+    getAttribute() { return null; }
+  });
+  const page = slidingConversationPage([
+    { role: 'user', text: 'Layout fallback prompt' },
+    { role: 'assistant', text: 'Layout fallback reply' }
+  ], {
+    windowSize: 2,
+    initialStart: 0,
+    childNodesForMessage: (_message, index) => index === 0
+      ? [
+          element('DIV', [
+            element('P', [textNode('Visible prompt')]),
+            element('SPAN', [textNode('CSS hidden duplicate')], { cssHidden: true })
+          ])
+        ]
+      : [element('P', [textNode('Visible reply')])],
+    computedStyleForNode: (node) => node?.cssHidden
+      ? { display: 'none', visibility: 'visible' }
+      : { display: 'block', visibility: 'visible' }
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'complete');
+  assert.deepEqual(capture.rawTurns.map(({ text }) => text), ['Visible prompt', 'Visible reply']);
+});
+
+test('chatgpt-controller: an id-less empty compound part stays partial after it transiently unmounts', async () => {
+  let trailingPartObservations = 0;
+  const sharedTurnOwner = {
+    getAttribute(name) {
+      return name === 'data-testid' ? 'conversation-turn-2' : null;
+    }
+  };
+  const messages = [
+    { role: 'user', text: 'Opening prompt' },
+    { role: 'assistant', text: '' },
+    {
+      get role() {
+        trailingPartObservations += 1;
+        return 'assistant';
+      },
+      text: 'Only populated part of the shared turn'
+    },
+    { role: 'user', text: 'Follow-up prompt' },
+    { role: 'assistant', text: 'Final reply' }
+  ];
+  const page = slidingConversationPage(messages, {
+    windowSize: messages.length,
+    rowHeight: 80,
+    clientHeight: 240,
+    initialStart: 0,
+    providerIds: false,
+    providerOrdinalForMessage: (_message, index) => index <= 1 ? index + 1 : index,
+    turnOwnerForMessage: (_message, index) => index === 1 || index === 2 ? sharedTurnOwner : null,
+    visibleIndicesForTop: () => trailingPartObservations === 0
+      ? [0, 1, 2, 3, 4]
+      : [0, 2, 3, 4]
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.ok(trailingPartObservations > 1, 'the populated part must be observed before and after the leading part unmounts');
+  assert.equal(capture.status, 'partial');
+  assert.equal(capture.reason, 'conversation_message_text_unavailable');
+  assert.equal(capture.evidence.orderedWindowStitching, true);
+  assert.deepEqual(capture.rawTurns.map(({ providerMessageId, role, text }) => ({ providerMessageId, role, text })), [
+    { providerMessageId: null, role: 'user', text: 'Opening prompt' },
+    { providerMessageId: null, role: 'assistant', text: 'Only populated part of the shared turn' },
+    { providerMessageId: null, role: 'user', text: 'Follow-up prompt' },
+    { providerMessageId: null, role: 'assistant', text: 'Final reply' }
+  ]);
+});
+
+test('chatgpt-controller: expanding a prompt cannot erase an unread assistant part', async () => {
+  let expanded = false;
+  const toggle = {
+    get textContent() { return expanded ? 'Show less' : 'Show more'; },
+    getAttribute(name) { return name === 'aria-expanded' ? String(expanded) : null; },
+    click() { expanded = true; }
+  };
+  const sharedTurnOwner = {
+    getAttribute(name) { return name === 'data-testid' ? 'conversation-turn-2' : null; }
+  };
+  const messages = [
+    { role: 'user', text: 'Opening prompt' },
+    { role: 'assistant', text: '' },
+    { role: 'assistant', text: 'Populated part of the shared turn' },
+    { role: 'user', text: 'Follow-up prompt' },
+    { role: 'assistant', text: 'Final reply' }
+  ];
+  const page = slidingConversationPage(messages, {
+    windowSize: messages.length,
+    initialStart: 0,
+    providerIds: false,
+    providerOrdinalForMessage: (_message, index) => index <= 1 ? index + 1 : index,
+    turnOwnerForMessage: (_message, index) => index === 1 || index === 2 ? sharedTurnOwner : null,
+    visibleIndicesForTop: () => expanded ? [0, 2, 3, 4] : [0, 1, 2, 3, 4],
+    buttonsForMessage: (_message, index) => index === 0 ? [toggle] : []
+  });
+  const capture = await new ChatGPTController({ page, selectors: {} }).captureConversation({ maxCaptureBytes: 100_000 });
+  assert.equal(expanded, true);
+  assert.equal(capture.status, 'partial');
+  assert.equal(capture.reason, 'conversation_message_text_unavailable');
+});
+
+test('chatgpt-controller: review regression reconciles a provider-identified leading compound part before lock', async () => {
+  let windowReads = 0;
+  const sharedTurnOwner = {
+    getAttribute(name) {
+      return name === 'data-testid' ? 'conversation-turn-2' : null;
+    }
+  };
+  const messages = [
+    { role: 'user', text: 'Opening prompt' },
+    { role: 'assistant', text: 'Leading compound part' },
+    { role: 'assistant', text: 'Trailing compound part' },
+    { role: 'user', text: 'Follow-up prompt' },
+    { role: 'assistant', text: 'Final reply' }
+  ];
+  const page = slidingConversationPage(messages, {
+    windowSize: messages.length,
+    rowHeight: 80,
+    clientHeight: 240,
+    initialStart: 0,
+    providerOrdinalForMessage: (_message, index) => index <= 1 ? index + 1 : index,
+    turnOwnerForMessage: (_message, index) => index === 1 || index === 2 ? sharedTurnOwner : null,
+    visibleIndicesForTop: () => {
+      windowReads += 1;
+      return windowReads <= 2 ? [0, 2, 3, 4] : [0, 1, 2, 3, 4];
+    }
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'complete');
+  assert.deepEqual(capture.rawTurns.map(({ providerMessageId }) => providerMessageId),
+    messages.map((_, index) => `sliding-${index}`));
+});
+
+test('chatgpt-controller: review regression fails closed on a stable empty interior turn wrapper', async () => {
+  const shell = {
+    isConnected: true,
+    matches() { return false; },
+    querySelectorAll() { return []; },
+    getAttribute(name) {
+      return name === 'data-testid' ? 'conversation-turn-3' : null;
+    },
+    closest() { return null; },
+    getBoundingClientRect() {
+      return { top: 80, bottom: 160, width: 640, height: 80 };
+    }
+  };
+  const providerOrdinals = [1, 2, 4, 5];
+  const page = slidingConversationPage([
+    { role: 'user', text: 'Opening prompt' },
+    { role: 'assistant', text: 'Opening reply' },
+    { role: 'user', text: 'Follow-up prompt' },
+    { role: 'assistant', text: 'Follow-up reply' }
+  ], {
+    windowSize: 4,
+    rowHeight: 80,
+    clientHeight: 240,
+    initialStart: 0,
+    providerOrdinalForMessage: (_message, index) => providerOrdinals[index],
+    childNodesForMessage: (_message, index) => index === 1
+      ? [{ nodeType: 1, tagName: 'IMG', childNodes: [], hidden: false, getAttribute() { return null; } }]
+      : undefined,
+    rectangleForMessage: ({ offset, rowHeight }) => ({
+      top: offset * rowHeight,
+      bottom: (offset + 1) * rowHeight,
+      width: 640,
+      height: rowHeight
+    }),
+    turnOwnerNodesForTop: () => [shell]
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'partial');
+  assert.equal(capture.reason, 'compatibility_drift');
+});
+
+test('chatgpt-controller: review regression proves stable map-owned historical turn chrome is not a message', async () => {
+  let shellObservations = 0;
+  let shellChromeReads = 0;
+  let shellStructureReads = 0;
+  const shellText = { nodeType: 3, nodeValue: 'Historical provider status' };
+  const safeChromeChild = {
+    nodeType: 1,
+    tagName: 'DIV',
+    childNodes: [],
+    matches() { return false; },
+    getAttribute(name) {
+      return name === 'role' ? 'group' : null;
+    }
+  };
+  const historicalImage = {
+    nodeType: 1,
+    tagName: 'IMG',
+    childNodes: [],
+    matches() { return false; },
+    getAttribute() { return null; }
+  };
+  const shell = {
+    nodeType: 1,
+    tagName: 'SECTION',
+    childNodes: [shellText],
+    get textContent() {
+      shellChromeReads += 1;
+      return `Changing historical control ${shellChromeReads}`;
+    },
+    isConnected: true,
+    hidden: false,
+    matches(selector) {
+      return selector.includes('[role="status"]');
+    },
+    querySelectorAll(selector) {
+      if (selector === '*') {
+        shellStructureReads += 1;
+        return shellStructureReads % 2 === 0 ? [safeChromeChild] : [];
+      }
+      if (selector.includes('img') && shellStructureReads >= 4) return [historicalImage];
+      return [];
+    },
+    getAttribute(name) {
+      if (name === 'data-testid') return 'conversation-turn-3';
+      if (name === 'role') return 'status';
+      if (name === 'class') return 'provider-utility-class '.repeat(40);
+      if (name === 'aria-label') return `historical-provider-control-${shellChromeReads}`;
+      return null;
+    },
+    closest() { return null; },
+    getBoundingClientRect() {
+      return { top: 80, bottom: 160, width: 640, height: 80 };
+    }
+  };
+  const providerOrdinals = [1, 2, 4, 5];
+  const messages = [
+    { role: 'user', text: 'Opening prompt' },
+    { role: 'assistant', text: 'Opening reply' },
+    { role: 'user', text: 'Follow-up prompt' },
+    { role: 'assistant', text: 'Follow-up reply' }
+  ];
+  const page = slidingConversationPage(messages, {
+    windowSize: 4,
+    rowHeight: 80,
+    clientHeight: 240,
+    initialStart: 0,
+    providerOrdinalForMessage: (_message, index) => providerOrdinals[index],
+    rectangleForMessage: ({ offset, rowHeight }) => ({
+      top: offset * rowHeight,
+      bottom: (offset + 1) * rowHeight,
+      width: 640,
+      height: rowHeight
+    }),
+    turnOwnerNodesForTop: () => {
+      shellObservations += 1;
+      return [shell];
+    }
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'complete', `${capture.reason}:${shellObservations}`);
+  assert.deepEqual(capture.rawTurns.map(({ providerMessageId }) => providerMessageId),
+    messages.map((_, index) => `sliding-${index}`));
+  assert.ok(shellObservations >= 4);
+  assert.ok(shellChromeReads >= 4);
+  assert.ok(shellStructureReads >= 4);
+});
+
+test('chatgpt-controller: review regression does not classify semantic content as historical turn chrome', async () => {
+  const textNode = { nodeType: 3, nodeValue: 'Unmapped semantic content' };
+  const paragraph = {
+    nodeType: 1,
+    tagName: 'P',
+    childNodes: [textNode],
+    matches() { return false; },
+    getAttribute() { return null; }
+  };
+  const shell = {
+    nodeType: 1,
+    tagName: 'SECTION',
+    childNodes: [paragraph],
+    isConnected: true,
+    hidden: false,
+    matches(selector) {
+      return selector.includes('[role="status"]');
+    },
+    querySelectorAll(selector) {
+      if (selector === '*') return [paragraph];
+      if (selector.includes('p')) return [paragraph];
+      return [];
+    },
+    getAttribute(name) {
+      if (name === 'data-testid') return 'conversation-turn-3';
+      if (name === 'role') return 'status';
+      return null;
+    },
+    closest() { return null; },
+    getBoundingClientRect() {
+      return { top: 80, bottom: 160, width: 640, height: 80 };
+    }
+  };
+  const providerOrdinals = [1, 2, 4, 5];
+  const page = slidingConversationPage([
+    { role: 'user', text: 'Opening prompt' },
+    { role: 'assistant', text: 'Opening reply' },
+    { role: 'user', text: 'Follow-up prompt' },
+    { role: 'assistant', text: 'Follow-up reply' }
+  ], {
+    windowSize: 4,
+    rowHeight: 80,
+    clientHeight: 240,
+    initialStart: 0,
+    providerOrdinalForMessage: (_message, index) => providerOrdinals[index],
+    rectangleForMessage: ({ offset, rowHeight }) => ({
+      top: offset * rowHeight,
+      bottom: (offset + 1) * rowHeight,
+      width: 640,
+      height: rowHeight
+    }),
+    turnOwnerNodesForTop: () => [shell]
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'partial');
+  assert.equal(capture.reason, 'compatibility_drift');
+});
+
+test('chatgpt-controller: review regression audits an empty wrapper beyond the final mapped turn', async () => {
+  const shell = {
+    isConnected: true,
+    matches() { return false; },
+    querySelectorAll() { return []; },
+    getAttribute(name) {
+      return name === 'data-testid' ? 'conversation-turn-5' : null;
+    },
+    closest() { return null; },
+    getBoundingClientRect() {
+      return { top: 160, bottom: 240, width: 640, height: 80 };
+    }
+  };
+  const page = slidingConversationPage([
+    { role: 'user', text: 'Opening prompt' },
+    { role: 'assistant', text: 'Opening reply' },
+    { role: 'user', text: 'Follow-up prompt' },
+    { role: 'assistant', text: 'Follow-up reply' }
+  ], {
+    windowSize: 4,
+    rowHeight: 80,
+    clientHeight: 240,
+    initialStart: 0,
+    rectangleForMessage: ({ offset, rowHeight }) => ({
+      top: offset * rowHeight,
+      bottom: (offset + 1) * rowHeight,
+      width: 640,
+      height: rowHeight
+    }),
+    turnOwnerNodesForTop: () => [shell]
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'partial');
+  assert.equal(capture.reason, 'compatibility_drift');
+});
+
+test('chatgpt-controller: review regression accepts a turn wrapper only after its mapped message hydrates stably', async () => {
+  let ownerObservations = 0;
+  const shell = {
+    isConnected: true,
+    matches() { return false; },
+    querySelectorAll() { return []; },
+    getAttribute(name) {
+      return name === 'data-testid' ? 'conversation-turn-5' : null;
+    },
+    closest() { return null; },
+    getBoundingClientRect() {
+      return { top: 160, bottom: 240, width: 640, height: 80 };
+    }
+  };
+  const messages = [
+    { role: 'user', text: 'Opening prompt' },
+    { role: 'assistant', text: 'Opening reply' },
+    { role: 'user', text: 'Follow-up prompt' },
+    { role: 'assistant', text: 'Follow-up reply' },
+    { role: 'assistant', text: 'Hydrated final reply' }
+  ];
+  const page = slidingConversationPage(messages, {
+    windowSize: messages.length,
+    rowHeight: 80,
+    clientHeight: 240,
+    initialStart: 0,
+    visibleIndicesForTop: () => ownerObservations < 3 ? [0, 1, 2, 3] : [0, 1, 2, 3, 4],
+    rectangleForMessage: ({ offset, rowHeight }) => ({
+      top: offset * rowHeight,
+      bottom: (offset + 1) * rowHeight,
+      width: 640,
+      height: rowHeight
+    }),
+    turnOwnerNodesForTop: ({ messageNodes }) => {
+      ownerObservations += 1;
+      return ownerObservations <= 3 ? [shell] : [messageNodes.at(-1)];
+    }
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'complete', `${capture.reason}:${ownerObservations}:${capture.rawTurns.length}`);
+  assert.deepEqual(capture.rawTurns.map(({ providerMessageId }) => providerMessageId),
+    messages.map((_, index) => `sliding-${index}`));
+  assert.ok(ownerObservations >= 7);
+});
+
+test('chatgpt-controller: review regression bounds absurd provider ordinals without synchronous gap walking', async () => {
+  const page = slidingConversationPage([
+    { role: 'user', text: 'Opening prompt' },
+    { role: 'assistant', text: 'Impossible provider position' }
+  ], {
+    initialStart: 0,
+    providerOrdinalForMessage: (_message, index) => index === 0 ? 1 : Number.MAX_SAFE_INTEGER
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'partial');
+  assert.equal(capture.reason, 'compatibility_drift');
+});
+
+test('chatgpt-controller: review regression host deadline terminates a hung renderer capture', async () => {
+  let terminateCalls = 0;
+  const page = {
+    async evaluate() {
+      return await new Promise(() => {});
+    },
+    async terminateEvaluation() {
+      terminateCalls += 1;
+      return true;
+    },
+    async getUrl() {
+      return 'https://chatgpt.com/c/hung-capture';
+    }
+  };
+  const controller = new ChatGPTController({
+    page,
+    selectors: {},
+    captureHostTimeoutMs: 5
+  });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'partial');
+  assert.equal(capture.reason, 'conversation_capture_timeout');
+  assert.equal(terminateCalls, 1);
+});
+
+test('chatgpt-controller: review regression host deadline covers route reads and rejects before slow termination', async (t) => {
+  await t.test('hung route read', async () => {
+    let terminateCalls = 0;
+    const page = {
+      async evaluate() {
+        throw new Error('evaluation_must_not_start');
+      },
+      async terminateEvaluation() {
+        terminateCalls += 1;
+        return true;
+      },
+      async getUrl() {
+        return await new Promise(() => {});
+      }
+    };
+    const controller = new ChatGPTController({
+      page,
+      selectors: {},
+      captureHostTimeoutMs: 5
+    });
+
+    const capture = await Promise.race([
+      controller.captureConversation({ maxCaptureBytes: 100_000 }),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('test_capture_deadline_missed')), 100))
+    ]);
+
+    assert.equal(capture.status, 'partial');
+    assert.equal(capture.reason, 'conversation_capture_timeout');
+    assert.equal(capture.conversationUrl, null);
+    assert.deepEqual(capture.rawTurns, []);
+    assert.equal(terminateCalls, 1);
+  });
+
+  await t.test('renderer returns after the deadline while termination is still pending', async () => {
+    let terminateCalls = 0;
+    const page = {
+      async evaluate() {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return {
+          status: 'partial',
+          reason: 'conversation_messages_not_found',
+          rawTurns: [],
+          evidence: {
+            topBoundary: false,
+            bottomBoundary: false,
+            orderedWindowStitching: false,
+            scrollPasses: 0,
+            windowCount: 1,
+            messageCount: 0,
+            providerIdCount: 0,
+            byteCount: 0
+          }
+        };
+      },
+      async terminateEvaluation() {
+        terminateCalls += 1;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        return true;
+      },
+      async getUrl() {
+        return 'https://chatgpt.com/c/late-renderer-result';
+      }
+    };
+    const controller = new ChatGPTController({
+      page,
+      selectors: {},
+      captureHostTimeoutMs: 5
+    });
+
+    const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+    assert.equal(capture.status, 'partial');
+    assert.equal(capture.reason, 'conversation_capture_timeout');
+    assert.equal(capture.conversationUrl, null);
+    assert.deepEqual(capture.rawTurns, []);
+    assert.equal(terminateCalls, 1);
+  });
+});
+
+test('chatgpt-controller: review regression maps malformed DOM turns to partial compatibility drift', async (t) => {
+  const cases = [
+    ['role longer than 64 characters', { role: 'r'.repeat(65), text: 'Bounded text' }, 100_000],
+    ['NUL text', { role: 'user', text: 'Before\u0000after' }, 100_000],
+    ['single turn above the text contract but below the byte cap', {
+      role: 'user',
+      text: 'x'.repeat(1_000_000)
+    }, 1_100_000]
+  ];
+
+  for (const [name, message, maxCaptureBytes] of cases) {
+    await t.test(name, async () => {
+      const page = virtualizedConversationPage([message]);
+      const controller = new ChatGPTController({ page, selectors: {} });
+      let capture;
+
+      await assert.doesNotReject(async () => {
+        capture = await controller.captureConversation({ maxCaptureBytes });
+      });
+      assert.equal(capture.status, 'partial');
+      assert.equal(capture.reason, 'compatibility_drift');
+    });
+  }
+});
+
+test('chatgpt-controller: readConversationText top-anchors before scanning a virtualized transcript', async () => {
+  const page = virtualizedConversationPage([
+    { role: 'user', text: 'First turn' },
+    { role: 'assistant', text: 'First reply' },
+    { role: 'user', text: 'Final turn' }
+  ], { initialStart: 1 });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const result = await controller.readConversationText({ maxChars: 500 });
+
+  assert.equal(result.text, 'User\nFirst turn\n\nAssistant\nFirst reply\n\nUser\nFinal turn');
+  assert.equal(result.complete, true);
+  assert.equal(result.truncated, false);
+  assert.equal(result.reason, null);
+  assert.equal(result.messageCount, 3);
+  assert.equal(result.structuredCaptureReason, null);
+  assert.ok(result.scrollPasses > 2);
+});
+
+test('chatgpt-controller: readConversationText waits for delayed leading turns with a user-role surviving head', async () => {
+  const page = virtualizedConversationPage([
+    { role: 'user', text: 'First turn' },
+    { role: 'assistant', text: 'First reply' },
+    { role: 'user', text: 'Second turn' },
+    { role: 'assistant', text: 'Second reply' }
+  ], { initialStart: 2, loadDelayMs: 400 });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const result = await controller.readConversationText({ maxChars: 500 });
+
+  assert.equal(result.text, 'User\nFirst turn\n\nAssistant\nFirst reply\n\nUser\nSecond turn\n\nAssistant\nSecond reply');
+  assert.equal(result.complete, true);
+  assert.equal(result.truncated, false);
+  assert.equal(result.reason, null);
+  assert.equal(result.messageCount, 4);
+});
+
+test('chatgpt-controller: readConversationText recognizes a scroller already at its bottom boundary', async () => {
+  const page = virtualizedConversationPage([
+    { role: 'user', text: 'First turn' },
+    { role: 'assistant', text: 'First reply' },
+    { role: 'user', text: 'Second turn' },
+    { role: 'assistant', text: 'Second reply' }
+  ], {
+    initialStart: 2,
+    initialScrollTop: 200,
+    loadDelayMs: 400,
+    loadOnMessageScroll: false
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const result = await controller.readConversationText({ maxChars: 500 });
+
+  assert.equal(result.text, 'User\nFirst turn\n\nAssistant\nFirst reply\n\nUser\nSecond turn\n\nAssistant\nSecond reply');
+  assert.equal(result.complete, true);
+  assert.equal(result.messageCount, 4);
+});
+
+test('chatgpt-controller: captureConversation rechecks a bottom that grows while settling', async () => {
+  const messages = [
+    { role: 'user', text: 'First turn' },
+    { role: 'assistant', text: 'First reply' },
+    { role: 'user', text: 'Delayed final turn' },
+    { role: 'assistant', text: 'Delayed final reply' }
+  ];
+  const page = virtualizedConversationPage(messages, {
+    initialEnd: 3,
+    trailingLoadDelayMs: 100
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 10_000 });
+
+  assert.equal(capture.status, 'complete');
+  assert.deepEqual(capture.rawTurns.map(({ text }) => text), messages.map(({ text }) => text));
+  assert.equal(capture.evidence.bottomBoundary, true);
+});
+
+test('chatgpt-controller: readConversationText waits for delayed leading turns without a movable scroller', async () => {
+  const page = virtualizedConversationPage([
+    { role: 'user', text: 'First turn' },
+    { role: 'assistant', text: 'First reply' },
+    { role: 'user', text: 'Second turn' },
+    { role: 'assistant', text: 'Second reply' }
+  ], { initialStart: 2, loadDelayMs: 400, scrollerMovable: false });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const result = await controller.readConversationText({ maxChars: 500 });
+
+  assert.equal(result.text, 'User\nFirst turn\n\nAssistant\nFirst reply\n\nUser\nSecond turn\n\nAssistant\nSecond reply');
+  assert.equal(result.complete, true);
+  assert.equal(result.messageCount, 4);
+});
+
+test('chatgpt-controller: no-scroller capture proves and stitches the trailing boundary separately', async () => {
+  const messages = [
+    { role: 'user', text: 'Initially visible prompt' },
+    { role: 'assistant', text: 'Initially visible reply' },
+    { role: 'user', text: 'Initially hidden prompt' },
+    { role: 'assistant', text: 'Initially hidden reply' }
+  ];
+  const page = virtualizedConversationPage(messages, {
+    initialEnd: 2,
+    initialScrollTop: 0,
+    scrollerMovable: false
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 10_000 });
+
+  assert.equal(capture.status, 'complete');
+  assert.equal(capture.evidence.topBoundary, true);
+  assert.equal(capture.evidence.bottomBoundary, true);
+  assert.deepEqual(capture.rawTurns.map(({ text }) => text), messages.map(({ text }) => text));
+});
+
+test('chatgpt-controller: readConversationText reports a missing leading user turn', async () => {
+  const page = virtualizedConversationPage([
+    { role: 'assistant', text: 'Reply without its prompt' },
+    { role: 'user', text: 'Later turn' }
+  ]);
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const result = await controller.readConversationText({ maxChars: 500 });
+
+  assert.equal(result.text, 'Assistant\nReply without its prompt\n\nUser\nLater turn');
+  assert.equal(result.complete, false);
+  assert.equal(result.truncated, true);
+  assert.equal(result.reason, 'leading_turn_missing');
+  assert.equal(result.messageCount, 2);
+  assert.ok(result.scrollPasses > 1);
+});
+
+test('chatgpt-controller: a served assistant-first head keeps its proven top boundary', async () => {
+  const page = virtualizedConversationPage([
+    { role: 'assistant', text: 'Reply without its prompt' },
+    { role: 'user', text: 'Later turn' }
+  ]);
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 10_000 });
+
+  assert.equal(capture.status, 'partial');
+  assert.equal(capture.reason, 'conversation_leading_turn_missing');
+  // The scroll did reach the top here. Reporting topBoundary false would make
+  // this indistinguishable from a scroll that fell short, which is the case a
+  // caller should retry rather than route to the export import.
+  assert.equal(capture.evidence.topBoundary, true);
+  assert.equal(capture.evidence.bottomBoundary, true);
+});
+
+test('chatgpt-controller: withheld earlier turns report a proven top and the legacy reason', async () => {
+  const messages = Array.from({ length: 12 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `Turn ${index}`
+  }));
+  // The provider serves turns 7 onward and never yields the earlier ones, so the
+  // scroller quiets at the top of what exists in the DOM. This is the shape a
+  // real conversation hits, and before the dedicated reason it was reported as
+  // conversation_top_not_reached with topBoundary false -- denying a boundary the
+  // capture had actually proven.
+  const page = virtualizedConversationPage(messages, { initialStart: 7, loadOnMessageScroll: false });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 10_000 });
+
+  assert.equal(capture.status, 'partial');
+  assert.equal(capture.rawTurns[0].role, 'assistant');
+  assert.equal(capture.reason, 'conversation_leading_turn_missing');
+  assert.equal(capture.evidence.topBoundary, true);
+  // Callers outside the app still read the pre-V0 vocabulary.
+  const legacyReader = new ChatGPTController({
+    page: virtualizedConversationPage(messages, { initialStart: 7, loadOnMessageScroll: false }),
+    selectors: {}
+  });
+  const projected = await legacyReader.readConversationText({ maxChars: 5_000 });
+  assert.equal(projected.reason, 'leading_turn_missing');
+  assert.equal(projected.complete, false);
+});
+
+test('chatgpt-controller: readConversationText preserves the partial capture reason under a preview limit', async () => {
+  const page = virtualizedConversationPage([
+    { role: 'assistant', text: 'Reply without its prompt' }
+  ]);
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const result = await controller.readConversationText({ maxChars: 10 });
+
+  assert.equal(result.text, 'Assistant\n');
+  assert.equal(result.complete, false);
+  assert.equal(result.truncated, true);
+  assert.equal(result.previewTruncated, true);
+  assert.equal(result.captureReason, 'leading_turn_missing');
+  assert.equal(result.reason, 'leading_turn_missing');
+  assert.equal(result.messageCount, 1);
+});
+
+test('chatgpt-controller: readConversationText names the capture reason that the legacy reason folds', async () => {
+  const page = slidingConversationPage([
+    { role: 'user', text: 'Layout fallback must not become transcript evidence' }
+  ], {
+    windowSize: 1,
+    initialStart: 0,
+    childNodesForMessage: () => [{
+      nodeType: 1,
+      tagName: 'IMG',
+      childNodes: [],
+      hidden: false,
+      getAttribute(name) {
+        return name === 'alt' ? 'Changing image metadata is not transcript text' : null;
+      }
+    }]
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const result = await controller.readConversationText({ maxChars: 500, firstMessageWaitMs: 60, firstMessagePollMs: 10 });
+
+  assert.equal(result.complete, false);
+  assert.equal(result.captureReason, 'conversation_capture_invalid');
+  assert.equal(result.structuredCaptureReason, 'conversation_message_text_unavailable');
+});
+
+test('chatgpt-controller: legacy projection preserves the pre-V0 top-capture timeout reason', async () => {
+  const messages = Array.from({ length: 8 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `Top timeout turn ${index}`
+  }));
+  const makePage = () => {
+    let clockReads = 0;
+    return slidingConversationPage(messages, {
+      initialStart: 4,
+      performanceNow: () => clockReads++ === 0 ? 0 : 15_000
+    });
+  };
+
+  const legacy = await new ChatGPTController({ page: makePage(), selectors: {} })
+    .readConversationText({ maxChars: 5_000 });
+  const structured = await new ChatGPTController({ page: makePage(), selectors: {} })
+    .captureConversation({ maxCaptureBytes: 25_000 });
+
+  assert.equal(legacy.reason, 'conversation_top_capture_timeout');
+  assert.equal(legacy.complete, false);
+  assert.equal(structured.status, 'partial');
+  assert.equal(structured.reason, 'conversation_capture_timeout');
+  assert.equal(Object.hasOwn(structured, 'legacyDiagnosticReason'), false);
+});
+
+test('chatgpt-controller: legacy projection preserves the pre-V0 top-scroll stall reason', async () => {
+  const messages = Array.from({ length: 8 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `Top stall turn ${index}`
+  }));
+  const makePage = () => {
+    let scrollWrites = 0;
+    return slidingConversationPage(messages, {
+      initialStart: 4,
+      scrollTopForRequest: ({ requested, previous }) => {
+        scrollWrites += 1;
+        return scrollWrites <= 2 ? requested : previous;
+      }
+    });
+  };
+
+  const legacy = await new ChatGPTController({ page: makePage(), selectors: {} })
+    .readConversationText({ maxChars: 5_000 });
+  const structured = await new ChatGPTController({ page: makePage(), selectors: {} })
+    .captureConversation({ maxCaptureBytes: 25_000 });
+
+  assert.equal(legacy.reason, 'conversation_top_scroll_stalled');
+  assert.equal(legacy.complete, false);
+  assert.equal(structured.status, 'partial');
+  assert.equal(structured.reason, 'conversation_scroll_stalled');
+  assert.equal(Object.hasOwn(structured, 'legacyDiagnosticReason'), false);
+});
+
+test('chatgpt-controller: transcript keeps the line breaks of a user turn shown in a pre-wrap container', async () => {
+  const textNode = (value) => ({ nodeType: 3, nodeValue: value });
+  const element = (tagName, childNodes, { whiteSpace = 'normal' } = {}) => ({
+    nodeType: 1,
+    tagName,
+    childNodes,
+    whiteSpace,
+    hidden: false,
+    getAttribute() { return null; }
+  });
+  const prompt = 'H1. Four kinds:\n  - consent: ask first\n  - content: name a stand-in\n\nH2. Remove pause.';
+  const page = slidingConversationPage([
+    { role: 'user', text: prompt },
+    { role: 'assistant', text: 'Reply' }
+  ], {
+    windowSize: 2,
+    initialStart: 0,
+    childNodesForMessage: (_message, index) => index === 0
+      ? [element('DIV', [textNode(prompt)], { whiteSpace: 'pre-wrap' })]
+      : [element('P', [textNode('A reply whose source\nnewline is ordinary markup whitespace')])],
+    computedStyleForNode: (node) => ({ display: 'block', visibility: 'visible', whiteSpace: node?.whiteSpace || 'normal' })
+  });
+  const controller = new ChatGPTController({ page, selectors: {} });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'complete');
+  assert.equal(capture.rawTurns[0].text, 'H1. Four kinds:\n- consent: ask first\n- content: name a stand-in\n\nH2. Remove pause.');
+  assert.equal(capture.rawTurns[1].text, 'A reply whose source newline is ordinary markup whitespace');
+});
+
+// Stand-in element: attributes plus a parent chain, enough for the readers'
+// getAttribute and closest([attribute]) calls.
+function markupNode(attributes, parent = null) {
+  const node = {
+    parent,
+    getAttribute: (name) => (Object.hasOwn(attributes, name) ? attributes[name] : null),
+    closest(selector) {
+      const name = /^\[([a-z-]+)/.exec(selector)?.[1];
+      for (let current = node; current; current = current.parent) {
+        if (name && current.getAttribute(name) !== null) return current;
+      }
+      return null;
+    }
+  };
+  return node;
+}
+
+test('controller: message readers take role and id from the search-unit markup', () => {
+  const userUnit = markupNode({
+    'data-chatgpt-search-unit-key': 'fallback-turn-0:0:user',
+    'data-chatgpt-search-message-ids': '4a0de4de-6188-4ac4-93a3-d0aae2d60e65'
+  });
+  assert.equal(chatgptMessageRole(userUnit), 'user');
+  assert.equal(chatgptMessageId(userUnit, '[data-message-id]'), '4a0de4de-6188-4ac4-93a3-d0aae2d60e65');
+
+  // While the answer streams, the unit lists no id and the content element
+  // has none yet.
+  const streamingUnit = markupNode({
+    'data-chatgpt-search-unit-key': 'fallback-turn-0:2:assistant',
+    'data-chatgpt-search-message-ids': ''
+  });
+  const streamingContent = markupNode({ 'data-chatgpt-selection-conversation-id': 'local-chatgpt:af34c325' }, streamingUnit);
+  assert.equal(chatgptMessageRole(streamingContent), 'assistant');
+  assert.equal(chatgptMessageId(streamingContent, '[data-message-id]'), '');
+
+  const finalContent = markupNode({
+    'data-chatgpt-selection-conversation-id': '6ab76c3c-eed0-83e8-a482-38c0786ae604',
+    'data-chatgpt-selection-message-id': '527b6452-69b0-4c0d-98da-54497c765a71'
+  }, streamingUnit);
+  assert.equal(chatgptMessageId(finalContent, '[data-message-id]'), '527b6452-69b0-4c0d-98da-54497c765a71');
+
+  // A reloaded conversation fills the unit's id list, repeating the id.
+  const reloadedUnit = markupNode({
+    'data-chatgpt-search-unit-key': 'fallback-turn-3:1:assistant',
+    'data-chatgpt-search-message-ids': '27eec943-aaaa 27eec943-aaaa'
+  });
+  assert.equal(chatgptMessageId(markupNode({}, reloadedUnit), null), '27eec943-aaaa');
+});
+
+test('controller: message readers read an image reply from the heading before its id container', () => {
+  const heading = markupNode({ 'data-conversation-role': 'assistant' });
+  const container = markupNode({ 'data-chatgpt-search-message-ids': '0933a229-8900-44e0-a373-ad6ce030a275' });
+  container.previousElementSibling = heading;
+  const gallery = markupNode({ 'data-testid': 'generated-image-gallery' }, container);
+  assert.equal(chatgptMessageRole(gallery), 'assistant');
+  assert.equal(chatgptMessageId(gallery, '[data-message-id]'), '0933a229-8900-44e0-a373-ad6ce030a275');
+});
+
+test('controller: message readers still read the role-attribute markup', () => {
+  const owner = markupNode({ 'data-message-id': 'msg-owner' });
+  const node = markupNode({ 'data-message-author-role': 'assistant' }, owner);
+  assert.equal(chatgptMessageRole(node), 'assistant');
+  assert.equal(chatgptMessageId(node, '[data-message-id]'), 'msg-owner');
+  assert.equal(chatgptMessageRole(markupNode({})), '');
+  assert.equal(chatgptMessageId(markupNode({}), '[data-message-id]'), '');
+});
+
+// A page in ChatGPT's search-unit markup, as observed live on 2026-09-25:
+// messages carry their role in a unit key and their id in unit or selection
+// attributes, with no turn ordinals; the message area is a column-reverse
+// scroller (scrollTop 0 is the bottom, the top is negative) that renders only
+// the messages near the viewport; older history loads in chunks after a delay
+// once the area reaches the loaded top, with a role=status spinner above the
+// first message meanwhile, and a freshly loaded chunk renders whole until the
+// area next scrolls.
+function searchUnitConversationPage(messages, {
+  rowHeight = 100,
+  clientHeight = 300,
+  overscan = 100,
+  initialLoaded = 10,
+  chunk = 8,
+  loadDelayMs = 1_500,
+  loadsLandInIdleWaits = false,
+  hydratingEvaluations = 0,
+  textForRead = (message) => message.text,
+  buttonsForMessage = () => [],
+  onWait = () => {}
+} = {}) {
+  let now = 0;
+  let loaded = Math.min(initialLoaded, messages.length);
+  let loadAt = null;
+  let scrollTopValue = 0;
+  let freshChunk = null;
+  const contentHeight = () => loaded * rowHeight;
+  const minimumTop = () => -Math.max(0, contentHeight() - clientHeight);
+  const settleLoading = () => {
+    if (loadAt !== null && now >= loadAt) {
+      const previousFirst = messages.length - loaded;
+      loaded = Math.min(messages.length, loaded + chunk);
+      freshChunk = { start: messages.length - loaded, end: previousFirst };
+      loadAt = null;
+    }
+  };
+  const readCounts = new Map();
+  const area = {
+    clientHeight,
+    parentElement: null,
+    get scrollHeight() {
+      settleLoading();
+      return contentHeight();
+    },
+    get scrollTop() {
+      settleLoading();
+      return scrollTopValue;
+    },
+    set scrollTop(value) {
+      settleLoading();
+      scrollTopValue = Math.min(0, Math.max(minimumTop(), Number(value) || 0));
+      freshChunk = null;
+      if (scrollTopValue <= minimumTop() + 1 && loaded < messages.length && loadAt === null) {
+        loadAt = now + loadDelayMs;
+      }
+    },
+    getBoundingClientRect: () => ({ top: 0, bottom: clientHeight, height: clientHeight, width: 800 }),
+    contains: () => true,
+    querySelectorAll(selector) {
+      settleLoading();
+      return selector === '[role="status"]' && loaded < messages.length ? [spinner] : [];
+    }
+  };
+  const spinner = {
+    compareDocumentPosition: () => 4
+  };
+  const firstLoadedIndex = () => messages.length - loaded;
+  const screenTop = (index) => {
+    const offset = index - firstLoadedIndex();
+    return offset * rowHeight - (contentHeight() - clientHeight + scrollTopValue);
+  };
+  const nodeFor = new Map();
+  const messageNode = (message, index) => {
+    if (nodeFor.has(index)) return nodeFor.get(index);
+    const unitKey = `fallback-turn-${Math.floor(index / 2)}:${message.role === 'user' ? 0 : 1}:${message.role}`;
+    const unitIds = message.unitIds ?? (message.id ? `${message.id} ${message.id}` : '');
+    const unitAttribute = (name) => ({
+      'data-chatgpt-search-unit-key': unitKey,
+      'data-chatgpt-search-message-ids': unitIds
+    })[name] ?? null;
+    const unit = { getAttribute: unitAttribute };
+    const node = {
+      isConnected: true,
+      hidden: false,
+      parentElement: area,
+      getAttribute(name) {
+        if (message.role === 'user') return unitAttribute(name);
+        if (name === 'data-chatgpt-selection-message-id') return message.selectionId === undefined ? message.id : message.selectionId;
+        return null;
+      },
+      hasAttribute: () => false,
+      closest(selector) {
+        if (selector !== '[data-chatgpt-search-unit-key]' && selector !== '[data-chatgpt-search-message-ids]') return null;
+        return message.role === 'user' ? node : unit;
+      },
+      checkVisibility: () => true,
+      getClientRects: () => [{}],
+      getBoundingClientRect() {
+        const top = screenTop(index);
+        return { top, bottom: top + rowHeight, height: rowHeight, width: 700 };
+      },
+      contains: () => false,
+      querySelectorAll: (selector) => selector.startsWith('button') ? buttonsForMessage(message) : [],
+      get innerText() {
+        const reads = (readCounts.get(index) || 0) + 1;
+        readCounts.set(index, reads);
+        return textForRead(message, reads);
+      }
+    };
+    nodeFor.set(index, node);
+    return node;
+  };
+  let evaluations = 0;
+  const rendered = () => {
+    settleLoading();
+    if (evaluations <= hydratingEvaluations) return [];
+    const nodes = [];
+    for (let index = firstLoadedIndex(); index < messages.length; index += 1) {
+      const top = screenTop(index);
+      const fresh = freshChunk && index >= freshChunk.start && index < freshChunk.end;
+      if (fresh || (top + rowHeight >= -overscan && top <= clientHeight + overscan)) nodes.push(messageNode(messages[index], index));
+    }
+    return nodes;
+  };
+  const messageSelectorPart = '[data-chatgpt-search-unit-key$=":user"]';
+  const assistantSelectorPart = '[data-chatgpt-search-unit-key$=":assistant"] [data-chatgpt-selection-conversation-id]';
+  const document = {
+    documentElement: { parentElement: null },
+    querySelector(selector) {
+      if (selector === '[data-chatgpt-search-unit-key]') return rendered()[0] || null;
+      return null;
+    },
+    querySelectorAll(selector) {
+      if (String(selector).includes(messageSelectorPart)) return rendered();
+      if (String(selector).includes(assistantSelectorPart)) {
+        return rendered().filter((node) => node.getAttribute('data-chatgpt-search-unit-key') === null);
+      }
+      return [];
+    }
+  };
+  area.parentElement = document.documentElement;
+  const style = (node) => ({
+    overflowY: node === area ? 'auto' : 'visible',
+    display: 'block',
+    visibility: 'visible',
+    opacity: '1'
+  });
+  return {
+    async navigate() {},
+    async evaluate(js) {
+      evaluations += 1;
+      return await vm.runInNewContext(js, {
+        document,
+        window: { getComputedStyle: style },
+        getComputedStyle: style,
+        Node: { DOCUMENT_POSITION_FOLLOWING: 4 },
+        performance: { now: () => now },
+        setTimeout: (callback, ms) => {
+          now += Number(ms) || 0;
+          onWait(ms);
+          // A pending chunk arrives during an idle wait, not a re-read's
+          // short settle: the capture next sees it only after its next step.
+          if (loadsLandInIdleWaits && Number(ms) >= 250 && loadAt !== null) loadAt = Math.min(loadAt, now);
+          callback();
+        }
+      });
+    },
+    async getUrl() {
+      return 'https://chatgpt.com/c/search-unit-thread';
+    },
+    async sendKey() {},
+    async insertText() {},
+    async moveMouse() {},
+    async mouseDown() {},
+    async mouseUp() {},
+    async setFileInputFiles() {}
+  };
+}
+
+async function searchUnitController(page) {
+  const profile = await loadChatGptCompatibilityProfile();
+  return new ChatGPTController({
+    page,
+    selectors: { stopButton: 'button[data-testid="stop-button"]' },
+    uiContract: { kind: 'chatgpt', profile }
+  });
+}
+
+const searchUnitMessages = (count) => Array.from({ length: count }, (_, index) => ({
+  role: index % 2 === 0 ? 'user' : 'assistant',
+  id: `msg-${String(index).padStart(3, '0')}`,
+  text: `Search unit turn ${index}`
+}));
+
+test('chatgpt-controller: captureConversation stitches the search-unit markup by id up to a loaded top', async () => {
+  const messages = searchUnitMessages(40);
+  // A chunk loads more slowly than the quiet passes last, and renders whole,
+  // far above the viewport, once it arrives.
+  const page = searchUnitConversationPage(messages, { loadDelayMs: 5_000 });
+  const capture = await (await searchUnitController(page)).captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'complete');
+  assert.deepEqual(capture.rawTurns.map(({ providerMessageId }) => providerMessageId), messages.map(({ id }) => id));
+  assert.deepEqual(capture.rawTurns.map(({ role }) => role), messages.map(({ role }) => role));
+  assert.equal(capture.evidence.topBoundary, true);
+  assert.equal(capture.evidence.bottomBoundary, true);
+});
+
+test('chatgpt-controller: search-unit capture steps from its own edge when a chunk lands between passes', async () => {
+  const messages = searchUnitMessages(40);
+  const page = searchUnitConversationPage(messages, { loadDelayMs: 60_000, loadsLandInIdleWaits: true });
+  const capture = await (await searchUnitController(page)).captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'complete');
+  assert.deepEqual(capture.rawTurns.map(({ providerMessageId }) => providerMessageId), messages.map(({ id }) => id));
+});
+
+test('chatgpt-controller: search-unit capture keeps the later reading of a message whose content fills in', async () => {
+  const messages = searchUnitMessages(12);
+  const page = searchUnitConversationPage(messages, {
+    initialLoaded: 12,
+    textForRead: (message, reads) => message.id === 'msg-005' && reads < 3 ? 'Search unit turn 5 (card loading)' : message.text
+  });
+  const capture = await (await searchUnitController(page)).captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'complete');
+  assert.equal(capture.rawTurns.find(({ providerMessageId }) => providerMessageId === 'msg-005').text, 'Search unit turn 5');
+});
+
+test('chatgpt-controller: a search-unit message that fills in under its own id completes the first export', async () => {
+  const messages = searchUnitMessages(4);
+  let empty = true;
+  let observedEmpty = false;
+  const page = searchUnitConversationPage(messages, {
+    initialLoaded: 4,
+    textForRead: (message) => {
+      if (message.id !== 'msg-003' || !empty) return message.text;
+      observedEmpty = true;
+      return '';
+    },
+    onWait: () => { if (observedEmpty) empty = false; }
+  });
+  const controller = await searchUnitController(page);
+  const result = await controller.readConversationText({ includeTranscriptText: true, maxChars: 1 });
+  assert.equal(observedEmpty, true);
+  assert.equal(result.messageCount, 4);
+  assert.match(result.transcriptText, /Search unit turn 3/);
+  assert.equal(result.structuredCaptureReason, null);
+  assert.equal(result.complete, true);
+  assert.equal(result.previewTruncated, true);
+});
+
+test('chatgpt-controller: another search-unit reply cannot supply a missing message', async () => {
+  const messages = searchUnitMessages(4);
+  const page = searchUnitConversationPage(messages, {
+    initialLoaded: 4,
+    textForRead: (message) => message.id === 'msg-001' ? '' : message.text
+  });
+  const result = await (await searchUnitController(page)).readConversationText({ includeTranscriptText: true });
+  assert.equal(result.complete, false);
+  assert.equal(result.messageCount, 3);
+  assert.equal(result.structuredCaptureReason, 'conversation_message_text_unavailable');
+});
+
+test('chatgpt-controller: a search-unit unit holding several messages is one turn under its first id', async () => {
+  const messages = searchUnitMessages(8);
+  messages[3] = { ...messages[3], unitIds: 'msg-003 msg-003 msg-003b', selectionId: null, text: 'Reply and report' };
+  const capture = await (await searchUnitController(searchUnitConversationPage(messages, { initialLoaded: 8 })))
+    .captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'complete');
+  assert.equal(capture.rawTurns[3].providerMessageId, 'msg-003');
+  assert.equal(capture.rawTurns[3].text, 'Reply and report');
+});
+
+test('chatgpt-controller: a search-unit message without any id leaves the capture partial', async () => {
+  const messages = searchUnitMessages(8);
+  messages[5] = { ...messages[5], unitIds: '', selectionId: null };
+  const capture = await (await searchUnitController(searchUnitConversationPage(messages, { initialLoaded: 8 })))
+    .captureConversation({ maxCaptureBytes: 100_000 });
+
+  assert.equal(capture.status, 'partial');
+});
+
+test('chatgpt-controller: route inspection counts served search-unit messages by id', async () => {
+  const page = searchUnitConversationPage(searchUnitMessages(12), { initialLoaded: 12 });
+  const result = await (await searchUnitController(page)).inspectConversationRoute();
+
+  assert.equal(result.status, 'served');
+  assert.equal(result.visibleTurnCount, 5);
+});
+
+test('chatgpt-controller: capture waits for a hydrating conversation before resolving its transcript anchor', async () => {
+  const profile = await loadChatGptCompatibilityProfile();
+  const selectors = JSON.parse(await fs.readFile(new URL('../selectors.json', import.meta.url), 'utf8'));
+  const page = searchUnitConversationPage(searchUnitMessages(6), { initialLoaded: 6, hydratingEvaluations: 3 });
+  const bridge = createProviderCompatibilityBridge({
+    vendorId: 'chatgpt',
+    vendorName: 'ChatGPT',
+    selectors,
+    profile,
+    onCompatibilityObservation: async () => ({ accepted: true })
+  });
+  const controller = new ChatGPTController({
+    page,
+    selectors: bridge.uiContract.legacySelectors,
+    vendorId: 'chatgpt',
+    vendorName: 'ChatGPT',
+    ...bridge
+  });
+
+  const capture = await controller.captureConversation({ maxCaptureBytes: 100_000, firstMessagePollMs: 1 });
+
+  assert.equal(capture.status, 'complete');
+  assert.equal(capture.rawTurns.length, 6);
+});
+
+test('controller: transcript expands collapsed user messages encountered during scrolling', async () => {
+  const folded = collapsedUserMessage(LONG_DELIVERY_PROMPT);
+  const messages = Array.from({ length: 20 }, (_, index) => ({
+    id: `folded-thread-${index}`,
+    role: index % 2 ? 'assistant' : 'user',
+    text: index === 2 ? LONG_DELIVERY_PROMPT : `Message ${index}`
+  }));
+  const page = searchUnitConversationPage(messages, {
+    textForRead: (message) => message.id === 'folded-thread-2' ? folded.node.textContent : message.text,
+    buttonsForMessage: (message) => message.id === 'folded-thread-2' ? [folded.toggle] : [],
+    onWait: () => folded.settle()
+  });
+  const capture = await (await searchUnitController(page)).captureConversation({ maxCaptureBytes: 100_000 });
+  assert.equal(capture.status, 'complete');
+  assert.equal(folded.clicked, true);
+  assert.equal(capture.rawTurns.find((turn) => turn.providerMessageId === 'folded-thread-2').text, LONG_DELIVERY_PROMPT);
+});
+
+test('controller: transcript cannot report complete when a user message stays collapsed', async () => {
+  const folded = collapsedUserMessage(LONG_DELIVERY_PROMPT, { expands: false });
+  const messages = [{ id: 'folded-user', role: 'user', text: LONG_DELIVERY_PROMPT }, { id: 'reply', role: 'assistant', text: 'Reply' }];
+  const page = searchUnitConversationPage(messages, {
+    textForRead: (message) => message.role === 'user' ? folded.node.textContent : message.text,
+    buttonsForMessage: (message) => message.role === 'user' ? [folded.toggle] : [],
+    onWait: () => folded.settle()
+  });
+  const capture = await (await searchUnitController(page)).captureConversation({ maxCaptureBytes: 100_000 });
+  assert.equal(capture.status, 'partial');
+  assert.equal(capture.reason, 'compatibility_drift');
+});
