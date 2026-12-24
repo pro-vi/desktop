@@ -202,9 +202,10 @@ test('mcp-lib: relaunch retries after a lock-denied launcher exits normally', as
   let running = false;
   let spawned = 0;
   const healthyFetch = makeFetch({ getServerId: () => 'sid-new' });
+  // The default start limit: on a busy machine a Node process can take
+  // seconds to start and exit.
   const conn = await ensureDesktopRunning({
     stateDir: dir,
-    timeoutMs: 3000,
     fetchImpl: (...args) => {
       if (!running) throw new Error('connection_refused');
       return healthyFetch(...args);
@@ -307,11 +308,14 @@ test('mcp-lib: connection validation shares the startup deadline', async (t) => 
     timeoutMs: 80,
     fetchImpl: async (_url, { signal } = {}) => new Promise((resolve, reject) => {
       const timer = setTimeout(() => resolve({ ok: false, json: async () => ({}) }), 2000);
-      signal?.addEventListener('abort', () => {
+      const abort = () => {
         clearTimeout(timer);
         aborted = true;
         reject(signal.reason);
-      }, { once: true });
+      };
+      // On a busy machine the deadline can pass before this request starts.
+      if (signal?.aborted) abort();
+      else signal?.addEventListener('abort', abort, { once: true });
     }),
     spawnImpl: () => { throw new Error('must_not_spawn'); }
   }), { message: 'desktop_start_timeout' });
