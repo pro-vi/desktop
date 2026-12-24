@@ -370,6 +370,8 @@ function desktopStatusSummaryText(summary) {
 //   folder     where the caller's relative paths start
 //   signal     aborts when the caller cancels or leaves
 //   connect()  finds or starts the caller's app and returns { request() }
+//   run(id)    says which run this call started or waits for, so that the caller
+//              can be told if the process that serves it ends first
 // A description can be a function of the set of tools the caller can use.
 // finishAfterCancel keeps a call going when its caller cancels or leaves after
 // its first request has gone out: from then on its signal never aborts. Only a
@@ -1190,6 +1192,7 @@ registerTool(
       }
     }
     const app = await caller.connect();
+    caller.run(runId);
     const data = await requestPrompt(app, {
       method: 'POST',
       path: '/query',
@@ -1316,6 +1319,7 @@ registerTool(
         timeoutMs: timeoutMs || undefined
       }
     }).catch(rethrowComposeError);
+    caller.run(data.runId);
     return {
       content: [{ type: 'text', text: `Research submitted. runId=${data.runId || ''}. Next: call agentify_wait_run once with this runId. For a verified excerpt add answerOnly:true.` }],
       structuredContent: data
@@ -2562,6 +2566,7 @@ registerTool(
     checkAnswerRange(input);
     const args = { ...input, runId: input.runId.trim() };
     const { runId, timeoutMs, includeOutputText, maxOutputChars, answerOnly } = args;
+    caller.run(runId);
     // One deadline covers connection, progress and the verified read.
     const deadline = answerOnly && timeoutMs ? AbortSignal.timeout(timeoutMs) : null;
     const signal = deadline ? AbortSignal.any([deadline, caller.signal]) : caller.signal;
@@ -2759,6 +2764,7 @@ registerTool(
     const resolvedAttachments = resolveLocalPaths(attachments || []);
     const app = await caller.connect();
     const runId = crypto.randomUUID();
+    caller.run(runId);
     const q = await app.request({
       method: 'POST',
       path: '/query',
