@@ -2085,14 +2085,14 @@ registerTool(
 registerTool(
   'agentify_stop_query',
   {
-    description: 'Break-glass stop for a running query/send on a tab. Best-effort: requests cancellation and clicks the provider stop button if visible.',
-    inputSchema: {
+    description: 'Break-glass stop for a running query/send on a tab. Best-effort: requests cancellation and clicks the provider stop button if visible. With runId, stops only that run and ignores the tab fields; a run that has ended gives requested: false and its runStatus.',
+    inputSchema: z.object({
       model: z.string().optional().describe('Target vendor hint for tab selection (e.g., "chatgpt" or "claude"); does not switch the provider UI model picker.'),
       tabId: z.string().optional().describe('Tab/session id to stop.'),
       runId: z.string().optional().describe('Durable run id to stop, including queued runs waiting for provider capacity.'),
       key: z.string().optional().describe('Stable tab key to stop.'),
       vendorId: z.string().optional().describe('Target vendor id to stop.')
-    }
+    }).strict()
   },
   async ({ model, tabId, runId, key, vendorId }, caller) => {
     const app = await caller.connect();

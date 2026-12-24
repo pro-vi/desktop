@@ -34,8 +34,8 @@ const providerSlotPatch = (lease, status) => lease ? {
 export function createActiveQueries({
   tabs, defaultTabId, onRuntimeChanged, idleTabCloseMs, runStore, persistKeyLocation, unconfirmedRunTerminals,
   terminalFailureWaiters, emitRunsChanged, patchRunRecord, finalizeRunRecord, providerSlots, getGovernor,
-  checkAndConsumePacingBudget, scopesForListedTab, reserveOperationScopes, releaseOperationScopes,
-  runRecordForId, currentRevisionNotice
+  checkAndConsumePacingBudget, scopesForListedTab, reserveOperationScopes, releaseOperationScopes, operationScopes,
+  runRecordForId, getRunRecordOrThrow, runsReady, currentRevisionNotice
 }) {
   const activeQueries = new Map(); // tabId -> runtime status
   const lastOutcomes = new Map(); // tabId -> last finished outcome
@@ -471,7 +471,11 @@ export function createActiveQueries({
     const durable = runRecordForId(id);
     const slotStatus = active?.providerSlot?.status || durable?.providerSlot?.status || null;
     if (slotStatus === 'leased') return null;
-    if (!active && (!durable || durable.finishedAt)) return null;
+    // A research run has its record and its scopes before its tab is open. A run with
+    // an unfinished record and no scopes has ended without its final status saved,
+    // and another run can be on the tab its record names.
+    const holdsScopes = operationScopes.snapshot().some(({ operation }) => operation.id === id);
+    if (!active && (!durable || durable.finishedAt || !holdsScopes)) return null;
 
     const stoppedAt = Date.now();
     preProviderStops.set(id, { reason, stoppedAt });
@@ -491,13 +495,38 @@ export function createActiveQueries({
     return { active: stoppedActive, run: durable, stoppedAt };
   };
 
-  const stopActiveQuery = async ({ tabId = null, runId = null, resolveTabId = null } = {}) => {
-    if (runId) {
+  // Stopping a run that has just ended is no mistake, so this reply is no error.
+  const nothingToStop = (runId) => {
+    const run = getRunRecordOrThrow(runId);
+    // Neither at work nor finished: its final status could not be saved.
+    if (!run.finishedAt) throw new Error('run_status_unconfirmed');
+    return {
+      ok: true,
+      tabId: run.tabId || null,
+      runId: run.id,
+      requested: false,
+      clicked: false,
+      runStatus: run.status,
+      activeQuery: null,
+      runtime: runtimeSnapshot()
+    };
+  };
+
+  // A stop that names a run acts on that run or on nothing: a tab named beside
+  // it, or the default tab, can be working on another run by now. An empty ID is
+  // a run the caller failed to name, and getRunRecordOrThrow refuses it.
+  const stopActiveQuery = async ({ tabId = null, runId: requestedRunId = null, resolveTabId = null } = {}) => {
+    const runId = requestedRunId === null ? null : String(requestedRunId).trim();
+    if (runId !== null) {
+      await runsReady;
+      // A finished run can still hold its tab while its request waits for the
+      // transcript.
+      if (runRecordForId(runId)?.finishedAt) return nothingToStop(runId);
       const queuedStop = await stopQueuedProviderRun({ runId, reason: 'user_stop' });
       if (queuedStop) {
         return {
           ok: true,
-          tabId: queuedStop.active?.tabId || tabId || null,
+          tabId: queuedStop.active?.tabId || null,
           runId,
           requested: true,
           clicked: false,
@@ -509,7 +538,7 @@ export function createActiveQueries({
       if (pendingStop) {
         return {
           ok: true,
-          tabId: pendingStop.active?.tabId || pendingStop.run?.tabId || tabId || null,
+          tabId: pendingStop.active?.tabId || pendingStop.run?.tabId || null,
           runId,
           requested: true,
           clicked: false,
@@ -518,10 +547,11 @@ export function createActiveQueries({
         };
       }
     }
-    const effectiveTabId =
-      tabId ||
-      (runId ? activeQueryByRunId(runId)?.tabId || null : null) ||
-      (typeof resolveTabId === 'function' ? await resolveTabId() : null);
+    const named = activeQueryByRunId(runId);
+    if (runId !== null && !named) return nothingToStop(runId);
+    const effectiveTabId = named
+      ? named.tabId
+      : tabId || (typeof resolveTabId === 'function' ? await resolveTabId() : null);
     const active = patchActiveQuery(effectiveTabId, { stopRequested: true, stopRequestedAt: Date.now() }) || null;
     if (active?.providerSlot?.status === 'queued') {
       const queuedStop = await stopQueuedProviderRun({ runId: active.id, reason: 'user_stop' });
@@ -566,9 +596,10 @@ export function createActiveQueries({
     return {
       ok: true,
       tabId: effectiveTabId,
+      runId: active?.id || null,
       requested: !!stopped?.requested || !!active,
       clicked: !!stopped?.clicked,
-      activeQuery: activeQueries.get(effectiveTabId) || active || null,
+      activeQuery: activeQueryByRunId(active?.id) || active || null,
       runtime: runtimeSnapshot()
     };
   };

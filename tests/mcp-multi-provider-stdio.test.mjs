@@ -156,6 +156,20 @@ test('a refused argument names the wrong field inside a union', async t => {
   assert.equal(stub.received.length, 0);
 });
 
+test('a stop with a misspelled field is refused before it reaches the app', async t => {
+  const stub = await startStubDesktop(t, {
+    'POST /query/stop': async () => ({ body: { ok: true, requested: false, runStatus: 'success' } })
+  });
+  const client = await connectMcp(t, { ...stub, profile: 'core' });
+  const stop = args => client.callTool({ name: 'agentify_stop_query', arguments: args });
+  const refused = await stop({ run_id: 'ended' });
+  assert.equal(refused.isError, true);
+  assert.match(refused.content[0].text, /run_id/);
+  assert.equal(stub.received.length, 0);
+  assert.equal((await stop({ runId: 'ended' })).structuredContent.runStatus, 'success');
+  assert.deepEqual(stub.received.at(-1).body, { runId: 'ended' });
+});
+
 test('an oversized call is refused without ending the server', async t => {
   const stub = await startStubDesktop(t, {});
   const client = await connectMcp(t, { ...stub, profile: 'core' });

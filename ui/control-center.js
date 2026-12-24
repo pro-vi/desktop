@@ -1001,7 +1001,7 @@ async function refresh() {
         btnStop.onclick = async () => {
           try {
             const out = await callApi('stopQuery', { tabId: t.id, runId: active.id }, { required: true });
-            statusText(out?.requested ? `Stop requested for ${t.name || t.key || t.id}` : `No active query on ${t.name || t.key || t.id}`);
+            statusText(out?.requested ? `Stop requested for ${t.name || t.key || t.id}` : 'Nothing was stopped: that run is no longer active');
           } catch (e) {
             statusText(`Stop failed: ${safeControlCenterError(e)}`);
           } finally {

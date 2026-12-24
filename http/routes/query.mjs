@@ -905,14 +905,13 @@ export function createQueryRoutes({
 
     'POST /query/stop': async ({ req, res, url, governor }) => {
       const body = await parseBody(req);
-      const requestedRunId = body?.runId ? String(body.runId).trim() : '';
       const resolveStopTabId = async () => (
         hasScopedTabSelector(body, url)
           ? await resolveTab({ tabs, defaultTabId, body, url, showTabsByDefault: governor.showTabsByDefault, createIfMissing: false, vendors })
           : defaultTabId
       );
       const outcome = await stopActiveQuery({
-        runId: requestedRunId || null,
+        runId: body?.runId,
         resolveTabId: resolveStopTabId
       });
       return sendJson(res, 200, outcome);

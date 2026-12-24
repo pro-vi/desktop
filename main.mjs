@@ -599,8 +599,7 @@ async function main() {
   });
   ipcMain.handle('agentify:stopQuery', async (_evt, args) => {
     const tabId = String(args?.tabId || '').trim() || defaultTabId;
-    const runId = String(args?.runId || '').trim() || null;
-    return await server?.stopActiveQuery?.({ tabId, runId });
+    return await server?.stopActiveQuery?.({ tabId, runId: args?.runId });
   });
   ipcMain.handle('agentify:getRuns', async (_evt, args) => {
     const includeArchived = !!args?.includeArchived;

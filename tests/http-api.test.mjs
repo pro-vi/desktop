@@ -2476,6 +2476,210 @@ test('http-api: status surfaces active query runtime and stop can cancel it', as
   assert.equal(st2.data.runtime?.activeQueries?.length, 0);
 });
 
+test('http-api: a stop that names a run acts on that run or on nothing', { timeout: 20_000 }, async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-stop-named-run-'));
+  const listed = ['default', 'other'].map((key, index) => ({ id: `t${index}`, key, vendorId: 'chatgpt', vendorName: 'ChatGPT' }));
+  const held = Promise.withResolvers();
+  const working = [];
+  const stopped = [];
+  const controllers = Object.fromEntries(listed.map(({ id }) => [id, {
+    query: async ({ prompt }) => {
+      if (prompt === 'held') {
+        working.push(id);
+        await held.promise;
+      }
+      return answered('done');
+    },
+    requestStop: async () => {
+      stopped.push(id);
+      return { ok: true, requested: true, clicked: true };
+    },
+    getUrl: async () => `https://chatgpt.com/c/stop-${id}`
+  }]));
+  const idFor = async ({ key }) => listed.find((tab) => tab.key === key).id;
+  const server = await startHttpApi({
+    providerTabOperations: createProviderTabOperationLeases(),
+    port: 0,
+    token: 'secret',
+    tabs: { listTabs: () => listed, ensureTab: idFor, createTab: idFor, closeTab: async () => true, getControllerById: (id) => controllers[id] },
+    defaultTabId: 't0',
+    serverId: 'sid-test',
+    stateDir,
+    getSettings: async () => ({ maxInflightQueries: 3, maxQueriesPerMinute: 100, minTabGapMs: 0, minGlobalGapMs: 0, showTabsByDefault: false }),
+    getStatus: async ({ tabId }) => ({ ok: true, tabId, url: 'https://chatgpt.com/', blocked: false, promptVisible: true, kind: null, tabs: listed })
+  });
+  t.after(async () => {
+    held.resolve();
+    await closeServerAndRemoveState(server, stateDir);
+  });
+  const { port } = server.address();
+  const post = async (pth, body) => {
+    const { res, data } = await req({ port, token: 'secret', method: 'POST', pth, body });
+    return { status: res.status, data };
+  };
+  const stop = (body) => post('/query/stop', body);
+  const stopRequested = () => server.getRuntimeState().activeQueries.filter((run) => run.stopRequested).map((run) => run.id);
+
+  const ended = await post('/query', { key: 'other', prompt: 'ends' });
+  assert.equal(ended.status, 200);
+  // This run ends while only the first write of its record succeeds, so the record
+  // still says that it runs, on a tab that it has left.
+  const stranded = crypto.randomUUID();
+  const writes = refuseRunRecordWrites(t, stateDir, stranded, { allowed: 1 });
+  await post('/query', { runId: stranded, key: 'default', prompt: 'stranded' });
+  writes.mock.restore();
+  assert.equal((await server.getRun({ runId: stranded })).status, 'running');
+  const onDefault = await post('/query', { key: 'default', prompt: 'held', fireAndForget: true });
+  const onOther = await post('/query', { key: 'other', prompt: 'held', fireAndForget: true });
+  await waitFor(() => working.length === 2);
+
+  await t.test('a run that has ended is reported as ended, whatever tab the request names', async () => {
+    for (const tab of [{}, { key: 'default' }, { tabId: 't1' }]) {
+      const { status, data } = await stop({ runId: ended.data.runId, ...tab });
+      assert.equal(status, 200);
+      const { ok, tabId, runId, requested, clicked, runStatus, activeQuery } = data;
+      assert.deepEqual(
+        { ok, tabId, runId, requested, clicked, runStatus, activeQuery },
+        { ok: true, tabId: 't1', runId: ended.data.runId, requested: false, clicked: false, runStatus: 'success', activeQuery: null }
+      );
+    }
+    // The Control Center's Stop button sends the tab together with the run it showed.
+    const fromWindow = await server.stopActiveQuery({ tabId: 't1', runId: ended.data.runId });
+    assert.equal(fromWindow.requested, false);
+    assert.equal(fromWindow.runStatus, 'success');
+    assert.deepEqual(stopped, []);
+    assert.deepEqual(stopRequested(), []);
+  });
+
+  await t.test('an unknown run and an empty run ID are refused', async () => {
+    const unknown = await stop({ runId: crypto.randomUUID() });
+    assert.equal(unknown.status, 404);
+    assert.equal(unknown.data.error, 'run_not_found');
+    for (const runId of ['', '  ']) {
+      const empty = await stop({ runId, key: 'other' });
+      assert.equal(empty.status, 400);
+      assert.equal(empty.data.error, 'missing_run_id');
+    }
+    assert.deepEqual(stopped, []);
+    assert.deepEqual(stopRequested(), []);
+  });
+
+  await t.test('a run that left its tab without a final status does not end the run working there', async () => {
+    const { data } = await stop({ runId: stranded });
+    assert.equal(data.error, 'run_status_unconfirmed');
+    assert.deepEqual(stopped, []);
+    assert.deepEqual(stopRequested(), []);
+  });
+
+  await t.test('a running run is stopped on its own tab, whatever tab the request names', async () => {
+    const reply = await server.stopActiveQuery({ tabId: 't0', runId: onOther.data.runId });
+    assert.equal(reply.requested, true);
+    assert.equal(reply.tabId, 't1');
+    assert.deepEqual(stopped, ['t1']);
+    assert.deepEqual(stopRequested(), [onOther.data.runId]);
+  });
+
+  await t.test('a stop that names only a tab still acts on its run', async () => {
+    const { status, data } = await stop({ tabId: 't0' });
+    assert.equal(status, 200);
+    assert.equal(data.requested, true);
+    assert.equal(data.activeQuery.id, onDefault.data.runId);
+    assert.deepEqual(stopped, ['t1', 't0']);
+  });
+
+  held.resolve();
+  for (const run of [onDefault, onOther]) await readFinishedRun(t, port, run.data.runId);
+});
+
+test('http-api: a stop whose run ends meanwhile does not answer with the next run on the tab', { timeout: 20_000 }, async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-stop-ending-run-'));
+  const gates = [Promise.withResolvers(), Promise.withResolvers()];
+  const working = [];
+  const controller = {
+    query: async () => {
+      const gate = gates[working.length];
+      working.push(gate);
+      await gate.promise;
+      return answered('done');
+    },
+    // The run ends and the next one starts while the page's stop button is clicked.
+    requestStop: async () => {
+      gates[0].resolve();
+      await waitFor(() => api.server.getRuntimeState().activeQueries.length === 0);
+      await api.submit();
+      await waitFor(() => working.length === 2);
+      return { ok: true, requested: true, clicked: true };
+    },
+    getUrl: async () => 'https://chatgpt.com/c/stop-ending-run'
+  };
+  const api = await startWaitKindsServer({ stateDir, controller });
+  t.after(async () => {
+    for (const gate of gates) gate.resolve();
+    await closeAndRemove(api, stateDir);
+  });
+  const runId = await api.submit();
+  await waitFor(() => working.length === 1);
+  const reply = await api.server.stopActiveQuery({ runId });
+  assert.equal(reply.requested, true);
+  assert.equal(reply.runId, runId);
+  assert.equal(reply.activeQuery.id, runId);
+  const [next] = api.server.getRuntimeState().activeQueries;
+  assert.notEqual(next.id, runId);
+  assert.equal(next.stopRequested, false);
+  gates[1].resolve();
+  await readFinishedRun(t, api.port, next.id);
+});
+
+test('http-api: a stop right after a start waits for the saved runs', async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-stop-at-start-'));
+  const controller = { query: async () => answered('done'), getUrl: async () => 'https://chatgpt.com/c/stop-at-start' };
+  const first = await startWaitKindsServer({ stateDir, controller });
+  let second = null;
+  t.after(async () => {
+    await second?.close();
+    await closeAndRemove(first, stateDir);
+  });
+  const runId = await first.submit();
+  await readFinishedRun(t, first.port, runId);
+  await first.close();
+  const loading = Promise.withResolvers();
+  const readdir = fs.readdir;
+  t.mock.method(fs, 'readdir', async (dir, ...args) => {
+    if (dir === path.join(stateDir, 'runs')) await loading.promise;
+    return await readdir(dir, ...args);
+  });
+  second = await startWaitKindsServer({ stateDir, controller });
+  const stop = second.server.stopActiveQuery({ runId });
+  loading.resolve();
+  assert.equal((await stop).runStatus, 'success');
+});
+
+test('http-api: a stop for a run whose answer is saved leaves its open request alone', { timeout: 20_000 }, async (t) => {
+  const entered = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  t.after(() => gate.resolve());
+  const http = await startContinuationHttp(t, {
+    syncImpl: async () => {
+      entered.resolve();
+      await gate.promise;
+      return { outcome: { kind: 'complete', snapshot: { hash: 'f'.repeat(64), contentHash: 'e'.repeat(64) } }, source: { key: 'thread-key' } };
+    }
+  });
+  const runId = crypto.randomUUID();
+  // The run ends when its answer is saved; its request then waits for the transcript.
+  const answer = req({
+    port: http.port, token: 'secret', method: 'POST', pth: '/query',
+    body: { runId, liveSourceId: 'source-1', key: 'thread-key', chatUrl: 'https://chatgpt.com/c/thread-123', prompt: 'saved before its transcript' }
+  });
+  await entered.promise;
+  const stop = await req({ port: http.port, token: 'secret', method: 'POST', pth: '/query/stop', body: { runId } });
+  gate.resolve();
+  assert.equal(stop.res.status, 200);
+  assert.equal(stop.data.requested, false);
+  assert.equal(stop.data.runStatus, 'success');
+  assert.equal((await answer).res.status, 200);
+});
+
 test('http-api: status surfaces source, phase, blocked state, and last outcome for runs', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-runtime-status-'));
   let releaseQuery = null;
@@ -8054,12 +8258,14 @@ async function settledRevision(api, runId, phase) {
   }, { timeoutMs: 3_000, intervalMs: 40 });
 }
 
-// Refuse every write of one run's record, so its final status cannot be saved.
-function refuseRunRecordWrites(t, stateDir, runId) {
+// Refuse every write of one run's record after the first `allowed`, so its final
+// status cannot be saved.
+function refuseRunRecordWrites(t, stateDir, runId, { allowed = 0 } = {}) {
   const writeFile = fs.writeFile;
   const runRecordTemp = path.join(stateDir, 'runs', `.${runId}.json.`);
-  t.mock.method(fs, 'writeFile', async (file, ...args) => {
-    if (typeof file === 'string' && file.startsWith(runRecordTemp)) throw new Error('run record write refused by the test');
+  let seen = 0;
+  return t.mock.method(fs, 'writeFile', async (file, ...args) => {
+    if (typeof file === 'string' && file.startsWith(runRecordTemp) && ++seen > allowed) throw new Error('run record write refused by the test');
     return await writeFile(file, ...args);
   });
 }
@@ -8265,6 +8471,8 @@ test('http-api: a retried run whose final write fails wakes its waiters with run
   refuseRunRecordWrites(t, stateDir, runId);
   failRetry();
   assert.equal((await waiting).data.error, 'run_status_unconfirmed');
+  const stop = await req({ port: api.port, token: 'secret', method: 'POST', pth: '/query/stop', body: { runId } });
+  assert.equal(stop.data.error, 'run_status_unconfirmed');
 });
 
 test('http-api: a research run whose final write fails wakes its waiters with run_status_unconfirmed', { timeout: 10_000 }, async (t) => {
