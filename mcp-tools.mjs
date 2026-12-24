@@ -2652,7 +2652,7 @@ registerTool(
   'agentify_retry_run',
   {
     limitMs: null,
-    description: 'Retry a durable run by replaying its stored packed prompt and resolved attachments, optionally at another mode, for example after the run failed before Send with "ChatGPT mode unavailable". Read the original\'s submission first: unknown or submitted means a retry may send the prompt twice.',
+    description: 'Retry a durable run by replaying its stored packed prompt and resolved attachments, optionally at another mode, for example after the run failed before Send with "ChatGPT mode unavailable". Read the original\'s submission first: after unknown a retry is refused with retry_submission_uncertain, and after submitted it sends the prompt again.',
     inputSchema: {
       runId: z.string().describe('Durable run id.'),
       timeoutMs: z.number().optional().describe('Maximum time to wait for the retried run.'),
@@ -3035,7 +3035,7 @@ registerTool(
     inputSchema: {
       model: z.string().optional().describe('Target vendor hint for tab selection (e.g., "chatgpt" or "claude"); does not switch the provider UI model picker.'),
       tabId: z.string().optional().describe('Tab/session id to use.'),
-      key: z.string().optional().describe('Stable tab key; uses the existing tab.'),
+      key: z.string().optional().describe('Stable tab key; creates a tab if missing.'),
       mode: z.enum(['images', 'files', 'all']).optional().describe('What to save from the latest assistant response.'),
       maxImages: z.number().optional().describe('Maximum images to save when mode includes images.'),
       maxFiles: z.number().optional().describe('Maximum files/links to save when mode includes files.')
