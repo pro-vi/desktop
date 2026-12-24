@@ -15,6 +15,14 @@ the evidence. A row that fails stays in the table as ❌ with the failing run, n
 removed. Live journeys send to ChatGPT and need the maintainer's consent per probe
 (`CLAUDE.md`, "Live provider probes").
 
+Two entries serve these methods: `mcp-server.mjs`, one process for each session, and the
+shared server behind `bin/agentify-mcp` (ADR 0023). Both build them from the same
+definitions, and `tests/mcp-shared-server.test.mjs` compares their lists and their
+replies for all 53 methods in every profile, from two callers at once, against a
+stand-in app. The rows below were run through `mcp-server.mjs`. A row's journey need not
+be repeated through the other entry, unless a method starts to depend on which one
+serves it. Not yet run: the real app started by the shared server.
+
 ## Journeys
 
 - **LIVE-QUERY** — three new ChatGPT Pro conversations derived from clean wiki notes;

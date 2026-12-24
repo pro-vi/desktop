@@ -1,9 +1,9 @@
 # ADR 0023: Share One MCP Server Between Agent Sessions
 
-- **Status:** Proposed
+- **Status:** Accepted 2026-12-24
 - **Date:** 2026-12-23
-- **Deciders:** pending; drafted by a Claude Opus 5.6 design session. Revised the same day after two independent reviews: the first moved it from HTTP to a connector, the second moved the connector's knowledge into the server
-- **Amends on acceptance:** ADR 0003 (a tool list no longer needs a client restart to change)
+- **Deciders:** the agent session that coordinates this work; drafted by a Claude Opus 5.6 design session. Revised the same day after two independent reviews: the first moved it from HTTP to a connector, the second moved the connector's knowledge into the server
+- **Amends:** ADR 0003 (a tool list no longer needs a client restart to change)
 - **Plan:** [2026-12-23-001](../plans/2026-12-23-001-feat-shared-mcp-server-plan.md)
 
 ## Context
@@ -64,6 +64,8 @@ Perl gives none of a large string's memory back: a string of 10 MB left 13 MB be
 
 Each row of the table in the plan's unit U3 has a check that was seen to fail with a defect planted for it. An agent that had not seen the design tried three times to break it. The first round made six findings about the connector and twelve about the rest, the second four and five, the third, on the connector alone, six. The faults were repaired, and most have a row of their own; the others were in the documents. The checks pass on macOS 26.7.1, on Debian 12 (Perl 5.36, Node 24.24.0), and with the connector in C. The ones that touch the MCP SDK gave the same results on SDK 1.26.0 and 1.32.3.
 
+The checks are tests of this repository now (`tests/mcp-connector.test.mjs`, `tests/mcp-connector-start.test.mjs`). Each names the defects that must make it fail, and `npm run test:mcp-defects` plants them. With the shipped tools in place of the trial's, `tests/mcp-shared-server.test.mjs` holds the shared server to what `mcp-server.mjs` lists and answers.
+
 ## Alternatives
 
 **A connector that reads the messages** was this record's second draft. It scanned each message for its method and ID, matched replies by their first characters, and decided itself what to repeat. Three faults were reproduced in it: a tool call whose method was spelled `"tools\/call"` was sent to two servers, a cancelled call got an error when the server later stopped, and with no `node` the first answer took 23 seconds. Each could have been fixed. What decided against it is where the next such fault would sit: in a process nobody can repair for days. The form chosen has more code in all, but the part that cannot be repaired knows less.
@@ -92,7 +94,7 @@ Positive:
 Negative:
 
 - One fault in the shared server ends every caller's call in progress. The next call starts a new server.
-- The repository gains about 140 lines of Perl that cannot be repaired in open sessions, and about 180 that can.
+- The repository gains about 140 lines of Perl that cannot be repaired in open sessions, and about 500 that can (180 in the trial, written there with several statements on a line).
 - When the server cannot start, a client shows the connection as working with one tool, not as failed. The reason is in that tool's description and in its reply.
 - An open session learns of a new tool at its first Agentify call after the restart, not before.
 - A reply over 64 KB is on disk for a moment, in a folder only the owner can enter.

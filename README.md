@@ -197,7 +197,7 @@ Use plain `prompt: "…"` for ordinary requests. To send excerpts to a new chat 
 
 Missing, ambiguous, empty or over-budget selections stop the request before a tab opens. Excerpts are inline text. Use `attachments` for full uploads, and avoid also including an excerpted file through `contextPaths`, a bundle or an upload. A reply by run ID or a request with selections records upload hashes. A retry reuses saved excerpts and refuses changed uploads. When the browser cannot inject verified bytes, it cannot fall back to reopening the upload by pathname.
 
-For MCP, relative paths resolve from the MCP server’s working directory. Reconnect existing MCP clients after updating. Keep `replyToRunId` and `contextSelections` inside `prompt` so an older MCP server rejects the request. The MCP server at `8aa6898` silently dropped unfamiliar top-level fields and could send the string prompt to a different chat.
+For MCP, relative paths resolve from the folder your client starts the MCP server in. After updating, reconnect clients that run `mcp-server.mjs`; for those that [share one server](#one-server-for-every-session-macos-and-linux), run `npm run mcp:stop`. Keep `replyToRunId` and `contextSelections` inside `prompt` so an older MCP server rejects the request. The MCP server at `8aa6898` silently dropped unfamiliar top-level fields and could send the string prompt to a different chat.
 
 For direct HTTP calls, use `POST /query/compose` or `POST /research/compose` with **absolute paths**, a **string** `prompt` and the selectors as separate top-level fields. Run-ID replies use the query route only. Older Desktop versions reject these dedicated routes.
 
@@ -244,7 +244,7 @@ The response includes local file paths. You can immediately reuse one of them in
 }
 ```
 
-agentify_image_gen uploads every attachment before sending the image prompt, then saves the generated images automatically and returns their local paths. Relative attachment paths are resolved from the MCP server's working directory.
+agentify_image_gen uploads every attachment before sending the image prompt, then saves the generated images automatically and returns their local paths. Relative attachment paths are resolved from the folder your client starts the MCP server in.
 
 4. If you want the folder in Finder/Explorer:
 
@@ -802,12 +802,12 @@ On Electron startup, an unfinished live capture becomes `interrupted` without ad
 
 The normal coding-agent workflow inspects source state with `agentify_list_transcripts` and import state with `agentify_list_chatgpt_imports`. The optional Control Center fallback disables source-row actions while a source is syncing or disabled. Restart Electron to recover a stale syncing attempt. The confirmed HTTP/MCP forget operation remains valid for a disabled source.
 
-Electron and the MCP server are separate long-lived processes and neither hot-reloads:
+Electron and the MCP server are separate long-lived processes and neither hot-reloads. A client runs either `mcp-server.mjs`, a server of its own, or `bin/agentify-mcp`, which connects it to [one shared server](#one-server-for-every-session-macos-and-linux):
 
 | What changed | Reload owner |
 |---|---|
 | Electron/library implementation, HTTP routes, controller, preload, or Control Center | Run `agentify_shutdown` so the next MCP call respawns Electron, or quit and restart Agentify Desktop. |
-| `mcp-*.mjs` (the MCP server, its tools and their schemas, and tool-profile membership), `run-waiter.mjs`, or `dot-message-waiter.mjs` | Restart the Agentify MCP connection in the client. |
+| `mcp-*.mjs` (the MCP server, its tools and their schemas, and tool-profile membership), `run-waiter.mjs`, or `dot-message-waiter.mjs` | For the shared server, `npm run mcp:stop`; open sessions get the new code at their next call. For `mcp-server.mjs`, restart the Agentify MCP connection in the client. |
 | A tool schema and its Electron implementation, or a file both processes load, such as `providers/descriptors.mjs`, `run-failure.mjs` or `context-packer.mjs` | Do both reloads. |
 
 When the app runs from a git checkout, `agentify_status` and the reply about a failed run say when HEAD has since moved to a commit that changes a file the app loads. An uncommitted edit raises no notice.
@@ -823,7 +823,7 @@ Transcript capture and route verification use the logged-in provider UI only whe
 Filesystem confinement rejects path escapes and pre-existing symlinks. V0 trusts the owning OS user; it does not defend against another process running as that same user racing files inside the owner-only state directory.
 
 ## Connect from MCP clients
-Quickstart can register MCP automatically, but manual commands are below if you prefer explicit setup.
+Quickstart can register MCP automatically, but manual commands are below if you prefer explicit setup. They give each session an MCP server of its own, which works on every system. With many sessions open, [let them share one](#one-server-for-every-session-macos-and-linux).
 
 ### Codex
 From the repo root:
@@ -882,6 +882,33 @@ opencode mcp list
 
 If you already had your client open, restart it (or start a new session) so it reloads MCP server config.
 
+### One server for every session (macOS and Linux)
+
+`mcp-server.mjs` takes about 34 MB for each session and keeps the code it started with. `bin/agentify-mcp` takes about 3 MB, and connects its session to one server that all sessions of this checkout share. The first call of any session starts that server, and the app if that is down too.
+
+In the client's settings, only the command changes. Options such as `--tool-profile` and the environment stay as they are:
+
+| Client | Change |
+|---|---|
+| Claude Code, Codex, agy, OpenCode | The command is `/ABS/PATH/TO/desktop/bin/agentify-mcp` in place of `node`, and `mcp-server.mjs` leaves the arguments. |
+| agy | Also set `"timeoutSeconds": 7200`. Without it agy 1.6.4 ends any call after 180 seconds, with `mcp-server.mjs` too. |
+| Codex | Keep [`tool_timeout_sec`](#codex). |
+
+For example:
+
+```bash
+claude mcp add --transport stdio agentify-desktop -- /ABS/PATH/TO/desktop/bin/agentify-mcp --tool-profile core
+codex mcp add agentify-desktop -- /ABS/PATH/TO/desktop/bin/agentify-mcp --tool-profile core
+```
+
+- **After every update of the checkout, run `npm run mcp:stop`.** The next call starts the new code, also in sessions that are already open. A call in progress ends with a message that names its run; the run itself goes on.
+- **When the server cannot start,** the client shows the connection as working, with one tool, `agentify_status`. Its description and its reply give the reason. Once the cause is repaired, calling it brings all the tools back in the same session.
+- **When calls hang,** run `npm run mcp:stop`. It also ends a server that no longer answers.
+- **Files:** each checkout has a folder of its own in `~/.agentify-mcp`, or in `AGENTIFY_MCP_DIR`, which must be a full path. `server.log` in it holds tool names, durations and error codes, and no prompts, paths or replies.
+- **Node.js** need not be on the client's `PATH`. The start script also looks in Homebrew's folder, `/usr/local/bin`, `/usr/bin` and `~/.nvm`. Set `AGENTIFY_MCP_NODE` to a full path to choose one.
+- **Linux** needs the full `perl` package, because the base images of Debian and Ubuntu lack `JSON::PP`. Without it everything works except the message of a server that cannot start: that reason is then only on stderr, and the client shows a failed connection.
+- **To go back,** restore the old command and start a new session.
+
 ### MCP tool profiles
 
 Agentify exposes the complete tool surface by default for compatibility. Transcript Library conversations need the core and library profiles:
@@ -908,7 +935,7 @@ Available profiles:
 - `admin`: shutdown and bearer-token rotation.
 - `full`: every tool; the compatibility default.
 
-Profile selection happens when the MCP server starts. Restart the MCP connection after changing it so the client refreshes `tools/list`.
+A session's profile is fixed when its client starts the MCP server. Restart the MCP connection after changing it so the client refreshes `tools/list`.
 
 ## Developer workflows (natural language)
 Use plain requests in your MCP client. You usually do not need to call tool IDs directly.
@@ -1011,7 +1038,7 @@ It exits `0` when every mode the account offers works and the setting is back, `
 
 1. Edit `chatgpt-compatibility.json`. Keep canonical branches first, legacy branches explicit, and every capability dependency anchored or exempted. Do not edit `selectors.json` as a second ChatGPT authority.
 2. Update the relevant checked-in fixture under `tests/fixtures/chatgpt-compatibility/`, then run the map, resolver, policy, terminal, and status compatibility tests. A fixture proves resolver semantics; it does not prove current production coverage.
-3. Restart both Agentify Desktop and the MCP server. They are separate long-lived processes and do not hot-reload the contract or status schema.
+3. Restart both Agentify Desktop and the MCP server (`npm run mcp:stop` for the shared one). They are separate long-lived processes and do not hot-reload the contract or status schema.
 4. Exercise only the ordinary operation you already intended to perform. Inspect compatibility status afterward in the Control Center, or with `agentify_status` and `detail: true`. A new map starts unobserved; a legacy/operator-override branch is degraded until the checked-in canonical contract is deliberately updated and reviewed.
 5. Keep repair manual. Never promote an observed selector automatically, and never use a compatibility check to bypass a login, challenge, rate limit, access restriction, or protective measure.
 

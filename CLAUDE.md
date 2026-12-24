@@ -2,27 +2,37 @@
 
 ## Dev loop: reloading code changes
 
-Two long-lived processes, neither hot-reloads. Know which one owns the file you changed.
+The app and the MCP server are long-lived processes, and neither hot-reloads. Know which one owns the file you changed.
 
 | What changed | How to reload |
 |---|---|
 | Electron-side (`provider-core.mjs`, `providers/**`, `http/**`, `transcript-*.mjs`, `picker-contract.mjs`, `page-script.mjs`, `chatgpt-controller.mjs`, `http-api.mjs`, `main.mjs`, `tab-manager.mjs`, `selectors.json`, etc.) | `agentify_shutdown` — next MCP tool call auto-respawns Electron |
-| MCP server (`mcp-*.mjs`; the tools are in `mcp-tools.mjs`) and its waiters (`run-waiter.mjs`, `dot-message-waiter.mjs`) | `/mcp` in Claude Code → restart the agentify-desktop server |
+| MCP server (`mcp-*.mjs`; the tools are in `mcp-tools.mjs`) and its waiters (`run-waiter.mjs`, `dot-message-waiter.mjs`) | Shared server: `npm run mcp:stop` — the next call in any session starts the new code. A client that runs `mcp-server.mjs`: `/mcp` in Claude Code → restart the agentify-desktop server |
+| Start script (`bin/agentify-mcp-start`) | Nothing: it is read afresh for every connection |
+| Connector (`bin/agentify-mcp`) | Only new sessions load it. A fault in it cannot be repaired in open ones, so it must know as little as it does now (ADR 0023) |
+
+**After every update of a checkout that sessions use, run `npm run mcp:stop` in it.** It ends waits in progress with a message that names their run; runs go on. It also ends a server that hangs.
 
 ### Why
 
 ```
 Claude Code session
-  └─ node mcp-server.mjs        ← stdio child process, lives with the session
-       └─ spawns electron main.mjs  ← detached process, survives MCP restarts
+  └─ bin/agentify-mcp           ← connector (Perl): lives with the session, carries bytes, reads no message
+       ├─ bin/agentify-mcp-start    ← for a moment at each connection: finds or starts the server
+       └─ (socket) mcp-shared-server.mjs  ← one for all sessions of this checkout
+            └─ spawns electron main.mjs   ← detached process, survives MCP restarts
+
+Claude Code session
+  └─ node mcp-server.mjs        ← the same tools without sharing: a stdio child process, lives with the session
 ```
 
-- **MCP server**: thin HTTP proxy. Loads code once at spawn. Changing the file on disk doesn't affect the running process.
+- **MCP server**: thin HTTP proxy, shared or not. Loads code once at spawn. Changing the file on disk doesn't affect the running process.
+- **One shared server per checkout**: a worktree's sessions never use the main checkout's server. Its folder, with `server.log`, is under `~/.agentify-mcp`. Trials and tests set `AGENTIFY_MCP_DIR` to a folder of their own, with a short path: a socket's address holds 104 bytes on macOS.
 - **Electron app**: loads all controller/API/backend code via ES `import` at startup. Spawned on-demand by `ensureDesktopRunning()`, detached from MCP server.
 - No bundling — all pure `.mjs` loaded directly from disk.
 - ~95% of changes are Electron-side, so `agentify_shutdown` covers most cases.
 
-Changes to an MCP tool schema (for example, adding `chatUrl` to `agentify_query` or `agentify_read_conversation`) require both reloads: restart the MCP server so the client sees the new tool schema, then run `agentify_shutdown` so Electron reloads the HTTP routing/controller implementation.
+Changes to an MCP tool schema (for example, adding `chatUrl` to `agentify_query` or `agentify_read_conversation`) require both reloads: restart the MCP server (`npm run mcp:stop` for the shared one) so the client sees the new tool schema, then run `agentify_shutdown` so Electron reloads the HTTP routing/controller implementation.
 
 One Electron app serves every MCP client, and `agentify_shutdown` ends all of their in-flight runs as `interrupted`. Before a reload, check `runtime.activeQueries` in `/status` and all active runs via `agentify_list_runs({ status: "active", includeArchived: true })`. Check `activeCount` even if the page is short. `npm run check-modes` is never in the run list, and between two of its tabs it is not in `activeQueries` either, so `runtime.inflightQueries` must be 0 too: a reload then would leave the account on another model or level. On an older app, check `/runs/list` for queued, running or blocked runs. Treat an entry in either place as ongoing work and wait for it before reloading.
 
@@ -67,6 +77,8 @@ Counts start from the instance's first run on a build that has the counter (2026
 ## Canonical gate (2026-09-18)
 
 `npm test` is the fast local command — the full stub-based suite, no Electron launch, minutes. The check of record is the Tart CI run: every push to `main` fires `.github/workflows/ci.yml` on the household Linux VM (`[self-hosted, Linux, ARM64, tart]`, Node 24, `npm ci && npm test`, 30-min timeout). Jobs queue up to 24h while the laptop sleeps — a queued run is not a missing one.
+
+`npm run test:mcp-defects` is not part of `npm test`. It plants about a hundred defects in copies of the connector, its start script and the shared server, one at a time, and expects the matching check to fail for the reason named beside it. Run it after a change to any of those files or to `tests/fixtures/mcp-connector/`. It took 9 minutes on the maintainer's Mac at a load average of 100 to 140.
 
 **Verification contract:** a revision is verified only by a successful CI run for its exact SHA; missing, queued, canceled, or overdue evidence does not verify it. After pushing to `main`, work that depends on the push is not done until the run for that SHA is green (`gh run list -R pro-vi/desktop --branch main`, or the SHA-scoped `actions/runs?head_sha=` API) or the push is explicitly recorded as unresolved. `workflow_dispatch` is also armed — `gh workflow run ci.yml -R pro-vi/desktop --ref main` — and doubles as the diagnostic path when a push does not seem to fire (dispatch works even when push delivery does not, separating trigger delivery from runner pickup).
 
