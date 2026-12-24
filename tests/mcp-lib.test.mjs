@@ -446,7 +446,7 @@ test('mcp-lib: a reply that starts after fetch would give up is still received',
     await fetchGaveUp.promise;
     res.end(JSON.stringify({ ok: true, runId: 'late' }));
   });
-  // Node's fetch waits 300 s for a reply to begin. Shorten that limit, and
+  // Node 24.14's fetch waits 300 s for a reply to begin. Shorten that limit, and
   // show that it is in force, so that the request below outlasts it.
   const dispatcher = Symbol.for('undici.globalDispatcher.1');
   await fetch('data:,');

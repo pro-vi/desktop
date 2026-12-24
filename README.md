@@ -815,7 +815,7 @@ Electron and the MCP server are separate long-lived processes and neither hot-re
 | What changed | Reload owner |
 |---|---|
 | Electron/library implementation, HTTP routes, controller, preload, or Control Center | Run `agentify_shutdown` so the next MCP call respawns Electron, or quit and restart Agentify Desktop. |
-| `mcp-server.mjs`, `mcp-tool-server.mjs`, `mcp-tools.mjs` (the tools and their schemas), or tool-profile membership | Restart the Agentify MCP connection in the client. |
+| `mcp-*.mjs` (the MCP server, its tools and their schemas, and tool-profile membership), `run-waiter.mjs`, or `dot-message-waiter.mjs` | Restart the Agentify MCP connection in the client. |
 | A tool schema and its Electron implementation | Do both reloads. |
 
 When the app runs from a git checkout, `agentify_status` and the reply about a failed run say when HEAD has since moved to a commit that changes a file the app loads. An uncommitted edit raises no notice.

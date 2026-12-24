@@ -7,7 +7,7 @@ Two long-lived processes, neither hot-reloads. Know which one owns the file you 
 | What changed | How to reload |
 |---|---|
 | Electron-side (`provider-core.mjs`, `providers/**`, `http/**`, `transcript-*.mjs`, `picker-contract.mjs`, `page-script.mjs`, `chatgpt-controller.mjs`, `http-api.mjs`, `main.mjs`, `tab-manager.mjs`, `selectors.json`, etc.) | `agentify_shutdown` — next MCP tool call auto-respawns Electron |
-| MCP server (`mcp-server.mjs`, `mcp-tool-server.mjs`, `mcp-tools.mjs`, `mcp-lib.mjs`) | `/mcp` in Claude Code → restart the agentify-desktop server |
+| MCP server (`mcp-*.mjs`; the tools are in `mcp-tools.mjs`) and its waiters (`run-waiter.mjs`, `dot-message-waiter.mjs`) | `/mcp` in Claude Code → restart the agentify-desktop server |
 
 ### Why
 
