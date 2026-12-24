@@ -1,5 +1,6 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
@@ -14,6 +15,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { ResultSchema } from '@modelcontextprotocol/sdk/types.js';
 
+import { encodeDotCursor } from '../chatgpt-recipient.mjs';
 import { requestJson } from '../mcp-lib.mjs';
 import { MCP_TOOL_PROFILE_NAMES } from '../mcp-tool-profile.mjs';
 import { createToolServer } from '../mcp-tool-server.mjs';
@@ -307,6 +309,80 @@ test('an app that stops answering ends a status call and a wait, with or without
     'Agentify Desktop stopped during this call. runId=r1. Call agentify_wait_run with this runId.'
   ]);
   assert.deepEqual(app.requests.map((request) => request.path), ['/status', '/runs/wait', '/runs/get', '/runs/wait']);
+});
+
+const silentText = (minutes) =>
+  `Agentify Desktop did not answer within ${minutes} min. A tab may be hung, or busy with a run. The app may still finish this call.`;
+
+// What each tool needs to reach the app, where that is anything.
+const identity = { provider: 'chatgpt', profileScopeId: 'profile-main', providerConversationId: '6941a0b1-1111-4222-8333-444455557777' };
+const dotCursor = encodeDotCursor({ dotUrl: 'https://chatgpt.com/dots/c1', conversationId: 'c1', roomId: 'r1', peerAeonId: 'a1', accountKey: 'k1' });
+const SMALLEST_ARGS = {
+  agentify_dot_talk: { text: 'Hello' },
+  agentify_dot_wait: { after: dotCursor },
+  agentify_query: { prompt: 'Hello' },
+  agentify_research: { prompt: 'Hello' },
+  agentify_query_transcript: { identity },
+  agentify_download_conversation_artifacts: { artifactKeys: ['ca2_1'] },
+  agentify_import_selected_chatgpt_export: { profileScopeId: 'profile-main' },
+  agentify_import_chatgpt_export: { grantId: `grant-${randomUUID()}`, profileScopeId: 'profile-main' },
+  agentify_reassign_chatgpt_import: { importId: randomUUID(), newProfileScopeId: 'profile-main', confirm: true },
+  agentify_verify_catalog_conversation: { identity, key: 'k' },
+  agentify_track_transcript: { label: 'l', tags: [], key: 'k', profileScopeId: 'profile-main' },
+  agentify_sync_transcript: { sourceId: randomUUID() },
+  agentify_get_transcript: { identity },
+  agentify_forget_transcript: { sourceId: randomUUID(), confirm: true },
+  agentify_navigate: { url: 'https://chatgpt.com/' },
+  agentify_image_gen: { prompt: 'A red bicycle' },
+  agentify_add_watch_folder: { folderPath: '/inbox' },
+  agentify_tab_close: { tabId: 't1' }
+};
+const smallestArgs = (name) => SMALLEST_ARGS[name] ??
+  (Object.hasOwn(MCP_TOOLS.get(name).inputSchema.shape, 'runId') && name !== 'agentify_stop_query' ? { runId: 'r1' }
+    : /bundle|remove_watch/.test(name) && name !== 'agentify_list_bundles' ? { name: 'b' } : {});
+
+// These send or save something, and how long that takes is not known beforehand.
+const NO_LIMIT = [
+  'agentify_dot_talk', 'agentify_query', 'agentify_research', 'agentify_retry_run', 'agentify_image_gen',
+  'agentify_import_selected_chatgpt_export', 'agentify_import_chatgpt_export',
+  'agentify_download_conversation_artifacts', 'agentify_download_images', 'agentify_save_artifacts', 'agentify_scan_watch_folder'
+];
+
+test('every call ends when the app never answers it, except those that send or save', { timeout: 30_000 }, async (t) => {
+  const app = await startApp(t, { token: 'silent', reply: () => new Promise(() => {}) });
+  const client = await connectCaller(t, { argv: ['--tool-profile', 'full'], env: app.env });
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  const interval = globalThis.setInterval;
+  t.mock.method(AbortSignal, 'timeout', (ms) => timeout(ms / 10));
+  t.mock.method(globalThis, 'setInterval', (tick, ms) => interval(tick, ms / 600));
+  const cancel = new AbortController();
+  t.after(() => cancel.abort());
+  const call = (name, args) => client.callTool({ name, arguments: args }, undefined, { signal: cancel.signal, timeout: 600_000 })
+    .then((result) => result.content[0].text);
+
+  const unlimited = NO_LIMIT.map((name) => call(name, smallestArgs(name)).catch(() => {}));
+  const minutes = {
+    agentify_provider_options: 5.5, agentify_open_run: 5.5, agentify_recheck_run_mode: 5.5, agentify_ensure_ready: 15,
+    agentify_read_conversation: 20, agentify_query_transcript: 20, agentify_sync_transcript: 20
+  };
+  const ownText = {
+    agentify_status: 'Agentify Desktop did not report its status within 30 s. The checked tab may be hung.',
+    agentify_wait_run: 'Agentify Desktop stopped during this call. runId=r1. Call agentify_wait_run with this runId.'
+  };
+  const limited = [
+    ...[...MCP_TOOLS.keys()].filter((name) => !NO_LIMIT.includes(name))
+      .map((name) => [name, smallestArgs(name), ownText[name] ?? silentText(minutes[name] ?? 5)]),
+    // A wait the caller asks for comes on top.
+    ['agentify_ensure_ready', { timeoutMs: 60_000 }, silentText(6)],
+    ['agentify_ensure_ready', { timeoutMs: -1 }, silentText(15)],
+    ['agentify_open_run', { runId: 'r1', timeoutMs: 60_000 }, silentText(6)],
+    ['agentify_provider_options', { timeoutMs: 120_000 }, silentText(7)],
+    ['agentify_recheck_run_mode', { runId: 'r1', timeoutMs: 60_000 }, silentText(6)]
+  ];
+  const answers = await Promise.all(limited.map(async ([name, args]) => [name, args, await call(name, args)]));
+  assert.deepEqual(answers, limited);
+  assert.equal(await Promise.race([...unlimited, 'open']), 'open');
+  assert.ok(app.requests.length >= MCP_TOOLS.size, `${app.requests.length} requests`);
 });
 
 const STOP_TEXT = 'The shared Agentify MCP server restarted during this call. A run it started goes on: find it with agentify_list_runs. Repeat a wait.';

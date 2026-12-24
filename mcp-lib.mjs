@@ -95,21 +95,29 @@ export function isNoReply(error) {
   return [error, error?.cause].some((failure) => failure?.message === 'fetch failed');
 }
 
-// Sends a request that a working app answers within 30 s. One silent for five
-// minutes has hung, and nothing else would end a wait that has no deadline. The
-// half minutes are counted, because in Node 24.14 one long timer also runs while
-// a Mac sleeps.
-export async function requestUnlessHung(request, { signal, ...options }) {
+// Gives up on an app that has not answered within limitMs: a hung page never
+// answers, and most page reads in the app wait for it without a limit. The half
+// minutes are counted, because in Node 24.14 one long timer also runs while a
+// Mac sleeps.
+export async function requestUnlessHung(request, { signal, limitMs = 5 * 60_000, ...options }) {
   const hung = new AbortController();
+  const halfMinutes = Math.ceil(limitMs / 30_000);
   let silent = 0;
-  const timer = setInterval(() => { if (++silent === 10) hung.abort(); }, 30_000);
+  const timer = setInterval(() => { if (++silent === halfMinutes) hung.abort(); }, 30_000);
   try {
     return await request({ ...options, signal: signal ? AbortSignal.any([signal, hung.signal]) : hung.signal });
   } catch (error) {
-    throw hung.signal.aborted && !signal?.aborted ? noReply(error) : error;
+    if (!hung.signal.aborted || signal?.aborted) throw error;
+    throw Object.assign(noReply(error), { silentMinutes: halfMinutes / 2 });
   } finally {
     clearInterval(timer);
   }
+}
+
+// How long the app was silent, when that is why a request failed. An error
+// reworded on its way here keeps the original as its cause.
+export function silentMinutes(error) {
+  return error?.silentMinutes ?? (error?.cause ? silentMinutes(error.cause) : undefined);
 }
 
 export function normalizeDesktopStatus(data = {}) {

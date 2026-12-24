@@ -376,14 +376,28 @@ function desktopStatusSummaryText(summary) {
 // A description can be a function of the set of tools the caller can use.
 // finishAfterCancel keeps a call going when its caller cancels or leaves: its
 // signal never aborts. Only a stop, or the end of this process, ends it.
+// limitMs is how long the app may take to answer one request, or a function of
+// the arguments that says so. It is null for a tool that sends a prompt, saves
+// files or imports them, since how long that takes is not known beforehand, and
+// for one that sets a limit itself.
 export const MCP_TOOLS = new Map();
 
-function registerTool(name, { description, inputSchema, finishAfterCancel = false }, handler) {
+// Tabs open one at a time, and the app sets no limit on opening one.
+const LIMIT_MS = 5 * 60_000;
+// One reading of a long ChatGPT conversation can take 4 minutes for its saved
+// pages and then 5.5 minutes in the tab. A query can read the end first and then
+// all of it.
+const CONVERSATION_LIMIT_MS = 20 * 60_000;
+// For a tool that waits as long as its caller asks, or else ownMs.
+const afterWait = (ownMs) => ({ timeoutMs }) => (timeoutMs > 0 ? timeoutMs : ownMs) + LIMIT_MS;
+
+function registerTool(name, { description, inputSchema, finishAfterCancel = false, limitMs = LIMIT_MS }, handler) {
   if (MCP_TOOLS.has(name)) throw new Error(`Tool ${name} is already registered`);
   MCP_TOOLS.set(name, {
     description,
     inputSchema: inputSchema instanceof z.ZodType ? inputSchema : objectFromShape(inputSchema),
     finishAfterCancel,
+    limitMs: typeof limitMs === 'function' ? limitMs : () => limitMs,
     handler: async (args, caller) => {
       try {
         return await handler(args, caller);
@@ -710,8 +724,8 @@ const catalogVerificationSchema = z.discriminatedUnion('status', [
   }).strict()
 ]);
 
-function transcriptMcpError(code) {
-  const error = new Error(code);
+function transcriptMcpError(code, cause) {
+  const error = new Error(code, { cause });
   error.code = code;
   return error;
 }
@@ -735,7 +749,7 @@ async function requestTranscriptJson(caller, request) {
     const app = await caller.connect();
     return await app.request(request);
   } catch (error) {
-    throw transcriptMcpError(safeTranscriptHttpError(error));
+    throw transcriptMcpError(safeTranscriptHttpError(error), error);
   }
 }
 
@@ -1063,7 +1077,9 @@ for (const [operation, description] of [
 ]) {
   registerTool(`agentify_dot_${operation}`, {
     description,
-    inputSchema: DOT_OPERATION_SCHEMAS[operation]
+    inputSchema: DOT_OPERATION_SCHEMAS[operation],
+    // talk sends, and wait sets a limit itself.
+    limitMs: operation === 'read' ? undefined : null
   }, async (options, caller) => {
     const body = parseDotOperationRequest(options, operation);
     const app = await caller.connect();
@@ -1102,6 +1118,7 @@ for (const [operation, description] of [
 registerTool(
   'agentify_query',
   {
+    limitMs: null,
     description:
       'Send a new prompt. Returns text and structured metadata with a JSON-transcript path when ready. For long work use fireAndForget then agentify_wait_run. See agentify_provider_options for live model controls.',
     inputSchema: z.object({
@@ -1262,6 +1279,7 @@ registerTool(
 registerTool(
   'agentify_research',
   {
+    limitMs: null,
     description:
       'Start ChatGPT Deep Research. Pass runId to agentify_wait_run for verified completion.',
     inputSchema: z.object({
@@ -1345,6 +1363,7 @@ registerTool(
 registerTool(
   'agentify_provider_options',
   {
+    limitMs: afterWait(30_000),
     description:
       'Read-only discovery of live provider UI picker options (models, Older models, effort/thinking levels, Chat vs Work workspace surfaces, Fast toggle, and tools) for ChatGPT, Gemini, or Kimi without modifying active selection or sending a prompt.',
     inputSchema: {
@@ -1552,6 +1571,7 @@ function validSearchPage(data, request) {
 registerTool(
   'agentify_query_transcript',
   {
+    limitMs: CONVERSATION_LIMIT_MS,
     description:
       'Read by chatUrl or identity. Use scope="saved" to search one account offline. Check missing and unavailable.',
     inputSchema: z.object({
@@ -1633,6 +1653,7 @@ registerTool(
 registerTool(
   'agentify_read_conversation',
   {
+    limitMs: CONVERSATION_LIMIT_MS,
     description:
       'Read a complete ChatGPT, Gemini, or Kimi conversation into Agentify private storage and return its local transcriptPath, integrity metadata, and a bounded inline preview. Pass chatUrl to read a specific conversation; Agentify navigates there read-only and never sends a prompt, so reading cannot add a turn. Without chatUrl the active tab is read. servedUrl is the page the tab served after the capture. When chatUrl names a conversation (not a ChatGPT shared link), the read fails with read_location_mismatch and saves nothing unless the tab is confirmed to have ended on that conversation. complete describes browser capture completeness; previewTruncated describes only the inline preview. On ChatGPT, artifactInventory has its own complete/partial status because file-card coverage is independent from transcript text coverage. An incomplete read (complete=false) is returned as an error with no inline preview: its capture, which can lack turns, is saved at transcriptPath when it holds any text.',
     inputSchema: {
@@ -1663,6 +1684,7 @@ registerTool(
 registerTool(
   'agentify_download_conversation_artifacts',
   {
+    limitMs: null,
     description:
       'Download selected conversation files/images from ChatGPT (user attachments and assistant files/images) or Gemini (generated assistant images only; Gemini user attachments and all Kimi conversations are unsupported). Pass fileKey/artifactKey values (ca2_ or legacy ChatGPT ca1_) returned by agentify_query_transcript or agentify_read_conversation. Agentify revalidates conversation identity and assetFingerprint against the live page, downloads through the authenticated browser session without opening a native Save dialog, updates the local artifact index without mutating immutable snapshot hashes, and returns one outcome per requested key.',
     inputSchema: {
@@ -1711,6 +1733,7 @@ registerTool(
 registerTool(
   'agentify_import_selected_chatgpt_export',
   {
+    limitMs: null,
     // A client's own time limit can end while the person is still in the file
     // picker. The file they pick is imported all the same.
     finishAfterCancel: true,
@@ -1744,6 +1767,7 @@ registerTool(
 registerTool(
   'agentify_import_chatgpt_export',
   {
+    limitMs: null,
     description: 'Consume an existing one-use ChatGPT export grant. For the normal agent workflow, use agentify_import_selected_chatgpt_export so the human can choose the ZIP in the native picker.',
     inputSchema: z.object({
       grantId: z.string().regex(EXPORT_GRANT_ID_PATTERN)
@@ -1889,6 +1913,7 @@ registerTool(
 registerTool(
   'agentify_sync_transcript',
   {
+    limitMs: CONVERSATION_LIMIT_MS,
     description: 'Manually capture and publish the newest complete snapshot for a tracked source.',
     inputSchema: z.object({
       sourceId: z.string().regex(LIBRARY_LOCAL_ID_PATTERN).describe('Tracked transcript source id.')
@@ -2012,6 +2037,7 @@ registerTool(
 registerTool(
   'agentify_ensure_ready',
   {
+    limitMs: afterWait(10 * 60_000),
     description:
       'Wait until ChatGPT is ready for input (e.g., after login/CAPTCHA). Triggers local user handoff if needed and resumes when the prompt textarea is visible.',
     inputSchema: {
@@ -2055,6 +2081,7 @@ registerTool(
 registerTool(
   'agentify_status',
   {
+    limitMs: null,
     description: 'Get the checked tab\'s state (ready, blocked or not_ready) with its id, key, URL and running run, plus the open tab count and tab limit, the ChatGPT compatibility verdict, the ids of running runs, and a notice when the checkout is at a commit with other code that a restart would load. The checked tab is the one named by tabId, key, vendorId or model, or the default tab when none is named; state describes that tab, not the whole app. detail: true returns the full status payload instead.',
     inputSchema: {
       model: z.string().optional().describe('Target vendor hint for tab selection (e.g., "chatgpt" or "claude"); does not switch the provider UI model picker.'),
@@ -2371,7 +2398,7 @@ registerTool(
       const code = error?.data?.body?.error;
       if (code === 'run_cursor_mismatch') throw new Error('run_cursor_mismatch. Restart the list without cursor.');
       if (['invalid_run_filter', 'privacy_projection_forbidden', 'unauthorized'].includes(code)) throw new Error(code);
-      throw new Error('run_list_unavailable');
+      throw new Error('run_list_unavailable', { cause: error });
     });
     checkRunPage(data, body);
     const coverage = data.searchCoverage;
@@ -2591,6 +2618,7 @@ registerTool(
 registerTool(
   'agentify_open_run',
   {
+    limitMs: afterWait(30_000),
     description: 'Open a durable run in the desktop UI, preferring its saved conversation URL and project context.',
     inputSchema: {
       runId: z.string().describe('Durable run id.'),
@@ -2619,6 +2647,7 @@ registerTool(
 registerTool(
   'agentify_retry_run',
   {
+    limitMs: null,
     description: 'Retry a durable run by replaying its stored packed prompt and resolved attachments, optionally at another mode, for example after the run failed before Send with "ChatGPT mode unavailable". Read the original\'s submission first: unknown or submitted means a retry may send the prompt twice.',
     inputSchema: {
       runId: z.string().describe('Durable run id.'),
@@ -2658,6 +2687,7 @@ registerTool(
 registerTool(
   'agentify_recheck_run_mode',
   {
+    limitMs: afterWait(30_000),
     description: 'Read again which ChatGPT mode answered a finished query whose mode is "unverified". A query reads the mode up to three times before it reports "unverified"; this call repeats a failed read the same way, so a failing recheck takes longer than one read. Reloads the run\'s saved conversation and reads its answer\'s model metadata; nothing is sent. On success the run record and metadata.json record `modeUsed` with `modeVerification: "observed"` and `modeRecheck`; `updatedPaths` names the files to read again. Check `modeUsed` itself: a mode other than the requested one, or a fallback model answering a requested mode, sets `degradedFrom` and the run stays success. If every read fails it returns `changed: false` with the last read\'s `reason` and changes nothing.',
     inputSchema: {
       runId: z.string().describe('Durable run id of a finished query.'),
@@ -2703,6 +2733,7 @@ registerTool(
 registerTool(
   'agentify_image_gen',
   {
+    limitMs: null,
     // The images have cost quota by the time they are saved, in a second request.
     finishAfterCancel: true,
     description:
@@ -2782,6 +2813,7 @@ function imageGenResult(tabId, structuredContent) {
 registerTool(
   'agentify_download_images',
   {
+    limitMs: null,
     description:
       'Download images from the latest assistant message (best-effort). Supported vendor: ChatGPT; sites that take no prompts are tried, untested. Useful if you generated images manually in the UI or via agentify_query. Gemini and Kimi tabs refuse it (`image_download_unsupported`): a Gemini image run from agentify_image_gen saves its full-size images itself and lists them in the run\'s outputManifest.images.',
     inputSchema: {
@@ -2895,6 +2927,7 @@ registerTool(
 registerTool(
   'agentify_scan_watch_folder',
   {
+    limitMs: null,
     description: 'Force an immediate scan of the watch/ingest folder and index any newly dropped files as artifacts.',
     inputSchema: {}
   },
@@ -2992,6 +3025,7 @@ registerTool(
 registerTool(
   'agentify_save_artifacts',
   {
+    limitMs: null,
     description:
       'Save the latest assistant-generated images/files from a tab to the local artifacts folder. Returns local paths you can reuse as attachments in the next prompt. Gemini and Kimi tabs refuse `mode` "images" and "all" (`image_download_unsupported`); a Gemini image run saves its images itself.',
     inputSchema: {

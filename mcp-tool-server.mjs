@@ -4,7 +4,7 @@ import { getParseErrorMessage, safeParseAsync } from '@modelcontextprotocol/sdk/
 import { toJsonSchemaCompat } from '@modelcontextprotocol/sdk/server/zod-json-schema-compat.js';
 import { CallToolRequestSchema, ErrorCode, ListToolsRequestSchema, McpError } from '@modelcontextprotocol/sdk/types.js';
 
-import { ensureDesktopRunning, requestJson } from './mcp-lib.mjs';
+import { ensureDesktopRunning, requestJson, requestUnlessHung, silentMinutes } from './mcp-lib.mjs';
 import { resolveMcpToolProfile } from './mcp-tool-profile.mjs';
 import { MCP_TOOLS } from './mcp-tools.mjs';
 import { defaultStateDir } from './state.mjs';
@@ -72,7 +72,7 @@ export function createToolServer(client, { stop } = {}) {
     { capabilities: { tools: { listChanged: true } } }
   );
 
-  function callerFor(signal) {
+  function callerFor(signal, limitMs) {
     // Every request ends with the call. It can have a limit of its own as well.
     const within = (limit) => (limit ? AbortSignal.any([signal, limit]) : signal);
     return {
@@ -90,7 +90,8 @@ export function createToolServer(client, { stop } = {}) {
           request: async ({ signal: requestLimit, ...request }) => {
             // The caller has been told that the call ended: it must send nothing more.
             stop?.throwIfAborted();
-            return await requestJson({ ...conn, ...request, signal: within(requestLimit) });
+            const options = { ...conn, ...request, signal: within(requestLimit) };
+            return await (limitMs ? requestUnlessHung(requestJson, { ...options, limitMs }) : requestJson(options));
           }
         };
       }
@@ -111,8 +112,10 @@ export function createToolServer(client, { stop } = {}) {
         );
       }
       const callSignal = tool.finishAfterCancel ? new AbortController().signal : signal;
-      return await tool.handler(input.data, callerFor(callSignal));
+      return await tool.handler(input.data, callerFor(callSignal, tool.limitMs(input.data)));
     } catch (error) {
+      const minutes = silentMinutes(error);
+      if (minutes) return errorResult(`Agentify Desktop did not answer within ${minutes} min. A tab may be hung, or busy with a run. The app may still finish this call.`);
       return errorResult(error instanceof Error ? error.message : String(error));
     }
   }
