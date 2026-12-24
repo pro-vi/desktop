@@ -1384,7 +1384,8 @@ registerTool(
       `provider=${data?.vendorId || model || 'unknown'} tabId=${data?.tabId || ''}`,
       data?.current ? `current=${JSON.stringify(data.current)}` : null,
       modelLabels ? `models=[${modelLabels}]` : null,
-      effortLabels ? `efforts=[${effortLabels}]` : null
+      effortLabels ? `efforts=[${effortLabels}]` : null,
+      data?.accountLimited ? 'accountLimited=true' : null
     ].filter(Boolean).join('\n');
     return {
       content: [{ type: 'text', text: summary }],

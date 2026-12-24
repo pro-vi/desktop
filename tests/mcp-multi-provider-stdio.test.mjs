@@ -1369,6 +1369,7 @@ test('mcp stdio core (16 tools) and library (12 tools) expose multi-provider que
           { optionId: 'astra', label: '6.3 Astra', selected: false }
         ],
         efforts: [{ sliderIndex: 0, label: 'Instant', selected: false }, { sliderIndex: 5, label: 'Pro', selected: true }],
+        accountLimited: true,
         surfaces: [{ id: 'chat', label: 'Chat', active: false, supported: true }, { id: 'work', label: 'Work', active: true, supported: true }],
         tools: [{ id: 'research', label: 'Deep research', supported: true, active: false }]
       }
@@ -1457,6 +1458,7 @@ test('mcp stdio core (16 tools) and library (12 tools) expose multi-provider que
   assert.equal(optsRes.isError || false, false);
   assert.equal(optsRes.structuredContent.current.sliderIndex, 5);
   assert.equal(optsRes.structuredContent.models.length, 2);
+  assert.match(optsRes.content[0].text, /^accountLimited=true$/m);
 
   // 2. agentify_query_transcript works across Gemini, ChatGPT, and Kimi with multi-provider identities and maxResponseBytes.
   const gemRes = await coreClient.callTool({

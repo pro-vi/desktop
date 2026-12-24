@@ -279,6 +279,7 @@ export function createProviderOptionsSnapshot({
   current = {},
   models = [],
   efforts = [],
+  accountLimited = false,
   surfaces = [],
   tools = []
 } = {}) {
@@ -324,6 +325,9 @@ export function createProviderOptionsSnapshot({
       selected: Boolean(e.selected),
       disabled: Boolean(e.disabled)
     }))),
+    // Present only when the page gives evidence of a limit. Its absence does
+    // not say the account has none.
+    ...(accountLimited ? { accountLimited: true } : {}),
     surfaces: Object.freeze((Array.isArray(surfaces) ? surfaces : []).map((s) => Object.freeze({
       id: s.id === 'work' ? 'work' : 'chat',
       label: String(s.label || (s.id === 'work' ? 'Work' : 'Chat')),

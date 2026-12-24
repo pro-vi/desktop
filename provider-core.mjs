@@ -600,15 +600,11 @@ export class ProviderCore {
       const ready = await this.ensureReady({ timeoutMs });
       const raw = await this.adapter.picker.listOptions(ctx, { ready });
       return createProviderOptionsSnapshot({
+        ...raw,
         vendorId: this.vendorId,
         tabId: this.tabId,
         url: raw?.url || ready.url || (await this.getUrl().catch(() => '')),
-        discoveredAt: raw?.discoveredAt || new Date().toISOString(),
-        current: raw?.current || {},
-        models: raw?.models || [],
-        efforts: raw?.efforts || [],
-        surfaces: raw?.surfaces || [],
-        tools: raw?.tools || []
+        discoveredAt: raw?.discoveredAt || new Date().toISOString()
       });
     });
   }

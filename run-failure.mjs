@@ -103,6 +103,7 @@ export const RUN_FAILURE_CODES = Object.freeze({
   research_mode_activation_failed: code('mode', 'Deep Research unavailable'),
   mode_intent_unavailable: code('mode', 'Mode unavailable'),
   picker_confirmation_failed: code('mode', 'Picker selection not confirmed'),
+  account_limited: code('mode', 'ChatGPT account limited'),
   conversation_navigation_changed: code('navigate', 'Conversation navigated away'),
   conversation_changed: code('capture', 'Conversation file changed'),
   image_tool_not_found: code('mode', 'Image tool not found'),

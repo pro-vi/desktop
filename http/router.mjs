@@ -95,6 +95,9 @@ function mapErrorToHttp(error) {
   if (msg === 'invalid_vendor') return { code: 400, body: { error: 'invalid_vendor', data: safeData } };
   if (msg === 'invalid_artifact_mode') return { code: 400, body: { error: 'invalid_artifact_mode', data: safeData } };
   if (msg === 'model_intent_unsupported') return { code: 400, body: { error: 'model_intent_unsupported', data: safeData } };
+  // A blocking caller reads this body and not the run record, and the code alone
+  // does not say what is still open.
+  if (msg === 'account_limited') return { code: PROVIDER_ERRORS[msg].status, body: { error: msg, detail: PROVIDER_ERRORS[msg].detail(safeData), data: safeData } };
   if (Object.hasOwn(PROVIDER_ERRORS, msg)) return { code: PROVIDER_ERRORS[msg].status, body: { error: msg, data: safeData } };
   if (msg === 'invalid_chatgpt_url') return { code: 400, body: { error: 'invalid_chatgpt_url', data: safeData } };
   if (msg === 'chatgpt_location_conflict') return { code: 400, body: { error: 'chatgpt_location_conflict', data: safeData } };

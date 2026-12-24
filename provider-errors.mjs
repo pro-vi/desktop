@@ -10,6 +10,18 @@ export const PROVIDER_ERRORS = Object.freeze({
     status: 400,
     detail: (d) => `${d?.vendorId || 'This site'} has no mode intent "${d?.modeIntent || ''}"${Array.isArray(d?.supported) ? ` (supported: ${d.supported.join(', ')})` : ''}. No prompt was sent.`
   },
+  account_limited: {
+    status: 409,
+    detail: (d) => {
+      const what = d?.axis === 'model' ? 'model' : typeof d?.requested === 'number' ? 'slider position' : 'level';
+      const turnedOff = (d?.availableOptions?.models || []).filter((m) => m.disabled).map((m) => m.label).join(', ');
+      const refused = d?.reason === 'level_name_unreadable'
+        ? 'could not be confirmed, because not every level could be read'
+        : 'could not be selected';
+      const open = d?.supported?.length ? ` ${what === 'model' ? 'Models' : 'Levels'} found open: ${d.supported.join(', ')}.` : '';
+      return `ChatGPT is limiting this account, judging by its model menu, which offers credits and has ${turnedOff} turned off. The ${what} ${JSON.stringify(d?.requested ?? null)} ${refused}.${open} No prompt was sent.`;
+    }
+  },
   image_generation_unsupported: {
     status: 400,
     detail: (d) => `${d?.vendorId || 'This site'} runs text queries only. No prompt was sent.`

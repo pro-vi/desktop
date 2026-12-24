@@ -27,6 +27,7 @@ import {
   createTurnFileDescriptor
 } from '../conversation-artifact-contract.mjs';
 import { freshRunAttempt, recordSendGesture } from '../run-failure.mjs';
+import { pickerError } from '../picker-contract.mjs';
 
 async function req({ port, token, method, pth, body, headers = {} }) {
   const res = await fetch(`http://127.0.0.1:${port}${pth}`, {
@@ -11603,6 +11604,27 @@ test('http-api: a run recorded as not_applicable is left alone by transcript pub
     assert.equal(resolved, 0);
     assert.deepEqual(run.outputManifest.transcript, { state: 'not_applicable', providerMessageId: 'message-2' });
   });
+});
+
+test('http-api: a blocking query refused on a limited account says so and names what is open', async (t) => {
+  const { port } = await startContinuationHttp(t, {
+    queryError: pickerError('account_limited', {
+      axis: 'effort', requested: 'pro', supported: ['Instant'],
+      availableOptions: { accountLimited: true, models: [{ label: 'GPT-6.2 Sol', disabled: false }, { label: 'GPT-6.3 Astra', disabled: true }] }
+    })
+  });
+  const refused = await req({
+    port,
+    token: 'secret',
+    method: 'POST',
+    pth: '/query',
+    body: { liveSourceId: 'source-1', key: 'thread-key', chatUrl: 'https://chatgpt.com/c/thread-123', prompt: 'limited' }
+  });
+  assert.equal(refused.res.status, 409);
+  assert.equal(refused.data.error, 'account_limited');
+  assert.equal(refused.data.detail, 'ChatGPT is limiting this account, judging by its model menu, which offers credits and has GPT-6.3 Astra turned off. The level "pro" could not be selected. Levels found open: Instant. No prompt was sent.');
+  const run = await readFinishedRun(t, port, refused.data.runId);
+  assert.deepEqual([run.label, run.detail, run.failure.code], ['ChatGPT account limited', refused.data.detail, 'account_limited']);
 });
 
 test('http-api: idle sweep closes unused tabs but not the default tab or one whose key is leased', async (t) => {
