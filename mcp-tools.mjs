@@ -373,7 +373,7 @@ function desktopStatusSummaryText(summary) {
 //   connect()  finds or starts the caller's app and returns { request() }
 // A description can be a function of the set of tools the caller can use.
 // finishAfterCancel keeps a call going when its caller cancels or leaves: its
-// signal never aborts. Only a stop of the server ends it.
+// signal never aborts. Only a stop, or the end of this process, ends it.
 export const MCP_TOOLS = new Map();
 
 function registerTool(name, { description, inputSchema, finishAfterCancel = false }, handler) {
