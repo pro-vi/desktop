@@ -3117,7 +3117,7 @@ registerTool(
 registerTool(
   'agentify_tab_create',
   {
-    description: `Create (or ensure) a tab/session for a given key. Prompts go only to ${QUERYABLE_SITE_IDS}; a tab on another site can be read.`,
+    description: `Create (or ensure) a tab/session for a given key. Prompts go only to ${QUERYABLE_SITE_IDS}; a tab on another site can be read. For a tab that is not on chatgpt, later calls need its tabId, or its key and model.`,
     inputSchema: {
       model: z.string().optional().describe('Target vendor hint for tab selection (e.g., "chatgpt" or "claude"); does not switch the provider UI model picker.'),
       key: z.string().optional(),
