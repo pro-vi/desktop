@@ -580,7 +580,7 @@ npm run bench        # Electron app on state dir ~/.agentify-bench, port 47811
 npm run mcp:bench    # MCP server bound to that state dir
 ```
 
-The bench instance has its own state dir, so its own token, sign-ins, settings, run records and provider slots. Electron's single-instance lock lives in the state dir's `electron-user-data`, so the bench runs beside the default instance (checked 2026-11-18 on Electron 39.6.0). If port 47811 is taken it takes the next free one; `~/.agentify-bench/state.json` holds the port in use and `~/.agentify-bench/token.txt` the token. An MCP server started with `npm run mcp:bench` starts the bench app itself when it is not running, on a random port. The Chrome backend flags above work here too, and keep their profile in `~/.agentify-bench/chrome-user-data/`.
+The bench instance has its own state dir, so its own token, sign-ins, settings, run records and provider slots. The limit of one app applies to each state dir separately, so the bench runs beside the default instance. If port 47811 is taken it takes the next free one; `~/.agentify-bench/state.json` holds the port in use and `~/.agentify-bench/token.txt` the token. An MCP server started with `npm run mcp:bench` starts the bench app itself when it is not running, on a random port. The Chrome backend flags above work here too, and keep their profile in `~/.agentify-bench/chrome-user-data/`.
 
 ### Unified multi-provider engine (ChatGPT, Gemini, and Kimi)
 

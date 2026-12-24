@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-import { app, Notification, BrowserWindow, ipcMain, shell, Menu, dialog } from 'electron';
+import { app, Notification, BrowserWindow, ipcMain, shell, Menu, dialog, systemPreferences } from 'electron';
 import path from 'node:path';
+import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -43,7 +44,7 @@ import {
 } from './transcript-sync.mjs';
 import { createTranscriptStore } from './transcript-store.mjs';
 import { trackAppRevision } from './app-revision.mjs';
-import { defaultStateDir, ensureToken, readSettings, writeSettings, defaultSettings, writeState } from './state.mjs';
+import { claimFolder, defaultStateDir, ensureToken, readSettings, writeSettings, defaultSettings, writeState } from './state.mjs';
 import { createWatchFolderManager } from './watch-folder.mjs';
 import { cleanupRuntimeResources, createGracefulShutdown, registerShutdownSignals } from './shutdown.mjs';
 
@@ -114,11 +115,28 @@ async function loadVendors() {
   return cleaned;
 }
 
+// Asks the app that has this folder to show its window, as every second start
+// does. Returns false when none answers: it is starting, ending or hung.
+// The module is named without "./", so that app-revision.mjs does not count it: an
+// app uses it only here, while it starts, so a change to it needs no restart.
+async function showRunningApp(stateDir) {
+  const signal = AbortSignal.timeout(5_000);
+  try {
+    const { ensureDesktopRunning, requestJson } = await import(new URL('mcp-lib.mjs', import.meta.url).href);
+    const running = await ensureDesktopRunning({ stateDir, start: false, signal });
+    await requestJson({ ...running, method: 'POST', path: '/show', signal });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function main() {
   let browserBackend = null;
   let watchFolders = null;
   let server = null;
   let exportImportGrants = null;
+  let releaseStateDir = null;
   try {
     // An MCP session can outlive the folder it runs in and start the app from
     // there. Resolving any path would then throw, and every query with it.
@@ -142,23 +160,53 @@ async function main() {
     process.title = 'Agentify Desktop';
   } catch {}
 
+  // After apps that crashed or were killed within seconds of their start, macOS can
+  // ask whether to reopen the windows, and Electron gets ready only once someone has
+  // answered (macOS 26.7.1, Electron 39.8.10). The app opens its windows itself.
+  if (process.platform === 'darwin') systemPreferences.registerDefaults({ ApplePersistenceIgnoreState: true });
   app.setName('Agentify Desktop');
-  app.setPath('userData', path.join(stateDir, 'electron-user-data'));
-  const gotLock = app.requestSingleInstanceLock();
-  if (!gotLock) {
+  const profileDir = path.join(stateDir, 'electron-user-data');
+  app.setPath('userData', profileDir);
+  releaseStateDir = claimFolder(stateDir);
+  if (!releaseStateDir && !await showRunningApp(stateDir)) releaseStateDir = claimFolder(stateDir, { waitMs: 5_000 });
+  if (releaseStateDir) {
+    // An app lets go of its state folder when Electron quits, and of its profile
+    // when its process is gone. That takes a moment, in which it closes the
+    // profile, but on a busy Mac it took over 30 s (Electron 39.8.10). So after 5 s
+    // the next app opens the profile anyway, and claims it when it quits itself.
+    app.on('quit', () => {
+      // Someone may have removed the folder by then. It must not come back.
+      try {
+        if (existsSync(profileDir)) claimFolder(profileDir);
+      } catch {}
+      app.releaseSingleInstanceLock();
+      releaseStateDir();
+    });
+    claimFolder(profileDir, { waitMs: 5_000 });
+  }
+  if (!releaseStateDir || !app.requestSingleInstanceLock()) {
     app.quit();
     return;
   }
+  // A start that fails can close the last window. Without a listener Electron
+  // would then end the app before its error is saved and shown.
+  app.on('window-all-closed', () => {});
   const appRevision = trackAppRevision({ root: __dirname });
 
   let pendingSecondInstanceFocus = false;
   let focusDefaultTab = null;
+  // From a second start on Windows. Elsewhere that one asks through showRunningApp.
   app.on('second-instance', () => {
     if (typeof focusDefaultTab === 'function') focusDefaultTab();
     else pendingSecondInstanceFocus = true;
   });
 
+  // An app whose Electron lock met one that was just ending never gets ready on
+  // macOS (Electron 39.8.10). It ends, so that the folder is free for the next.
+  // No caller waits longer than this for an app.
+  const neverReady = setTimeout(() => app.exit(0), 30_000);
   await app.whenReady();
+  clearTimeout(neverReady);
 
   const token = await ensureToken(stateDir);
   const { selectors, selectorOverrides } = await loadSelectors(stateDir);
@@ -854,6 +902,7 @@ async function main() {
     error.watchFolders = watchFolders;
     error.server = server;
     error.exportImportGrants = exportImportGrants;
+    error.releaseStateDir = releaseStateDir;
     throw error;
   }
 }
@@ -886,15 +935,21 @@ main().catch(async (e) => {
   const detail = e?.data?.hint === 'close_regular_chrome_and_retry'
     ? 'Chrome is already using that profile. Fully quit regular Chrome, then retry Agentify Desktop.'
     : e?.message || String(e);
-  writeState(
-    {
-      ok: false,
-      error: e?.message || String(e),
-      data: e?.data || null,
-      startedAt: new Date().toISOString()
-    },
-    stateDir
-  ).catch(() => {});
+  // Only the app that has the folder writes state.json, and before it lets go: the
+  // box below stays until someone closes it, and the next app may start meanwhile.
+  if (e?.releaseStateDir) {
+    await writeState(
+      {
+        ok: false,
+        error: e?.message || String(e),
+        data: e?.data || null,
+        startedAt: new Date().toISOString()
+      },
+      stateDir
+    ).catch(() => {});
+    app.releaseSingleInstanceLock();
+    e.releaseStateDir();
+  }
   try {
     dialog.showErrorBox('Agentify Desktop failed to start', detail);
   } catch {}

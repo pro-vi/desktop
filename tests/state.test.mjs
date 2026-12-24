@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 
-import { ensureToken, readToken, writeToken, defaultSettings, normalizeSettings, readSettings, writeSettings, readProjects, writeProjects } from '../state.mjs';
+import { claimFolder, ensureToken, readToken, writeToken, defaultSettings, normalizeSettings, readSettings, writeSettings, readProjects, writeProjects } from '../state.mjs';
 import { DEFAULT_CHAT_MODE_INTENT, DEFAULT_IMAGE_MODE_INTENT } from '../chatgpt-mode-intent.mjs';
 
 async function tempDir() {
@@ -124,4 +126,66 @@ test('state: normalizeSettings clamps backend fields', () => {
   assert.equal(s.chromeExecutablePath, '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
   assert.equal(s.chromeProfileMode, 'existing');
   assert.equal(s.chromeProfileName, 'Profile 2');
+});
+
+// Another process that claims a folder, says whether it got it, and stays.
+async function claimant(t, dir, afterwards = 'setInterval(() => {}, 1000)') {
+  const child = spawn(process.execPath, ['--input-type=module', '-e', `
+    const { claimFolder } = await import(${JSON.stringify(new URL('../state.mjs', import.meta.url).href)});
+    process.stdout.write(claimFolder(process.argv[1]) ? 'held' : 'refused');
+    ${afterwards};
+  `, dir], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const exited = once(child, 'exit');
+  t.after(async () => {
+    child.kill('SIGKILL');
+    await exited;
+  });
+  const [answer] = await once(child.stdout, 'data');
+  return { answer: String(answer), child, exited };
+}
+
+// Windows needs no claim, because there the kernel holds Electron's own lock.
+const oneAppPerFolder = { skip: process.platform === 'win32' };
+
+test('state: one process holds a state folder, whatever path leads there', oneAppPerFolder, async (t) => {
+  const dir = await tempDir();
+  const link = `${dir}-link`;
+  await fs.symlink(dir, link);
+  t.after(() => Promise.all([dir, link].map((it) => fs.rm(it, { recursive: true, force: true }))));
+  assert.equal((await claimant(t, dir)).answer, 'held');
+  for (const way of [dir, link, `${dir}/.`]) assert.equal(claimFolder(way), null, way);
+});
+
+test('state: a folder is free again once its holder is killed or lets go', oneAppPerFolder, async (t) => {
+  const dir = await tempDir();
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const first = await claimant(t, dir);
+  assert.equal(first.answer, 'held');
+  first.child.kill('SIGKILL');
+  await first.exited;
+  const release = claimFolder(dir);
+  assert.equal((await claimant(t, dir)).answer, 'refused');
+  release();
+  assert.equal((await claimant(t, dir)).answer, 'held');
+});
+
+test('state: a claimed folder that did not exist is open to its owner only', oneAppPerFolder, async (t) => {
+  const dir = await tempDir();
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const umask = process.umask(0o022);
+  t.after(() => process.umask(umask));
+  claimFolder(path.join(dir, 'state', 'profile'))();
+  for (const made of ['state', 'state/profile']) assert.equal((await fs.stat(path.join(dir, made))).mode & 0o777, 0o700, made);
+});
+
+test('state: a claim waits for a holder that is about to end', oneAppPerFolder, async (t) => {
+  const dir = await tempDir();
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const holder = await claimant(t, dir, "setInterval(() => {}, 1000); process.on('SIGTERM', () => setTimeout(process.exit, 500))");
+  assert.equal(holder.answer, 'held');
+  assert.equal(claimFolder(dir), null);
+  holder.child.kill('SIGTERM');
+  const release = claimFolder(dir, { waitMs: 60_000 });
+  assert.equal(typeof release, 'function');
+  release();
 });

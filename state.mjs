@@ -1,6 +1,8 @@
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs/promises';
+import { closeSync, constants, mkdirSync, openSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 
 import { atomicWriteFile } from './fs-utils.mjs';
@@ -110,6 +112,57 @@ export function normalizeSettings(input) {
 
 export async function ensureStateDir(stateDir = defaultStateDir()) {
   await fs.mkdir(stateDir, { recursive: true });
+}
+
+// The folder opened, and locked where it can be, or null while another process
+// holds the lock.
+function openLocked(folder) {
+  if (process.platform === 'darwin') {
+    const O_EXLOCK = 0x20;    // sys/fcntl.h; Node does not name it (24.14.0)
+    try {
+      return openSync(folder, constants.O_RDONLY | constants.O_NONBLOCK | O_EXLOCK);
+    } catch (error) {
+      if (error.code === 'EAGAIN') return null;
+    }
+  }
+  const fd = openSync(folder, constants.O_RDONLY);
+  // flock(1) (util-linux 2.38.1) locks the opened folder it is handed, which stays
+  // locked while it is open here.
+  if (process.platform === 'linux' && spawnSync('flock', ['-n', '3'], { stdio: ['ignore', 'ignore', 'ignore', fd] }).status === 1) {
+    closeSync(fd);
+    return null;
+  }
+  return fd;
+}
+
+// Makes this process the only one that has claimed a folder, and returns the
+// function that lets go of it. Returns null when another process still has it
+// after waitMs.
+//
+// The app claims its state folder, because Electron's own lock is not enough. On
+// macOS and Linux a starting app deletes the lock of one that does not answer
+// yet, and an ending app deletes the lock whoever holds it by then (Electron
+// 39.8.10). The kernel holds a claim, on the folder itself. It ends with the
+// process, however that ends, so nothing is left behind that could be taken for
+// a live app.
+//
+// A folder that cannot be locked counts as free, so that the app still starts.
+// Windows needs no claim: there the kernel holds Electron's own lock.
+export function claimFolder(folder, { waitMs = 0 } = {}) {
+  if (process.platform === 'win32') return () => {};
+  mkdirSync(folder, { recursive: true, mode: 0o700 });    // as Electron makes them
+  const until = performance.now() + waitMs;
+  for (;;) {
+    let fd = openLocked(folder);
+    if (fd !== null) {
+      return () => {
+        if (fd !== null) closeSync(fd);
+        fd = null;
+      };
+    }
+    if (performance.now() >= until) return null;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+  }
 }
 
 export async function readToken(stateDir = defaultStateDir(), env = process.env) {
