@@ -314,7 +314,6 @@ test('mcp-lib: connection validation shares the startup deadline', async (t) => 
 
 test('mcp-lib: an app started for a caller gets that caller\'s AGENTIFY_* variables and no others', async (t) => {
   const dir = await tempDir();
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const own = { AGENTIFY_DESKTOP_ELECTRON_BIN: '/process/electron', AGENTIFY_DESKTOP_MAX_TABS: '7', AGENTIFY_DESKTOP_TOKEN: 'process-token' };
   const saved = Object.keys(own).map((name) => [name, process.env[name]]);
   Object.assign(process.env, own);
@@ -324,6 +323,7 @@ test('mcp-lib: an app started for a caller gets that caller\'s AGENTIFY_* variab
       else process.env[name] = value;
     }
   });
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
   let launch;
   await assert.rejects(ensureDesktopRunning({
     stateDir: dir,
@@ -407,8 +407,8 @@ test('mcp-lib: only the app that wrote state.json is accepted, and the check sen
   ]) {
     await t.test(name, async (t) => {
       const dir = await tempDir();
-      t.after(() => fs.rm(dir, { recursive: true, force: true }));
       const app = await startServer(t, (_req, res) => res.writeHead(status).end(reply));
+      t.after(() => fs.rm(dir, { recursive: true, force: true }));
       await fs.writeFile(path.join(dir, 'token.txt'), 't\n');
       await writeState({ port: app.port, ...state }, dir);
       const connecting = ensureDesktopRunning({

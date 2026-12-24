@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import http from 'node:http';
@@ -30,16 +30,16 @@ async function connectClient(t, transport) {
   return client;
 }
 
-async function tempFolder(t) {
-  const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-tool-server-'));
-  t.after(() => fs.rm(folder, { recursive: true, force: true }));
-  return folder;
-}
+// Removed once every test has closed its servers. In a test's own hooks a failed
+// removal would skip the hooks added after it and leave a server open, and this
+// file would never end (node:test, Node 24.14.0).
+const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-tool-server-'));
+after(() => fs.rm(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+const tempFolder = () => fs.mkdtemp(path.join(tempRoot, 'folder-'));
 
 // A stand-in for the app. It must answer /health as the app in its state.json,
 // or the call under test would start a real one. `reply` answers other routes.
 async function startApp(t, { token, health = async () => {}, reply = async () => ({ status: 404, body: { error: 'not_found' } }) }) {
-  const stateDir = await tempFolder(t);
   const requests = [];
   const server = http.createServer(async (req, res) => {
     if (req.url === '/health') {
@@ -53,8 +53,9 @@ async function startApp(t, { token, health = async () => {}, reply = async () =>
     res.writeHead(status).end(JSON.stringify(body));
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const stop = () => { server.close(); server.closeAllConnections(); };
+  const stop = () => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); });
   t.after(stop);
+  const stateDir = await tempFolder();
   await writeState({ port: server.address().port, serverId: token }, stateDir);
   const env = { AGENTIFY_DESKTOP_STATE_DIR: stateDir, AGENTIFY_DESKTOP_TOKEN: token };
   return { env, requests, baseUrl: `http://127.0.0.1:${server.address().port}`, token, stop };
@@ -160,7 +161,7 @@ test('a tool outside the caller\'s profile is not found', async (t) => {
 
 test('two callers in different folders each get their own relative paths', async (t) => {
   const app = await startApp(t, { token: 'folders', reply: async () => ({ body: { ok: true, result: { text: '' } } }) });
-  const folders = { a: await tempFolder(t), b: await tempFolder(t) };
+  const folders = { a: await tempFolder(), b: await tempFolder() };
   const clients = {};
   for (const name of ['a', 'b']) clients[name] = await connectCaller(t, { folder: folders[name], env: app.env });
   const elsewhere = path.join(os.tmpdir(), 'elsewhere.md');
@@ -250,7 +251,7 @@ test('a call that is cancelled, or whose client leaves, closes its own request a
 });
 
 test('a session whose folder was deleted before it started still gets its tools', { skip: process.platform === 'win32' }, async (t) => {
-  const folder = await tempFolder(t);
+  const folder = await tempFolder();
   const client = await connectClient(t, new StdioClientTransport({
     command: '/bin/sh',
     args: ['-c', 'cd "$0" && rmdir "$0" && exec "$@"', folder, process.execPath, serverPath, '--tool-profile', 'admin'],
