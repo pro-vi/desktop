@@ -2505,7 +2505,24 @@ test('chatgpt-controller: only transient text through the deadline keeps the exi
   );
 });
 
-test('chatgpt-controller: hard reconciliation deadline bounds a hung response evaluation', async () => {
+// Runs `work` on a clock that moves 1 ms per turn of the event loop, so its
+// waits and deadlines pass in their own order however slow the machine is.
+// Returns how long the work took on that clock, and fails after a minute of it.
+async function elapsedOnVirtualClock(t, work) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  let settled = false;
+  const result = work().finally(() => { settled = true; });
+  result.catch(() => {});
+  while (!settled) {
+    assert.ok(Date.now() < 60_000, 'still running after a minute');
+    await new Promise((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(1);
+  }
+  await result;
+  return Date.now();
+}
+
+test('chatgpt-controller: hard reconciliation deadline bounds a hung response evaluation', async (t) => {
   let sent = false;
   let terminationCalls = 0;
   let settleHungEvaluation = null;
@@ -2562,8 +2579,7 @@ test('chatgpt-controller: hard reconciliation deadline bounds a hung response ev
     assistantMessage: '[data-message-author-role="assistant"]'
   } });
 
-  const startedAt = Date.now();
-  await assert.rejects(
+  const elapsedMs = await elapsedOnVirtualClock(t, () => assert.rejects(
     controller.query({
       prompt: 'agentify',
       timeoutMs: 30,
@@ -2572,13 +2588,13 @@ test('chatgpt-controller: hard reconciliation deadline bounds a hung response ev
       recoveryTimeoutMs: 50
     }),
     (error) => error?.message === 'response_reconcile_timeout'
-  );
-  assert.equal(Date.now() - startedAt < 1_000, true);
+  ));
+  assert.equal(elapsedMs < 1_000, true);
   assert.equal(terminationCalls, 1);
   assert.equal(await controller.runExclusive(async () => 'settled'), 'settled');
 });
 
-test('chatgpt-controller: failed evaluation termination cannot make a durable run immortal', async () => {
+test('chatgpt-controller: failed evaluation termination cannot make a durable run immortal', async (t) => {
   let terminationCalls = 0;
   const page = {
     async navigate() {},
@@ -2611,8 +2627,7 @@ test('chatgpt-controller: failed evaluation termination cannot make a durable ru
     responseSettlementTimeoutMs: 20
   });
 
-  const startedAt = Date.now();
-  await assert.rejects(
+  const elapsedMs = await elapsedOnVirtualClock(t, () => assert.rejects(
     controller.query({
       prompt: 'agentify',
       timeoutMs: 30,
@@ -2621,8 +2636,8 @@ test('chatgpt-controller: failed evaluation termination cannot make a durable ru
       recoveryTimeoutMs: 50
     }),
     (error) => error?.message === 'response_reconcile_timeout'
-  );
-  assert.equal(Date.now() - startedAt < 1_000, true);
+  ));
+  assert.equal(elapsedMs < 1_000, true);
   assert.equal(terminationCalls >= 1, true);
   await assert.rejects(
     controller.runExclusive(async () => 'unsafe'),
@@ -2630,7 +2645,7 @@ test('chatgpt-controller: failed evaluation termination cannot make a durable ru
   );
 });
 
-test('chatgpt-controller: outer backstop records measured elapsed time', async () => {
+test('chatgpt-controller: outer backstop records measured elapsed time', async (t) => {
   const page = {
     async navigate() {},
     async evaluate(js) {
@@ -2661,9 +2676,8 @@ test('chatgpt-controller: outer backstop records measured elapsed time', async (
     responseSettlementTimeoutMs: 100
   });
 
-  const startedAt = Date.now();
   let reportedElapsedMs = null;
-  await assert.rejects(
+  const elapsedMs = await elapsedOnVirtualClock(t, () => assert.rejects(
     controller.query({
       prompt: 'agentify',
       timeoutMs: 30,
@@ -2678,8 +2692,8 @@ test('chatgpt-controller: outer backstop records measured elapsed time', async (
       reportedElapsedMs = error?.data?.responseDebug?.elapsedMs;
       return true;
     }
-  );
-  assert.equal(Date.now() - startedAt < 1_500, true);
+  ));
+  assert.equal(elapsedMs < 1_500, true);
   assert.equal(reportedElapsedMs > 95 && reportedElapsedMs < 500, true);
 });
 

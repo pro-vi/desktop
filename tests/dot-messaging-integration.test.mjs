@@ -299,9 +299,13 @@ test('Dot MCP oversized-message errors preserve IDs, budgets, and reading positi
 
 test('Dot sends through different keys serialize by native room until delivery settles', async (t) => {
   const native = createNativeDotPage({ settle: false });
+  // Both senders' tabs share this one page. On its way to the Dot the second
+  // passes through the home page, and a read by the first in that moment would
+  // end the first one's send. A tab with a page of its own is not exposed to that.
+  native.page.navigate = async () => {};
   const fixture = await createDotServiceFixture({ native }); t.after(() => fixture.close());
   const waitForInputs = async (count) => {
-    const deadline = Date.now() + 1_000;
+    const deadline = Date.now() + 30_000;
     while (native.state.inputCount < count && Date.now() < deadline) await pause(5);
     assert.equal(native.state.inputCount, count);
   };
@@ -311,7 +315,7 @@ test('Dot sends through different keys serialize by native room until delivery s
     message.deliveryState = '';
     native.state.unconfirmed = [];
   };
-  const first = fixture.call('/dot/talk', { key: 'first-agent', text: 'first', timeoutMs: 2_000 });
+  const first = fixture.call('/dot/talk', { key: 'first-agent', text: 'first', timeoutMs: 30_000 });
   await waitForInputs(1);
   native.state.conversationId = 'current-conversation';
   const blocked = await fixture.call('/dot/talk', { key: 'second-agent', text: 'must not interleave' });
@@ -319,7 +323,7 @@ test('Dot sends through different keys serialize by native room until delivery s
   assert.equal(native.state.inputCount, 1);
   acceptCurrent('first-canonical');
   assert.equal((await first).status, 200);
-  const next = fixture.call('/dot/talk', { key: 'second-agent', text: 'after settlement', timeoutMs: 2_000 });
+  const next = fixture.call('/dot/talk', { key: 'second-agent', text: 'after settlement', timeoutMs: 30_000 });
   await waitForInputs(2);
   acceptCurrent('second-canonical');
   assert.equal((await next).status, 200);

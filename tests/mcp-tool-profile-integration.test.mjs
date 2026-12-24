@@ -701,10 +701,16 @@ test('mcp wait timeout returns the latest diagnostic snapshot without mutating t
   let result;
   try {
     await client.connect(transport);
-    result = await client.callTool({
-      name: 'agentify_wait_run',
-      arguments: { runId: run.id, timeoutMs: 20 }
-    });
+    // The limit is meant to pass after the wait has reached the app. A machine
+    // too slow to get that far is given longer.
+    for (const timeoutMs of [20, 500, 5_000]) {
+      getCalls = 0;
+      result = await client.callTool({
+        name: 'agentify_wait_run',
+        arguments: { runId: run.id, timeoutMs }
+      });
+      if (waitCalls > 0) break;
+    }
   } finally {
     await client.close();
   }

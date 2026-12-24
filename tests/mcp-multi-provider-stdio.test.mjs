@@ -697,7 +697,7 @@ test('an answer-only deadline also cancels the connection check', { timeout: 10_
   assert.deepEqual(stub.received, []);
 });
 
-test('an answer-only deadline and cancellation cover the final read without touching the run', { timeout: 15_000 }, async t => {
+test('an answer-only deadline and cancellation cover the final read without touching the run', { timeout: 90_000 }, async t => {
   const reads = new Map(['timeout', 'cancel'].map(id => [id, {
     entered: Promise.withResolvers(), closed: Promise.withResolvers()
   }]));
@@ -713,22 +713,36 @@ test('an answer-only deadline and cancellation cover the final read without touc
       const read = reads.get(body.runId);
       read.entered.resolve();
       await new Promise(resolve => {
-        const timer = setTimeout(resolve, 3_000);
+        const timer = setTimeout(resolve, 30_000);
         res.on('close', () => { clearTimeout(timer); read.closed.resolve(!res.writableEnded); resolve(); });
       });
       return { body: { ok: true, run: { detail: 'private preview' } } };
     }
   });
   const client = await connectMcp(t, { ...stub, profile: 'core' });
-  const deadline = await client.callTool({
-    name: 'agentify_wait_run', arguments: { runId: 'timeout', answerOnly: true, timeoutMs: 1_000 }
-  });
+  const sent = () => stub.received.map(r => r.path);
+  // One deadline covers the wait and then the read, and is meant to pass during
+  // the read. A machine too slow to get that far is given longer.
+  let deadline;
+  let tries = 0;
+  for (const timeoutMs of [1_000, 5_000, 25_000]) {
+    tries += 1;
+    const startedAt = performance.now();
+    deadline = await client.callTool({
+      name: 'agentify_wait_run', arguments: { runId: 'timeout', answerOnly: true, timeoutMs }
+    });
+    assert.ok(performance.now() - startedAt > 0.9 * timeoutMs, 'the deadline passed early');
+    if (sent().includes('/runs/get')) break;
+  }
   assert.equal(deadline.isError, true);
   assert.equal(deadline.structuredContent?.waitTimedOut, true);
   assert.doesNotMatch(JSON.stringify(deadline), /private preview|reply\.md/);
-  assert.equal(stub.received.at(-1).path, '/runs/get');
+  assert.deepEqual(sent().filter(path => path !== '/runs/wait'), ['/runs/get']);
+  assert.equal(sent().at(-1), '/runs/get');
+  assert.ok(sent().length <= tries + 1, 'at most one wait for each try');
   assert.equal(await reads.get('timeout').closed.promise, true);
 
+  const beforeCancel = sent().length;
   const cancel = new AbortController();
   const waiting = client.callTool({
     name: 'agentify_wait_run', arguments: { runId: 'cancel', answerOnly: true }
@@ -737,7 +751,7 @@ test('an answer-only deadline and cancellation cover the final read without touc
   cancel.abort();
   await assert.rejects(waiting);
   assert.equal(await reads.get('cancel').closed.promise, true);
-  assert.deepEqual(stub.received.map(r => r.path), ['/runs/wait', '/runs/get', '/runs/wait', '/runs/get']);
+  assert.deepEqual(sent().slice(beforeCancel), ['/runs/wait', '/runs/get']);
 });
 
 test('MCP flexible whitespace refuses a cursor issued for literal spacing or an impossible turn length', async t => {

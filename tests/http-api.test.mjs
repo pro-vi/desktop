@@ -65,9 +65,11 @@ async function closeServerAndRemoveState(server, stateDir) {
   }
 }
 
-async function waitFor(check, { timeoutMs = 1_000, intervalMs = 10 } = {}) {
+// Waits for something that is on its way. The limit only ends a hang, so it is
+// far longer than a slow machine needs.
+async function waitFor(check, { intervalMs = 10 } = {}) {
   const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
+  while (Date.now() - start < 30_000) {
     const value = await check();
     if (value) return value;
     await new Promise((resolve) => setTimeout(resolve, intervalMs));
@@ -2727,15 +2729,10 @@ test('http-api: status surfaces source, phase, blocked state, and last outcome f
     body: { prompt: 'show runtime', source: 'mcp' }
   });
 
-  // Poll /status until the query reaches awaiting_user; disk I/O in /query
-  // means a fixed delay is too flaky on slow machines.
-  let st1 = null;
-  const deadline = Date.now() + 2000;
-  while (Date.now() < deadline) {
-    st1 = await req({ port, token: 'secret', method: 'GET', pth: '/status' });
-    if (st1.data?.activeQuery?.phase === 'awaiting_user') break;
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
+  const st1 = await waitFor(async () => {
+    const status = await req({ port, token: 'secret', method: 'GET', pth: '/status' });
+    return status.data?.activeQuery?.phase === 'awaiting_user' ? status : null;
+  });
   assert.equal(st1.res.status, 200);
   assert.equal(st1.data.activeQuery?.source, 'mcp');
   assert.equal(st1.data.activeQuery?.phase, 'awaiting_user');
@@ -2953,7 +2950,7 @@ test('http-api: a query result without controller completion evidence creates no
   const finished = await waitFor(async () => {
     const run = await req({ port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId: started.data.runId } });
     return run.data.run?.status === 'error' ? run : null;
-  }, { timeoutMs: 3_000, intervalMs: 20 });
+  });
 
   const run = finished.data.run;
   assert.equal(run.kind, 'query');
@@ -3122,12 +3119,13 @@ test('http-api: query setup failures release the active query and every scope', 
 
 test('http-api: runs/wait follows a reconciling background query through durable success', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-runs-wait-'));
+  const answer = Promise.withResolvers();
   const controller = {
     runExclusive: async (fn) => await fn(),
     query: async ({ onProgress, durableObservation }) => {
       assert.equal(durableObservation, true);
       await onProgress?.({ phase: 'reconciling_response', responseDebug: { softDeadlineMs: 10 } });
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      await answer.promise;
       return { text: 'late but complete', codeBlocks: [], meta: { completionEvidence: { source: 'assistant-node', observedAt: 1 } } };
     },
     getUrl: async () => 'https://chatgpt.com/c/late-complete'
@@ -3168,13 +3166,19 @@ test('http-api: runs/wait follows a reconciling background query through durable
   });
   assert.equal(reconciling.finishedAt, null);
 
-  const waited = await req({
+  const waiting = req({
     port,
     token: 'secret',
     method: 'POST',
     pth: '/runs/wait',
-    body: { runId: submitted.data.runId, afterRevision: reconciling.revision, waitTimeoutMs: 1_000, includeOutputText: true }
+    body: { runId: submitted.data.runId, afterRevision: reconciling.revision, waitTimeoutMs: 30_000, includeOutputText: true }
   });
+  await waitFor(async () => {
+    const usage = await req({ port, token: 'secret', method: 'GET', pth: '/usage' });
+    return usage.data.waitRequestKinds.maxWaitersOnOneRun === 1;
+  });
+  answer.resolve();
+  const waited = await waiting;
   assert.equal(waited.res.status, 200);
   assert.equal(waited.data.run.status, 'success');
   assert.equal(waited.data.outputText, 'late but complete\n');
@@ -4340,7 +4344,7 @@ test('run pages flag a live record whose final status was lost', async t => {
   assert.equal((await list()).runs[0].terminalStatusUnconfirmed, undefined);
   refuseRunRecordWrites(t, stateDir, runId);
   finish();
-  await waitFor(async () => (await list()).runs[0]?.terminalStatusUnconfirmed === true, { timeoutMs: 2_000 });
+  await waitFor(async () => (await list()).runs[0]?.terminalStatusUnconfirmed === true);
   const page = await list();
   assert.equal(page.activeCount, 1);
   assert.equal(page.runs[0].id, runId);
@@ -5439,7 +5443,7 @@ test('http-api: research is async, clamps timeout, persists outputs, and retries
   const finished = await waitFor(async () => {
     const run = await req({ port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId: originalRunId } });
     return run.data.run?.status === 'success' ? run : null;
-  }, { timeoutMs: 30_000, intervalMs: 20 });
+  });
 
   assert.equal(researchCalls.length, 1);
   assert.equal(researchCalls[0].timeoutMs, 90 * 60_000);
@@ -5493,7 +5497,7 @@ test('http-api: research is async, clamps timeout, persists outputs, and retries
   const retriedRun = await waitFor(async () => {
     const run = await req({ port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId: retried.data.runId } });
     return run.data.run?.status === 'success' ? run : null;
-  }, { timeoutMs: 30_000, intervalMs: 20 });
+  });
 
   assert.equal(researchCalls.length, 2);
   assert.equal(retriedRun.data.run.kind, 'research');
@@ -5658,7 +5662,7 @@ test('http-api: research merges saved bundle promptPrefix into packed prompt and
   const finished = await waitFor(async () => {
     const run = await req({ port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId: started.data.runId } });
     return run.data.run?.status === 'success' ? run : null;
-  }, { timeoutMs: 3_000, intervalMs: 20 });
+  });
 
   assert.match(String(seenPrompt || ''), /Use the saved research format\./);
   assert.match(String(seenPrompt || ''), /bundle\.txt/);
@@ -5734,7 +5738,7 @@ test('http-api: research without controller completion evidence saves no artifac
   const finished = await waitFor(async () => {
     const run = await req({ port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId: started.data.runId } });
     return run.data.run?.status === 'error' ? run : null;
-  }, { timeoutMs: 3_000, intervalMs: 20 });
+  });
 
   assert.equal(finished.data.run.kind, 'research');
   assert.equal(finished.data.run.label, 'Research output incomplete');
@@ -5756,7 +5760,7 @@ test('http-api: research without controller completion evidence saves no artifac
   const recovered = await waitFor(async () => {
     const run = await req({ port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId: retried.data.runId } });
     return run.data.run?.status === 'success' ? run : null;
-  }, { timeoutMs: 3_000, intervalMs: 20 });
+  });
   assert.equal(recovered.data.run.kind, 'research');
   assert.equal(recovered.data.run.completionReceipt.kind, 'research-report');
 });
@@ -5829,7 +5833,7 @@ test('http-api: research canonical response uses exported markdown when captured
   const finished = await waitFor(async () => {
     const run = await req({ port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId: started.data.runId } });
     return run.data.run?.status === 'success' ? run : null;
-  }, { timeoutMs: 3_000, intervalMs: 20 });
+  });
 
   assert.equal(
     await fs.readFile(finished.data.run.researchMeta.outputManifest.responsePath, 'utf8'),
@@ -5892,7 +5896,7 @@ test('http-api: research bundle resolution fails asynchronously after run creati
   const finished = await waitFor(async () => {
     const run = await req({ port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId: started.data.runId } });
     return run.data.run?.status === 'error' ? run : null;
-  }, { timeoutMs: 3_000, intervalMs: 20 });
+  });
 
   assert.equal(finished.data.run.kind, 'research');
   assert.equal(finished.data.run.detail, 'bundle_not_found');
@@ -5981,7 +5985,7 @@ test('http-api: research reserves the underlying tab against concurrent query ca
   await waitFor(async () => {
     const status = await req({ port, token: 'secret', method: 'GET', pth: '/status?tabId=t1' });
     return status.data.activeQuery?.kind === 'research' ? status : null;
-  }, { timeoutMs: 1_500, intervalMs: 20 });
+  });
 
   const blocked = await req({
     port,
@@ -6221,12 +6225,12 @@ test('http-api: research without tab/key does not lock an unrelated default non-
   });
   assert.equal(queryOnGeminiDefault.res.status, 200);
 
-  await waitFor(() => releaseResearch ? true : null, { timeoutMs: 3_000, intervalMs: 20 });
+  await waitFor(() => releaseResearch ? true : null);
   releaseResearch?.();
   await waitFor(async () => {
     const run = await req({ port, token: 'secret', method: 'POST', pth: '/runs/get', body: { runId: started.data.runId } });
     return run.data.run?.status === 'success' ? run : null;
-  }, { timeoutMs: 3_000, intervalMs: 20 });
+  });
 });
 
 test('http-api: unkeyed run reopen and retry prefer the recorded tab over another vendor tab', async (t) => {
@@ -8255,7 +8259,7 @@ async function settledRevision(api, runId, phase) {
     if (seen === run.revision) return seen;
     seen = run.revision;
     return null;
-  }, { timeoutMs: 3_000, intervalMs: 40 });
+  }, { intervalMs: 40 });
 }
 
 // Refuse every write of one run's record after the first `allowed`, so its final
@@ -8353,14 +8357,14 @@ test('http-api: wait request kinds count each /runs/wait request under what it a
     body: JSON.stringify({ runId, afterRevision: r1, waitTimeoutMs: 10_000 }),
     signal: abortController.signal
   }).catch((error) => error);
-  await waitFor(async () => (await api.kinds()).maxWaitersOnOneRun === 1, { timeoutMs: 2_000 });
+  await waitFor(async () => (await api.kinds()).maxWaitersOnOneRun === 1);
   abortController.abort();
   await closing;
-  await waitFor(async () => (await api.kinds()).requests['current/closed/fresh'] === 1, { timeoutMs: 2_000 });
+  await waitFor(async () => (await api.kinds()).requests['current/closed/fresh'] === 1);
 
   // Two requests wait on the same run; the next revision ends both.
   const waiting = [api.wait({ runId, afterRevision: r1, waitTimeoutMs: 10_000 }), api.wait({ runId, afterRevision: r1, waitTimeoutMs: 10_000 })];
-  await waitFor(async () => (await api.kinds()).maxWaitersOnOneRun === 2, { timeoutMs: 2_000 });
+  await waitFor(async () => (await api.kinds()).maxWaitersOnOneRun === 2);
   releaseFirst();
   await Promise.all(waiting);
 
@@ -8376,7 +8380,7 @@ test('http-api: wait request kinds count each /runs/wait request under what it a
   later.mock.restore();
 
   releaseLast();
-  await waitFor(async () => (await api.runOf(runId))?.status === 'success', { timeoutMs: 3_000, intervalMs: 20 });
+  await waitFor(async () => (await api.runOf(runId))?.status === 'success');
   await api.wait({ runId });
 
   const kinds = await api.kinds();
@@ -8411,7 +8415,7 @@ test('http-api: wait request kinds count each /runs/wait request under what it a
   assert.equal((await api2.kinds()).requests['missing/terminal/ended'], 2);
 });
 
-test('http-api: a wait woken because the run\'s final status could not be saved counts as error', { timeout: 10_000 }, async (t) => {
+test('http-api: a wait woken because the run\'s final status could not be saved counts as error', { timeout: 20_000 }, async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-wait-kinds-error-'));
   let failQuery;
   const failGate = new Promise((resolve) => { failQuery = resolve; });
@@ -8432,7 +8436,7 @@ test('http-api: a wait woken because the run\'s final status could not be saved 
   const runId = await api.submit();
   const revision = await settledRevision(api, runId, 'before_failure');
   const waiting = api.wait({ runId, afterRevision: revision, waitTimeoutMs: 10_000 });
-  await waitFor(async () => (await api.kinds()).maxWaitersOnOneRun === 1, { timeoutMs: 2_000 });
+  await waitFor(async () => (await api.kinds()).maxWaitersOnOneRun === 1);
   // The run's final write fails, so its waiters are woken with run_status_unconfirmed.
   refuseRunRecordWrites(t, stateDir, runId);
   failQuery();
@@ -8440,7 +8444,7 @@ test('http-api: a wait woken because the run\'s final status could not be saved 
   assert.deepEqual((await api.kinds()).requests, { 'current/error/fresh': 1 });
 });
 
-test('http-api: a retried run whose final write fails wakes its waiters with run_status_unconfirmed', { timeout: 10_000 }, async (t) => {
+test('http-api: a retried run whose final write fails wakes its waiters with run_status_unconfirmed', { timeout: 20_000 }, async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-retry-unconfirmed-'));
   let failRetry;
   const retryGate = new Promise((resolve) => { failRetry = resolve; });
@@ -8461,21 +8465,22 @@ test('http-api: a retried run whose final write fails wakes its waiters with run
     await closeAndRemove(api, stateDir);
   });
   const firstRunId = await api.submit();
-  await waitFor(async () => (await api.runOf(firstRunId))?.status === 'error', { timeoutMs: 2_000 });
+  await waitFor(async () => (await api.runOf(firstRunId))?.status === 'error');
   const retried = await req({ port: api.port, token: 'secret', method: 'POST', pth: '/runs/retry', body: { runId: firstRunId, fireAndForget: true } });
   assert.equal(retried.res.status, 202);
   const runId = retried.data.runId;
   const revision = await settledRevision(api, runId, 'before_failure');
-  const waiting = api.wait({ runId, afterRevision: revision, waitTimeoutMs: 2_000 });
-  await waitFor(async () => (await api.kinds()).maxWaitersOnOneRun === 1, { timeoutMs: 2_000 });
+  const waiting = api.wait({ runId, afterRevision: revision, waitTimeoutMs: 10_000 });
+  await waitFor(async () => (await api.kinds()).maxWaitersOnOneRun === 1);
   refuseRunRecordWrites(t, stateDir, runId);
   failRetry();
   assert.equal((await waiting).data.error, 'run_status_unconfirmed');
+  assert.equal((await api.kinds()).requests['current/error/fresh'], 1);
   const stop = await req({ port: api.port, token: 'secret', method: 'POST', pth: '/query/stop', body: { runId } });
   assert.equal(stop.data.error, 'run_status_unconfirmed');
 });
 
-test('http-api: a research run whose final write fails wakes its waiters with run_status_unconfirmed', { timeout: 10_000 }, async (t) => {
+test('http-api: a research run whose final write fails wakes its waiters with run_status_unconfirmed', { timeout: 20_000 }, async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-research-unconfirmed-'));
   let failResearch;
   const researchGate = new Promise((resolve) => { failResearch = resolve; });
@@ -8498,11 +8503,12 @@ test('http-api: a research run whose final write fails wakes its waiters with ru
   assert.equal(started.res.status, 202);
   const runId = started.data.runId;
   const revision = await settledRevision(api, runId, 'before_failure');
-  const waiting = api.wait({ runId, afterRevision: revision, waitTimeoutMs: 2_000 });
-  await waitFor(async () => (await api.kinds()).maxWaitersOnOneRun === 1, { timeoutMs: 2_000 });
+  const waiting = api.wait({ runId, afterRevision: revision, waitTimeoutMs: 10_000 });
+  await waitFor(async () => (await api.kinds()).maxWaitersOnOneRun === 1);
   refuseRunRecordWrites(t, stateDir, runId);
   failResearch();
   assert.equal((await waiting).data.error, 'run_status_unconfirmed');
+  assert.equal((await api.kinds()).requests['current/error/fresh'], 1);
 });
 
 test('http-api: tool usage is rewritten at most once per 10 seconds, and a flush writes at once', { timeout: 10_000 }, async (t) => {
@@ -8529,7 +8535,7 @@ test('http-api: tool usage is rewritten at most once per 10 seconds, and a flush
   const status = () => req({ port: server.address().port, token: 'fixture', method: 'GET', pth: '/status' });
 
   await status();
-  await waitFor(() => writes === 1, { timeoutMs: 2_000 });
+  await waitFor(() => writes === 1);
   await status();
   await new Promise((resolve) => setTimeout(resolve, 600));
   assert.equal(writes, 1, 'a request within 10 seconds of the last write waits for the gap');
@@ -11059,7 +11065,7 @@ test('http-api: a query that times out waiting for a blocked prompt ends as a fi
   const run = await waitFor(async () => {
     const current = await api.runOf(runId);
     return current?.finishedAt ? current : null;
-  }, { timeoutMs: 2_000 });
+  });
   assert.equal(run.status, 'error');
   assert.equal(run.blockedKind, 'login');
 
@@ -12582,7 +12588,7 @@ test('http-api: query, research, send and retry each save their submission evide
   // A research run runs detached; it finishes before the tab takes the next.
   const researched = await call('/research', { key: 'wait-kinds', prompt: 'Investigate this.' });
   const researchRunId = researched.data.runId;
-  await waitFor(async () => (await api.runOf(researchRunId))?.finishedAt, { timeoutMs: 2_000 });
+  await waitFor(async () => (await api.runOf(researchRunId))?.finishedAt);
   const sent = await call('/send', { key: 'wait-kinds', text: 'probe' });
   const retried = await call('/runs/retry', { runId: queried.data.runId });
   assert.deepEqual(controller.calls, ['query', 'research', 'send', 'query']);
@@ -12676,7 +12682,7 @@ async function runAfterRestart(t, save) {
   t.after(async () => {
     release();
     try {
-      await waitFor(async () => (await first.runOf(runId))?.finishedAt, { timeoutMs: 5_000 });
+      await waitFor(async () => (await first.runOf(runId))?.finishedAt);
     } finally {
       await Promise.all([closeAndRemove(first, stateDir), second && closeAndRemove(second, restartedDir)]);
     }
