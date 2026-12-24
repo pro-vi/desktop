@@ -86,6 +86,17 @@ test('tab-manager: ensureTab rejects vendor mismatch using URL fallback when sto
   );
 });
 
+test('tab-manager: two calls opening one new key for different sites do not share a tab', async () => {
+  const manager = new TabManager({ browserBackend: stubBrowserBackend(), createController: async () => ({}) });
+  const [claude, chatgpt] = await Promise.allSettled([
+    manager.ensureTab({ key: 'notes', vendorId: 'claude', url: 'https://claude.ai/' }),
+    manager.ensureTab({ key: 'notes', vendorId: 'chatgpt', url: 'https://chatgpt.com/' })
+  ]);
+  assert.equal(claude.status, 'fulfilled');
+  assert.equal(chatgpt.reason?.message, 'key_vendor_mismatch');
+  assert.deepEqual(manager.listTabs().map(({ id, vendorId }) => [id, vendorId]), [[claude.value, 'claude']]);
+});
+
 test('tab-manager: createTab closes session if controller creation fails', async () => {
   let closeCalls = 0;
   const browserBackend = {

@@ -20,6 +20,13 @@ function tabMatchesVendor(tab, { vendorId = null, url = null } = {}) {
   return false;
 }
 
+function assertTabReusable(tab, { vendorId, url, recipient }) {
+  if (!tabMatchesVendor(tab, { vendorId, url })) throw new Error('key_vendor_mismatch');
+  if (recipient !== undefined && parseChatGptRecipient(recipient).kind !== tab?.recipient.kind) {
+    throw new Error('recipient_conflict');
+  }
+}
+
 export class TabManager {
   constructor({ browserBackend, createController, maxTabs = 12, onNeedsAttention, onChanged, onClosed }) {
     this.browserBackend = browserBackend;
@@ -64,10 +71,9 @@ export class TabManager {
     if (parsedRecipient.kind === 'dot' && vendorId !== 'chatgpt') throw new Error('recipient_conflict');
     return await this.mutex.run(async () => {
       if (key && this.keyToId.has(key)) {
+        // Another call opened this key while this one waited for the mutex.
         const id = this.keyToId.get(key);
-        if (recipient !== undefined && this.tabs.get(id)?.recipient.kind !== parsedRecipient.kind) {
-          throw new Error('recipient_conflict');
-        }
+        assertTabReusable(this.tabs.get(id), { vendorId, url, recipient });
         return id;
       }
       if (this.tabs.size >= this.maxTabs) throw new Error('max_tabs_reached');
@@ -151,10 +157,7 @@ export class TabManager {
         this.keyToId.delete(key);
         return await this.createTab({ key, name, show: !!show, url, vendorId, vendorName, projectUrl, modeIntent, modelIntent, recipient });
       }
-      if (!tabMatchesVendor(tab, { vendorId, url })) throw new Error('key_vendor_mismatch');
-      if (recipient !== undefined && parseChatGptRecipient(recipient).kind !== tab.recipient.kind) {
-        throw new Error('recipient_conflict');
-      }
+      assertTabReusable(tab, { vendorId, url, recipient });
       return existing;
     }
     return await this.createTab({ key, name, show: !!show, url, vendorId, vendorName, projectUrl, modeIntent, modelIntent, recipient });
