@@ -45,4 +45,4 @@ A collapsed user message produced a false incomplete-delivery report and a clipp
 
 ## References
 
-- Tests: "a line missing from the user turn ChatGPT recorded is reported on the result", "markdown rendering and page labels in the recorded user turn are not missing lines", "a user turn that cannot be read leaves delivery unchecked without blocking the result" (`tests/chatgpt-controller.test.mjs`); "a query result that reports a missing prompt line keeps it on the run record" (`tests/http-api.test.mjs`); "mcp query and wait_run state an incomplete prompt delivery in text" (`tests/mcp-tool-profile-integration.test.mjs`).
+- Tests: "a line missing from the user turn ChatGPT recorded is reported on the result", "markdown rendering and page labels in the recorded user turn are not missing lines", "a user turn that cannot be read leaves delivery unchecked without blocking the result" (`tests/chatgpt-controller-send.test.mjs`); "a query result that reports a missing prompt line keeps it on the run record" (`tests/http-api.test.mjs`); "mcp query and wait_run state an incomplete prompt delivery in text" (`tests/mcp-tool-profile-integration.test.mjs`).

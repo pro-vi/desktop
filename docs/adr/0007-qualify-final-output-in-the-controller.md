@@ -48,5 +48,6 @@ Negative:
 - ADR 0002 — service-owned runs and receipt-backed completion
 - `chatgpt-controller.mjs` — `completionEvidenceFor`, `isQualifiedCompletionEvidence`, `isProgressOnlyAssistantText`
 - `http-api.mjs` — `COMPLETION_EVIDENCE_ALLOWED`, `completionEvidenceForResult`
-- `tests/chatgpt-controller.test.mjs` — transient-label, planning-panel, and recovery-tail qualification
+- `tests/chatgpt-controller-answer.test.mjs` — transient-label and recovery-tail qualification
+- `tests/chatgpt-controller-research.test.mjs` — planning-panel qualification
 - `tests/http-api.test.mjs` — evidence-missing finalization gates

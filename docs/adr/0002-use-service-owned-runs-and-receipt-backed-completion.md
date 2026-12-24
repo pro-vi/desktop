@@ -56,5 +56,5 @@ Negative:
 - `tests/http-api.test.mjs`
 - `tests/run-waiter.test.mjs`
 - `docs/plans/2026-08-29-001-fix-inbox-runtime-contracts-plan.md`
-- `tests/chatgpt-controller.test.mjs` — hard reconciliation and final structured recovery
+- `tests/chatgpt-controller-answer.test.mjs` — hard reconciliation and final structured recovery
 - `tests/http-api.test.mjs` — terminal diagnostics and provider-slot release
