@@ -127,6 +127,7 @@ export async function createBrowserBackend({
   userAgent,
   allowAuthPopups,
   onChanged,
+  BrowserWindowClass,
   chromeExecutablePath,
   chromeDebugPort,
   chromeProfileMode,
@@ -150,6 +151,7 @@ export async function createBrowserBackend({
     windowDefaults,
     userAgent,
     allowAuthPopups,
-    onChanged
+    onChanged,
+    BrowserWindowClass
   });
 }

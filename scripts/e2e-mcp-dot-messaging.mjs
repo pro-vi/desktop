@@ -45,7 +45,7 @@ function installNativeFixture(binding) {
 }
 
 async function browserFixture() {
-  const { app, session } = await import('electron');
+  const { app, BrowserWindow, session } = await import('electron');
   const owned = process.argv[2];
   if (!owned) throw new Error('missing_fixture_profile');
   app.setPath('userData', owned);
@@ -54,7 +54,7 @@ async function browserFixture() {
   const html = `<html><body><button data-sidebar-destination="builtin:orbit:${binding.peerAeonId}" aria-current="page">Personal fixture</button><main><div contenteditable="true" role="textbox" style="width:200px;height:30px"></div></main><script>(${installNativeFixture.toString()})(${JSON.stringify(binding)})</script></body></html>`;
   session.fromPartition(partition).protocol.handle('https', () => new Response(html, { headers: { 'content-type': 'text/html' } }));
   const { ElectronBrowserBackend } = await import('../electron-browser-backend.mjs');
-  const backend = new ElectronBrowserBackend({ windowDefaults: { width: 900, height: 700, show: false, webPreferences: { partition } } });
+  const backend = new ElectronBrowserBackend({ BrowserWindowClass: BrowserWindow, windowDefaults: { width: 900, height: 700, show: false, webPreferences: { partition } } });
   let windowSession;
   try {
     windowSession = await backend.createSession({ url: binding.dotUrl, show: false, vendorId: 'chatgpt' });

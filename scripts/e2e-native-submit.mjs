@@ -25,7 +25,7 @@ async function controllerModulesDigest() {
 }
 
 async function nativeFixture() {
-  const { app, session } = await import('electron');
+  const { app, BrowserWindow, session } = await import('electron');
   const profile = process.argv[2];
   const output = process.argv[3];
   assert.ok(profile && output, 'owned fixture paths required');
@@ -53,7 +53,7 @@ async function nativeFixture() {
         return new Response(html, { headers: { 'content-type': 'text/html' } });
       });
       await browserSession.protocol.handle('http', () => new Response('', { status: 403 }));
-      const backend = new ElectronBrowserBackend({ windowDefaults: { width: 900, height: 700, show: false, webPreferences: { partition } } });
+      const backend = new ElectronBrowserBackend({ BrowserWindowClass: BrowserWindow, windowDefaults: { width: 900, height: 700, show: false, webPreferences: { partition } } });
       let ownedWindow;
       const result = { type, result: 'driver-gap' };
       try {

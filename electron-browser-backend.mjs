@@ -1,7 +1,6 @@
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import electron from 'electron';
 import { rendererEvaluationError } from './browser-backend.mjs';
 import { captureNetworkJsonOverCdp } from './network-json-capture.mjs';
 import { mayOpenBlankSignInPopup, shouldAllowPopup } from './popup-policy.mjs';
@@ -10,8 +9,6 @@ import {
   DEEP_RESEARCH_IFRAME_SELECTOR,
   selectDeepResearchTargetForPage
 } from './deep-research-target.mjs';
-
-const { BrowserWindow } = electron;
 
 // Page slot for the promise sendKey awaits; it resolves on the page's next keyup.
 const KEY_UP_SEEN = "window[Symbol.for('agentify.keyUpSeen')]";
@@ -677,7 +674,9 @@ class ElectronPresenter {
 const ELECTRON_KEY_NAMES = Object.freeze({ ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right' });
 
 export class ElectronBrowserBackend {
-  constructor({ windowDefaults, userAgent, allowAuthPopups, onChanged, BrowserWindowClass = BrowserWindow } = {}) {
+  // BrowserWindowClass comes from the caller, which runs inside Electron. Outside it,
+  // as in the tests, loading the electron package downloads a missing binary (45.8.2).
+  constructor({ windowDefaults, userAgent, allowAuthPopups, onChanged, BrowserWindowClass } = {}) {
     this.windowDefaults = windowDefaults || { width: 1100, height: 800, show: false, title: 'Agentify Desktop' };
     this.userAgent = typeof userAgent === 'string' && userAgent.trim() ? userAgent.trim() : null;
     // A function, because the person can change the setting while windows are open.

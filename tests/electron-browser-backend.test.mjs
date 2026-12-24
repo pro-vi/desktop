@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -287,17 +288,20 @@ test('electron-browser-backend: createSession keeps managed tabs responsive whil
 // window's own handler, with the details Electron 45.8.2 gives for each popup.
 async function openAppWindow({ allowAuthPopups = () => true } = {}) {
   const windows = [];
-  const backend = await createBrowserBackend({ kind: 'electron', allowAuthPopups });
-  backend.BrowserWindowClass = class extends MockBrowserWindow {
-    constructor(...args) {
-      super(...args);
-      windows.push(this);
-    }
+  const backend = await createBrowserBackend({
+    kind: 'electron',
+    allowAuthPopups,
+    BrowserWindowClass: class extends MockBrowserWindow {
+      constructor(...args) {
+        super(...args);
+        windows.push(this);
+      }
 
-    async loadURL(url) {
-      this.currentUrl = url;
+      async loadURL(url) {
+        this.currentUrl = url;
+      }
     }
-  };
+  });
   await backend.createSession({ url: 'https://chatgpt.com/', vendorId: 'chatgpt' });
   return { backend, win: windows[0] };
 }
@@ -305,6 +309,14 @@ async function openAppWindow({ allowAuthPopups = () => true } = {}) {
 function opens(win, { url = 'about:blank', frameName = '', disposition = 'new-window' } = {}) {
   return win.windowOpenHandler({ url, frameName, disposition, features: '', referrer: { url: '', policy: '' } }).action === 'allow';
 }
+
+// Outside Electron the package downloads a missing binary as soon as it is loaded.
+test('electron-browser-backend: the backend does not load the electron package', async () => {
+  const { backend } = await openAppWindow();
+  await backend.dispose();
+  const electronPackage = path.join('node_modules', 'electron', path.sep);
+  assert.deepEqual(Object.keys(createRequire(import.meta.url).cache).filter((file) => file.includes(electronPackage)), []);
+});
 
 test('electron-browser-backend: a blank sign-in popup opens and an ordinary blank popup does not', async () => {
   const { backend, win } = await openAppWindow();

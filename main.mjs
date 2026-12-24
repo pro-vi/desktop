@@ -298,6 +298,7 @@ async function main() {
     userAgent: app.userAgentFallback,
     onChanged: emitTabsChanged,
     allowAuthPopups: () => settings?.allowAuthPopups !== false,
+    BrowserWindowClass: BrowserWindow,
     chromeExecutablePath,
     chromeDebugPort,
     chromeProfileMode,
