@@ -884,6 +884,8 @@ export function createQueryRun({
     let runCreated = false;
     let outputDir = null;
     let detachedRetryStarted = false;
+    let openedTab = false;
+    let hasBegun = false;
     try {
       if (original.vendorId === 'gemini' && destination.kind === 'new-chat') {
         const { location } = getProviderDescriptor('gemini');
@@ -908,12 +910,15 @@ export function createQueryRun({
       const retryProjectUrl = !original.logicalRequest?.projectUrl ? null : destination.kind === 'project'
         ? destination.url
         : retryConversationUrl && projectUrlForLocation(locationFromConversationUrl(retryConversationUrl));
+      const tabsBefore = new Set((tabs.listTabs?.() || []).map((tab) => tab.id));
       tabId = await resolveRunTab({
         initialTabUrl: newChatUrl,
         // A tab's project is a default for its later requests, so a retry sets none.
         run: { ...original, projectUrl: null, modeIntent: retryModeIntent, modelIntent: originalModelIntent },
         show
       });
+      // A key's tab stays for the next retry, and another call may have opened it.
+      openedTab = !original.key && !tabsBefore.has(tabId);
       assertTabNotBusy(tabId);
       reserveOperationScopes({ heldScopes, scopes: scopesForListedTab(tabId), operation: op, tabId });
       let tabMeta = getTabMeta(tabs, tabId);
@@ -997,6 +1002,7 @@ export function createQueryRun({
       const effectiveVendorId = normalizeVendorToken(tabMeta?.vendorId || original.vendorId || 'chatgpt');
       const isChatGpt = effectiveVendorId === 'chatgpt';
       const executeRetry = async () => {
+        hasBegun = true;
         if (nextKind === 'research') {
           return await executeResearchFlow({
             op,
@@ -1119,6 +1125,9 @@ export function createQueryRun({
     } finally {
       if (!detachedRetryStarted) {
         if (tabId) clearActiveQuery(tabId, op.id);
+        // A retry refused for want of a slot has used its tab for nothing, and the next
+        // one opens another.
+        if (openedTab && !hasBegun) await tabs.closeTab?.(tabId).catch(() => {});
         releaseOperationScopes(heldScopes, op.id);
       }
     }

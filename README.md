@@ -903,7 +903,7 @@ Each client ends a call that takes too long, such as a wait. The run goes on. To
 | Codex 0.179.0 | [`tool_timeout_sec = 7200`](#codex) | 5 minutes |
 | agy 1.6.4 | `"timeoutSeconds": 7200` | 3 minutes |
 
-- **After every update of the checkout, run `npm run mcp:stop`.** The next call starts the new code, also in sessions that are already open. A call in progress ends with an error that says what to do next, with the run ID where it is known. The run itself goes on.
+- **After every update of the checkout, run `npm run mcp:stop`.** The next call starts the new code, also in sessions that are already open. A call in progress ends with an error that says what to do next, with the run ID where it is known. The run itself goes on. If the update changes `package-lock.json`, the packages have to be swapped while no app of the checkout runs: "Packages of a checkout in use" in `CLAUDE.md` has the steps. Until then a start is refused with `wrong_electron_version` when Electron's major version differs, and during the swap with `packages_being_replaced`.
 - **When the server cannot start,** the client shows the connection as working, with one tool, `agentify_status`. Its description and its reply give the reason. Once the cause is repaired, calling it brings all the tools back in the same session; Codex needs a new one. A wrong start option shows in the same way, and needs a new session.
 - **Codex keeps the tool list a session opened with,** as of 0.179.0. A new or changed tool needs a new session. `mcp_tool_list_changed = true` under `[features]` in its settings makes it follow the list, but Codex marks that feature as under development.
 - **When calls hang,** run `npm run mcp:stop`. It also ends a server that no longer answers.

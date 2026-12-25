@@ -365,6 +365,10 @@ describe('the shared server with the shipped tools', { concurrency: 3, skip: pro
     assert.equal(fs.existsSync(stateOf('early')), false);
     fs.mkdirSync(checkout.path('node_modules/electron/dist'), { recursive: true });
     for (const file of ['path.txt', 'dist/electron']) fs.writeFileSync(checkout.path('node_modules/electron', file), 'electron');
+    // The version that this commit names. Another major version is refused.
+    const manifest = fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8');
+    fs.writeFileSync(checkout.path('package.json'), manifest);
+    fs.writeFileSync(checkout.path('node_modules/electron/dist/version'), JSON.parse(manifest).devDependencies.electron.replace(/^\D+/, ''));
     // The app runs in the server's folder. A path is meant from the caller's, and a
     // bare name is looked up on the PATH.
     const [a, b] = await Promise.all([start('a', ['--show-tabs'], './tools/chrome'), start('b', [], 'chrome')]);

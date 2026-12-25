@@ -745,8 +745,8 @@ function safeTranscriptHttpError(error) {
 }
 
 async function requestTranscriptJson(caller, request) {
+  const app = await caller.connect();
   try {
-    const app = await caller.connect();
     return await app.request(request);
   } catch (error) {
     throw transcriptMcpError(safeTranscriptHttpError(error), error);

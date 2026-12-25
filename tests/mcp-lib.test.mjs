@@ -202,6 +202,22 @@ import('node:fs').then((fs) => { fs.writeFileSync(${JSON.stringify(ran)}, ''); p
 
   await fs.mkdir(path.join(electron, 'dist'));
   await fs.writeFile(path.join(electron, 'dist', 'electron'), '');
+  // An older Electron would delete what sites saved in a profile that a newer one used.
+  const wanted = JSON.parse(await fs.readFile(path.join(checkout, 'package.json'), 'utf8')).devDependencies.electron.match(/\d+/)[0];
+  for (const version of [String(Number(wanted) - 6), '']) {
+    await fs.writeFile(path.join(electron, 'dist', 'version'), version && `${version}.8.10`);
+    await assert.rejects(start({ stateDir: dir, start: true }), (error) => error.message.startsWith('wrong_electron_version: ') &&
+      error.message.includes(`needs Electron ${wanted}`) && error.message.includes(version || 'unknown') && error.message.includes('npm ci'));
+  }
+  await fs.writeFile(path.join(electron, 'dist', 'version'), `${wanted}.0.0`);
+  // Someone replaces the packages: the link through which every session starts the app is away.
+  const link = path.join(checkout, 'node_modules', '.bin', 'electron');
+  if (process.platform !== 'win32') {
+    await fs.rename(link, `${link}.away`);
+    await assert.rejects(start({ stateDir: dir, start: true }), /^Error: packages_being_replaced: .*Try again in a few minutes.*install nothing/);
+    await fs.rename(`${link}.away`, link);
+  }
+  assert.equal(await hasRun(), false);
   const stop = new AbortController();
   let ended = false;
   const failure = start({ stateDir: dir, start: true, signal: stop.signal })

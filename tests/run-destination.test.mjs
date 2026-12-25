@@ -132,6 +132,7 @@ async function startWindows(t, { tabs: firstTabs = {}, savedRuns = [], savedKeys
       updateTabMeta: (id, patch) => { Object.assign(tabs.get(id), patch); },
       ensureTab: openTab,
       createTab: openTab,
+      closeTab: async (id) => { tabs.delete(id); },
       getControllerById: (id) => {
         if (!controllers.has(id)) controllers.set(id, controllerFor(tabs.get(id)));
         return controllers.get(id);
@@ -408,6 +409,49 @@ test('a retried reply is refused once its key has gone on to another chat, and s
   assert.equal(refused.status, 409);
   assert.match(refused.data.message, /^run_location_mismatch: .*nothing was sent.*chatUrl to agentify_query/);
   assert.equal(app.sent.length, 3);
+});
+
+test('a reply to a run whose key has gone on to another chat says what to do', async (t) => {
+  const app = await startWindows(t, { tabs: { default: { url: HOME } } });
+  const first = await app.post('/query', { key: 'letter', chatUrl: FIRST, prompt: 'Write a letter.' });
+  await app.post('/query', { key: 'letter', chatUrl: OTHER, prompt: 'Start another letter.' });
+  const refused = await app.post('/query/compose', { replyToRunId: first.data.runId, prompt: PROMPT });
+  assert.equal(refused.status, 409);
+  assert.match(refused.data.message, /^run_location_mismatch: .*nothing was sent.*chatUrl to agentify_query/);
+  assert.equal(app.sent.length, 2);
+});
+
+test('a retry that is refused before it starts leaves no tab behind', async (t) => {
+  const app = await startWindows(t, { settings: { maxInflightQueries: 1 }, tabs: { default: { url: HOME }, asked: { url: HOME } } });
+  app.fail('send_not_triggered');
+  const failed = await app.post('/query', { tabId: 'asked', prompt: PROMPT });
+  app.tabs.delete('asked');
+  app.fail('send_not_triggered');
+  const keyed = await app.post('/query', { key: 'letter', prompt: PROMPT });
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  let isHeld;
+  const began = new Promise((resolve) => { isHeld = resolve; });
+  app.state.answer = async () => { isHeld(); await held; };
+  const running = app.post('/query', { key: 'long', prompt: 'Take your time.' });
+  await began;
+  const before = [...app.tabs.keys()];
+  for (let tries = 0; tries < 3; tries += 1) {
+    const refused = await app.retry(failed.data.runId);
+    assert.equal(refused.data.reason, 'provider_slot', JSON.stringify(refused.data));
+  }
+  assert.deepEqual([...app.tabs.keys()], before);
+  // A key's tab is one tab however often it is retried, and another call can use it.
+  app.tabs.delete([...app.tabs.values()].find((tab) => tab.key === 'letter')?.id);
+  for (let tries = 0; tries < 2; tries += 1) assert.equal((await app.retry(keyed.data.runId)).data.reason, 'provider_slot');
+  assert.deepEqual([...app.tabs.values()].slice(1).map((tab) => tab.key).sort(), ['letter', 'long']);
+  release();
+  assert.equal((await running).status, 200);
+  // A retry that reached the page keeps its tab, for the retry after it.
+  app.fail('send_not_triggered');
+  const reached = await app.retry(failed.data.runId);
+  assert.equal(reached.data.error, 'send_not_triggered');
+  assert.equal(app.tabs.size, before.length + 1);
 });
 
 test('a retry in a deleted chat sends nothing, says what to do, and leaves the key', async (t) => {

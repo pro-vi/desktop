@@ -22,7 +22,9 @@ replies for all 54 methods in every profile, from two callers at once, against a
 stand-in app. The rows below were run through `mcp-server.mjs`. A row's journey need not
 be repeated through the other entry, unless a method starts to depend on which one
 serves it. On 2026-12-24 the shared server started the real app, on stand-in
-pages. That has not yet been tried signed in.
+pages. On 2026-12-25 it served signed-in calls on ChatGPT and Gemini in Electron
+45.8.2: readiness, picker options, a query with an upload on each site, reading a
+conversation, a download, and showing and hiding a tab.
 
 ## Journeys
 

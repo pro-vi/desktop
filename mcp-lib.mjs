@@ -31,6 +31,20 @@ export async function electronInstalled() {
   return binary !== '' && await fileExists(path.join(folder, 'dist', binary));
 }
 
+const majorOf = (version) => /\d+/.exec(String(version || ''))?.[0] ?? null;
+
+// A checkout moved to another commit can still hold the packages of the old one.
+// Electron 39 deletes what sites saved in IndexedDB in a profile that 45 has used
+// (39.8.10 after 45.8.2), so an app never starts on a major version other than its own.
+async function assertElectronVersion() {
+  const { devDependencies } = JSON.parse(await fs.readFile(path.join(__dirname, 'package.json'), 'utf8'));
+  const wanted = majorOf(devDependencies?.electron);
+  const found = majorOf(await fs.readFile(path.join(__dirname, 'node_modules', 'electron', 'dist', 'version'), 'utf8').catch(() => ''));
+  if (wanted && found !== wanted) {
+    throw new Error(`wrong_electron_version: this commit needs Electron ${wanted}, and the installed version is ${found ?? 'unknown'}. When no app or session uses ${__dirname}, run "npm ci" there`);
+  }
+}
+
 // Windows starts node_modules/.bin/electron.cmd, which Node spawns only
 // through a shell, so there Electron's cli.js runs under this Node instead.
 // Other platforms run node_modules/.bin/electron directly.
@@ -44,14 +58,22 @@ async function electronLaunch({ platform, env, needsBinary }) {
     };
   }
 
-  if (needsBinary && !(await electronInstalled())) {
-    throw new Error(`missing_electron_binary: in one session only, run "npm run prepare" in ${__dirname}`);
+  const link = path.resolve(__dirname, 'node_modules', '.bin', 'electron');
+  if (needsBinary) {
+    // Whoever replaces the packages of a checkout in use takes this link away first.
+    if (platform !== 'win32' && await fileExists(path.join(__dirname, 'node_modules', 'electron')) && !(await fileExists(link))) {
+      throw new Error(`packages_being_replaced: the link that starts Electron is missing in ${__dirname}, as it is while its packages are replaced. Try again in a few minutes, and install nothing there`);
+    }
+    if (!(await electronInstalled())) {
+      throw new Error(`missing_electron_binary: in one session only, run "npm run prepare" in ${__dirname}`);
+    }
+    await assertElectronVersion();
   }
   if (platform === 'win32') {
     const electronCli = path.resolve(__dirname, 'node_modules', 'electron', 'cli.js');
     return { command: process.execPath, argsPrefix: [electronCli], shell: false };
   }
-  return { command: path.resolve(__dirname, 'node_modules', '.bin', 'electron'), argsPrefix: [], shell: false };
+  return { command: link, argsPrefix: [], shell: false };
 }
 
 async function loadConnection({ stateDir, env }) {

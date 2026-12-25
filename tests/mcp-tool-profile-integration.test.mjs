@@ -2485,3 +2485,26 @@ test('mcp query and research name the refused folder and what to pass instead', 
     assert.match(result.content[0].text, /prompt\.contextSelections.*attachments/);
   }
 });
+
+test('mcp server: a transcript tool says why the app could not be reached', async (t) => {
+  const { createToolServer } = await import('../mcp-tool-server.mjs');
+  const { InMemoryTransport } = await import('@modelcontextprotocol/sdk/inMemory.js');
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-no-app-'));
+  t.after(() => fs.rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+  await createToolServer({ folder: stateDir, argv: [], env: { AGENTIFY_DESKTOP_STATE_DIR: stateDir, AGENTIFY_DESKTOP_TOKEN: 'secret' } }).connect(serverSide);
+  const client = new Client({ name: 'no-app', version: '1.0.0' }, { capabilities: {} });
+  t.after(() => client.close());
+  await client.connect(clientSide);
+  for (const [name, args] of [
+    ['agentify_list_transcripts', {}],
+    ['agentify_query_transcript', { scope: 'saved', search: 'word' }],
+    ['agentify_sync_transcript', { sourceId: 'source-1' }],
+    ['agentify_list_chatgpt_catalog', {}],
+    ['agentify_list_chatgpt_imports', {}]
+  ]) {
+    const { isError, content } = await client.callTool({ name, arguments: args });
+    assert.equal(isError, true, name);
+    assert.match(content[0].text, /app_not_running/, name);
+  }
+});
