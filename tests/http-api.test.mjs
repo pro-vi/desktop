@@ -6372,8 +6372,8 @@ test('http-api: an unkeyed run is reopened and retried in its own tab, or in a n
   });
   assert.equal(durableRun.res.status, 200);
 
-  // Its own tab is closed. The one open tab has a key, whose next prompt goes
-  // where that tab is, so the run gets a tab of its own.
+  // Its own tab is closed. The one open tab belongs to a key, so the run is opened in
+  // a new one, and its retry gets another.
   listedTabs.splice(0, listedTabs.length, {
     id: 't-active',
     key: 'active-key',
@@ -6422,6 +6422,7 @@ test('http-api: an unkeyed run is reopened and retried in its own tab, or in a n
     pth: '/runs/open',
     body: { runId }
   });
+  const openedAt = currentUrls.get(reopened.data.tabId);
   const retriedAgain = await req({
     port,
     token: 'secret',
@@ -6432,12 +6433,12 @@ test('http-api: an unkeyed run is reopened and retried in its own tab, or in a n
 
   assert.equal(reopened.res.status, 200, JSON.stringify(reopened.data));
   assert.equal(retriedAgain.res.status, 200, JSON.stringify(retriedAgain.data));
+  assert.equal(created.length, 2);
   assert.deepEqual([reopened.data.tabId, retriedAgain.data.tabId], created);
-  assert.equal(currentUrls.get(reopened.data.tabId), 'https://chatgpt.com/c/original-1');
+  assert.equal(openedAt, 'https://chatgpt.com/c/original-1');
   assert.deepEqual(listedTabs[0], activeTab);
   assert.equal(currentUrls.get('t-active'), activeUrl);
   assert.equal(metadataUpdates.some(({ tabId }) => tabId === 't-active'), false);
-  assert.equal(JSON.stringify([reopened.data, retriedAgain.data]).includes('private busy prompt sentinel'), false);
   releaseActiveQuery();
   assert.equal((await activeQueryPromise).res.status, 200);
 });

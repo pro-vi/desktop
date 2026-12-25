@@ -159,7 +159,7 @@ function mapErrorToHttp(error) {
   if (msg === 'tab_closed') return { code: 409, body: { error: 'tab_closed' } };
   if (msg === 'default_tab_protected') return { code: 409, body: { error: 'default_tab_protected' } };
   if (msg === 'max_tabs_reached') {
-    return { code: 409, body: { error: msg, message: `${msg}: this needs a new tab, and the app has as many open as its settings allow. Nothing was sent. Close one with agentify_tab_close, or wait until an idle one closes.` } };
+    return { code: 409, body: { error: msg, message: `${msg}: this needs a new tab, and the app has as many open as its settings allow. Nothing was sent. Close a tab of your own that no run is using, or have the tab limit raised in the Control Center.` } };
   }
   if (msg === 'rate_limited') return { code: 429, body: { error: 'rate_limited', ...(safeData || {}) } };
   if (msg === 'query_aborted') return { code: 409, body: { error: 'query_aborted', data: safeData } };

@@ -324,8 +324,8 @@ export function createTabTargets({
     const rows = Array.isArray(tabs.listTabs?.()) ? tabs.listTabs() : [];
     const ownTab = run?.tabId ? rows.find((item) => String(item?.id || '') === String(run.tabId || '')) : null;
     if (ownTab) return ownTab.id;
-    // No other open tab will do: where a tab is, the next prompt of its key goes, or of
-    // a caller that names it by id.
+    // No other open tab will do: the next prompt of a key without a saved chat, or of a
+    // caller that names a tab by id, goes where that tab is.
     return await tabs.createTab({
       name: run?.vendorName || vendor.name || vendor.id,
       show,
@@ -403,6 +403,12 @@ export function createTabTargets({
   // Brings a tab to a run's saved conversation (or project) under the run's
   // operation scopes, then runs `atLocation` in the same exclusive controller
   // section, so nothing can move the tab between arriving and `atLocation`.
+  // The tab in which a run without a key was last opened, by run id, so that opening it
+  // again opens no further tab once its own is closed. A retry's tab is not kept here:
+  // it is the new run's own, and its caller can go on in it by id. Tabs do not outlive
+  // the app either, so this is not saved.
+  const openedIn = new Map();
+
   const withRunLocation = async ({ run, kind, timeoutMs }, atLocation = async () => null) => {
     const savedMeta = getPersistedKeyMeta(run.key);
     const imageGeneration = !!run?.logicalRequest?.imageGeneration;
@@ -424,11 +430,10 @@ export function createTabTargets({
           ? `vendor:${resolvedRun.vendorId}`
           : `run:${resolvedRun.id}`;
     const rows = Array.isArray(tabs.listTabs?.()) ? tabs.listTabs() : [];
+    const openTabId = (id) => (id ? rows.find((item) => String(item?.id || '') === String(id))?.id || null : null);
     const advisoryTabId = resolvedRun.key
       ? (rows.find((item) => item?.key === resolvedRun.key)?.id || null)
-      : resolvedRun.tabId
-        ? (rows.find((item) => String(item?.id || '') === String(resolvedRun.tabId))?.id || null)
-        : null;
+      : openTabId(resolvedRun.tabId) || openTabId(openedIn.get(resolvedRun.id));
     const initialScopes = distinctScopes(scope, scopesForListedTab(advisoryTabId));
     const op = {
       id: crypto.randomUUID(),
@@ -443,7 +448,8 @@ export function createTabTargets({
     reserveOperationScopes({ heldScopes, scopes: initialScopes, operation: op });
     let tabId = null;
     try {
-      tabId = await resolveRunTab({ run: resolvedRun, show: false });
+      tabId = await resolveRunTab({ run: { ...resolvedRun, tabId: advisoryTabId }, show: false });
+      if (!resolvedRun.key) openedIn.set(resolvedRun.id, tabId);
       assertTabNotBusy(tabId);
       reserveOperationScopes({ heldScopes, scopes: scopesForListedTab(tabId), operation: op, tabId });
       const patch = chatGptTabMetaPatch({ projectUrl: resolvedRun.projectUrl || null, modeIntent: resolvedRun.modeIntent || null });

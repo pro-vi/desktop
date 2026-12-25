@@ -34,7 +34,7 @@ async function startWindows(t, { tabs: firstTabs = {}, savedRuns = [], savedKeys
   const homes = { chatgpt: HOME, gemini: 'https://gemini.google.com/', kimi: 'https://www.kimi.ai/' };
   const tabs = new Map(Object.entries(firstTabs).map(([id, tab]) => [id, { id, vendorId: 'chatgpt', key: null, projectUrl: null, ...tab }]));
   const sent = [];
-  const state = { answer: null, maxTabs: Infinity, chatShowsAs: null, nextReadFails: false, movesOnceReady: null, waitedFor: new Set(), navigatedTo: [], redirects: new Map(), tabsOpened: 0, openedAt: [], leavesFor: null };
+  const state = { answer: null, maxTabs: Infinity, chatShowsAs: null, nextReadFails: false, movesOnceReady: null, waitedFor: new Set(), navigatedTo: [], redirects: new Map(), tabsOpened: 0, openedAt: [], modeReadIn: [], leavesFor: null };
   let chats = 0;
 
   const show = async (tab, url) => { tab.url = state.redirects.get(url) ?? url; };
@@ -92,6 +92,10 @@ async function startWindows(t, { tabs: firstTabs = {}, savedRuns = [], savedKeys
         return { promptVisible: true };
       },
       prepareChatEntry: async ({ chatUrl }) => await show(tab, chatUrl),
+      readAnswerMode: async () => {
+        state.modeReadIn.push(tab.id);
+        return { responseModeEvidence: null, unverifiedReason: 'not_found' };
+      },
       query: async (args) => await deliver(args, (conversationUrl) => ({
         text: 'Shorter.', meta: { conversationUrl, completionEvidence: { source: 'assistant-node', observedAt: 1 } }
       })),
@@ -570,6 +574,64 @@ test('a run without a key is retried in its own tab, and in a new one once that 
   ]);
 });
 
+test('a run whose tab is closed is opened and rechecked in one new tab on its site, and each retry gets its own', async (t) => {
+  for (const [vendorId, url] of [['chatgpt', FIRST], ['gemini', 'https://gemini.google.com/app/0123456789abcdef'], ['kimi', 'https://www.kimi.com/chat/first']]) {
+    await t.test(vendorId, async (t) => {
+      const app = await startWindows(t, { tabs: { spare: { vendorId, url }, others: { vendorId, key: 'other', url } } });
+      const ask = async () => {
+        app.state.answer = async () => ({ text: 'Shorter.', meta: {
+          conversationUrl: url, providerMessageId: 'answer-1', modeVerification: 'unverified', completionEvidence: { source: 'assistant-node', observedAt: 1 }
+        } });
+        return (await app.post('/query', { vendorId, tabId: 'spare', chatUrl: url, prompt: PROMPT })).data.runId;
+      };
+      const [runId, otherRunId] = [await ask(), await ask()];
+      app.tabs.delete('spare');
+      const open = async (id = runId) => (await app.post('/runs/open', { runId: id, show: false })).data.tabId;
+      assert.deepEqual([await open(), await open()], ['opened-1', 'opened-1']);
+      const recheck = await app.post('/runs/recheck-mode', { runId });
+      assert.equal(recheck.status, 200, JSON.stringify(recheck.data));
+      assert.deepEqual(app.state.modeReadIn, ['opened-1']);
+      assert.equal(await open(otherRunId), 'opened-2');
+      const retries = [(await app.retry(runId)).data.tabId, (await app.retry(runId)).data.tabId];
+      assert.deepEqual([...retries, await open()], ['opened-3', 'opened-4', 'opened-1']);
+      // Once that one is closed too, the run is opened in another.
+      app.tabs.delete('opened-1');
+      assert.equal(await open(), 'opened-5');
+      assert.equal(app.tabs.get('others').url, url);
+      assert.equal(app.sent.some(({ tab }) => tab === 'others'), false);
+    });
+  }
+});
+
+test('opening or retrying a run does not move the tab in which its retry goes on', async (t) => {
+  const app = await startWindows(t, { tabs: { spare: { url: HOME } } });
+  const { runId } = (await app.post('/query', { tabId: 'spare', prompt: PROMPT })).data;
+  app.tabs.delete('spare');
+  const { tabId } = (await app.retry(runId)).data;
+  const chat = app.tabs.get(tabId).url;
+  await app.post('/runs/open', { runId, show: false });
+  await app.retry(runId);
+  await app.post('/query', { tabId, prompt: 'And shorter still.' });
+  assert.deepEqual(app.sent.at(-1), { tab: tabId, at: chat, prompt: 'And shorter still.' });
+});
+
+test('a run is not opened again in its tab while a prompt is at work there', async (t) => {
+  const app = await startWindows(t, { tabs: { spare: { url: FIRST } } });
+  const { runId } = (await app.post('/query', { tabId: 'spare', prompt: PROMPT })).data;
+  app.tabs.delete('spare');
+  const open = async () => await app.post('/runs/open', { runId, show: false });
+  const { tabId } = (await open()).data;
+  let refused = null;
+  app.fail('send_not_triggered', undefined, async ({ tab }) => {
+    tab.url = OTHER;
+    refused = await open();
+    assert.equal(tab.url, OTHER);
+  });
+  await app.post('/query', { tabId, prompt: 'Something else.' });
+  assert.deepEqual([refused.status, refused.data.error], [409, 'tab_busy']);
+  assert.equal((await open()).data.tabId, tabId);
+});
+
 test('a retry that needs one tab more than the app may open sends nothing, and says what to do', async (t) => {
   const app = await startWindows(t, { tabs: { spare: { url: FIRST }, letters: { key: 'letter', url: HOME } } });
   app.fail('send_not_triggered');
@@ -580,7 +642,7 @@ test('a retry that needs one tab more than the app may open sends nothing, and s
     const refused = await app.retry(failed.data.runId, { fireAndForget });
     assert.equal(refused.status, 409);
     assert.equal(refused.data.error, 'max_tabs_reached');
-    assert.match(refused.data.message, /^max_tabs_reached: .*Nothing was sent.*agentify_tab_close/);
+    assert.match(refused.data.message, /^max_tabs_reached: .*Nothing was sent\. Close a tab of your own/);
   }
   assert.equal(app.sent.length, 1);
   assert.equal(await app.runCount(), 1);
