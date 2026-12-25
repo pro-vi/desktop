@@ -1,6 +1,5 @@
 import crypto from 'node:crypto';
 import { parseChatGptRecipient } from '../chatgpt-recipient.mjs';
-import { normalizeChatGptModeIntent } from '../chatgpt-mode-intent.mjs';
 import { destinationFromUrl } from '../provider-location.mjs';
 import { chatGptProjectIdFromUrl } from '../providers/chatgpt/location.mjs';
 import { PROVIDER_DESCRIPTORS, assertQueryableSite, detectProviderFromUrl } from '../providers/descriptors.mjs';
@@ -156,12 +155,6 @@ function newChatPageId(url) {
   const page = destinationFromUrl(url);
   if (page?.kind === 'project') return chatGptProjectIdFromUrl(page.url);
   return ['new-chat', 'shared-snapshot'].includes(page?.kind) ? page.url : null;
-}
-
-function listedTabMatchesModeIntent(tab, modeIntent) {
-  const expected = normalizeChatGptModeIntent(modeIntent, { fallback: null });
-  if (!expected) return true;
-  return normalizeChatGptModeIntent(tab?.modeIntent, { fallback: null }) === expected;
 }
 
 function listedTabMatchesVendor(tab, vendor) {
@@ -329,37 +322,20 @@ export function createTabTargets({
       });
     }
     const rows = Array.isArray(tabs.listTabs?.()) ? tabs.listTabs() : [];
-    const advisoryTab = run?.tabId ? rows.find((item) => String(item?.id || '') === String(run.tabId || '')) || null : null;
-    if (advisoryTab) {
-      return advisoryTab.id;
-    }
-    const vendorTab = vendor
-      ? rows.find((item) => {
-        if (!listedTabMatchesVendor(item, vendor)) return false;
-        if (!listedTabMatchesModeIntent(item, run?.modeIntent || null)) return false;
-        if (!run?.projectUrl) return true;
-        return String(item?.projectUrl || '').trim() === String(run.projectUrl || '').trim();
-      }) || rows.find((item) =>
-        listedTabMatchesVendor(item, vendor) &&
-        listedTabMatchesModeIntent(item, run?.modeIntent || null)
-      ) || null
-      : null;
-    if (vendorTab) {
-      return vendorTab.id;
-    }
-    if (vendor) {
-      return await tabs.createTab({
-        name: run?.vendorName || vendor.name || vendor.id,
-        show,
-        url: initialTabUrl || vendor.url,
-        vendorId: vendor.id,
-        vendorName: vendor.name,
-        projectUrl: run?.projectUrl || null,
-        modeIntent: run?.modeIntent || null,
-        modelIntent: run?.modelIntent || null
-      });
-    }
-    return defaultTabId;
+    const ownTab = run?.tabId ? rows.find((item) => String(item?.id || '') === String(run.tabId || '')) : null;
+    if (ownTab) return ownTab.id;
+    // No other open tab will do: where a tab is, the next prompt of its key goes, or of
+    // a caller that names it by id.
+    return await tabs.createTab({
+      name: run?.vendorName || vendor.name || vendor.id,
+      show,
+      url: initialTabUrl || vendor.url,
+      vendorId: vendor.id,
+      vendorName: vendor.name,
+      projectUrl: run?.projectUrl || null,
+      modeIntent: run?.modeIntent || null,
+      modelIntent: run?.modelIntent || null
+    });
   };
 
   // Takes a tab to a page unless it is there already, then checks where it is.
@@ -448,18 +424,11 @@ export function createTabTargets({
           ? `vendor:${resolvedRun.vendorId}`
           : `run:${resolvedRun.id}`;
     const rows = Array.isArray(tabs.listTabs?.()) ? tabs.listTabs() : [];
-    const runVendor = vendorForId(resolvedRun.vendorId);
     const advisoryTabId = resolvedRun.key
       ? (rows.find((item) => item?.key === resolvedRun.key)?.id || null)
       : resolvedRun.tabId
         ? (rows.find((item) => String(item?.id || '') === String(resolvedRun.tabId))?.id || null)
-        : runVendor
-          ? (rows.find((item) =>
-            listedTabMatchesVendor(item, runVendor) &&
-            listedTabMatchesModeIntent(item, resolvedRun.modeIntent || null) &&
-            (!resolvedRun.projectUrl || String(item?.projectUrl || '').trim() === String(resolvedRun.projectUrl).trim())
-          )?.id || null)
-          : null;
+        : null;
     const initialScopes = distinctScopes(scope, scopesForListedTab(advisoryTabId));
     const op = {
       id: crypto.randomUUID(),

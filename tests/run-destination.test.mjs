@@ -34,7 +34,7 @@ async function startWindows(t, { tabs: firstTabs = {}, savedRuns = [], savedKeys
   const homes = { chatgpt: HOME, gemini: 'https://gemini.google.com/', kimi: 'https://www.kimi.ai/' };
   const tabs = new Map(Object.entries(firstTabs).map(([id, tab]) => [id, { id, vendorId: 'chatgpt', key: null, projectUrl: null, ...tab }]));
   const sent = [];
-  const state = { answer: null, chatShowsAs: null, nextReadFails: false, movesOnceReady: null, waitedFor: new Set(), navigatedTo: [], redirects: new Map(), tabsOpened: 0, openedAt: [], leavesFor: null };
+  const state = { answer: null, maxTabs: Infinity, chatShowsAs: null, nextReadFails: false, movesOnceReady: null, waitedFor: new Set(), navigatedTo: [], redirects: new Map(), tabsOpened: 0, openedAt: [], leavesFor: null };
   let chats = 0;
 
   const show = async (tab, url) => { tab.url = state.redirects.get(url) ?? url; };
@@ -109,6 +109,7 @@ async function startWindows(t, { tabs: firstTabs = {}, savedRuns = [], savedKeys
   const openTab = async ({ key = null, vendorId = 'chatgpt', url, projectUrl = null }) => {
     const open = key && [...tabs.values()].find((tab) => tab.key === key);
     if (open) return open.id;
+    if (tabs.size >= state.maxTabs) throw new Error('max_tabs_reached');
     state.tabsOpened += 1;
     state.openedAt.push(url || homes[vendorId]);
     const id = `opened-${state.tabsOpened}`;
@@ -552,16 +553,41 @@ test('Gemini and Kimi runs are retried in their chat, or in a new one of the sam
   });
 });
 
-test('a retry in a tab opened for another key does not change that key\'s saved chat', async (t) => {
+test('a run without a key is retried in its own tab, and in a new one once that is closed, never in a key\'s', async (t) => {
   const app = await startWindows(t, { tabs: { spare: { url: FIRST } } });
   app.fail('send_not_triggered');
   const failed = await app.post('/query', { tabId: 'spare', prompt: PROMPT });
+  // The key has a tab and no saved chat yet, so its next prompt goes where the tab is.
+  app.fail('send_not_triggered');
+  await app.post('/query', { key: 'draft', prompt: 'Write a letter.' });
+  await app.retry(failed.data.runId);
   app.tabs.delete('spare');
-  await app.post('/query', { key: 'letter', chatUrl: OTHER, prompt: 'Write a letter.' });
   const retried = await app.retry(failed.data.runId);
   assert.equal(retried.status, 200, JSON.stringify(retried.data));
-  assert.equal(app.sent.at(-1).at, FIRST);
-  assert.equal(await app.keyChat('letter'), OTHER);
+  await app.post('/query', { key: 'draft', prompt: 'Write a letter.' });
+  assert.deepEqual(app.sent.map(({ tab, at }) => [tab, at]), [
+    ['spare', FIRST], ['opened-1', HOME], ['spare', FIRST], ['opened-2', FIRST], ['opened-1', HOME]
+  ]);
+});
+
+test('a retry that needs one tab more than the app may open sends nothing, and says what to do', async (t) => {
+  const app = await startWindows(t, { tabs: { spare: { url: FIRST }, letters: { key: 'letter', url: HOME } } });
+  app.fail('send_not_triggered');
+  const failed = await app.post('/query', { tabId: 'spare', prompt: PROMPT });
+  app.tabs.delete('spare');
+  app.state.maxTabs = 1;
+  for (const fireAndForget of [false, true]) {
+    const refused = await app.retry(failed.data.runId, { fireAndForget });
+    assert.equal(refused.status, 409);
+    assert.equal(refused.data.error, 'max_tabs_reached');
+    assert.match(refused.data.message, /^max_tabs_reached: .*Nothing was sent.*agentify_tab_close/);
+  }
+  assert.equal(app.sent.length, 1);
+  assert.equal(await app.runCount(), 1);
+  assert.equal(app.tabs.get('letters').url, HOME);
+  // The refusal leaves nothing held, so the retry goes through once there is room.
+  app.tabs.delete('letters');
+  assert.equal((await app.retry(failed.data.runId)).status, 200);
 });
 
 test('a retry that has to open a tab opens it at the run\'s project, and sets no project on the tab', async (t) => {

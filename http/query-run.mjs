@@ -930,7 +930,6 @@ export function createQueryRun({
           vendorId: tabMeta?.vendorId || null
         });
       }
-      // A run without a key can be given a tab that belongs to one.
       const effectiveKey = original.key || null;
       await createRunRecord({
         id: op.id,
