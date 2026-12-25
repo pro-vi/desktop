@@ -10,8 +10,9 @@ import { locationFromConversationUrl } from './location.mjs';
 // wrong "no chats" costs the caller more than a refusal, and a refusal carries a
 // report that says what to add here.
 //
-// No one has recorded the signed-in sidebar for this reader. The forms it reads are
-// the ones in public code on 2026-12-24:
+// The live page on 2026-12-25 had 30 [data-test-id="conversation"] rows, each with one
+// link to /app/<id> and the same id in one `data-conversation-id`. The other forms it
+// reads are the ones in public code on 2026-12-24:
 //   a [data-test-id="conversation"] element that names the chat in `jslog`, as
 //     "c_<id>" (revivalstack/ai-chat-exporter, reference-html-dom/gemini-sidebar.html);
 //   the same element around a link to /app/<id> or /gem/<gem>/<id>, or with

@@ -8,7 +8,7 @@ import { parseEntryTarget } from '../provider-location.mjs';
 import { BUILTIN_PROVIDER_ADAPTERS } from '../providers/builtins.mjs';
 import { PROVIDER_DESCRIPTORS } from '../providers/descriptors.mjs';
 import { geminiAdapter } from '../providers/gemini/adapter.mjs';
-import { ACCOUNT, CHATS, COMPOSER, OPEN_SWITCH, SIGN_IN, jslogRow, linkRow, plainRow, sidebar, sidebarPage } from './fixtures/gemini-sidebar.mjs';
+import { ACCOUNT, CHATS, COMPOSER, OPEN_SWITCH, SIGN_IN, jslogRow, linkRow, liveRow, plainRow, sidebar, sidebarPage } from './fixtures/gemini-sidebar.mjs';
 import { unsupportedSelectors } from './fixtures/html-page.mjs';
 import { FAST_TIMINGS } from './fixtures/provider-fake-dom.mjs';
 
@@ -54,6 +54,14 @@ for (const [name, row] of [['named in jslog', jslogRow], ['around a link', linkR
 test('plain links in the navigation are listed, and the page then says nothing of pins', async () => {
   const { conversations } = await list(sidebarPage(signedIn(sidebar(`<ul>${all(plainRow)}</ul>`))));
   assert.deepEqual(conversations, EXPECTED.map((chat) => ({ ...chat, pinned: null })));
+});
+
+test('the rows of the live page name their chat in a link and in an attribute', async () => {
+  for (const idOn of ['block', 'link']) {
+    const { conversations, unreadablePositions, latestMayBeLeftOut } = await list(sidebarPage(signedIn(sidebar(all(liveRow(idOn)), { list: false }))));
+    assert.deepEqual(conversations, EXPECTED.map((chat) => ({ ...chat, pinned: null })), idOn);
+    assert.deepEqual([unreadablePositions, latestMayBeLeftOut], [[], false], idOn);
+  }
 });
 
 test('a row can name its chat in data-conversation-id, on itself or on its link', async () => {

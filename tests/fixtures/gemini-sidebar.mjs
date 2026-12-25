@@ -1,5 +1,6 @@
 // Gemini's page as the public code named in providers/gemini/conversations.mjs
-// describes it, with made-up chats. Nobody has recorded the signed-in page itself.
+// describes it, with made-up chats. Of the signed-in page only the counts and names in
+// a structure report are recorded (docs/probes/2026-12-25-gemini-chat-list.md).
 import { createFakePage } from './provider-fake-dom.mjs';
 import { parseHtml } from './html-page.mjs';
 
@@ -21,6 +22,13 @@ export const jslogRow = ({ id, title, pinned }) => `<div class="conversation-ite
 
 // The form of 2026: a host element around a link.
 export const linkRow = ({ id, title, pinned, slot = '', path = `/app/${id}`, attrs = '' }) => `<gem-nav-list-item data-test-id="conversation" ${attrs}><a class="mat-mdc-list-item" href="${slot}${path}"><span class="title-text">${escape(title)}</span>${pinned ? pin : ''}</a>${menu}</gem-nav-list-item>`;
+
+// The form of the live page on 2026-12-25. The report names the elements and attributes
+// but not their nesting, so `idOn` says which one holds the id.
+export const liveRow = (idOn) => ({ id, title }) => {
+  const held = (place) => (place === idOn ? ` data-conversation-id="c_${id}"` : '');
+  return `<div data-test-id="conversation" class="row"><div class="item"${held('block')}><a href="/app/${id}"${held('link')}><span data-test-id="conversation-title"><bdi>${escape(title)}</bdi></span></a>${menu}</div></div>`;
+};
 
 // A plain link in the navigation, its icon drawn from its name.
 export const plainRow = ({ id, title, slot = '' }) => `<li><a href="${slot}/app/${id}"><span>chat_bubble</span><span>${escape(title)}</span></a></li>`;
