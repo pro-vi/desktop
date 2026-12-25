@@ -624,11 +624,10 @@ test('a run is not opened again in its tab while a prompt is at work there', asy
   let refused = null;
   app.fail('send_not_triggered', undefined, async ({ tab }) => {
     tab.url = OTHER;
-    refused = await open();
-    assert.equal(tab.url, OTHER);
+    refused = { ...await open(), at: tab.url };
   });
   await app.post('/query', { tabId, prompt: 'Something else.' });
-  assert.deepEqual([refused.status, refused.data.error], [409, 'tab_busy']);
+  assert.deepEqual([refused.status, refused.data.error, refused.at], [409, 'tab_busy', OTHER]);
   assert.equal((await open()).data.tabId, tabId);
 });
 

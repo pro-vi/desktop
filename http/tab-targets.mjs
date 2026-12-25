@@ -400,15 +400,15 @@ export function createTabTargets({
     throw err;
   };
 
-  // Brings a tab to a run's saved conversation (or project) under the run's
-  // operation scopes, then runs `atLocation` in the same exclusive controller
-  // section, so nothing can move the tab between arriving and `atLocation`.
   // The tab in which a run without a key was last opened, by run id, so that opening it
   // again opens no further tab once its own is closed. A retry's tab is not kept here:
   // it is the new run's own, and its caller can go on in it by id. Tabs do not outlive
   // the app either, so this is not saved.
   const openedIn = new Map();
 
+  // Brings a tab to a run's saved conversation (or project) under the run's
+  // operation scopes, then runs `atLocation` in the same exclusive controller
+  // section, so nothing can move the tab between arriving and `atLocation`.
   const withRunLocation = async ({ run, kind, timeoutMs }, atLocation = async () => null) => {
     const savedMeta = getPersistedKeyMeta(run.key);
     const imageGeneration = !!run?.logicalRequest?.imageGeneration;
@@ -430,10 +430,9 @@ export function createTabTargets({
           ? `vendor:${resolvedRun.vendorId}`
           : `run:${resolvedRun.id}`;
     const rows = Array.isArray(tabs.listTabs?.()) ? tabs.listTabs() : [];
-    const openTabId = (id) => (id ? rows.find((item) => String(item?.id || '') === String(id))?.id || null : null);
     const advisoryTabId = resolvedRun.key
       ? (rows.find((item) => item?.key === resolvedRun.key)?.id || null)
-      : openTabId(resolvedRun.tabId) || openTabId(openedIn.get(resolvedRun.id));
+      : (getTabMeta(tabs, resolvedRun.tabId) || getTabMeta(tabs, openedIn.get(resolvedRun.id)))?.id || null;
     const initialScopes = distinctScopes(scope, scopesForListedTab(advisoryTabId));
     const op = {
       id: crypto.randomUUID(),
