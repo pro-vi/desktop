@@ -1,10 +1,12 @@
 import crypto from 'node:crypto';
 import { parseChatGptRecipient } from '../chatgpt-recipient.mjs';
 import { normalizeChatGptModeIntent } from '../chatgpt-mode-intent.mjs';
+import { destinationFromUrl } from '../provider-location.mjs';
 import { chatGptProjectIdFromUrl } from '../providers/chatgpt/location.mjs';
-import { assertQueryableSite, detectProviderFromUrl } from '../providers/descriptors.mjs';
+import { PROVIDER_DESCRIPTORS, assertQueryableSite, detectProviderFromUrl } from '../providers/descriptors.mjs';
 import { getTabIdFromUrl, normalizeVendorToken, parseWindowAddress, requestKey, trimOrNull } from './request-fields.mjs';
 import { assertServedLocation, scopedConversationKeyFromUrl } from './conversation-locations.mjs';
+import { RUN_TOOLS } from './run-outcomes.mjs';
 
 // Chooses the vendor and tab for a request or a saved run, brings the tab to the
 // run's conversation or project, and runs work on the tab's controller.
@@ -118,7 +120,7 @@ export function chatGptTabMetaPatch({ projectUrl, modeIntent } = {}) {
 // run would open one that is refused; call it before a tab opens. A refused project
 // behind a conversation becomes null, or the tab would keep it and open it for a
 // later request. So does a project on any site but ChatGPT, where there are none.
-export function parseSavedRunLocation({ vendorId, conversationUrl, projectUrl }) {
+function parseSavedRunLocation({ vendorId, conversationUrl, projectUrl }) {
   if (conversationUrl) parseWindowAddress(conversationUrl, { field: 'conversationUrl' });
   if (normalizeVendorToken(vendorId || 'chatgpt') !== 'chatgpt') return { conversationUrl, projectUrl: null };
   try {
@@ -128,6 +130,32 @@ export function parseSavedRunLocation({ vendorId, conversationUrl, projectUrl })
     if (!conversationUrl) throw error;
     return { conversationUrl, projectUrl: null };
   }
+}
+
+// Where a retry sends its prompt: where the run was to send it, never the key's
+// present conversation or what a tab shows. A record from before runs kept a
+// destination says it only when its request named the chat. Throws when the record
+// does not say; call it before a tab opens.
+export function retryDestination(run) {
+  const destination = run.destination || destinationFromUrl(run.logicalRequest?.chatUrl);
+  if (destination) return destination;
+  // A saved address that is refused is the better reason, and this names it.
+  parseSavedRunLocation(run);
+  const error = new Error('retry_destination_unknown');
+  error.code = 'retry_destination_unknown';
+  error.detail = `the run's record does not say where its prompt was to go, so nothing was sent. Send the prompt in a new request (${RUN_TOOLS}) and say there where it goes. agentify_get_run with full: true returns the prompt and the paths of its files.`;
+  throw error;
+}
+
+// Whether a ChatGPT tab is anywhere in a project, on its page or in one of its chats.
+const isInProject = (url, projectUrl) => String(url).startsWith(projectUrl.replace(/\/project\/?$/, ''));
+
+// Names the ChatGPT page a new chat starts on: a project by its id, the home page or
+// a shared chat by its address.
+function newChatPageId(url) {
+  const page = destinationFromUrl(url);
+  if (page?.kind === 'project') return chatGptProjectIdFromUrl(page.url);
+  return ['new-chat', 'shared-snapshot'].includes(page?.kind) ? page.url : null;
 }
 
 function listedTabMatchesModeIntent(tab, modeIntent) {
@@ -251,6 +279,39 @@ export function createTabTargets({
     return vendors.find((item) => normalizeVendorToken(item?.id || '') === token) || defaultVendor(vendors);
   };
 
+  // Returns '' when the page cannot be read or has not answered within 5 s. A hung
+  // page never answers.
+  const readTabUrl = async (tabId) => {
+    let timer = null;
+    const givenUp = new Promise((resolve) => { timer = setTimeout(resolve, 5_000, ''); });
+    try {
+      return await Promise.race([tabs.getControllerById(tabId).getUrl(), givenUp]) || '';
+    } catch {
+      return '';
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  // Where a new request's prompt is to go, for its run record. `tabId` is the tab
+  // the request found open, or null when it opens one.
+  const requestDestination = async ({ vendorId, chatUrl = null, projectUrl = null, tabId = null, profileScopeId = null }) => {
+    if (chatUrl) return destinationFromUrl(chatUrl);
+    const location = PROVIDER_DESCRIPTORS[vendorId]?.location;
+    if (!location) return null;
+    // A Gemini account the request names counts for more than the one its tab is in.
+    const accountNamed = vendorId === 'gemini' && location.isValidProfileScopeId(profileScopeId);
+    const page = tabId && !accountNamed ? await readTabUrl(tabId) : location.freshChatUrl(null, profileScopeId);
+    if (!page) return null;
+    if (vendorId !== 'chatgpt') return destinationFromUrl(location.freshChatUrl(page));
+    // A ChatGPT prompt goes into the chat its tab shows, unless that chat is outside
+    // the request's project, or outside the tab's when the request has none.
+    const project = projectUrl || getTabMeta(tabs, tabId)?.projectUrl || null;
+    if (project && !isInProject(page, project)) return destinationFromUrl(project);
+    // A person can have taken the tab to another site.
+    return detectProviderFromUrl(page) === vendorId ? destinationFromUrl(page) : null;
+  };
+
   const resolveRunTab = async ({ run, show = false, initialTabUrl = null } = {}) => {
     const vendor = vendorForId(run?.vendorId);
     const key = String(run?.key || '').trim() || null;
@@ -301,38 +362,57 @@ export function createTabTargets({
     return defaultTabId;
   };
 
+  // Takes a tab to a page unless it is there already, then checks where it is.
+  // Readiness only proves that some composer is visible. The tab can leave the
+  // target while it waits (a redirect, or a person using the shown window), and a
+  // prompt sent from there lands in another conversation.
+  // `awaitReady` is 'moved', 'always' or 'never': whether to wait for the page first.
+  const bringTabTo = async ({
+    controller, tabId, timeoutMs, url, phase, idOf, isThere = (page) => page === url, awaitReady = 'moved'
+  }) => {
+    const readUrl = async () => typeof controller.getUrl === 'function' ? await controller.getUrl().catch(() => '') : '';
+    const page = await readUrl();
+    const moved = !page || !isThere(page);
+    if (moved) {
+      patchActiveQuery(tabId, { phase });
+      await controller.navigate(url);
+    }
+    if (awaitReady === 'always' || (awaitReady === 'moved' && moved)) await controller.ensureReady?.({ timeoutMs });
+    assertServedLocation({ idOf, target: url, servedUrl: await readUrl(), code: 'run_location_mismatch' });
+  };
+
   const ensureRunLocation = async ({ controller, tabId, timeoutMs, conversationUrl, projectUrl }) => {
     const targetConversation = String(conversationUrl || '').trim() || null;
     const targetProject = String(projectUrl || '').trim() || null;
-    const readUrl = async () => typeof controller.getUrl === 'function' ? await controller.getUrl().catch(() => '') : '';
-    const currentUrl = await readUrl();
-    // Readiness only proves that some composer is visible. The tab can leave the
-    // target while it waits (a redirect, or a person using the shown window), and a
-    // prompt sent from there lands in another conversation.
-    const assertServedRunLocation = async (idOf, target) => assertServedLocation({
-      idOf,
-      target,
-      servedUrl: await readUrl(),
-      code: 'run_location_mismatch'
-    });
     if (targetConversation) {
-      if (currentUrl !== targetConversation) {
-        patchActiveQuery(tabId, { phase: 'resuming_conversation' });
-        await controller.navigate(targetConversation);
-        if (typeof controller.ensureReady === 'function') await controller.ensureReady({ timeoutMs });
-      }
-      await assertServedRunLocation(scopedConversationKeyFromUrl, targetConversation);
-      return;
+      await bringTabTo({
+        controller, tabId, timeoutMs, url: targetConversation, phase: 'resuming_conversation', idOf: scopedConversationKeyFromUrl
+      });
+    } else if (targetProject) {
+      await bringTabTo({
+        controller, tabId, timeoutMs, url: targetProject, phase: 'navigating_to_project', idOf: chatGptProjectIdFromUrl,
+        isThere: (page) => isInProject(page, targetProject)
+      });
     }
-    if (targetProject) {
-      const projectBase = targetProject.replace(/\/project\/?$/, '');
-      if (!currentUrl.startsWith(projectBase)) {
-        patchActiveQuery(tabId, { phase: 'navigating_to_project' });
-        await controller.navigate(targetProject);
-        if (typeof controller.ensureReady === 'function') await controller.ensureReady({ timeoutMs });
-      }
-      await assertServedRunLocation(chatGptProjectIdFromUrl, targetProject);
-    }
+  };
+
+  // Opens a retry's new chat: on the site's page for one, on a ChatGPT project's, or on
+  // a shared chat to continue.
+  // The ChatGPT controller sends from the page its tab shows, so that page is checked.
+  // The Gemini and Kimi ones open a new chat themselves, in the account or at the site
+  // address their tab is on, so only that has to match. The Gemini one checks the
+  // account itself until Send, and takes /app and /u/0/app for the same account. Both
+  // wait for the page themselves.
+  const openNewChat = async ({ controller, tabId, timeoutMs, url }) => {
+    const provider = detectProviderFromUrl(url);
+    const { freshChatUrl } = PROVIDER_DESCRIPTORS[provider].location;
+    const place = {
+      // A tab just opened at the page can still be loading it, and leave it after that.
+      chatgpt: { idOf: newChatPageId, awaitReady: 'always' },
+      gemini: { idOf: () => url, isThere: (page) => freshChatUrl(page) === url, awaitReady: 'never' },
+      kimi: { idOf: freshChatUrl, isThere: (page) => freshChatUrl(page) === url, awaitReady: 'never' }
+    }[provider];
+    await bringTabTo({ controller, tabId, timeoutMs, url, phase: 'opening_fresh_chat', ...place });
   };
 
   const assertResearchTab = (tabId) => {
@@ -416,5 +496,7 @@ export function createTabTargets({
     }
   };
 
-  return { assertChatTarget, resolveRunTab, ensureRunLocation, assertResearchTab, withRunLocation };
+  return {
+    assertChatTarget, requestDestination, resolveRunTab, ensureRunLocation, openNewChat, assertResearchTab, withRunLocation
+  };
 }

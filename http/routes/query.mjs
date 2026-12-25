@@ -61,7 +61,7 @@ export function createQueryRoutes({
   getPersistedKeyMeta, assertChatTarget, assertLiveContinuationTabInventory, requireLiveContinuationBinding, replyTarget,
   publishRunTranscript, awaitRunTranscriptTerminal, persistKeyLocation, markRunStatusUnconfirmed, runsReady,
   createRunRecord, patchRunRecord, runSubmissionRecorder, runRecordForId, activeQueries, outcomeFromError, throwRunFailure,
-  durableRunFinalizeFromOutcome, ensureRunLocation, assertResearchTab, executeAndFinalizeQueryRun,
+  durableRunFinalizeFromOutcome, requestDestination, ensureRunLocation, assertResearchTab, executeAndFinalizeQueryRun,
   executeResearchFlow, setActiveQuery, scopesForListedTab, requestOperationScopes,
   reserveOperationScopes, releaseOperationScopes, assertTabNotBusy, patchActiveQuery, setLastOutcome,
   clearActiveQuery, assertProviderSendAllowed, withProviderSlot, stopActiveQuery, hasPersistedKeyMeta
@@ -149,7 +149,7 @@ export function createQueryRoutes({
       const projectUrl = chatProfile.projectUrl;
       const savedConversationUrl = chatProfile.conversationUrl;
       const modeIntent = chatProfile.modeIntent;
-      const { scope, scopes: initialScopes } = requestOperationScopes(researchBody, {
+      const { scope, scopes: initialScopes, advisoryTabId } = requestOperationScopes(researchBody, {
         overrideKey: chatProfile.requestedKey,
         requestUrl: url
       });
@@ -190,6 +190,9 @@ export function createQueryRoutes({
           key: tabKey || null,
           vendorId: 'chatgpt',
           vendorName: 'ChatGPT',
+          destination: await requestDestination({
+            vendorId: 'chatgpt', chatUrl: savedConversationUrl, projectUrl, tabId: advisoryTabId
+          }),
           projectUrl: projectUrl || null,
           modeIntent: modeIntent || null,
           conversationUrl: savedConversationUrl || null,
@@ -436,7 +439,7 @@ export function createQueryRoutes({
       const requestedKey = chatProfile?.requestedKey || tabKey;
       // An image request that names no key or tab goes to the tab of the default image key.
       if (requestedKey !== tabKey) assertQueryableRequest({ tabs, defaultTabId, body, url, vendors, overrideKey: requestedKey });
-      const { scope, scopes: initialScopes } = requestOperationScopes(body, {
+      const { scope, scopes: initialScopes, advisoryTabId } = requestOperationScopes(body, {
         overrideKey: requestedKey,
         requestUrl: url
       });
@@ -552,6 +555,13 @@ export function createQueryRoutes({
           key: effectiveKey,
           vendorId: tabMeta?.vendorId || null,
           vendorName: tabMeta?.vendorName || null,
+          destination: await requestDestination({
+            vendorId: effectiveVendorId,
+            chatUrl: entryTarget?.chatUrl || savedConversationUrl,
+            projectUrl,
+            tabId: advisoryTabId,
+            profileScopeId: requestedProfileScopeId
+          }),
           projectUrl: projectUrl || null,
           location: chatProfile?.location || null,
           sourceChatUrl: entryTarget?.chatUrl || null,

@@ -167,7 +167,7 @@ Use `chatUrl` when a coding agent should continue an existing ChatGPT conversati
 
 #### Reply by run ID with selected files
 
-For a new message in a confirmed chat, put the text and run ID together inside `prompt`. This appends at the end of the chat, including any turns added since that run. Only the new prompt, context and uploads go out. A retry replays an earlier submission and can duplicate it.
+For a new message in a confirmed chat, put the text and run ID together inside `prompt`. This appends at the end of the chat, including any turns added since that run. Only the new prompt, context and uploads go out. A retry sends an earlier prompt again, to the chat it was for, or to a new chat if it was to start one. That can duplicate it.
 
 ```js
 agentify_query({
@@ -618,7 +618,7 @@ Pick the matching `runId` from either list. The last call checks the saved Markd
 - For a copied phrase whose line breaks changed, add `flexibleWhitespace: true`. It applies to both searches. A run of one or more spaces, tabs, line breaks or other whitespace matches any other run. Punctuation stays literal. Leave it off when indentation or paragraph breaks matter.
 - With this option, `answerMatch.matchEnd` is the exclusive end in the original UTF-16 text. If `matchTruncated` is true, read from `matchStart` with `answerOnly: true` and a larger `maxOutputChars`.
 - `answerCoverage` counts verified files and unavailable answers after the other filters. Missing receipts, changed or missing files and privacy refusals leave gaps. A miss with gaps cannot rule out a reply. A fresh search checks the files again. Each subsequent page rechecks the answers it returns.
-- Use `key`, `vendorId`, `kind` and `status` as exact filters. `status: "active"` groups queued, running and blocked runs. `"failed"` groups stopped, interrupted and error runs. Check `failure.submission` before a retry. Unknown, submitted or missing evidence means sending again can duplicate the request; `agentify_retry_run` refuses the unknown and missing cases.
+- Use `key`, `vendorId`, `kind` and `status` as exact filters. `status: "active"` groups queued, running and blocked runs. `"failed"` groups stopped, interrupted and error runs. Check `failure.submission` before a retry. Unknown, submitted or missing evidence means sending again can duplicate the request; `agentify_retry_run` refuses the unknown and missing cases. It also refuses, with `retry_destination_unknown`, a run whose record does not say where its prompt was to go. A record from an app older than 2026-12-24 says it only if the request named the chat.
 - The default returns 20 compact rows, newest update first. `total` and `activeCount` cover all matches. Add `includeArchived: true` for archived runs. Pass `nextCursor` as `cursor` with the same filters for more rows. If the set or order changes, restart without a cursor.
 - Add `includePreview: true` to browse prompt previews. Clients that parsed the former JSON array in the first text block can request `detail: true` for full summaries and the former 100-row default. Both formats expose `structuredContent.runs`. The maximum page size is 500. The raw `/runs/list` endpoint retains its ordinary summary response. Use `view: "brief"`, `"preview"`, `"summary"` or `"match"` for a paginated response.
 

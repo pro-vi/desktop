@@ -61,8 +61,8 @@ export function scopedConversationKeyFromUrl(value) {
   }
 }
 
-// Throws `code` unless the served URL names the same conversation or project as
-// the target. A target or served URL without a readable id fails the check.
+// Throws `code` unless the served URL names the same conversation, project or
+// new-chat page as the target. One without a readable id fails the check.
 export function assertServedLocation({ idOf, target, servedUrl, code }) {
   const targetId = idOf(target);
   if (targetId !== null && idOf(servedUrl) === targetId) return;

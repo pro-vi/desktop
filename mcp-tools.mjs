@@ -2658,7 +2658,7 @@ registerTool(
   'agentify_retry_run',
   {
     limitMs: null,
-    description: 'Retry a durable run by replaying its stored packed prompt and resolved attachments, optionally at another mode, for example after the run failed before Send with "Picker selection not confirmed". Read the original\'s submission first: if submitted, a retry sends the prompt again (never a Dot message); if unknown, it is refused.',
+    description: 'Retry a durable run by replaying its stored packed prompt and resolved attachments, optionally at another mode, for example after the run failed before Send with "Picker selection not confirmed". The prompt goes where the original was to go: into the same chat, or into a new one if the original was to start one. Read the original\'s submission first: if submitted, a retry sends the prompt again (never a Dot message); if unknown, it is refused.',
     inputSchema: {
       runId: z.string().describe('Durable run id.'),
       timeoutMs: z.number().optional().describe('Maximum time to wait for the retried run.'),

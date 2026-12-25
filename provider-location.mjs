@@ -96,6 +96,24 @@ export function freshChatUrlForProvider(provider, currentUrl = null) {
   return getProviderDescriptor(provider).location.freshChatUrl(currentUrl);
 }
 
+// Reads an address as a place a prompt can go: a conversation, a shared chat to
+// continue, a project (a new chat in it), or the page a site opens for a new chat.
+// Any other page is null, among them a sign-in page, a chat that still shows its
+// temporary id, and a new-chat page with a query, which can ask for another kind.
+export function destinationFromUrl(url) {
+  const provider = detectProviderFromUrl(url);
+  if (!provider) return null;
+  try {
+    const target = parseEntryTarget(url);
+    return { kind: target.kind === 'shared-snapshot' ? target.kind : 'conversation', url: target.chatUrl };
+  } catch {}
+  try {
+    return { kind: 'project', url: locationFromProjectUrl(url).projectUrl };
+  } catch {}
+  const newChatUrl = freshChatUrlForProvider(provider, url);
+  return new URL(url).href === newChatUrl ? { kind: 'new-chat', url: newChatUrl } : null;
+}
+
 export function providerConversationIdFromLocation(location, { expectedProvider = null } = {}) {
   const provider = detectProviderFromLocation(location);
   if (!provider) {

@@ -138,6 +138,8 @@ const SAFE_CONTROL_CENTER_ERROR_CODES = new Set([
   'missing_run_id',
   'run_not_found',
   'run_not_retryable',
+  'retry_destination_unknown',
+  'recipient_conflict',
   'tab_not_found',
   'tab_closed',
   'tab_busy',

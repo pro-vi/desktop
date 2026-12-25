@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 
 import { atomicWriteFile } from './fs-utils.mjs';
 import { PROFILE_SCOPE_ID_PATTERN } from './conversation-identity.mjs';
+import { destinationFromUrl } from './provider-location.mjs';
 import { assertNoForbiddenSecrets, detectForbiddenSecret } from './privacy-projection.mjs';
 import {
   TRANSCRIPT_SEARCH_PREVIEW_CHARS, endOffset, findTextOccurrence, matchFields, passageStart, textMatchExcerpt, transcriptSearchPattern
@@ -170,6 +171,10 @@ function normalizeRun(input = {}) {
     vendorId: normalizeString(input.vendorId),
     vendorName: normalizeString(input.vendorName),
     ...recipientFields,
+    // Where the run's prompt was to go, set when the run is created. Null means the
+    // record does not say. `conversationUrl` is a different fact: it is updated with
+    // the page's address during the run, and a failure usually clears it.
+    destination: destinationFromUrl(input.destination?.url),
     location: normalizeObject(input.location),
     sourceChatUrl: normalizeString(input.sourceChatUrl),
     projectUrl: normalizeString(input.projectUrl),
@@ -447,7 +452,12 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
 
   async function writeRecord(record) {
     const previous = records.get(record?.id);
-    const next = normalizeRun({ ...record, revision: Math.max(Number(previous?.revision) || 0, Number(record?.revision) || 0) + 1 });
+    const next = normalizeRun({
+      ...record,
+      // A later write cannot change the destination.
+      ...(previous ? { destination: previous.destination } : {}),
+      revision: Math.max(Number(previous?.revision) || 0, Number(record?.revision) || 0) + 1
+    });
     if (!next.id) throw new Error('missing_run_id');
     assertRunLifecycle(next, { requireCompletionReceipt: true });
     await writeFile(runRecordPath(stateDir, next.id), `${JSON.stringify(next, null, 2)}\n`);

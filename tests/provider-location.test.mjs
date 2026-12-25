@@ -14,6 +14,7 @@ import {
   conversationUrlForLocation,
   decodePersistedLocation,
   derivedChatKey,
+  destinationFromUrl,
   freshChatUrlForProvider,
   locationFromConversationUrl,
   parseEntryTarget,
@@ -157,6 +158,33 @@ test('provider location: malformed and foreign URLs fail closed', () => {
     'https://example.com/c/abc'
   ]) {
     assert.throws(() => parseEntryTarget(bad), /invalid_provider_url|invalid_chatgpt_url/, bad);
+  }
+});
+
+test('destinations: an address says where a prompt goes, or null when it is no such place', () => {
+  const project = 'https://chatgpt.com/g/g-p-0123456789abcdef0123456789abcdef-reports';
+  for (const [url, kind, place = url] of [
+    ['https://chatgpt.com/c/abc', 'conversation'],
+    ['https://chatgpt.com/c/abc?model=x#end', 'conversation', 'https://chatgpt.com/c/abc'],
+    [`${project}/c/abc`, 'conversation'],
+    [`${project}/project`, 'project'],
+    ['https://chatgpt.com/share/abc', 'shared-snapshot'],
+    ['https://chatgpt.com', 'new-chat', 'https://chatgpt.com/'],
+    ['https://gemini.google.com/u/2/app/0123456789abcdef', 'conversation'],
+    ['https://gemini.google.com/app', 'new-chat'],
+    ['https://gemini.google.com/u/2/app', 'new-chat'],
+    ['https://www.kimi.com/chat/abc', 'conversation'],
+    ['https://www.kimi.com/', 'new-chat']
+  ]) {
+    assert.deepEqual(destinationFromUrl(url), { kind, url: place }, url);
+  }
+  for (const url of [
+    null, '', 'about:blank', 'http://chatgpt.com/c/abc', 'https://auth.openai.com/log-in', 'https://example.com/',
+    'https://chatgpt.com/auth/login', 'https://chatgpt.com/?temporary-chat=true', 'https://chatgpt.com/g/g-abc-a-custom-gpt',
+    'https://chatgpt.com/c/local-chatgpt%3A0b1c', `${project}/c/local-chatgpt%3A0b1c`, 'https://chatgpt.com/dots/abc',
+    'https://gemini.google.com/', 'https://gemini.google.com/gems/view'
+  ]) {
+    assert.equal(destinationFromUrl(url), null, String(url));
   }
 });
 

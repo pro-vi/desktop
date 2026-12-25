@@ -10,6 +10,7 @@ import { createPrivateLibraryBlobStore } from '../library-blob-store.mjs';
 import { createLocalArtifactIndex } from '../local-artifact-index.mjs';
 import { createProviderControllerFactory } from '../provider-controller-factory.mjs';
 import { ProviderCore } from '../provider-core.mjs';
+import { freshChatUrlForProvider } from '../provider-location.mjs';
 import { createProviderTabOperationLeases } from '../provider-tab-operation-leases.mjs';
 import { geminiAdapter } from '../providers/gemini/adapter.mjs';
 import { TabManager } from '../tab-manager.mjs';
@@ -388,7 +389,7 @@ function buildKimiMockPage({ initialUrl = 'https://www.kimi.com/', chatUrl = 'ht
 }
 
 for (const vendorId of ['gemini', 'kimi']) {
-  test('a ' + vendorId + ' run reply uses the original page without a duplicate navigation', async t => {
+  test('a ' + vendorId + ' run reply uses the original page without a duplicate navigation, and a retry of the first run opens a new chat', async t => {
     const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-reply-browser-'));
     const { page } = vendorId === 'gemini' ? buildGeminiMockPage() : buildKimiMockPage();
     const controller = await createProviderControllerFactory({ stateDir, timings: FAST_TIMINGS })({
@@ -426,6 +427,22 @@ for (const vendorId of ['gemini', 'kimi']) {
     assert.equal(list.data.runs[0].id, next.data.runId);
     assert.equal(list.data.runs[0].conversationUrl, target);
     assert.ok(page.navigations.length - start <= 1, 'duplicate navigations: ' + (page.navigations.length - start));
+
+    const beforeRetry = page.navigations.length;
+    const retried = await post('/runs/retry', { runId: first.data.runId });
+    assert.equal(retried.status, 200, retried.data.error);
+    assert.deepEqual(page.navigations.slice(beforeRetry), [freshChatUrlForProvider(vendorId, target)]);
+    assert.match(retried.data.result.text, /Initial message/);
+
+    // In a chat its tab already shows, a retry loads the page again, as a first run
+    // does, so nothing another run left in the composer goes out with it.
+    const inChat = await post('/query', { key, vendorId, chatUrl: target, prompt: 'Later message' });
+    assert.equal(inChat.status, 200, inChat.data.error);
+    assert.equal(page.url, target);
+    const beforeReload = page.navigations.length;
+    const reloaded = await post('/runs/retry', { runId: inChat.data.runId });
+    assert.equal(reloaded.status, 200, reloaded.data.error);
+    assert.deepEqual(page.navigations.slice(beforeReload), [target]);
   });
 }
 

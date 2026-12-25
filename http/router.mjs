@@ -90,8 +90,11 @@ function mapErrorToHttp(error) {
   if (msg === 'privacy_projection_forbidden') {
     return { code: 500, body: { error: 'privacy_projection_forbidden' } };
   }
-  if (msg === 'address_not_allowed') {
-    return { code: 400, body: { error: msg, message: `${msg}: ${redactForbiddenSecrets(error.detail)}`, data: safeData } };
+  if (msg === 'address_not_allowed' || msg === 'retry_destination_unknown') {
+    return {
+      code: msg === 'address_not_allowed' ? 400 : 409,
+      body: { error: msg, message: `${msg}: ${redactForbiddenSecrets(error.detail)}`, data: safeData }
+    };
   }
   if (msg === 'body_too_large') return { code: 413, body: { error: 'body_too_large' } };
   if (msg === 'invalid_json') return { code: 400, body: { error: 'invalid_json' } };
@@ -184,7 +187,10 @@ function mapErrorToHttp(error) {
   if (msg === 'research_mode_activation_failed') return { code: 409, body: { error: 'research_mode_activation_failed', data: safeData } };
   if (msg === 'mode_intent_activation_failed') return { code: 409, body: { error: 'mode_intent_activation_failed', data: safeData } };
   if (msg === 'chat_surface_activation_failed') return { code: 409, body: { error: 'chat_surface_activation_failed', data: safeData } };
-  if (msg === 'project_unavailable' || msg === 'run_location_mismatch' || msg === 'read_location_mismatch') return { code: 409, body: { error: msg, data: safeData } };
+  if (msg === 'project_unavailable' || msg === 'run_location_mismatch' || msg === 'read_location_mismatch') {
+    const message = error.detail ? { message: `${msg}: ${redactForbiddenSecrets(error.detail)}` } : {};
+    return { code: 409, body: { error: msg, ...message, data: safeData } };
+  }
   if (Object.hasOwn(DOT_HTTP_ERROR_STATUS, msg)) {
     const data = {};
     if (typeof error?.data?.runId === 'string') {

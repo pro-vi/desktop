@@ -123,7 +123,7 @@ export function createKimiAdapter({ profile = kimiProfile } = {}) {
   async function prepareEntry(ctx, { chatUrl = null, projectUrl = null, timeoutMs }) {
     const { location } = kimiLocation.resolveLocation({ chatUrl, projectUrl });
     const { conversationUrl = null } = location;
-    if (!ctx.options?.expectedConversationUrl || !conversationUrl || await ctx.page.getUrl() !== conversationUrl) {
+    if (!ctx.options?.conversationOpened || !conversationUrl || await ctx.page.getUrl() !== conversationUrl) {
       await ctx.core.navigate(conversationUrl || kimiLocation.freshChatUrl(await ctx.page.getUrl()));
     }
     const ready = await ctx.core.ensureReady({ timeoutMs });

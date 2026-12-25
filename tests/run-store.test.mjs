@@ -1379,6 +1379,31 @@ test('run-store: a new run is created at not-submitted whatever the caller passe
   assert.equal((await store.patch('dot-run', { submission: 'unknown' })).submission, null);
 });
 
+test('run-store: a run keeps the destination it was created with, through every later write and a restart', async (t) => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-run-store-destination-'));
+  t.after(async () => fs.rm(stateDir, { recursive: true, force: true }));
+  const store = createRunStore(stateDir);
+  await store.load();
+  const destination = { kind: 'conversation', url: 'https://chatgpt.com/c/first' };
+  const elsewhere = { kind: 'conversation', url: 'https://chatgpt.com/c/other' };
+  const failure = { step: 'send', code: 'send_not_triggered', submission: 'not-submitted' };
+  await store.create({ id: 'aimed', kind: 'query', status: 'running', destination, conversationUrl: destination.url });
+  await store.create({ id: 'unknown', kind: 'query', status: 'running' });
+  for (const id of ['aimed', 'unknown']) {
+    await store.patch(id, { destination: elsewhere, conversationUrl: elsewhere.url });
+    await store.finalize(id, { status: 'error', failure, destination: elsewhere, conversationUrl: null });
+    await store.archive(id);
+  }
+  const reopened = createRunStore(stateDir);
+  await reopened.load();
+  assert.deepEqual(reopened.get('aimed').destination, destination);
+  assert.equal(reopened.get('unknown').destination, null);
+
+  // The address decides the kind, whatever a record says.
+  await store.create({ id: 'mislabelled', kind: 'query', status: 'running', destination: { kind: 'new-chat', url: elsewhere.url } });
+  assert.deepEqual(store.get('mislabelled').destination, elsewhere);
+});
+
 test('run-store: the recorded submission never decreases', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-run-store-submission-rises-'));
   t.after(async () => fs.rm(stateDir, { recursive: true, force: true }));

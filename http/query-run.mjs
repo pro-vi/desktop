@@ -7,7 +7,7 @@ import { ensureRunArtifactsDir } from '../artifact-store.mjs';
 import { getBundle } from '../bundle-store.mjs';
 import { CONTEXT_LIMIT_CAPS, assertNoContextFolders, prepareQueryContext } from '../context-packer.mjs';
 import { identityFromOwnedLocation } from '../conversation-identity.mjs';
-import { locationFromConversationUrl } from '../provider-location.mjs';
+import { destinationFromUrl, locationFromConversationUrl, projectUrlForLocation } from '../provider-location.mjs';
 import { assertQueryableSite, getProviderDescriptor } from '../providers/descriptors.mjs';
 import { trimPreview } from '../run-lifecycle.mjs';
 import {
@@ -26,10 +26,9 @@ import {
 import { extractConversationUrl, isCanonicalConversationUrl, scopedConversationKeyFromUrl } from './conversation-locations.mjs';
 import {
   assertQueryableTab,
-  chatGptTabMetaPatch,
   finalizeCompatibilityTerminal,
   getTabMeta,
-  parseSavedRunLocation,
+  retryDestination,
   runExclusive
 } from './tab-targets.mjs';
 import {
@@ -387,8 +386,8 @@ export function createQueryRun({
   stateDir, tabs, transcriptSync, transcriptQuery = null, getPersistedKeyMeta, assertLiveContinuationTabInventory,
   requireLiveContinuationBinding, replyTarget, publishRunTranscript, awaitRunTranscriptTerminal, persistKeyLocation,
   markRunStatusUnconfirmed, runsReady, createRunRecord, patchRunRecord, runSubmissionRecorder, runRecordForId,
-  activeQueries, outcomeFromError, throwRunFailure, durableRunFinalizeFromOutcome, resolveRunTab, ensureRunLocation,
-  assertResearchTab, finalizeResearchOutputs, providerImageArgs, finalizeQueryOutputs, setActiveQuery,
+  activeQueries, outcomeFromError, throwRunFailure, durableRunFinalizeFromOutcome, projectsReady, resolveRunTab,
+  ensureRunLocation, openNewChat, assertResearchTab, finalizeResearchOutputs, providerImageArgs, finalizeQueryOutputs, setActiveQuery,
   scopesForListedTab, distinctScopes, reserveOperationScopes, releaseOperationScopes, assertTabNotBusy,
   patchActiveQuery, setLastOutcome, clearActiveQuery, assertProviderSendAllowed, withProviderSlot,
   getRunRecordOrThrow, talkDotAction
@@ -419,9 +418,11 @@ export function createQueryRun({
     pickerIntent = null,
     entryTarget = null,
     savedConversationUrl = null,
+    newChatUrl = null,
     effectiveProjectUrl = null,
     effectiveKey = null,
     persistKeyLocationForRun = true,
+    isRetry = false,
     replyToRunId = null,
     selectedContext = false,
     hasLiveContinuation = false,
@@ -433,7 +434,9 @@ export function createQueryRun({
     mapLocationMismatchToLiveError = false
   }) => {
     const targetDocumentUrl = entryTarget?.chatUrl || liveContinuationUrl || savedConversationUrl || null;
-    const guardConversation = !!replyToRunId || (selectedContext && isCanonicalConversationUrl(targetDocumentUrl));
+    const inConversation = isCanonicalConversationUrl(targetDocumentUrl);
+    const opensFirst = !!replyToRunId || (selectedContext && inConversation);
+    const guardConversation = opensFirst || (isRetry && inConversation);
     const effectiveScopeId = liveContinuationSource?.identity?.profileScopeId || profileScopeId || null;
     const execution = await runExclusive(controller, async () => {
       const nonChatTargetChatUrl = !isChatGpt ? (entryTarget?.chatUrl || savedConversationUrl || null) : null;
@@ -445,8 +448,12 @@ export function createQueryRun({
           throw new Error('run_location_mismatch');
         }
       }
-      const prepareLocation = isChatGpt || hasLiveContinuation || guardConversation;
-      if (prepareLocation && entryTarget && (isChatGpt || typeof controller.prepareChatEntry === 'function')) {
+      // For any other run the Gemini and Kimi controllers open the chat themselves, and
+      // wait there for a person when the site asks for one.
+      const prepareLocation = isChatGpt || hasLiveContinuation || opensFirst;
+      if (newChatUrl) {
+        await openNewChat({ controller, tabId, timeoutMs, url: newChatUrl });
+      } else if (prepareLocation && entryTarget && (isChatGpt || typeof controller.prepareChatEntry === 'function')) {
         patchActiveQuery(tabId, {
           phase: entryTarget.kind === 'shared-snapshot' ? 'opening_shared_chat' : 'resuming_conversation'
         });
@@ -481,7 +488,7 @@ export function createQueryRun({
           ? await controller.getUrl().catch(() => null)
           : null;
         assertLiveContinuationServedRoute(preSendSource, liveContinuationUrl, servedUrl);
-      } else if (guardConversation) {
+      } else if (guardConversation && prepareLocation) {
         const servedUrl = await controller.getUrl?.().catch(() => null);
         if (!servedUrl || scopedConversationKeyFromUrl(servedUrl) !== scopedConversationKeyFromUrl(targetDocumentUrl)) {
           throw new Error('run_location_mismatch');
@@ -521,7 +528,7 @@ export function createQueryRun({
         ...(await providerImageArgs({ runId: op.id, tabMeta, imageGeneration, maxImages })),
         ...(!isChatGpt && nonChatTargetChatUrl ? { chatUrl: nonChatTargetChatUrl } : {}),
         ...(effectiveScopeId ? { expectedProfileScopeId: effectiveScopeId } : {}),
-        ...(guardConversation ? { expectedConversationUrl: targetDocumentUrl } : {}),
+        ...(guardConversation ? { expectedConversationUrl: targetDocumentUrl, conversationOpened: opensFirst } : {}),
         modeIntent,
         modelIntent,
         ...(pickerIntent ? {
@@ -565,13 +572,15 @@ export function createQueryRun({
         conversationUrl
       );
     }
-    if (persistKeyLocationForRun && effectiveKey && conversationUrl) {
+    const moveKey = async () => {
+      if (!persistKeyLocationForRun || !effectiveKey || !conversationUrl) return;
       await persistKeyLocation(effectiveKey, {
         conversationUrl,
         projectUrl: effectiveProjectUrl,
         ...(entryTarget?.chatUrl ? { sourceUrl: entryTarget.chatUrl } : {})
       });
-    }
+    };
+    if (!isRetry) await moveKey();
     let outputManifest;
     let completionReceipt;
     try {
@@ -608,6 +617,7 @@ export function createQueryRun({
         durationMs: outcome.durationMs
       }
     };
+    if (isRetry) await moveKey();
     setLastOutcome(tabId, outcome);
     await durableRunFinalizeFromOutcome(op.id, outcome);
     return { result: resultWithMeta, conversationUrl };
@@ -624,15 +634,18 @@ export function createQueryRun({
     timeoutMs,
     outDir,
     existingConversationUrl = null,
+    newChatUrl = null,
     projectUrl = null,
     effectiveKey = null,
+    isRetry = false,
     profileScopeId = null
   } = {}) => {
     let result;
     let conversationUrl;
     try {
       await runExclusive(controller, async () => {
-        await ensureRunLocation({
+        if (newChatUrl) await openNewChat({ controller, tabId, timeoutMs, url: newChatUrl });
+        else await ensureRunLocation({
           controller,
           tabId,
           timeoutMs,
@@ -677,7 +690,10 @@ export function createQueryRun({
       await finalizeCompatibilityTerminal(controller, 'research', { mode: 'receipt-backed', status: 'failed' });
       throw error;
     }
-    if (effectiveKey && conversationUrl) await persistKeyLocation(effectiveKey, { conversationUrl, projectUrl });
+    const moveKey = async () => {
+      if (effectiveKey && conversationUrl) await persistKeyLocation(effectiveKey, { conversationUrl, projectUrl });
+    };
+    if (!isRetry) await moveKey();
     let outputManifest;
     try {
       outputManifest = await finalizeResearchOutputs({
@@ -716,6 +732,7 @@ export function createQueryRun({
       throw error;
     }
     await finalizeCompatibilityTerminal(controller, 'research', { mode: 'receipt-backed', status: 'satisfied' });
+    if (isRetry) await moveKey();
     const outcome = successOutcomeForResult({ result, op, conversationUrl, outputManifest, completionReceipt });
     setLastOutcome(tabId, outcome);
     await durableRunFinalizeFromOutcome(op.id, outcome);
@@ -724,6 +741,7 @@ export function createQueryRun({
 
   const retryRunAction = async ({ runId, timeoutMs = null, fireAndForget = false, show = false, modeIntent, confirmResend = false, source = 'ui' } = {}) => {
     await runsReady;
+    await projectsReady;
     const original = getRunRecordOrThrow(runId);
     assertQueryableSite(original);
     const modeIntentOverride = retryModeIntentOverride(modeIntent, { vendorId: original.vendorId });
@@ -755,6 +773,7 @@ export function createQueryRun({
       }
     }
     const savedMeta = getPersistedKeyMeta(original.key);
+    if (savedMeta?.recipient?.kind === 'dot') throw new Error('recipient_conflict');
     const imageGeneration = !!original?.logicalRequest?.imageGeneration;
     let hasLiveContinuation = Object.prototype.hasOwnProperty.call(
       original?.logicalRequest || {},
@@ -764,34 +783,19 @@ export function createQueryRun({
     const liveContinuationKey = trimOrNull(original?.logicalRequest?.key);
     const liveContinuationUrl = trimOrNull(original?.logicalRequest?.chatUrl);
     const replyToRunId = original.logicalRequest?.replyToRunId;
-    const persistKeyLocationForRun = !imageGeneration;
-    let initialTabUrl = null;
     let retryProfileScopeId = resolveOptionalProfileScope(original.logicalRequest?.profileScopeId);
-    let retryConversationUrl = hasLiveContinuation || replyToRunId
-      ? liveContinuationUrl
-      : original.conversationUrl || (imageGeneration ? null : savedMeta?.conversationUrl || null);
     if (replyToRunId !== undefined) {
       if (original.kind !== 'query' || imageGeneration || liveContinuationKey !== original.key) throw new Error('run_not_retryable');
       liveSourceId = await checkReplyTarget(replyToRunId, {
         key: original.key, chatUrl: liveContinuationUrl, profileScopeId: retryProfileScopeId, liveSourceId
+      }).catch((error) => {
+        if (error.message === 'run_location_mismatch') {
+          error.detail = 'the chat of the run this one replies to is no longer confirmed for this key, so nothing was sent. To send the prompt in that chat, pass its chatUrl to agentify_query.';
+        }
+        throw error;
       });
       hasLiveContinuation = !!liveSourceId;
     }
-    // A saved image response is useful for inspection. Replaying the prompt
-    // starts a fresh Gemini chat and must stay in the original account.
-    if (imageGeneration && original.vendorId === 'gemini') {
-      const { location } = getProviderDescriptor('gemini');
-      if (!retryProfileScopeId && retryConversationUrl) {
-        retryProfileScopeId = location.profileScopeForPage(retryConversationUrl, 'profile-main');
-      }
-      initialTabUrl = location.freshChatUrl(null, retryProfileScopeId);
-      retryConversationUrl = null;
-    }
-    const { projectUrl: originalProjectUrl } = parseSavedRunLocation({
-      vendorId: original.vendorId,
-      projectUrl: original.projectUrl || savedMeta?.projectUrl || null,
-      conversationUrl: retryConversationUrl
-    });
     const storedPickerIntent = original.logicalRequest?.pickerIntent
       ? parsePickerRequest({ pickerIntent: original.logicalRequest.pickerIntent })
       : parsePickerRequest({
@@ -858,6 +862,7 @@ export function createQueryRun({
         ? ((tabs.listTabs?.() || []).find((item) => String(item?.id || '') === String(original.tabId))?.id || null)
         : null;
     assertQueryableTab(tabs, advisoryTabId);
+    let destination = retryDestination(original);
     const initialScopes = distinctScopes(scope, scopesForListedTab(advisoryTabId));
     const op = {
       id: crypto.randomUUID(),
@@ -880,27 +885,40 @@ export function createQueryRun({
     let outputDir = null;
     let detachedRetryStarted = false;
     try {
+      if (original.vendorId === 'gemini' && destination.kind === 'new-chat') {
+        const { location } = getProviderDescriptor('gemini');
+        let { url } = destination;
+        // A Gemini address with /u/<n>/ names the account. A plain /app leaves it to the
+        // browser, so the retry uses the account the run was seen in, if the record has one.
+        if (url === location.freshChatUrl()) {
+          url = retryProfileScopeId
+            ? location.freshChatUrl(null, retryProfileScopeId)
+            : destinationFromUrl(original.conversationUrl)?.url;
+        }
+        // An account name without a number is refused at Send. It gets none here.
+        if (url && (!retryProfileScopeId || location.isValidProfileScopeId(retryProfileScopeId))) {
+          retryProfileScopeId = location.profileScopeForPage(url, retryProfileScopeId?.replace(/:acct-\d+$/, '') || 'profile-main');
+          destination = destinationFromUrl(location.freshChatUrl(url));
+        }
+      }
+      const retryConversationUrl = destination.kind === 'conversation' ? destination.url : null;
+      const sharedChatUrl = destination.kind === 'shared-snapshot' ? destination.url : null;
+      const newChatUrl = retryConversationUrl ? null : destination.url;
+      // Only a project the run was asked in, not one its tab showed by chance.
+      const retryProjectUrl = !original.logicalRequest?.projectUrl ? null : destination.kind === 'project'
+        ? destination.url
+        : retryConversationUrl && projectUrlForLocation(locationFromConversationUrl(retryConversationUrl));
       tabId = await resolveRunTab({
-        initialTabUrl,
-        run: {
-          ...original,
-          projectUrl: originalProjectUrl,
-          conversationUrl: retryConversationUrl,
-          modeIntent: retryModeIntent,
-          modelIntent: originalModelIntent,
-          pickerIntent: retryPickerIntent,
-          ...(retryPickerIntent.effort !== null ? { effort: retryPickerIntent.effort } : (hasModeOverride ? { effort: null } : {})),
-          ...(retryPickerIntent.surface !== null ? { surface: retryPickerIntent.surface } : (hasModeOverride ? { surface: null } : {})),
-          ...(retryPickerIntent.fast !== null ? { fast: retryPickerIntent.fast } : (hasModeOverride ? { fast: null } : {}))
-        },
+        initialTabUrl: newChatUrl,
+        // A tab's project is a default for its later requests, so a retry sets none.
+        run: { ...original, projectUrl: null, modeIntent: retryModeIntent, modelIntent: originalModelIntent },
         show
       });
       assertTabNotBusy(tabId);
       reserveOperationScopes({ heldScopes, scopes: scopesForListedTab(tabId), operation: op, tabId });
       let tabMeta = getTabMeta(tabs, tabId);
       if (hasLiveContinuation) assertLiveContinuationTab(liveContinuationSource, tabMeta);
-      const retryTabPatch = chatGptTabMetaPatch({ projectUrl: originalProjectUrl, modeIntent: retryModeIntent });
-      if (Object.keys(retryTabPatch).length) tabs.updateTabMeta?.(tabId, retryTabPatch);
+      if (retryModeIntent) tabs.updateTabMeta?.(tabId, { modeIntent: retryModeIntent });
       op.tabId = tabId;
       if (nextKind === 'research') {
         tabMeta = assertResearchTab(tabId);
@@ -908,11 +926,12 @@ export function createQueryRun({
           stateDir,
           runId: op.id,
           kind: 'research',
-          tabKey: original.key || tabMeta?.key || null,
+          tabKey: original.key || null,
           vendorId: tabMeta?.vendorId || null
         });
       }
-      const effectiveKey = original.key || tabMeta?.key || null;
+      // A run without a key can be given a tab that belongs to one.
+      const effectiveKey = original.key || null;
       await createRunRecord({
         id: op.id,
         kind: nextKind,
@@ -923,7 +942,9 @@ export function createQueryRun({
         key: effectiveKey,
         vendorId: tabMeta?.vendorId || original.vendorId || null,
         vendorName: tabMeta?.vendorName || original.vendorName || null,
-        projectUrl: originalProjectUrl,
+        destination,
+        sourceChatUrl: sharedChatUrl,
+        projectUrl: retryProjectUrl,
         modeIntent: retryModeIntent,
         modelIntent: originalModelIntent,
         conversationUrl: retryConversationUrl,
@@ -940,7 +961,7 @@ export function createQueryRun({
           key: effectiveKey,
           tabId,
           vendorId: tabMeta?.vendorId || original.vendorId || null,
-          projectUrl: originalProjectUrl,
+          projectUrl: retryProjectUrl,
           modeIntent: retryModeIntent,
           modelIntent: originalModelIntent,
           pickerIntent: retryPickerIntent,
@@ -961,11 +982,14 @@ export function createQueryRun({
         key: effectiveKey,
         vendorId: tabMeta?.vendorId || original.vendorId || null,
         vendorName: tabMeta?.vendorName || original.vendorName || null,
-        projectUrl: originalProjectUrl,
+        sourceChatUrl: sharedChatUrl,
+        projectUrl: retryProjectUrl,
         modeIntent: retryModeIntent,
         modelIntent: originalModelIntent,
         conversationUrl: retryConversationUrl,
-        persistKeyLocation: persistKeyLocationForRun && !replyToRunId && !original.logicalRequest?.contextSelections,
+        // The key can have gone on to another chat since, so a retry saves nothing for
+        // it until its answer is saved (isRetry).
+        persistKeyLocation: false,
         ...(nextKind === 'research'
           ? { researchMeta: defaultResearchMeta({ tabId, outputDir }) }
           : {})
@@ -973,8 +997,6 @@ export function createQueryRun({
       const controller = tabs.getControllerById(tabId);
       const effectiveVendorId = normalizeVendorToken(tabMeta?.vendorId || original.vendorId || 'chatgpt');
       const isChatGpt = effectiveVendorId === 'chatgpt';
-      const retryTargetConversationUrl = retryConversationUrl ||
-        (!isChatGpt && !imageGeneration ? trimOrNull(original.logicalRequest?.chatUrl) : null);
       const executeRetry = async () => {
         if (nextKind === 'research') {
           return await executeResearchFlow({
@@ -987,9 +1009,11 @@ export function createQueryRun({
             attachmentHashes: replay.attachmentHashes,
             timeoutMs: effectiveTimeoutMs,
             outDir: outputDir,
-            existingConversationUrl: retryTargetConversationUrl,
-            projectUrl: originalProjectUrl,
+            existingConversationUrl: retryConversationUrl,
+            newChatUrl,
+            projectUrl: retryProjectUrl,
             effectiveKey,
+            isRetry: true,
             profileScopeId: retryProfileScopeId
           });
         }
@@ -1008,10 +1032,13 @@ export function createQueryRun({
           modeIntent: retryModeIntent,
           modelIntent: originalModelIntent,
           pickerIntent: retryPickerIntent,
-          savedConversationUrl: retryTargetConversationUrl,
-          effectiveProjectUrl: isChatGpt ? originalProjectUrl : null,
+          entryTarget: sharedChatUrl && { kind: 'shared-snapshot', chatUrl: sharedChatUrl },
+          savedConversationUrl: retryConversationUrl,
+          newChatUrl,
+          effectiveProjectUrl: retryProjectUrl,
           effectiveKey,
-          persistKeyLocationForRun,
+          persistKeyLocationForRun: !imageGeneration,
+          isRetry: true,
           replyToRunId,
           selectedContext: !!original.logicalRequest?.contextSelections,
           hasLiveContinuation,
@@ -1080,7 +1107,14 @@ export function createQueryRun({
       if (tabId) {
         const outcome = outcomeFromError(error, op);
         setLastOutcome(tabId, outcome);
-        if (runCreated) await throwRunFailure(error, op.id, outcome, { retryOf: original.id });
+        // The caller may have to choose another place, so it gets the sentence that says so.
+        const placeRefused = outcome.failure.submission === 'not-submitted' &&
+          ['run_location_mismatch', 'project_unavailable', 'conversation_scope_mismatch'].includes(outcome.failure.code);
+        if (runCreated) {
+          await throwRunFailure(error, op.id, outcome, {
+            retryOf: original.id, ...(placeRefused ? { detail: outcome.detail } : {})
+          });
+        }
       }
       throw error;
     } finally {

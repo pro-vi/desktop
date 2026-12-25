@@ -15,6 +15,9 @@ import { trimOrNull } from './request-fields.mjs';
 
 // Turns a run's result or error into the outcome its record and tab show.
 
+// The tools that send a new prompt to a chat, for sentences that tell a caller to use one.
+export const RUN_TOOLS = 'agentify_query, agentify_research or agentify_image_gen';
+
 // A reconcile timeout with a changed page means the answer likely rendered but
 // was not recognised; an unchanged page means nothing new arrived. The detail
 // string is the only line most callers read, so it carries that distinction.
@@ -102,14 +105,17 @@ const errorOutcome = (error, op, failure) => {
     return {
       ...base,
       status: 'error',
-      detail: `ChatGPT refused the project (HTTP ${detail?.status}) for the signed-in account. No prompt was sent. Pass another projectUrl or change defaultProjectUrl.`
+      detail: `ChatGPT refused the project (HTTP ${detail?.status}) for the signed-in account. No prompt was sent. Send the prompt in a new request with another projectUrl, or change defaultProjectUrl first if the project came from there.`
     };
   }
-  if (message === 'run_location_mismatch') {
+  // The other cause of a scope mismatch before Send is an account name without its
+  // number or site, which another place does not repair.
+  if (message === 'run_location_mismatch' || (message === 'conversation_scope_mismatch' &&
+    failure.submission === 'not-submitted' && !/^(missing|foreign)_/.test(detail?.reason || ''))) {
     return {
       ...base,
       status: 'error',
-      detail: 'The tab was not on the requested project or conversation when the prompt was due. No prompt was sent.'
+      detail: `When the prompt was due, the tab was not on the requested chat, project or new-chat page, or not in the requested account. No prompt was sent. If the chat or project is gone, send the prompt somewhere else in a new request (${RUN_TOOLS}).`
     };
   }
   if (message === 'timeout_waiting_for_prompt') {
