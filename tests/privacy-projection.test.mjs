@@ -211,14 +211,55 @@ test('privacy projection finds a secret anywhere in joined links, and masks from
   assert.ok(Object.values(found).every((count) => count > 3_000), JSON.stringify(found));
 });
 
+test('privacy projection masks a signed link whole when its name has brackets or it is written with "&amp;"', () => {
+  const links = [
+    'https://files.oaiusercontent.com/file(1).pdf?se=1&sig=S3cretValue01',
+    'https://e.com/a(1)/b(2).pdf?X-Amz-Signature=S3cretValue01',
+    'https://e.com/x?a=1&amp;sig=S3cretValue01',
+    'https://e.com/file(1).pdf?a=1&amp;token=S3cretValue01&amp;b=2',
+    'HTTPS://e.com/{id}/a\\_b.pdf?a=1&amp;Token=S3cretValue01'
+  ];
+  for (const link of links) {
+    for (const around of [
+      'L', '[a](L)', '[a](L).', '[a](L)s', '[a](L),[b](https://ok.com/x)', '|[a](L)|[b](https://ok.com/x)|', '| L | b |', '|L|b|', '- [a](L)\n- b',
+      '(see L).', '<L>', '**L**', '_L_', '`L`', '"L"', '{"u":\\"L\\"}', '&quot;L&quot;,&quot;n&quot;:1', '{L}', '《L》后面的字', 'L…', '~~L~~', '\\(L\\) x', '[L](/a)', '{"u":\\"L\\"}\\nthen', '&lt;L&gt;', '&#39;L&#39;', '&#x27;L&#x27;', '&apos;L&apos;', 'L&nbsp;',
+      ...[...'，。；：、！？（）'].map((sign) => `L${sign}then`), ...[...'.,:;!?'].map((sign) => `L${sign}`), "fetch('L').then(r => r.json())", '<a href="L">a</a>', '见L，然后打开(二)。', '[L](L)，然后', 'L. Then', 'L\nnext'
+    ]) {
+      assert.equal(redactForbiddenSecrets(around.replaceAll('L', link)), around.replaceAll('L', '[redacted-secret]'));
+    }
+  }
+  // The mask must not take the name, or the start of the link, by which the next secret is found.
+  for (const [text, masked] of [
+    ['https://e.com/x?a=1&amp;sig=S3cretValue01|?sig=S3cretValue01', '[redacted-secret]'],
+    ['https://e.com/x?a=1&amp;token=Bearer S3cretValue01', 'https://e.com/x?a=1&amp;token=[redacted-secret]'],
+    ['https://e.com/a(1)?sig=S3cretValue01;Cookie:a=S3cretValue01 b=S3cretValue01', 'https://e.com/a(1)?sig=S3cretValue01;[redacted-secret]'],
+    ['Location: https://e.com/a(1)?sig=S3cretValue01\\r\\nSet-Cookie: session=S3cretValue01', 'Location: [redacted-secret]\\r\\nSet-[redacted-secret]'],
+    ['&quot;https://e.com/a(1)?sig=S3cretValue01&quot;,&quot;Bearer S3cretValue01&quot;', '&quot;[redacted-secret]&quot;,&quot;[redacted-secret]&quot;']
+  ]) {
+    assert.equal(redactForbiddenSecrets(text), masked);
+  }
+});
+
+test('privacy projection leaves alone what looks like a secret and is none of the known forms', () => {
+  for (const text of [
+    'See [a](https://e.com/file(1).pdf), (https://e.com/a_(b)) and https://e.com/?q=sig&amp;b=2.', 'https://name:password@e.com/x', 'authorization: bearer abc123def456ghi',
+    '`/api?token=abc`, `&amp;token=abc` and `?a=1\\u0026sig=abc`', 'https://e.com/x?a=1\\u0026sig=abc and https://e.com/x?a=1%26sig=abc', 'files.oaiusercontent.com/file(1).pdf?sig=abc', 'https://e.com/a(说明)，见 https://e.com/b(2)?q=1', 'a\u200bb'
+  ]) {
+    assert.equal(redactForbiddenSecrets(text), text);
+  }
+});
+
 // The process that masks a reply serves every session, and does nothing else
 // meanwhile.
 test('the time that masking takes grows only as its text does, also for text that is made to be slow', () => {
   const units = [
     'https://example.com/a/b,', 'https://e.com/?a=1&b=2,', 'https://e.com/?sig,', 'https://e.com&token', 'http://',
-    'Cookie:', 'Cookie: x ', 'Bearer ', 'cf_clearance=ab '
+    'Cookie:', 'Cookie: x ', 'Bearer ', 'cf_clearance=ab ', 'https://e.com/(', 'https://e.com/(1)', '](', 'https://e.com/a.', '(', '.'
   ];
+  // Signs that begin or end a part of a link, in one long link.
+  const inLinks = ['.', '(', '(1)', '{', ']', '](', '\\', '&', '&amp;sig=', '，'];
   const texts = units.map((unit) => (times) => unit.repeat(Math.ceil(400 / unit.length) * times));
+  for (const sign of inLinks) texts.push((times) => `https://oaiusercontent.com/a${sign.repeat(400 * times)}a`);
   for (const start of ['Cookie', 'Cookie:', 'Bearer']) texts.push((times) => `${start}${' '.repeat(400 * times)}!`);
   for (const textOf of texts) {
     assert.ok(growsOnlyAsItsText(detectForbiddenSecret, textOf), `looking: ${textOf(1).slice(0, 40)}`);

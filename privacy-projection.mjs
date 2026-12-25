@@ -9,6 +9,7 @@ export const VISIBLE_CONTENT_TYPES = Object.freeze(['text', 'multimodal_text', '
 // From a link's start to the first character that cannot be part of it. Links
 // with no such character between them count as one.
 const LINK = /https?:\/\/[^\s"'<>)]*/gi;
+const SIGNATURE_NAMES = '(?:sig|x-amz-signature|x-goog-signature|x-amz-credential|x-amz-security-token|access_token|token)';
 
 // Each rule finds what matches its `pattern` and, where it has a `secret`,
 // contains that. Both in one expression would look through the rest of joined
@@ -23,7 +24,7 @@ const FORBIDDEN_RULES = Object.freeze([
   {
     reason: 'signed_url_query_parameter',
     pattern: LINK,
-    secret: /[?&](?:sig|x-amz-signature|x-goog-signature|x-amz-credential|x-amz-security-token|access_token|token)=[^\s"'<>)]/i
+    secret: new RegExp(`[?&]${SIGNATURE_NAMES}=[^\\s"'<>)]`, 'i')
   },
   {
     reason: 'bearer_token',
@@ -59,9 +60,36 @@ export function detectForbiddenSecret(text) {
   return { forbidden: false, reason: null };
 }
 
+const LINK_RULES = FORBIDDEN_RULES.filter(({ pattern }) => pattern === LINK);
+const SIGNATURE = new RegExp(`(?:[?&]|&amp;)${SIGNATURE_NAMES}=[^\\s"'<>)]`, 'i');
+// A link up to where a reader ends it: at the end of code, of a table cell, of a
+// string that is escaped for JSON or HTML, at a ")" or "}" that it did not open, at
+// "](", at a bracket or sign that is escaped for Markdown, at Chinese punctuation.
+const WHOLE_LINK = /^https?:\/\/(?:[^(){}\]`|\\&，。；：、！？（）]+|\([^()]*\)|\{[^{}]*\}|\](?!\()|\\(?![nrt)\]*|]|$)|&(?!(?:quot|apos|lt|gt|nbsp|#3[49]|#x2[27]|#x3[ce]);))*/i;
+// Punctuation and words of another script at its end are not of it. The lookbehind
+// is there for time: each run of them is looked at once, not from each of its signs.
+const AFTER_LINK = /(?<![\].,:;!?*_~\u0080-\uffff])[\].,:;!?*_~\u0080-\uffff]+$/;
+
+// The rules end a link at its first ")" and do not know "&amp;", so they miss the
+// signature in "file(1).pdf?sig=" and "?a=1&amp;sig=". This masks such a link whole.
+// Where its end is in doubt, because a signature follows it or the name of another
+// secret is in it, it stays as it is.
+function maskMissedLinks(text, replacement) {
+  return text.replace(/https?:\/\/[^\s"'<>]*/gi, (links) => links.split(/(?=https?:\/\/)/i).map((link) => {
+    const [found] = WHOLE_LINK.exec(link);
+    const whole = found.replace(AFTER_LINK, '');
+    const rest = link.slice(whole.length);
+    const seen = whole.split(')', 1)[0];
+    const isMissed = SIGNATURE.test(whole.slice(seen.length)) ||
+      (SIGNATURE.test(whole) && !LINK_RULES.some((rule) => isSecret(rule, seen)));
+    const isClear = !/Bearer$|Cookie:/i.test(found) && !SIGNATURE.test(rest);
+    return isMissed && isClear ? replacement + rest : link;
+  }).join(''));
+}
+
 export function redactForbiddenSecrets(text, replacement = '[redacted-secret]') {
   if (typeof text !== 'string' || text.length === 0) return '';
-  let output = text;
+  let output = maskMissedLinks(text, replacement);
   for (const rule of FORBIDDEN_RULES) {
     output = output.replace(rule.pattern, (found) => (isSecret(rule, found) ? replacement : found));
   }

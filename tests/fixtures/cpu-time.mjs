@@ -20,6 +20,11 @@ export function growsOnlyAsItsText(work, textOf) {
     for (let i = 0; i < 100; i += 1) work(short);
   };
   const limit = 10 * Math.min(...Array.from({ length: 3 }, () => cpuTime(hundredShort)));
-  for (let i = 0; i < 20; i += 1) if (cpuTime(() => work(long)) < limit) return true;
+  // Slow work is not repeated for long: two seconds in all, in microseconds.
+  for (let spent = 0, i = 0; i < 20 && spent < 2_000_000; i += 1) {
+    const took = cpuTime(() => work(long));
+    if (took < limit) return true;
+    spent += took;
+  }
   return false;
 }
