@@ -8,7 +8,7 @@ import { parseEntryTarget } from '../provider-location.mjs';
 import { BUILTIN_PROVIDER_ADAPTERS } from '../providers/builtins.mjs';
 import { PROVIDER_DESCRIPTORS } from '../providers/descriptors.mjs';
 import { geminiAdapter } from '../providers/gemini/adapter.mjs';
-import { ACCOUNT, CHATS, COMPOSER, SIGN_IN, jslogRow, linkRow, plainRow, sidebar, sidebarPage } from './fixtures/gemini-sidebar.mjs';
+import { ACCOUNT, CHATS, COMPOSER, OPEN_SWITCH, SIGN_IN, jslogRow, linkRow, plainRow, sidebar, sidebarPage } from './fixtures/gemini-sidebar.mjs';
 import { unsupportedSelectors } from './fixtures/html-page.mjs';
 import { FAST_TIMINGS } from './fixtures/provider-fake-dom.mjs';
 
@@ -18,10 +18,13 @@ const coreFor = (page, timings = {}) => new ProviderCore({ page, adapter: gemini
 const list = (page, options, timings) => coreFor(page, timings).listConversations(options);
 const all = (row, chats = CHATS) => chats.map(row).join('');
 const signedIn = (side, rest = '') => `${ACCOUNT}${side}<main>${rest}${COMPOSER}</main>`;
+const NO_ROW_LINK = '<gem-nav-list-item data-test-id="conversation"><span class="title-text">Names no chat</span></gem-nav-list-item>';
+const made = (n) => ({ id: `c0ffee${String(n).padStart(10, '0')}`, title: `Chat ${n}` });
+const some = (...numbers) => numbers.map(made);
 const urls = (result) => result.conversations.map((chat) => chat.chatUrl);
 
-async function refusal(page, code, timings) {
-  const error = await list(page, {}, timings).then(() => assert.fail(`expected ${code}`), (thrown) => thrown);
+async function refusal(page, code, timings, options = {}) {
+  const error = await list(page, options, timings).then(() => assert.fail(`expected ${code}`), (thrown) => thrown);
   assert.equal(error.code, code, error.stack);
   const { data } = sanitizeErrorPayload(error);
   const sentence = CONVERSATION_LIST_ERRORS[code].detail(data);
@@ -39,8 +42,9 @@ const EXPECTED = [
 for (const [name, row] of [['named in jslog', jslogRow], ['around a link', linkRow]]) {
   test(`rows ${name} are listed in order, with title, link and pin`, async () => {
     const page = sidebarPage(signedIn(sidebar(all(row))));
-    const result = await list(page);
-    assert.deepEqual(result, { status: 'listed', accountIndex: 0, conversations: EXPECTED, unreadablePositions: [], mayBeIncomplete: false });
+    const { pageAgeSeconds, ...result } = await list(page);
+    assert.deepEqual(result, { accountIndex: 0, conversations: EXPECTED, unreadablePositions: [], latestMayBeLeftOut: false, mayBeIncomplete: false });
+    assert.equal(typeof pageAgeSeconds, 'number');
     for (const chatUrl of urls(result)) assert.equal(parseEntryTarget(chatUrl).chatUrl, chatUrl);
     // Nothing was typed, clicked or opened.
     assert.deepEqual([page.navigations, page.clicks, page.keys], [[], [], []]);
@@ -67,15 +71,18 @@ test('a link keeps its account, and a row without one belongs to the page\'s acc
   const bare = await list(sidebarPage(signedIn(sidebar(all(jslogRow))), { url }));
   assert.deepEqual(urls(bare), urls(own));
   const named = await list(sidebarPage(signedIn(sidebar(linkRow({ ...CHATS[1], slot: '/u/1' })))));
-  assert.deepEqual(urls(named), ['https://gemini.google.com/u/1/app/0f1e2d3c4b5a6978']);
+  assert.deepEqual([named.accountIndex, urls(named)], [1, ['https://gemini.google.com/u/1/app/0f1e2d3c4b5a6978']]);
+  const mixed = await list(sidebarPage(signedIn(sidebar(linkRow({ ...CHATS[1], slot: '/u/1' }) + linkRow(CHATS[2])))));
+  assert.equal(mixed.accountIndex, null);
 });
 
 test('a chat with a Gem is listed, and links to other things are not', async () => {
   const gem = linkRow({ ...CHATS[1], path: `/gem/storyteller/${CHATS[1].id}` });
   assert.deepEqual(urls(await list(sidebarPage(signedIn(sidebar(gem))))), [EXPECTED[1].chatUrl]);
-  // sidebar() holds the links that are no chats beside every list. Alone, they are none.
-  const { data } = await refusal(sidebarPage(signedIn(sidebar(''))), 'conversations_page_changed').catch(() => ({ data: null }));
-  assert.equal(data, null, 'an empty list on a signed-in page is not a refusal');
+  // sidebar() holds links that are no chats beside every list. Alone, they are none.
+  const promoted = '<a href="/app/gemini-3-launch">Try it</a>';
+  assert.deepEqual(urls(await list(sidebarPage(signedIn(sidebar(all(plainRow, CHATS.slice(0, 1)), { after: promoted }))))), [EXPECTED[0].chatUrl]);
+  assert.equal((await refusal(sidebarPage(signedIn(sidebar('', { after: promoted }))), 'conversations_page_changed')).data.structure.chatLinksInNavigation, 0);
 });
 
 test('a link to a chat in a message or in the page\'s body is not a row', async () => {
@@ -96,9 +103,43 @@ test('a row that names two chats, or two different ones in link and attribute, k
   }
 });
 
-test('of two copies of the list, the one on show gives the order', async () => {
-  const page = sidebarPage(signedIn(sidebar(all(linkRow, [...CHATS].reverse()), { hidden: true }) + sidebar(all(linkRow))));
-  assert.deepEqual((await list(page)).conversations, EXPECTED);
+test('rows outside the sidebar are no chats of the list, whatever they are called', async () => {
+  const chatView = `<div data-test-id="conversation"><user-query>compare with <a href="/app/5566778899aabbcc">that chat</a></user-query><p>An answer</p></div>`;
+  const results = all(linkRow, some(70, 80));
+  assert.deepEqual(urls(await list(sidebarPage(`${ACCOUNT}<main>${chatView}${results}${COMPOSER}</main>${sidebar(all(linkRow))}`))), EXPECTED.map((chat) => chat.chatUrl));
+  const { data } = await refusal(sidebarPage(signedIn('<nav></nav>', chatView + results)), 'conversations_page_changed');
+  assert.deepEqual([data.structure.rows, data.structure.rowsOutsideNavigation], [0, 3]);
+});
+
+test('a copy of the list out of sight never adds to the one on show', async () => {
+  for (const hidden of [some(1, 2, 3, 4, 5, 6, 7), some(99, 2, 3)]) {
+    const page = sidebarPage(signedIn(sidebar(all(linkRow, hidden), { hidden: true }) + sidebar(all(linkRow, some(1, 2, 3)))));
+    const result = await list(page);
+    assert.deepEqual(result.conversations.map(({ position, title }) => [position, title]), [[1, 'Chat 1'], [2, 'Chat 2'], [3, 'Chat 3']]);
+    assert.equal(result.mayBeIncomplete, true);
+  }
+  // Two copies and neither on show: nothing says which is current.
+  const both = sidebarPage(signedIn(sidebar(all(linkRow, some(99, 2)), { hidden: true }) + sidebar(all(linkRow, some(1, 2)), { hidden: true })));
+  assert.equal((await refusal(both, 'conversations_page_changed')).data.reason, 'no_rows_found');
+});
+
+test('a row without a readable link keeps its place, in an open sidebar and in a closed one', async () => {
+  const [first, ...rest] = some(1, 2, 3);
+  const twoIds = `<div data-test-id="conversation"><span class="title-text">Two</span><a href="/app/${first.id}"></a><a href="/app/${made(9).id}"></a></div>`;
+  for (const hidden of [false, true]) {
+    for (const row of [NO_ROW_LINK, twoIds]) {
+      const result = await list(sidebarPage(signedIn(sidebar(row + all(linkRow, rest), { hidden }))));
+      assert.deepEqual([result.unreadablePositions, result.latestMayBeLeftOut, result.conversations.map((chat) => chat.position)], [[1], true, [2, 3]]);
+    }
+    const pinnedFirst = await list(sidebarPage(signedIn(sidebar(all(linkRow, some(1, 2)) + NO_ROW_LINK, { hidden }))));
+    assert.deepEqual([pinnedFirst.unreadablePositions, pinnedFirst.latestMayBeLeftOut], [[3], false]);
+  }
+});
+
+test('a link around the row is one chat with it', async () => {
+  const rows = some(1, 2).map(({ id, title }) => `<a href="/app/${id}"><div data-test-id="conversation"><span class="title-text">${title}</span></div></a>`).join('');
+  const result = await list(sidebarPage(signedIn(sidebar(rows))));
+  assert.deepEqual([result.conversations.map(({ position, title }) => [position, title]), result.unreadablePositions], [[[1, 'Chat 1'], [2, 'Chat 2']], []]);
 });
 
 test('pins are told by an icon or by the section, and not by a button that pins', async () => {
@@ -107,6 +148,13 @@ test('pins are told by an icon or by the section, and not by a button that pins'
   assert.deepEqual((await list(sidebarPage(signedIn(sidebar(unmarked))))).conversations.map((chat) => chat.pinned), [null, null, null, null]);
   const sections = `<div class="pinned-conversations">${linkRow({ ...CHATS[0], pinned: false })}</div><div class="unpinned">${linkRow(CHATS[1])}</div>`;
   assert.deepEqual((await list(sidebarPage(signedIn(sidebar(sections))))).conversations.map((chat) => chat.pinned), [true, false]);
+  const named = `<div class="pinned-chats">${linkRow(made(1))}</div><div class="non-pinned-chats">${linkRow(made(2))}</div>`;
+  assert.deepEqual((await list(sidebarPage(signedIn(sidebar(named))))).conversations.map((chat) => chat.pinned), [true, false]);
+  // An icon that every row holds and none shows.
+  const unseen = some(1, 2).map((chat) => linkRow(chat).replace('</a>', '<mat-icon fonticon="push_pin" hidden>push_pin</mat-icon></a>')).join('');
+  for (const hidden of [false, true]) {
+    assert.deepEqual((await list(sidebarPage(signedIn(sidebar(unseen, { hidden }))))).conversations.map((chat) => chat.pinned), [null, null]);
+  }
 });
 
 test('a title is masked, and a date is given only when the page has one', async () => {
@@ -121,7 +169,7 @@ test('a title is masked, and a date is given only when the page has one', async 
 test('a list that scrolls, offers more or holds unfilled places may be incomplete', async () => {
   const more = '<button data-test-id="show-more-button">Show more</button>';
   const empty = '<gem-nav-list-item data-test-id="conversation"></gem-nav-list-item>';
-  for (const options of [{ box: '900/400' }, { after: more }, { after: empty }]) {
+  for (const options of [{ box: '900/400' }, { box: '0/0' }, { after: more }, { after: empty }]) {
     const result = await list(sidebarPage(signedIn(sidebar(all(linkRow), options))));
     assert.equal(result.mayBeIncomplete, true, JSON.stringify(options));
     assert.equal(result.conversations.length, 4);
@@ -143,8 +191,7 @@ const collapsing = (toggle, row = linkRow) => sidebarPage((state) => signedIn(
 
 for (const [name, toggle] of [
   ['says that it is closed', ({ open }) => `<button data-click="toggle" aria-label="${open ? 'Close' : 'Open'} sidebar"></button>`],
-  ['says so in aria-expanded', ({ open }) => `<side-nav-menu-button><button data-click="toggle" aria-expanded="${open}"></button></side-nav-menu-button>`],
-  ['says nothing', () => '<button data-click="toggle" data-test-id="side-nav-menu-button" aria-label="Hauptmenü"></button>']
+  ['says so in aria-expanded', ({ open }) => `<side-nav-menu-button><button data-click="toggle" aria-expanded="${open}"></button></side-nav-menu-button>`]
 ]) {
   test(`a closed sidebar whose switch ${name} is opened, read and closed again`, async () => {
     const page = collapsing(toggle);
@@ -163,6 +210,53 @@ test('an open sidebar, or a closed one whose rows can be read, is not clicked', 
   }
 });
 
+test('a sidebar that does not say it is closed is not clicked', async () => {
+  const nameless = '<button data-click="toggle" data-test-id="side-nav-menu-button" aria-label="Hauptmenü"></button>';
+  const both = '<button data-click="toggle" aria-label="Open sidebar"></button><button aria-label="Close sidebar"></button>';
+  for (const html of [nameless, both]) {
+    const closed = collapsing(() => html);
+    assert.equal((await refusal(closed, 'conversations_not_loaded')).data.reason, 'rows_empty');
+    const open = sidebarPage(signedIn(html + sidebar('')), { onClick: { toggle: () => {} } });
+    assert.equal((await refusal(open, 'conversations_page_changed')).data.reason, 'no_rows_found');
+    assert.deepEqual([closed.state.clicks, open.state.clicks], [[], []]);
+  }
+});
+
+test('a sidebar whose switch keeps one label is closed again', async () => {
+  const page = sidebarPage((state) => signedIn(`<button data-click="toggle" aria-label="Open sidebar"></button>${sidebar(state.open ? all(linkRow) : '', { hidden: !state.open })}`),
+    { state: { open: false }, onClick: { toggle: (state) => { state.open = !state.open; } } });
+  assert.equal((await list(page)).conversations.length, 4);
+  assert.deepEqual([page.state.clicks.length, page.state.open], [2, false]);
+});
+
+test('a closed sidebar is opened also when one read takes all the time there was', async () => {
+  const page = collapsing(({ open }) => `<button data-click="toggle" aria-label="${open ? 'Close' : 'Open'} sidebar"></button>`);
+  const read = page.evaluate;
+  let count = 0;
+  page.evaluate = async (js) => {
+    count += 1;
+    if (count === 2) await new Promise((resolve) => { setTimeout(resolve, 200); });
+    return await read(js);
+  };
+  assert.deepEqual((await list(page)).conversations, EXPECTED);
+  assert.deepEqual([page.state.clicks.length, page.state.open], [2, false]);
+});
+
+test('a click that the page gets to too late does nothing', async () => {
+  const page = collapsing(({ open }) => `<button data-click="toggle" aria-label="${open ? 'Close' : 'Open'} sidebar"></button>`);
+  const read = page.evaluate;
+  const late = [];
+  page.evaluate = async (js) => {
+    if (!js.includes('"press":"open"')) return await read(js);
+    late.push(js);
+    return await new Promise(() => {});
+  };
+  await refusal(page, 'conversations_page_changed', { conversationReadMs: 30 });
+  assert.equal(late.length, 1);
+  await read(late[0]);
+  assert.deepEqual([page.state.clicks, page.state.open], [[], false]);
+});
+
 test('a switch that opens nothing is pressed once, and the refusal says so', async () => {
   const page = sidebarPage(signedIn('<button data-click="toggle" aria-label="Open sidebar"></button><nav></nav>'), { onClick: { toggle: () => {} } });
   const { data } = await refusal(page, 'conversations_page_changed');
@@ -179,27 +273,69 @@ test('signed out, blocked, still loading and elsewhere are told apart', async ()
   assert.equal(terms.data.kind, 'ui');
   for (const [reason, page] of [
     ['still_loading', sidebarPage(signedIn(sidebar('<div role="progressbar"></div>')))],
-    ['rows_empty', sidebarPage(signedIn(sidebar('<gem-nav-list-item data-test-id="conversation"></gem-nav-list-item>')))],
-    ['other_site', sidebarPage('<p>Hello</p>', { url: 'https://example.org/' })]
+    ['rows_empty', sidebarPage(signedIn(sidebar('<gem-nav-list-item data-test-id="conversation"></gem-nav-list-item>')))]
   ]) {
     const { data } = await refusal(page, 'conversations_not_loaded');
     assert.equal(data.reason, reason);
     assert.equal(typeof data.structure.testIds.length, 'number');
   }
-  const hung = sidebarPage('');
-  hung.evaluate = async () => { throw new Error('no page'); };
-  assert.equal((await refusal(hung, 'conversations_not_loaded')).data.reason, 'page_unreadable');
+  // Another site's page is not described.
+  const elsewhere = '<p data-test-id="conversation">Hello</p>';
+  const named = await refusal(sidebarPage(elsewhere, { url: 'https://example.org/' }), 'conversations_not_loaded');
+  assert.deepEqual([named.data.reason, named.data.structure], ['other_site', undefined]);
+  assert.match(named.sentence, /Call again without key and tabId/);
+  const own = await refusal(sidebarPage(elsewhere, { url: 'https://example.org/' }), 'conversations_not_loaded', {}, { ownTab: true });
+  assert.deepEqual([own.data.reason, own.data.structure], ['own_tab_moved', undefined]);
+  assert.doesNotMatch(own.sentence, /without key/);
+  const failing = sidebarPage('');
+  failing.evaluate = async () => { throw new Error('no page'); };
+  assert.equal((await refusal(failing, 'conversations_not_loaded')).data.reason, 'page_unreadable');
 });
 
-test('only an empty list on a signed-in page counts as no chats', async () => {
-  assert.deepEqual(await list(sidebarPage(signedIn(sidebar('<p>Your chats show up here</p>')))),
-    { status: 'no_chats', accountIndex: 0, conversations: [], unreadablePositions: [], mayBeIncomplete: false });
+test('a signed-in page that offers one more account is not signed out', async () => {
+  const waiting = (state) => {
+    state.reads = (state.reads || 0) + 1;
+    return `${SIGN_IN}${signedIn(state.reads < 20 ? '<nav></nav>' : sidebar(all(linkRow)))}`;
+  };
+  assert.deepEqual((await list(sidebarPage(waiting), {}, { conversationListMs: 5_000 })).conversations, EXPECTED);
+});
+
+test('a page that never answers is given up, also while it is loaded again', async () => {
+  const quick = { conversationListMs: 60, conversationReadMs: 20 };
+  const hung = sidebarPage('');
+  hung.evaluate = () => new Promise(() => {});
+  assert.equal((await refusal(hung, 'conversations_not_loaded', quick)).data.reason, 'page_unreadable');
+  // The tool's own tab that hangs on Gemini's start page is loaded again, and elsewhere it is left alone.
+  for (const [url, navigations] of [['https://gemini.google.com/app', 1], ['https://accounts.google.com/v3/signin', 0]]) {
+    const own = sidebarPage(signedIn(sidebar(all(linkRow))), { url });
+    const read = own.evaluate;
+    own.evaluate = (js) => (own.navigations.length ? read(js) : new Promise(() => {}));
+    const result = await list(own, { ownTab: true }, quick).catch((error) => error.data.reason);
+    assert.deepEqual([own.navigations.length, result.conversations?.length ?? result], [navigations, navigations ? 4 : 'page_unreadable']);
+  }
+  const stuck = sidebarPage(signedIn(sidebar(all(linkRow))));
+  stuck.loadedAt = Date.now() - 60_000;
+  stuck.navigate = () => new Promise(() => {});
+  const error = await list(stuck, { ownTab: true }, { ...quick, navigationMs: 20 }).catch((thrown) => thrown);
+  assert.deepEqual([error.code, error.data.reason], ['conversations_not_loaded', 'page_did_not_open']);
+});
+
+test('only an open sidebar with nothing in its list is said to show no chats, and never as a fact', async () => {
+  const { data, sentence } = await refusal(sidebarPage(signedIn(OPEN_SWITCH + sidebar(''))), 'conversations_none_shown');
+  assert.equal(data.structure.sidebar, 'open');
+  assert.match(sentence, /An account without chats and a list that failed to load look the same here/);
   for (const [name, body] of [
-    ['no sign of an account', `${sidebar('')}<main>${COMPOSER}</main>`],
-    ['no list', signedIn(sidebar('', { list: false }))],
-    ['a folded section', signedIn(sidebar('<button aria-expanded="false">Recent</button>'))],
-    ['a row of another kind', signedIn(sidebar('<li>Something</li>'))],
-    ['a hidden sidebar', signedIn(sidebar('', { hidden: true }))]
+    ['no sign of an account', `${OPEN_SWITCH}${sidebar('')}<main>${COMPOSER}</main>`],
+    ['no list', signedIn(OPEN_SWITCH + sidebar('', { list: false }))],
+    ['a folded section', signedIn(OPEN_SWITCH + sidebar('<button aria-expanded="false">Recent</button>'))],
+    ['a row of another kind', signedIn(OPEN_SWITCH + sidebar('<li>Something</li>'))],
+    ['rows that name nothing', signedIn(OPEN_SWITCH + sidebar('<gem-nav-list-item><span class="title-text">Alpha</span></gem-nav-list-item>'))],
+    ['a bare word', signedIn(OPEN_SWITCH + sidebar('Offline'))],
+    ['a sentence', signedIn(OPEN_SWITCH + sidebar('<p>Could not load your chats</p>'))],
+    ['an unknown element', signedIn(OPEN_SWITCH + sidebar('<div class="skeleton-loader"></div>'))],
+    ['a hidden sidebar', signedIn(OPEN_SWITCH + sidebar('', { hidden: true }))],
+    ['a sidebar that does not say it is open', signedIn(sidebar(''))],
+    ['a switch in another language', signedIn(`<button data-test-id="side-nav-menu-button" aria-label="Seitenleiste"></button>${sidebar('')}`)]
   ]) assert.equal((await refusal(sidebarPage(body), 'conversations_page_changed')).data.reason, 'no_rows_found', name);
 });
 
@@ -222,17 +358,49 @@ test('a changed page is refused with its structure, and with no title, id, addre
   assert.deepEqual([structure.page, structure.navigationRegions, structure.chatLinksElsewhere, structure.idFound], ['chat', 0, 1, true]);
   assert.deepEqual(structure.linkShapes, ['<other site> x1', '/app/<id> x1']);
   assert.ok(structure.idAttributes.includes('data-ref=<id> x3'));
-  assert.ok(structure.testIds.includes('<text>-<text>-<text> x3') && structure.testIds.includes('entry-<id> x3'), structure.testIds.join());
+  assert.ok(structure.testIds.includes('<other> x6'), structure.testIds.join());
   for (const { data } of [handlers, changed]) assert.doesNotMatch(JSON.stringify(data), /quilt|zebra|ledger|7f6e5d4c|2553427333|mira|tarn|example\.org|https?:/i);
 });
 
-test('a tab can be loaded again first, and a load that fails is no empty list', async () => {
-  const page = sidebarPage(signedIn(sidebar(all(linkRow))), { url: 'https://gemini.google.com/app/1122334455667788' });
-  assert.equal((await list(page, { reload: true })).conversations.length, 4);
-  assert.deepEqual(page.navigations, ['https://gemini.google.com/app']);
-  page.navigate = async () => { throw new Error('ERR_INTERNET_DISCONNECTED'); };
-  const error = await list(page, { reload: true }).catch((thrown) => thrown);
-  assert.deepEqual([error.code, error.data.reason], ['conversations_not_loaded', 'page_did_not_open']);
+test('a structure report prints only names it knows', async () => {
+  const names = ['quiltedZebraLedger', 'menu-quilted-zebra-ledger', 'muller-diagnosis', 'avatar-mira-tarn', 'account.mira.tarn.example.org',
+    'row-7f6e5d4c-12ab-4cde-8f0a-3b2a19087f6e', 'abcdefabcdefabcd', 'chat-zebra'];
+  const items = names.map((name) => `<x-row data-test-id="${name}" data-${name.toLowerCase().replace(/\./g, '-')}="1" class="row"><span>Qu</span></x-row>`).join('');
+  const { data } = await refusal(sidebarPage(signedIn(sidebar(items))), 'conversations_page_changed');
+  assert.ok(data.structure.testIds.includes(`<other> x${names.length}`), data.structure.testIds.join());
+  assert.deepEqual(data.structure.repeated.find(({ item }) => item === `x-row x${names.length}`).attributes, ['data-test-id', '<other>', 'class']);
+  assert.doesNotMatch(JSON.stringify(data), /quilt|zebra|muller|diagnosis|mira|tarn|example|7f6e|12ab|abcdef/i);
+});
+
+test('only an old page of the tool\'s own that nobody can be busy with is loaded again', async () => {
+  const listed = signedIn(sidebar(all(linkRow)));
+  const password = '<form><input type="password"></form>';
+  const spinner = signedIn('<nav><div role="progressbar"></div></nav>');
+  const start = 'https://gemini.google.com/app';
+  for (const [name, { body = listed, url = start, age = 60, ownTab = true }, navigations] of [
+    ['an old start page', {}, [start]],
+    ['another account\'s start page', { url: 'https://gemini.google.com/u/2/app' }, ['https://gemini.google.com/u/2/app']],
+    ['a fresh page', { age: 5 }, []],
+    ['a page the caller named', { ownTab: false }, []],
+    ['a chat', { url: `${start}/1122334455667788` }, []],
+    ['a sign-in page', { url: 'https://accounts.google.com/v3/signin/challenge/pwd', body: password, age: 3600 }, []],
+    ['a password field on the start page', { body: password + listed, age: 3600 }, []],
+    ['Google\'s check', { url: 'https://www.google.com/sorry/index', body: '<p>Check</p>', age: 3600 }, []],
+    ['terms to accept', { body: `<div data-test-id="tos-block"></div>${listed}`, age: 3600 }, []],
+    ['a page still loading', { body: spinner, age: 60 }, []],
+    ['a page that has been loading for minutes', { body: spinner, age: 840 }, [start]],
+    ['the browser\'s page for a failed load', { url: 'chrome-error://chromewebdata/', body: '<p>No internet</p>', age: 1 }, [start]]
+  ]) {
+    const page = sidebarPage(body, { url });
+    page.loadedAt = Date.now() - age * 1000;
+    const result = await list(page, { ownTab }).catch((error) => error);
+    assert.deepEqual(page.navigations, navigations, name);
+    // The age is that of the page that was read.
+    if (result.conversations && !navigations.length) assert.ok(result.pageAgeSeconds >= age && result.pageAgeSeconds < age + 30, name);
+  }
+  const page = sidebarPage(listed, { url: 'chrome-error://chromewebdata/' });
+  page.navigate = async () => { throw new Error('ERR_INTERNET_DISCONNECTED (-106)'); };
+  assert.equal((await refusal(page, 'conversations_not_loaded', {}, { ownTab: true })).data.reason, 'page_did_not_open');
 });
 
 test('the sites that say they list chats are those whose adapter can', () => {

@@ -14,11 +14,16 @@ export const MODE_CHECK_RUNNING = 'A check of the ChatGPT modes (npm run check-m
 // these have no label in `run-failure.mjs`.
 const NOT_EMPTY = 'This does not mean that there are no chats.';
 const LIST_WAITS = Object.freeze({
-  page_did_not_open: 'The page did not open.',
-  page_unreadable: 'The page could not be read.',
+  page_did_not_open: 'The page did not open. The network may be down.',
+  page_unreadable: 'The page did not answer.',
   other_site: 'The tab shows another site.',
+  own_tab_moved: 'The tool\'s own tab, "Gemini chat list", shows another site, and is left alone in case a person is using it.',
   still_loading: 'The page was still loading.',
   rows_empty: 'The page showed places for chats, with nothing in them yet.'
+});
+const LIST_NEXT = Object.freeze({
+  other_site: 'Call again without key and tabId.',
+  own_tab_moved: 'Ask the person to finish there or to close that tab in the Agentify Control Center, then call again.'
 });
 const LIST_CHANGES = Object.freeze({
   rows_without_links: 'It shows chats, but names no link or id for them.',
@@ -41,7 +46,12 @@ export const CONVERSATION_LIST_ERRORS = Object.freeze({
   },
   conversations_not_loaded: {
     status: 409,
-    detail: (d) => `Gemini's list of chats did not load${d?.waitedMs ? ` within ${Math.round(d.waitedMs / 1000)} s` : ''}. ${LIST_WAITS[d?.reason] || ''} ${NOT_EMPTY} ${d?.reason === 'other_site' ? 'Call again without key and tabId.' : 'Call again in a moment.'}`.replace(/ {2,}/g, ' ')
+    detail: (d) => `Gemini's list of chats did not load${d?.waitedMs ? ` within ${Math.round(d.waitedMs / 1000)} s` : ''}. ${LIST_WAITS[d?.reason] || ''} ${NOT_EMPTY} ${LIST_NEXT[d?.reason] || 'Call again in a moment.'}`.replace(/ {2,}/g, ' ')
+  },
+  // Nobody has recorded how Gemini shows an account without chats.
+  conversations_none_shown: {
+    status: 409,
+    detail: () => `Gemini's list of chats is open, with nothing in it. ${NOT_EMPTY} An account without chats and a list that failed to load look the same here. Ask the person to look at the tab in the Agentify Control Center.`
   },
   conversations_page_changed: {
     status: 409,

@@ -11,7 +11,7 @@ function textNode(value) {
 }
 
 // Engine timings scaled down for stub pages.
-export const FAST_TIMINGS = Object.freeze({ pollMs: 1, stableMs: 15, sendAckMs: 200, sendEnableMs: 20, uploadMs: 200, uiCheckMs: 50, promptDeliveryMs: 200, menuMs: 50, controlMs: 100, hardResponseMs: 600, idleSettleMs: 30, imageDownloadMs: 100, conversationListMs: 120 });
+export const FAST_TIMINGS = Object.freeze({ pollMs: 1, stableMs: 15, sendAckMs: 200, sendEnableMs: 20, uploadMs: 200, uiCheckMs: 50, promptDeliveryMs: 200, menuMs: 50, controlMs: 100, hardResponseMs: 600, idleSettleMs: 30, imageDownloadMs: 100, conversationListMs: 120, conversationReadMs: 2_000 });
 
 export function el(tag, {
   attrs = {},
@@ -85,13 +85,14 @@ function descendants(root) {
   return out;
 }
 
-export function createDocument({ url = 'https://site.example/', readyState = 'complete', visibilityState = 'visible', body = [], hitTest = false } = {}) {
+export function createDocument({ url = 'https://site.example/', readyState = 'complete', visibilityState = 'visible', body = [], hitTest = false, loadedAt = Date.now() } = {}) {
   const bodyNode = el('body', { children: body, rect: { x: 0, y: 0, w: 1200, h: 800 } });
   const focused = () => descendants(bodyNode).find((node) => node.focused) || bodyNode;
   return {
     url,
     readyState,
     visibilityState,
+    loadedAt,
     body: bodyNode,
     get activeElement() { return focused(); },
     querySelectorAll: (selector) => bodyNode.querySelectorAll(selector),
@@ -132,6 +133,7 @@ export async function runInDocument(js, document) {
   const context = {
     document,
     location: new URL(document.url),
+    performance: { timeOrigin: document.loadedAt },
     window: {
       getComputedStyle: (node) => ({ visibility: node.hidden ? 'hidden' : 'visible', display: 'block', ...(node.overflowY ? { overflowY: node.overflowY } : {}) })
     },
@@ -159,17 +161,19 @@ export function createFakePage({ state, render, url = 'https://site.example/', o
     clicks: [],
     moves: [],
     navigations: [],
+    loadedAt: Date.now(),
     lastDocument: null,
     async evaluate(js) {
       page.evaluations.push(js);
       onEvaluate?.(js, page);
-      const document = createDocument({ url: page.url, visibilityState: page.state.visibilityState, body: render(page.state, page), hitTest });
+      const document = createDocument({ url: page.url, visibilityState: page.state.visibilityState, body: render(page.state, page), hitTest, loadedAt: page.loadedAt });
       page.lastDocument = document;
       return await runInDocument(js, document);
     },
     async navigate(next) {
       page.navigations.push(next);
       page.url = next;
+      page.loadedAt = Date.now();
       onNavigate?.(next, page);
     },
     async getUrl() {

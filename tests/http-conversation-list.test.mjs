@@ -13,7 +13,7 @@ import { createProviderControllerFactory } from '../provider-controller-factory.
 import { createProviderTabOperationLeases } from '../provider-tab-operation-leases.mjs';
 import { writeState } from '../state.mjs';
 import { TabManager } from '../tab-manager.mjs';
-import { ACCOUNT, CHATS, COMPOSER, linkRow, sidebar, sidebarPage } from './fixtures/gemini-sidebar.mjs';
+import { ACCOUNT, CHATS, COMPOSER, OPEN_SWITCH, linkRow, sidebar, sidebarPage } from './fixtures/gemini-sidebar.mjs';
 import { FAST_TIMINGS } from './fixtures/provider-fake-dom.mjs';
 
 const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-list-'));
@@ -28,15 +28,16 @@ const VENDORS = [
 const LISTED = `${ACCOUNT}${sidebar(CHATS.map(linkRow).join(''))}<main>${COMPOSER}</main>`;
 
 // The real MCP tools, HTTP routes, tab manager and Gemini reader, on made-up pages.
-async function startApp(t, { html = () => LISTED, maxTabs = 6 } = {}) {
+async function startApp(t, { html = () => LISTED, maxTabs = 6, timings = {}, onOpen = () => {} } = {}) {
   const stateDir = await fs.mkdtemp(path.join(tempRoot, 'state-'));
   const opened = [];
   const tabs = new TabManager({
     maxTabs,
-    createController: createProviderControllerFactory({ stateDir, timings: FAST_TIMINGS }),
+    createController: createProviderControllerFactory({ stateDir, timings: { ...FAST_TIMINGS, ...timings } }),
     browserBackend: {
       createSession: async ({ tabId, vendorId, url, onClosed }) => {
         const page = sidebarPage((state) => (vendorId === 'gemini' ? html(state) : ''), { url: vendorId === 'gemini' ? 'https://gemini.google.com/app' : url });
+        if (vendorId === 'gemini') await onOpen(page);
         opened.push({ tabId, vendorId, page });
         return { page, presenter: {}, close: async () => { onClosed?.(); } };
       }
@@ -70,17 +71,19 @@ test('a core session goes from "my latest Gemini chat" to its link', async (t) =
   const app = await startApp(t);
   const result = await app.list();
   assert.equal(result.isError ?? false, false, result.content[0].text);
-  assert.equal(result.content[0].text, [
+  assert.equal(result.content[0].text.replace(/\d+ s ago/, 'N s ago'), [
     'Gemini, account 0: 4 of 4 loaded chats.',
+    'The page was loaded N s ago. A chat started elsewhere since then is missing.',
     '1. [pinned] "Garden plan for spring" https://gemini.google.com/app/a1b2c3d4e5f60718',
     '2. "Bread with rye flour" https://gemini.google.com/app/0f1e2d3c4b5a6978',
     '3. "Garden plan for spring" https://gemini.google.com/app/1122334455667788',
     '4. "מתכון לחלה 🍞 בשבת" https://gemini.google.com/app/99aabbccddeeff00'
   ].join('\n'));
-  const { tabId, conversations, ...facts } = result.structuredContent;
+  const { tabId, conversations, pageAgeSeconds, ...facts } = result.structuredContent;
   assert.deepEqual(facts, {
-    ok: true, vendorId: 'gemini', status: 'listed', accountIndex: 0, unreadablePositions: [], mayBeIncomplete: false, loadedCount: 4, hasMore: false
+    ok: true, vendorId: 'gemini', accountIndex: 0, unreadablePositions: [], latestMayBeLeftOut: false, mayBeIncomplete: false, loadedCount: 4, hasMore: false
   });
+  assert.ok(Number.isInteger(pageAgeSeconds));
   assert.equal(conversations.find((chat) => !chat.pinned).chatUrl, 'https://gemini.google.com/app/0f1e2d3c4b5a6978');
   assert.equal(app.tabs.listTabs().find(({ id }) => id === tabId).key, 'conversation-list:gemini');
 });
@@ -90,7 +93,7 @@ test('limit cuts the list, and search covers the loaded titles', async (t) => {
   const app = await startApp(t, { html: () => `${ACCOUNT}${sidebar([...CHATS, long].map(linkRow).join(''), { box: '900/400' })}<main>${COMPOSER}</main>` });
   const cut = await app.list({ limit: 2 });
   assert.deepEqual([cut.structuredContent.conversations.length, cut.structuredContent.loadedCount, cut.structuredContent.hasMore], [2, 5, true]);
-  assert.match(cut.content[0].text, /^Gemini, account 0: 2 of 5 loaded chats\.\nThe sidebar loads in parts, so older chats can be missing\.\n1\. /);
+  assert.match(cut.content[0].text, /^Gemini, account 0: 2 of 5 loaded chats\.\nThe page was loaded .*\nThe sidebar loads in parts, so older chats can be missing\.\n1\. /);
   const found = await app.list({ search: 'GARDEN  plan' });
   assert.deepEqual(found.structuredContent.conversations.map((chat) => chat.position), [1, 3]);
   assert.match(found.content[0].text, /2 of 5 loaded titles match, 2 shown\. Only the loaded part of the sidebar was searched\./);
@@ -102,16 +105,14 @@ test('limit cuts the list, and search covers the loaded titles', async (t) => {
   assert.equal(title, `${'🍞'.repeat(199)}…`);
 });
 
-test('repeated calls keep one tab, and load an old list again', async (t) => {
+test('repeated calls keep one tab, load an old page again, and say how old the page is', async (t) => {
   const app = await startApp(t);
-  const now = Date.now;
-  let ahead = 0;
-  t.mock.method(Date, 'now', () => now() + ahead);
-  await app.list();
   await app.list();
   const [page] = app.geminiPages();
+  page.loadedAt = Date.now() - 15_000;
+  assert.match((await app.list()).content[0].text, /The page was loaded 1\d s ago\. A chat started elsewhere since then is missing\./);
   assert.deepEqual([app.geminiPages().length, page.navigations], [1, []]);
-  ahead = 21_000;
+  page.loadedAt = Date.now() - 21_000;
   await app.list();
   assert.deepEqual([app.geminiPages().length, page.navigations], [1, ['https://gemini.google.com/app']]);
   await app.tabs.closeTab((await app.list()).structuredContent.tabId);
@@ -119,21 +120,58 @@ test('repeated calls keep one tab, and load an old list again', async (t) => {
   assert.deepEqual(app.geminiPages().map(({ navigations }) => navigations.length), [1, 0]);
 });
 
-test('a list that was still loading is given one more call before the page is loaded again', async (t) => {
-  let isLoading = true;
-  const app = await startApp(t, { html: () => (isLoading ? `${ACCOUNT}<nav></nav><div role="progressbar"></div>` : LISTED).replace('<nav></nav>', '<nav><div role="progressbar"></div></nav>') });
-  const now = Date.now;
-  let ahead = 0;
-  t.mock.method(Date, 'now', () => now() + ahead);
-  const page = () => app.geminiPages()[0].navigations.length;
-  for (const loads of [0, 0, 1]) {
-    assert.equal((await app.list()).structuredContent.error, 'conversations_not_loaded');
-    assert.equal(page(), loads);
-    ahead += 30_000;
-  }
-  isLoading = false;
-  assert.equal((await app.list()).structuredContent.status, 'listed');
-  assert.equal(page(), 1);
+test('a tab in which a person signs in is left alone, and the reply says so', async (t) => {
+  let html = LISTED;
+  const app = await startApp(t, { html: () => html });
+  await app.list();
+  const [page] = app.geminiPages();
+  html = '<form><input type="password"></form>';
+  page.url = 'https://accounts.google.com/v3/signin/challenge/pwd';
+  page.loadedAt = Date.now() - 600_000;
+  const { content: [{ text }], structuredContent } = await app.list();
+  assert.deepEqual([structuredContent.error, page.navigations, app.geminiPages().length], ['conversations_signed_out', [], 1]);
+  assert.match(text, /sign in/);
+});
+
+test('a page that hangs ends the call, and the next caller is not refused for it', async (t) => {
+  const app = await startApp(t, { timings: { conversationListMs: 60, conversationReadMs: 20 } });
+  await app.list();
+  const [page] = app.geminiPages();
+  const read = page.evaluate;
+  page.evaluate = (js) => (page.navigations.length ? read(js) : new Promise(() => {}));
+  page.navigate = async () => { throw new Error('ERR_FAILED (-2)'); };
+  assert.equal((await app.list()).structuredContent.reason, 'page_did_not_open');
+  page.navigate = async (url) => { page.navigations.push(url); };
+  assert.equal((await app.list()).structuredContent.conversations.length, 4);
+});
+
+test('two calls at once share one tab, and the second is told to call again', async (t) => {
+  const app = await startApp(t);
+  await app.list();
+  const results = await Promise.all([app.list(), app.list()]);
+  assert.equal(app.geminiPages().length, 1);
+  const refused = results.filter(({ isError }) => isError);
+  assert.equal(refused.length, 1);
+  assert.match(refused[0].content[0].text, /^tab_busy: Another call is using this tab\. Call again in a few seconds\.$/);
+});
+
+test('a tab that cannot open for want of a network says so', async (t) => {
+  let error = 'ERR_INTERNET_DISCONNECTED (-106) loading \'https://gemini.google.com/\'';
+  const app = await startApp(t, { onOpen: () => { if (error) throw new Error(error); } });
+  const { content, structuredContent } = await app.list();
+  assert.deepEqual([structuredContent.error, structuredContent.reason], ['conversations_not_loaded', 'page_did_not_open']);
+  assert.match(content[0].text, /The network may be down/);
+  error = 'max_tabs_reached';
+  assert.match((await app.list()).content[0].text, /^max_tabs_reached/);
+  error = null;
+  assert.equal((await app.list()).structuredContent.conversations.length, 4);
+});
+
+test('a chat that the page gives no link for is named as the latest', async (t) => {
+  const row = '<gem-nav-list-item data-test-id="conversation"><span>New</span></gem-nav-list-item>';
+  const app = await startApp(t, { html: () => `${ACCOUNT}${sidebar(row + CHATS.slice(1).map(linkRow).join(''))}<main>${COMPOSER}</main>` });
+  const { content: [{ text }] } = await app.list();
+  assert.match(text, /Left out, because the page names no link for them: position 1\. The latest chat can be one of these\./);
 });
 
 test('no tab of another caller is read, moved or waited for', async (t) => {
@@ -142,7 +180,7 @@ test('no tab of another caller is read, moved or waited for', async (t) => {
   await app.openTab('someone');
   assert.ok(app.operations.reserve(`tab:${own}`, { id: 'a run', kind: 'query' }));
   const before = app.opened.map(({ page }) => page.evaluations.length);
-  assert.equal((await app.list()).structuredContent.status, 'listed');
+  assert.equal((await app.list()).structuredContent.conversations.length, 4);
   assert.deepEqual(app.opened.slice(0, 3).map(({ page }) => [page.evaluations.length, page.navigations.length]), before.map((count) => [count, 0]));
 });
 
@@ -190,10 +228,11 @@ test('a refusal says what to do, and a changed page also what it holds', async (
   assert.doesNotMatch(JSON.stringify([text, structuredContent]), /quilt|zebra|ledger|tarn/i);
 });
 
-test('a list without chats says so in words', async (t) => {
-  const app = await startApp(t, { html: () => `${ACCOUNT}${sidebar('')}<main>${COMPOSER}</main>` });
-  const { content, structuredContent } = await app.list();
-  assert.deepEqual([content[0].text, structuredContent.status], ['Gemini, account 0: the sidebar shows an empty list, so there are no chats.', 'no_chats']);
+test('an empty list is a refusal that does not say there are no chats', async (t) => {
+  const app = await startApp(t, { html: () => `${ACCOUNT}${OPEN_SWITCH}${sidebar('')}<main>${COMPOSER}</main>` });
+  const { isError, content: [{ text }] } = await app.list();
+  assert.equal(isError, true);
+  assert.match(text, /^conversations_none_shown: Gemini's list of chats is open, with nothing in it\. This does not mean that there are no chats\./);
 });
 
 test('an app that is older than the tool is named as the reason', async (t) => {

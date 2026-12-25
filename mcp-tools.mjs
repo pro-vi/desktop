@@ -1371,16 +1371,17 @@ const LIST_REFUSALS = Object.freeze({
   tab_busy: 'Another call is using this tab. Call again in a few seconds.'
 });
 
-function conversationListText({ accountIndex, status, conversations, loadedCount, matchCount, unreadablePositions, mayBeIncomplete }) {
-  const account = `Gemini, account ${accountIndex}: `;
-  if (status === 'no_chats') return `${account}the sidebar shows an empty list, so there are no chats.`;
+const ageText = (seconds) => (seconds < 120 ? `${seconds} s` : seconds < 7200 ? `${Math.round(seconds / 60)} min` : `${Math.round(seconds / 3600)} h`);
+
+function conversationListText({ accountIndex, conversations, loadedCount, matchCount, unreadablePositions, latestMayBeLeftOut, mayBeIncomplete, pageAgeSeconds }) {
   const pin = { true: '[pinned] ', false: '', null: '[pinned?] ' };
   return [
-    account + (matchCount === undefined
+    `Gemini${accountIndex === null ? '' : `, account ${accountIndex}`}: ` + (matchCount === undefined
       ? `${conversations.length} of ${loadedCount} loaded chats.`
       : `${matchCount} of ${loadedCount} loaded titles match, ${conversations.length} shown. Only the loaded part of the sidebar was searched.`),
+    `The page was loaded ${ageText(pageAgeSeconds)} ago. A chat started elsewhere since then is missing.`,
     mayBeIncomplete ? 'The sidebar loads in parts, so older chats can be missing.' : null,
-    unreadablePositions?.length ? `Left out, because the page names no link for them: position ${unreadablePositions.join(', ')}.` : null,
+    unreadablePositions.length ? `Left out, because the page names no link for them: position ${unreadablePositions.join(', ')}.${latestMayBeLeftOut ? ' The latest chat can be one of these.' : ''}` : null,
     conversations.some((chat) => chat.pinned === null) ? 'The page marks no chat as pinned, so [pinned?] is unknown.' : null,
     ...conversations.map((chat) => `${chat.position}. ${pin[chat.pinned]}${chat.title === null ? '(no title shown)' : JSON.stringify(chat.title)} ${chat.chatUrl}${chat.date ? ` ${chat.date}` : ''}`)
   ].filter(Boolean).join('\n');

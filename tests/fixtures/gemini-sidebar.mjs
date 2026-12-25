@@ -29,6 +29,9 @@ export const COMPOSER = '<div role="textbox" data-test-id="prompt-input" content
 export const ACCOUNT = '<a href="https://accounts.google.com/SignOutOptions?continue=x" aria-label="Google Account: Mira Tarn (mira@example.org)"><img src="x"></a>';
 export const SIGN_IN = '<a href="https://accounts.google.com/ServiceLogin?continue=x" aria-label="Anmelden">Anmelden</a>';
 
+// The switch of a sidebar that says it is open.
+export const OPEN_SWITCH = '<button aria-label="Close sidebar"></button>';
+
 const NAVIGATION = `<a href="/app" data-test-id="new-chat-button">New chat</a><a href="/search">Search chats</a><a href="/gems/view" data-test-id="gems-side-nav-entry-button">Gems</a>
 <a href="/gem/storyteller">Storyteller</a><a href="/app/download">Get the app</a><a href="/share/77aa88bb99cc00dd">Shared</a><a href="/u/1/settings/7766554433221100">Settings</a><a href="https://example.org/app/7766554433221100">Elsewhere</a>`;
 

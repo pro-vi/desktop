@@ -3,8 +3,12 @@ import { sanitizeBrowserText } from '../../privacy-projection.mjs';
 import { locationFromConversationUrl } from './location.mjs';
 
 // Reads the list of chats in Gemini's sidebar. It types nothing and opens no chat.
-// Its one click is on the sidebar's own switch, when a closed sidebar shows no chat,
-// and it puts the sidebar back.
+// Its one click is on the sidebar's own switch, when the page says that the sidebar is
+// closed and no chat can be read in it. It puts the sidebar back.
+//
+// What the page does not say is refused, never guessed: a wrong "latest chat" or a
+// wrong "no chats" costs the caller more than a refusal, and a refusal carries a
+// report that says what to add here.
 //
 // No one has recorded the signed-in sidebar for this reader. The forms it reads are
 // the ones in public code on 2026-12-24:
@@ -21,26 +25,55 @@ import { locationFromConversationUrl } from './location.mjs';
 
 const STEADY_READS = 3;
 
+// How old this tool's own page may be before it is loaded again. Google answers a quick
+// series of loads with a check that a person must pass (BLOCKED_URLS in adapter.mjs), and
+// a page that is still loading would never finish if each call began it anew.
+const FRESH_MS = 20_000;
+const LOADING_FRESH_MS = 120_000;
+
+// Refusals about a page that cannot be described, or that is not Gemini's.
+const NO_REPORT = ['page_did_not_open', 'page_unreadable', 'other_site', 'own_tab_moved'];
+
+const isStartPage = (url) => /^https:\/\/gemini\.google\.com(?:\/u\/\d+)?\/(?:app\/?)?(?:[?#]|$)/.test(String(url || ''));
+
 // Places whose links are not the sidebar's: messages, the composer and overlays.
 const MESSAGES = ['user-query', 'model-response', 'form', 'dialog', '[role="dialog"]', '[role="menu"]', '[role="textbox"]', '[contenteditable="true"]'];
 const NOT_SIDEBAR = [...MESSAGES, 'main', '[role="main"]'];
 
-// The structure report shows these as they are. In any other value, words that the
-// element also shows as text are left out, because a value can be made from a title.
+// The structure report prints only names from these lists. A page can build any other
+// name from a chat's title or from the person's name, so those are only counted.
 const KNOWN_TEST_IDS = [
-  'conversation', 'conversation-title', 'all-conversations', 'conversations-list', 'overflow-container',
-  'chats-expandable-section', 'notebooks-expandable-section', 'new-chat-button', 'side-nav-menu-button',
-  'side-nav-sparkle-button', 'actions-menu-button', 'show-more-button', 'load-more-button',
-  'gems-side-nav-entry-button', 'prompt-input', 'bard-mode-menu-button'
+  'conversation', 'conversation-title', 'conversation-list', 'conversation-item', 'conversation-link', 'conversations',
+  'all-conversations', 'conversations-list', 'overflow-container', 'recent-conversations', 'recent-chats', 'recents',
+  'pinned-conversations', 'pinned-chats', 'chat', 'chats', 'chat-item', 'chat-list', 'chat-history', 'history',
+  'history-item', 'history-list', 'chats-expandable-section', 'notebooks-expandable-section', 'gems-expandable-section',
+  'expandable-section', 'new-chat-button', 'side-nav', 'side-nav-content', 'side-nav-menu-button',
+  'side-nav-sparkle-button', 'side-nav-toggle', 'sidebar', 'sidebar-toggle', 'nav-list-item', 'actions-menu-button',
+  'show-more-button', 'show-less-button', 'load-more-button', 'see-all-button', 'view-all-button', 'pin-icon',
+  'pin-button', 'gems-side-nav-entry-button', 'search-button', 'settings-button', 'prompt-input',
+  'bard-mode-menu-button', 'empty-state', 'loading', 'skeleton'
+];
+const KNOWN_ATTRIBUTES = [
+  'id', 'class', 'style', 'href', 'target', 'rel', 'role', 'title', 'name', 'type', 'value', 'tabindex', 'dir', 'lang',
+  'hidden', 'disabled', 'inert', 'slot', 'part', 'src', 'alt', 'width', 'height', 'jslog', 'jsaction', 'jscontroller',
+  'jsname', 'jsdata', 'jsmodel', 'data-test-id', 'data-testid', 'data-conversation-id', 'data-chat-id', 'data-thread-id',
+  'data-item-id', 'data-node-id', 'data-id', 'data-key', 'data-ref', 'data-value', 'data-url', 'data-href', 'data-index',
+  'data-item-index', 'data-active', 'data-selected', 'data-state', 'data-ved', 'data-hveid', 'data-mat-icon-name',
+  'data-mat-icon-type', 'fonticon', 'storagekey', 'routerlink', 'routerlinkactive', 'ng-version', 'ng-reflect-router-link',
+  'mat-button', 'mat-icon-button', 'mat-list-item', 'mat-ripple-loader-class-name', 'mattooltip', 'aria-label',
+  'aria-labelledby', 'aria-describedby', 'aria-hidden', 'aria-expanded', 'aria-haspopup', 'aria-controls', 'aria-current',
+  'aria-selected', 'aria-busy', 'aria-disabled', 'aria-pressed', 'aria-level', 'aria-setsize', 'aria-posinset'
 ];
 const KNOWN_PATH_PARTS = [
   'app', 'u', 'gem', 'gems', 'share', 'sharing', 'settings', 'search', 'view', 'create', 'edit', 'library',
   'notebook', 'notebooks', 'mystuff', 'saved-info', 'scheduled', 'updates', 'apps', 'extensions', 'download'
 ];
 
-// Runs in the page. With `press`, clicks the sidebar's switch first: 'open' unless the
-// page says that the sidebar is open, 'back' in any case. With `report`, adds a
-// description of the page's structure that holds no text, address or whole attribute.
+// Runs in the page. `press: 'open'` clicks the sidebar's switch if the page says that
+// the sidebar is closed, and returns how the sidebar stood. `press: 'back'` clicks it
+// if the sidebar no longer stands as in `view`. Neither clicks after `before`: a page
+// that hung can run this long after its caller gave up. `report` adds a description of
+// the page's structure.
 export function readSidebar(a, h) {
   const each = (selectors, root = document) => Array.from(root.querySelectorAll(selectors.join(', ')));
   const attr = (node, name) => String(node.getAttribute(name) || '');
@@ -57,11 +90,11 @@ export function readSidebar(a, h) {
   const distinct = (values) => [...new Set(values)];
   const oneLine = (value) => String(value || '').replace(/[\s\u0000-\u001f\u007f]+/g, ' ').trim();
 
-  // A digit and eight characters keep words such as /app/download out. The caller
-  // checks the pattern of location.mjs on top.
+  // Gemini's ids are 16 hexadecimal digits. The pattern in location.mjs allows more, and
+  // words such as /app/gemini-3-launch fit that.
   const chatId = (value) => {
     const id = String(value || '').replace(/^c_/, '');
-    return /^(?=.*\d)[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/.test(id) ? id : null;
+    return /^[0-9a-f]{12,64}$/.test(id) ? id : null;
   };
   const sameSite = (node) => {
     try {
@@ -99,30 +132,26 @@ export function readSidebar(a, h) {
   };
 
   const isRowHost = (node) => h.matchesAny(node, a.chatRow);
-  const rowNodes = () => {
-    const out = [];
-    for (const node of each([...a.chatRow, 'a[href]'])) {
-      if (below(node, a.messages)) continue;
-      if (isRowHost(node)) {
-        // Of rows inside one another, the innermost is the chat.
-        if (!Array.from(node.querySelectorAll('*')).some(isRowHost)) out.push(node);
-      } else if (chatLink(node) && inSidebar(node) && !below(node, a.chatRow)) {
-        out.push(node);
-      }
-    }
-    return out;
-  };
+  const rowNodes = () => each([...a.chatRow, 'a[href]']).filter((node) => {
+    if (!inSidebar(node) || below(node, a.messages)) return false;
+    // One element for each chat: the innermost host, or the link when it is around the
+    // host or stands alone.
+    if (isRowHost(node)) return !chain(node).slice(1).some(chatLink) && !Array.from(node.querySelectorAll('*')).some(isRowHost);
+    return !!chatLink(node) && !below(node, a.chatRow);
+  });
 
-  const markedPinned = (row, parts) => {
-    const namesPin = (node) => ['data-test-id', 'storagekey', 'class'].some((name) => /(?:^|[\s_-])pinned(?:$|[\s_-])/i.test(attr(node, name)));
+  const markedPinned = (row, parts, isShown) => {
+    const namesPin = (node) => ['data-test-id', 'storagekey', 'class'].some((name) => /(?<!(?:^|[\s_-])(?:non?|not|un)[_-])(?<=^|[\s_-])pinned(?=$|[\s_-])/i.test(attr(node, name)));
     const around = chain(row);
     const end = around.findIndex((node) => h.matchesAny(node, a.sidebar));
     if (around.slice(0, end < 0 ? 1 : end).some(namesPin)) return true;
     return parts.some((node) => {
       if (node === row) return false;
-      const steps = chain(node);
-      // A button that pins a chat carries the same icon as a pinned chat.
-      if (steps.slice(0, steps.indexOf(row)).some(isButton)) return false;
+      const steps = chain(node).slice(0, chain(node).indexOf(row));
+      // A button that pins a chat carries the same icon as a pinned chat, and a row can
+      // hold the icon out of sight. In a closed sidebar no icon is in sight.
+      if (steps.some((step) => isButton(step) || step.hasAttribute('hidden') || window.getComputedStyle(step).display === 'none')) return false;
+      if (isShown && !h.visible(node)) return false;
       const icon = attr(node, 'fonticon') || attr(node, 'data-mat-icon-name') || (isIcon(node) ? oneLine(node.textContent) : '');
       return namesPin(node) || /^(?:push_pin|keep)(?:_fill(?:ed)?)?$/.test(icon);
     });
@@ -142,58 +171,65 @@ export function readSidebar(a, h) {
     const titled = parts.filter((node) => h.matchesAny(node, a.chatTitle)).map(wordsOf).find(Boolean);
     const labelled = parts.filter((node) => node === row || node.hasAttribute('href'))
       .map((node) => oneLine(attr(node, 'aria-label') || attr(node, 'title'))).find(Boolean);
+    const isShown = parts.some(h.visible) && !h.isOccluded(row);
     const time = parts.find((node) => /^time$/i.test(node.tagName) && Number.isFinite(Date.parse(attr(node, 'datetime'))));
     return {
       id: agreed ? ids[0] : null,
       slot: agreed ? links[0]?.slot ?? null : null,
       title: (titled || wordsOf(row) || labelled || '').slice(0, 4000) || null,
-      pinned: markedPinned(row, parts),
+      pinned: markedPinned(row, parts, isShown),
       date: time ? new Date(attr(time, 'datetime')).toISOString() : null,
-      shown: h.visible(row)
+      shown: isShown
     };
   };
 
-  const toggles = () => distinct(each(a.sidebarToggle)
+  const switches = () => distinct(each(a.sidebarToggle)
     .filter((node) => !below(node, a.messages))
     .map((node) => (/^button$/i.test(node.tagName) ? node : node.querySelector('button')))
     .filter((node) => node && h.visible(node)));
-  const sidebarState = (toggle) => {
-    const expanded = toggle && attr(toggle, 'aria-expanded');
-    if (expanded === 'true' || /^close /i.test(attr(toggle || document.body, 'aria-label')) || each(['.side-nav-open']).length) return 'open';
-    if (expanded === 'false' || /^open /i.test(attr(toggle || document.body, 'aria-label'))) return 'closed';
-    return 'unknown';
+  const saysOpen = (node) => attr(node, 'aria-expanded') === 'true' || /^close /i.test(attr(node, 'aria-label'));
+  const saysClosed = (node) => attr(node, 'aria-expanded') === 'false' || /^open /i.test(attr(node, 'aria-label'));
+  const sidebarState = () => {
+    const isOpen = switches().some(saysOpen) || each(['.side-nav-open']).length > 0;
+    const isClosed = switches().some(saysClosed);
+    return isOpen === isClosed ? 'unknown' : isOpen ? 'open' : 'closed';
   };
 
-  let pressed = false;
-  if (a.press) {
-    const toggle = toggles()[0];
-    if (toggle && (a.press === 'back' || sidebarState(toggle) !== 'open')) {
-      toggle.click();
-      pressed = true;
-    }
-    return { pressed };
-  }
-
   const nodes = rowNodes();
-  const rows = nodes.filter((node) => !node.hasAttribute('hidden') && attr(node, 'aria-hidden') !== 'true').map(readRow);
+  const rows = nodes.map(readRow);
   const regions = each(a.sidebar).filter((node) => !below(node, a.messages));
   const shownRegions = regions.filter(h.visible);
-  const lists = each(a.chatList).filter((node) => !below(node, a.messages));
+  const view = JSON.stringify([
+    sidebarState(),
+    switches().map((node) => [attr(node, 'aria-expanded'), attr(node, 'aria-label')]),
+    rows.some((row) => row.shown),
+    regions.map((node) => (h.visible(node) ? Math.round(node.getBoundingClientRect().width) : 0))
+  ]);
+
+  if (a.press) {
+    const isDue = Date.now() < a.before && (a.press === 'back' ? view !== a.view : sidebarState() === 'closed');
+    const target = isDue && (switches().find(a.press === 'back' ? saysOpen : saysClosed) || switches()[0]);
+    if (target) target.click();
+    return { pressed: !!target, view };
+  }
+
+  const lists = each(a.chatList).filter((node) => inSidebar(node) && !below(node, a.messages));
   // A closed menu is no folded section.
   const foldedIn = (roots) => roots.flatMap((root) => each(['[aria-expanded="false"]'], root))
     .filter((node) => !node.hasAttribute('aria-haspopup') && !opensMenu(node)).length;
-  const toggle = toggles()[0] || null;
 
-  // Whether the rows stand in a box that scrolls. Null when no such box is found.
+  // Whether the rows stand in a box that scrolls. Null when no such box is on show.
   const scrolls = (() => {
-    const boxes = chain(nodes.at(-1)?.parentElement).filter((node) => /auto|scroll/.test(String(window.getComputedStyle(node).overflowY || '')));
+    const boxes = chain(nodes.at(-1)?.parentElement).filter((node) => node.clientHeight > 0 && /auto|scroll/.test(String(window.getComputedStyle(node).overflowY || '')));
     return boxes.length ? boxes.some((box) => box.scrollHeight > box.clientHeight + 1) : null;
   })();
-  const isMore = (node) => h.matchesAny(node, a.chatListMore);
-  const itemsIn = (list) => each(['a[href]', 'button', 'li', '[role="button"]', '[role="link"]', '[role="listitem"]', '[jslog]', '[data-test-id]'], list)
-    .filter((node) => !node.hasAttribute('aria-expanded') && !isMore(node));
+  // Nothing at all, not even a word or an unknown element, stands in any list.
+  const holdsNothing = (list) => !oneLine(list.textContent) && each(['*'], list).every((node) => lists.some((other) => node.contains(other)));
   const state = {
     onSite: location.hostname === a.host,
+    isErrorPage: location.protocol === 'chrome-error:',
+    page: /^(?:\/u\/\d+)?\/(?:app\/?)?$/.test(location.pathname) ? 'start' : /^(?:\/u\/\d+)?\/(?:app|gem\/[^/]+)\/[^/]+/.test(location.pathname) ? 'chat' : 'other',
+    ageMs: Math.max(0, Math.round(Date.now() - performance.timeOrigin)),
     slot: /^\/u\/(\d+)(?:\/|$)/.exec(location.pathname)?.[1] ?? null,
     readyState: String(document.readyState || ''),
     composer: !!h.first(a.composer),
@@ -205,11 +241,10 @@ export function readSidebar(a, h) {
     more: each(a.chatListMore).some(h.visible),
     folded: foldedIn(lists) > 0,
     scrolls,
-    listIsEmpty: lists.length > 0 && lists.every((list) => !itemsIn(list).length) && lists.some((list) => chain(list).some((node) => h.matchesAny(node, a.sidebar) && h.visible(node))),
-    sidebar: sidebarState(toggle),
-    hasToggle: !!toggle,
-    // Compared before and after the click, to know whether it changed anything.
-    view: JSON.stringify([rows.some((row) => row.shown), toggle && attr(toggle, 'aria-expanded'), toggle && attr(toggle, 'aria-label'), each(['.side-nav-open']).length, shownRegions.length])
+    listIsEmpty: lists.length > 0 && lists.every(holdsNothing) && lists.some((list) => chain(list).some((node) => h.matchesAny(node, a.sidebar) && h.visible(node))),
+    sidebar: sidebarState(),
+    // How the sidebar stands. Compared before and after the click.
+    view
   };
   if (!a.report) return state;
 
@@ -220,18 +255,12 @@ export function readSidebar(a, h) {
     return [...counts].sort((x, y) => y[1] - x[1]).slice(0, max).map(([value, count]) => `${value} x${count}`);
   };
   const tagOf = (node) => (/^[a-z][a-z0-9-]{0,40}$/i.test(node.tagName) ? node.tagName.toLowerCase() : '<other>');
-  const looksLikeId = (word) => /\d.*\d.*\d.*\d/.test(word) || (word.length >= 8 && /\d/.test(word));
   const testIdOf = (node) => {
     const value = attr(node, 'data-test-id');
-    if (!value || a.knownTestIds.includes(value)) return value;
-    if (!/^[a-z0-9_:. -]{1,80}$/i.test(value)) return '<other>';
-    const shown = new Set(oneLine([node.textContent, attr(node, 'aria-label'), attr(node, 'title')].join(' ')).toLowerCase().split(/[^\p{L}\p{N}]+/u));
-    return value.split(/([-_:. ]+)/).map((word) => (looksLikeId(word) ? ID_WORD : shown.has(word.toLowerCase()) && /\w/.test(word) ? '<text>' : word)).join('');
+    return !value || a.knownTestIds.includes(value) ? value : '<other>';
   };
-  const attributeNames = (node) => node.getAttributeNames().map((name) => {
-    const plain = name.replace(/^_ng(host|content)-.*$/, '_ng$1');
-    return /^[a-z_:@*([.#][\w:.()[\]-]{0,40}$/i.test(plain) && !looksLikeId(plain) ? plain : '<other>';
-  });
+  const attributeNames = (node) => node.getAttributeNames().map((name) => (
+    a.knownAttributes.includes(name) ? name : /^_ng(?:host|content)(?=-)/.exec(name)?.[0] ?? '<other>'));
   const linkShape = (node) => {
     if (!node.hasAttribute('href')) return null;
     const url = sameSite(node);
@@ -241,7 +270,7 @@ export function readSidebar(a, h) {
   };
   // Which attributes hold something shaped like a chat id, and in which form.
   const idsIn = (node) => attributeNames(node).map((name, index) => {
-    if (name === 'href' || name === '<other>') return null;
+    if (name === 'href') return null;
     const value = attr(node, node.getAttributeNames()[index]);
     return /(?:^|[^A-Za-z0-9])c_[0-9a-f]{12,}/i.test(value) ? `${name}=c_<id>` : /(?:^|[^A-Za-z0-9])[0-9a-f]{16}(?:$|[^A-Za-z0-9])/i.test(value) ? `${name}=<id>` : null;
   });
@@ -257,12 +286,12 @@ export function readSidebar(a, h) {
   return {
     ...state,
     structure: {
-      page: /^(?:\/u\/\d+)?\/app\/?$/.test(location.pathname) ? 'start' : /^(?:\/u\/\d+)?\/(?:app|gem\/[^/]+)\/[^/]+/.test(location.pathname) ? 'chat' : 'other',
+      page: state.page,
       framework: each(['[ng-version]']).length ? 'angular' : all.some((node) => Object.keys(node).some((name) => name.startsWith('__react'))) ? 'react' : null,
       readyState: state.readyState,
       composer: state.composer,
       sidebar: state.sidebar,
-      sidebarSwitch: state.hasToggle,
+      sidebarSwitches: switches().length,
       navigationRegions: regions.length,
       navigationRegionsShown: shownRegions.length,
       chatLists: lists.length,
@@ -271,6 +300,7 @@ export function readSidebar(a, h) {
       rowsShown: rows.filter((row) => row.shown).length,
       rowsWithTitle: rows.filter((row) => row.title).length,
       rowsWithId: rows.filter((row) => row.id).length,
+      rowsOutsideNavigation: each(a.chatRow).filter((node) => !inSidebar(node)).length,
       chatLinksInNavigation: linksAnywhere.filter(inSidebar).length,
       chatLinksElsewhere: linksAnywhere.filter((node) => !inSidebar(node)).length,
       shadowRoots: all.filter((node) => node.shadowRoot).length,
@@ -310,16 +340,19 @@ function chatUrlOf(row, pageSlot) {
 // The chats in the page's order. A row that shows a chat but names none keeps its
 // place, so that the rows after it are not taken for the first.
 export function chatsFrom(state) {
-  const rows = state.rows.map((row) => ({ ...row, chatUrl: row.id ? chatUrlOf(row, state.slot) : null }));
-  const shownIds = new Set(rows.filter((row) => row.shown && row.chatUrl).map((row) => row.chatUrl));
+  const all = state.rows.map((row) => ({ ...row, chatUrl: row.id ? chatUrlOf(row, state.slot) : null }));
+  const shown = all.filter((row) => row.shown);
+  // A page can keep an older copy of the list out of sight.
+  let rows = shown.length ? shown : all;
+  const named = rows.map((row) => row.chatUrl).filter(Boolean);
+  // With no row on show and a chat named twice, nothing says which copy is current.
+  if (!shown.length && new Set(named).size < named.length) rows = [];
   const lastNamed = rows.findLastIndex((row) => row.chatUrl);
   const seen = new Set();
   const placed = rows.filter((row, index) => {
-    // An unnamed row that is hidden, or empty after the last named one, is a place
-    // the page has not filled.
-    if (!row.chatUrl) return row.shown && (row.title !== null || index < lastNamed);
-    // A second copy of the list can stand hidden beside the one on show.
-    if (seen.has(row.chatUrl) || (!row.shown && shownIds.has(row.chatUrl))) return false;
+    // An empty row after the last named one is a place the page has not filled.
+    if (!row.chatUrl) return row.title !== null || index < lastNamed;
+    if (seen.has(row.chatUrl)) return false;
     seen.add(row.chatUrl);
     return true;
   });
@@ -338,7 +371,29 @@ export function chatsFrom(state) {
       ...(row.date ? { date: row.date } : {})
     });
   });
-  return { conversations, unreadablePositions, unfilled: rows.some((row) => !row.chatUrl && row.title === null) };
+  const accounts = [...new Set(placed.filter((row) => row.chatUrl).map((row) => Number(row.slot ?? state.slot ?? 0)))];
+  const latest = placed.find((row) => !row.pinned);
+  return {
+    conversations,
+    unreadablePositions,
+    latestMayBeLeftOut: !!latest && !latest.chatUrl,
+    accountIndex: accounts.length === 1 ? accounts[0] : null,
+    unfilled: rows.some((row) => !row.chatUrl && row.title === null),
+    leftHidden: rows.length < all.length
+  };
+}
+
+// What the work gives within `ms`: undefined when it gives nothing in that time, null
+// when it fails. A page that is still loading can refuse a script, and a page that
+// hangs never answers one.
+async function within(ms, work) {
+  let timer = null;
+  const givenUp = new Promise((resolve) => { timer = setTimeout(resolve, ms, undefined); });
+  try {
+    return await Promise.race([Promise.resolve().then(work).then((value) => value ?? null, () => null), givenUp]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export function createGeminiConversations({ selectors, startUrl }) {
@@ -348,28 +403,48 @@ export function createGeminiConversations({ selectors, startUrl }) {
     messages: [...MESSAGES, ...selectors.userTurn, ...selectors.assistantTurn],
     notSidebar: [...NOT_SIDEBAR, ...selectors.userTurn, ...selectors.assistantTurn],
     knownTestIds: KNOWN_TEST_IDS,
+    knownAttributes: KNOWN_ATTRIBUTES,
     knownPathParts: KNOWN_PATH_PARTS
   });
 
-  // `reload` opens Gemini's start page first, for a tab that may show an old list.
-  async function list(ctx, { reload = false } = {}) {
-    const waitMs = ctx.timings.conversationListMs;
-    const deadline = Date.now() + waitMs;
-    // A page that is still loading can refuse a script.
-    const tryRead = (extra = {}) => ctx.evalScript(readSidebar, { ...args, ...extra }).catch(() => null);
+  // `ownTab` says that the tab is this tool's own, so an old page may be loaded again.
+  // A tab that the caller names is read as it stands.
+  async function list(ctx, { ownTab = false } = {}) {
+    const { conversationListMs: waitMs, conversationReadMs: readMs, pollMs } = ctx.timings;
+    const tryRead = (extra = {}) => within(readMs, () => ctx.evalScript(readSidebar, { ...args, ...extra }));
+    const press = (which, view = null) => tryRead({ press: which, view, before: Date.now() + readMs });
+    const challengeKind = async () => {
+      const found = await within(readMs, () => ctx.core.detectChallenge());
+      return found?.kind === 'login' && found.indicators?.authInput ? 'password' : found?.kind ?? null;
+    };
     const refuse = async (code, data = {}) => {
-      const structure = code === 'conversations_not_loaded' || code === 'conversations_page_changed' ? (await tryRead({ report: true }))?.structure : null;
+      const isGemini = code !== 'conversations_signed_out' && code !== 'conversations_page_blocked' && !NO_REPORT.includes(data.reason);
+      const structure = isGemini ? (await tryRead({ report: true }))?.structure : null;
       throw conversationListError(code, { vendorId: 'gemini', tabId: ctx.tabId, ...data, ...(structure ? { structure } : {}) });
     };
 
-    if (reload) {
+    // The page to load again, or null to read the one that is open. Only a page that
+    // nobody can be busy with is replaced: Gemini's start page without a question to a
+    // person on it, or the browser's page for a failed load.
+    const pageToLoad = async () => {
+      const state = await tryRead();
+      if (!state) return isStartPage(await within(readMs, () => ctx.core.getUrl())) ? startUrl : null;
+      if (state.isErrorPage) return startUrl;
+      const isLoading = state.loading || state.readyState !== 'complete';
+      if (!state.onSite || state.page !== 'start' || state.ageMs <= (isLoading ? LOADING_FRESH_MS : FRESH_MS)) return null;
+      if (['captcha', 'ui', 'password'].includes(await challengeKind())) return null;
+      return state.slot === null ? startUrl : `https://${args.host}/u/${state.slot}/app`;
+    };
+    const url = ownTab ? await pageToLoad() : null;
+    if (url) {
       try {
-        await ctx.core.navigate(startUrl);
+        await ctx.core.navigate(url);
       } catch {
         await refuse('conversations_not_loaded', { reason: 'page_did_not_open' });
       }
     }
 
+    let deadline = Date.now() + waitMs;
     let state = null;
     let viewBefore = null;
     let previous = null;
@@ -378,73 +453,71 @@ export function createGeminiConversations({ selectors, startUrl }) {
     // Counted from the start and again from the click, so that a machine too slow for
     // the time limit still gives the page a fair look.
     let reads = 0;
+    let unanswered = 0;
     try {
       for (;;) {
         ctx.assertAttemptActive();
         state = await tryRead();
         reads += 1;
+        unanswered = state === undefined ? unanswered + 1 : 0;
         const chats = state?.onSite ? chatsFrom(state) : null;
         const reading = JSON.stringify([state?.sidebar, state?.loading, state?.rows]);
         steady = state && reading === previous ? steady + 1 : 1;
         previous = reading;
-        const late = Date.now() >= deadline && reads >= 2 * STEADY_READS;
-        if (chats?.conversations.length) {
-          const { conversations } = chats;
-          // Pinned chats can show before the others do.
-          const isWhole = !state.loading && !chats.unreadablePositions.length &&
-            conversations.some((chat) => chat.title) && conversations.some((chat) => chat.pinned !== true);
-          if (late || (isWhole && steady >= STEADY_READS)) return listed(state, chats);
-        } else {
-          const challenge = await ctx.core.detectChallenge().catch(() => null);
-          if (challenge?.kind === 'captcha' || challenge?.kind === 'ui') await refuse('conversations_page_blocked', { kind: challenge.kind });
-          login = challenge?.kind === 'login' || state?.signInLink ? login + 1 : 0;
+        const hasChats = !!chats?.conversations.length;
+        if (state && !hasChats) {
+          const kind = await challengeKind();
+          if (kind === 'captcha' || kind === 'ui') await refuse('conversations_page_blocked', { kind });
+          // A signed-in page can offer to sign in to one more account.
+          login = !state.signedIn && (kind === 'login' || kind === 'password' || state.signInLink) ? login + 1 : 0;
           if (login >= STEADY_READS) await refuse('conversations_signed_out');
-          if (late) return await settleWithoutRows({ state, chats, refuse, waitMs });
         }
-        const showsTitles = chats?.conversations.some((chat) => chat.title);
-        // In a language other than English the page may not say that its sidebar is
-        // open, and this click would close it. So it comes later there.
-        const isDue = state?.sidebar === 'closed' || Date.now() >= deadline - waitMs / 2;
-        if (!showsTitles && viewBefore === null && isDue && steady >= STEADY_READS && state.onSite && state.hasToggle && state.readyState === 'complete' && !login) {
+
+        const mayOpen = viewBefore === null && !chats?.conversations.some((chat) => chat.title) &&
+          !!state?.onSite && state.sidebar === 'closed' && state.readyState === 'complete' && !login;
+        if (mayOpen && steady >= STEADY_READS) {
           viewBefore = state.view;
+          if ((await press('open'))?.pressed === false) viewBefore = '';
+          deadline = Math.max(deadline, Date.now() + waitMs / 3);
           reads = 0;
-          if ((await tryRead({ press: 'open' }))?.pressed === false) viewBefore = '';
+          steady = 0;
+          continue;
         }
-        await ctx.sleep(ctx.timings.pollMs);
+
+        const isLate = Date.now() >= deadline && (reads >= 2 * STEADY_READS || unanswered >= 2);
+        // Pinned chats can show before the others do.
+        const isWhole = hasChats && !state.loading && !chats.unreadablePositions.length &&
+          chats.conversations.some((chat) => chat.title) && chats.conversations.some((chat) => chat.pinned !== true);
+        if (hasChats && (isLate || (isWhole && steady >= STEADY_READS))) return listed(state, chats);
+        if (isLate) await refuseWithoutRows({ state, chats, refuse, waitMs, ownTab });
+        await ctx.sleep(pollMs);
       }
     } finally {
-      // Only what this call opened is closed again.
-      if (viewBefore) {
-        const now = await tryRead();
-        if (now?.onSite && now.view !== viewBefore) await tryRead({ press: 'back' });
-      }
+      // The page itself compares how the sidebar stands, so nothing can come between.
+      if (viewBefore) for (let tries = 0; tries < 3 && !(await press('back', viewBefore)); tries += 1);
     }
   }
 
-  function listed(state, { conversations, unreadablePositions, unfilled }) {
+  function listed(state, { unfilled, leftHidden, ...chats }) {
     return {
-      status: 'listed',
-      accountIndex: Number(state.slot ?? 0),
-      conversations,
-      unreadablePositions,
-      mayBeIncomplete: state.scrolls !== false || state.more || state.loading || state.folded || unfilled ||
-        !conversations.some((chat) => chat.pinned !== true)
+      ...chats,
+      pageAgeSeconds: Math.round(state.ageMs / 1000),
+      mayBeIncomplete: state.scrolls !== false || state.more || state.loading || state.folded || unfilled || leftHidden ||
+        !chats.conversations.some((chat) => chat.pinned !== true)
     };
   }
 
-  // No chat could be read in the time given. An empty list counts as "no chats" only
-  // when a signed-in page shows the list and nothing in it.
-  async function settleWithoutRows({ state, chats, refuse, waitMs }) {
+  // No chat could be read in the time given.
+  async function refuseWithoutRows({ state, chats, refuse, waitMs, ownTab }) {
     const waited = { waitedMs: waitMs };
     if (!state) return await refuse('conversations_not_loaded', { reason: 'page_unreadable', ...waited });
-    if (!state.onSite) return await refuse('conversations_not_loaded', { reason: 'other_site', ...waited });
+    if (state.isErrorPage) return await refuse('conversations_not_loaded', { reason: 'page_did_not_open' });
+    if (!state.onSite) return await refuse('conversations_not_loaded', { reason: ownTab ? 'own_tab_moved' : 'other_site' });
     if (state.readyState !== 'complete' || state.loading) return await refuse('conversations_not_loaded', { reason: 'still_loading', ...waited });
     if (chats.unreadablePositions.length) return await refuse('conversations_page_changed', { reason: 'rows_without_links' });
-    if (chats.unfilled) return await refuse('conversations_not_loaded', { reason: 'rows_empty', ...waited });
-    if (state.listIsEmpty && state.signedIn && state.sidebar !== 'closed' && !state.folded && !state.more) {
-      return { status: 'no_chats', accountIndex: Number(state.slot ?? 0), conversations: [], unreadablePositions: [], mayBeIncomplete: false };
-    }
     if (state.sidebar === 'closed') return await refuse('conversations_page_changed', { reason: 'sidebar_closed' });
+    if (chats.unfilled) return await refuse('conversations_not_loaded', { reason: 'rows_empty', ...waited });
+    if (state.listIsEmpty && state.signedIn && state.sidebar === 'open' && !state.folded && !state.more) return await refuse('conversations_none_shown');
     return await refuse('conversations_page_changed', { reason: 'no_rows_found' });
   }
 

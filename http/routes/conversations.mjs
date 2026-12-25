@@ -197,14 +197,10 @@ export function createConversationRoutes({
   persistKeyLocation, scopesForListedTab, requestOperationScopes, reserveOperationScopes,
   releaseOperationScopes, assertTabNotBusy, localArtifactIndex = null
 }) {
-  // The list of chats is read in a tab of its own, so that it takes no tab from a run
-  // and shows the account's list as it is now. One key keeps repeated calls in one
-  // window, and the app closes it when it has been idle. The page is loaded again
-  // when the last load is older than this: Google answers a quick series of loads
-  // with a check that a person must pass (BLOCKED_URLS, providers/gemini/adapter.mjs).
+  // The list of chats is read in a tab of its own, so that it takes no tab from a run.
+  // One key keeps repeated calls in one window, and the app closes it when it has been
+  // idle. The adapter loads its page again when it is old.
   const LIST_KEY = 'conversation-list:gemini';
-  const LIST_FRESH_MS = 20_000;
-  let listTab = { tabId: null, loadedAt: 0, unfinished: false };
 
   return {
     'POST /navigate': async ({ req, res, url, governor }) => {
@@ -347,25 +343,14 @@ export function createConversationRoutes({
       const heldScopes = new Set();
       reserveOperationScopes({ heldScopes, scopes: initialScopes, operation: op });
       try {
-        const tabId = namedTab?.id || await resolveTab({ tabs, defaultTabId, body: target, url, showTabsByDefault: governor.showTabsByDefault, createIfMissing: true, vendors });
+        const tabId = namedTab?.id || await resolveTab({ tabs, defaultTabId, body: target, url, showTabsByDefault: governor.showTabsByDefault, createIfMissing: true, vendors })
+          .catch((error) => {
+            // The browser's own words for a load that failed, such as ERR_INTERNET_DISCONNECTED (-106).
+            throw /^ERR_[A-Z_]+ \(-\d+\)/.test(error?.message || '') ? conversationListError('conversations_not_loaded', { vendorId, reason: 'page_did_not_open' }) : error;
+          });
         assertTabNotBusy(tabId);
         reserveOperationScopes({ heldScopes, scopes: scopesForListedTab(tabId), operation: op, tabId });
-        let reload = false;
-        if (!isNamed) {
-          const isOpen = listTab.tabId === tabId;
-          // A list that was still loading when the last call gave up gets that time.
-          reload = isOpen && !listTab.unfinished && Date.now() - listTab.loadedAt > LIST_FRESH_MS;
-          if (!isOpen || reload) listTab = { tabId, loadedAt: Date.now(), unfinished: false };
-        }
-        const controller = tabs.getControllerById(tabId);
-        let list;
-        try {
-          list = await controller.listConversations({ reload });
-          if (!isNamed) listTab.unfinished = false;
-        } catch (error) {
-          if (!isNamed) listTab.unfinished = error?.code === 'conversations_not_loaded' && !listTab.unfinished;
-          throw error;
-        }
+        const list = await tabs.getControllerById(tabId).listConversations({ ownTab: !isNamed });
         const { conversations: loaded, ...facts } = list;
         const wanted = search && searchable(search);
         const matching = wanted ? loaded.filter((chat) => searchable(chat.title).includes(wanted)) : loaded;
