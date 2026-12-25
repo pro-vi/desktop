@@ -207,7 +207,7 @@ const SAFE_ERROR_DATA_KEYS = Object.freeze([
   'missing', 'extra', 'unexpected', 'draftAttachments', 'pendingText',
   'detail', 'notice', 'preview', 'answerText', 'imagesShown', 'savedImages', 'recoveredBy',
   'sendDebug', 'state', 'lastState', 'trigger', 'attempts',
-  'outputManifest', 'exportState', 'responseDebug', 'recovery'
+  'outputManifest', 'exportState', 'responseDebug', 'recovery', 'structure'
 ]);
 
 const SENSITIVE_NESTED_ERROR_KEYS = new Set([

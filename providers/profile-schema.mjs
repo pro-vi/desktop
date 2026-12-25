@@ -1,12 +1,13 @@
 // Page-element profile schema for declarative provider adapters:
 // capabilities -> anchors -> branches, plus each branch's source provenance
-// (live-page, share-page, or guess).
+// (live-page, share-page, public-code, or guess).
 
 export const PROVIDER_PROFILE_SCHEMA_VERSION = 1;
 
 // Where a branch's selector came from, so a reader can tell a selector seen on
-// the signed-in page from one read off a public share page or written blind.
-export const PROVIDER_BRANCH_SOURCES = Object.freeze(['live-page', 'share-page', 'guess']);
+// the signed-in page from one read off a public share page, taken from other
+// people's public code for the site, or written blind.
+export const PROVIDER_BRANCH_SOURCES = Object.freeze(['live-page', 'share-page', 'public-code', 'guess']);
 
 // Anchors the core cannot run a query without. Completion needs both a stop
 // control to watch and an idle signal to see. Every other anchor the core

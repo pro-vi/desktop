@@ -7,6 +7,7 @@ const CORE_TOOLS = [
   'agentify_dot_wait',
   'agentify_research',
   'agentify_read_page',
+  'agentify_list_conversations',
   'agentify_read_conversation',
   'agentify_download_conversation_artifacts',
   'agentify_status',
@@ -35,6 +36,7 @@ export const MCP_TOOL_PROFILES = Object.freeze({
   ]),
   browser: Object.freeze([
     'agentify_read_page',
+    'agentify_list_conversations',
     'agentify_read_conversation',
     'agentify_navigate',
     'agentify_ensure_ready',

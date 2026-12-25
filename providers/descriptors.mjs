@@ -16,7 +16,8 @@ export const PROVIDER_DESCRIPTORS = Object.freeze({
     location: chatgptLocation,
     generatesImages: true,
     savesRunImagesInline: false,
-    supportsLatestImageDownload: true
+    supportsLatestImageDownload: true,
+    listsConversations: false
   }),
   gemini: Object.freeze({
     id: 'gemini',
@@ -26,7 +27,8 @@ export const PROVIDER_DESCRIPTORS = Object.freeze({
     location: geminiLocation,
     generatesImages: true,
     savesRunImagesInline: true,
-    supportsLatestImageDownload: false
+    supportsLatestImageDownload: false,
+    listsConversations: true
   }),
   kimi: Object.freeze({
     id: 'kimi',
@@ -36,7 +38,8 @@ export const PROVIDER_DESCRIPTORS = Object.freeze({
     location: kimiLocation,
     generatesImages: false,
     savesRunImagesInline: false,
-    supportsLatestImageDownload: false
+    supportsLatestImageDownload: false,
+    listsConversations: false
   })
 });
 

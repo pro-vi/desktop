@@ -16,11 +16,31 @@ import {
   parseWindowAddress,
   positiveIntOr,
   requestSourceForBody,
-  resolveOptionalProfileScope
+  requestKey,
+  resolveOptionalProfileScope,
+  trimOrNull
 } from '../request-fields.mjs';
 import { assertServedLocation, scopedConversationKeyFromUrl } from '../conversation-locations.mjs';
-import { getTabMeta, resolveBodyWithChatUrlVendor, resolveTab, runExclusive } from '../tab-targets.mjs';
+import {
+  assertTabHasKey,
+  getTabMeta,
+  resolveBodyWithChatUrlVendor,
+  resolveTab,
+  resolveVendor,
+  runExclusive
+} from '../tab-targets.mjs';
+import { conversationListError } from '../../provider-errors.mjs';
+import { PROVIDER_DESCRIPTORS } from '../../providers/descriptors.mjs';
 import { parseBody, sendJson } from '../router.mjs';
+
+const MAX_TITLE_CHARS = 200;
+
+function cutTitle(title) {
+  const letters = Array.from(title || '');
+  return letters.length > MAX_TITLE_CHARS ? `${letters.slice(0, MAX_TITLE_CHARS - 1).join('').trimEnd()}…` : title;
+}
+
+const searchable = (text) => String(text || '').normalize('NFC').replace(/\s+/gu, ' ').toLowerCase();
 
 async function removeDownloadedFileWithin(rawPath, outDir) {
   if (!rawPath) return;
@@ -177,6 +197,15 @@ export function createConversationRoutes({
   persistKeyLocation, scopesForListedTab, requestOperationScopes, reserveOperationScopes,
   releaseOperationScopes, assertTabNotBusy, localArtifactIndex = null
 }) {
+  // The list of chats is read in a tab of its own, so that it takes no tab from a run
+  // and shows the account's list as it is now. One key keeps repeated calls in one
+  // window, and the app closes it when it has been idle. The page is loaded again
+  // when the last load is older than this: Google answers a quick series of loads
+  // with a check that a person must pass (BLOCKED_URLS, providers/gemini/adapter.mjs).
+  const LIST_KEY = 'conversation-list:gemini';
+  const LIST_FRESH_MS = 20_000;
+  let listTab = { tabId: null, loadedAt: 0, unfinished: false };
+
   return {
     'POST /navigate': async ({ req, res, url, governor }) => {
       const body = await parseBody(req);
@@ -243,29 +272,9 @@ export function createConversationRoutes({
       const heldScopes = new Set();
       reserveOperationScopes({ heldScopes, scopes: initialScopes, operation: op });
       try {
-        // An explicit tabId and an explicit key are two claims about one
-        // target. Read-page resolves them jointly: when the listed tab's key
-        // differs from the supplied key, the request is contradictory and is
-        // rejected before any controller lookup, navigation, or read — the
-        // key must not silently re-route the resolved tab to another
-        // conversation. The tabId is read with resolveTab's precedence
-        // (body first, then the URL query parameter) so the URL route
-        // cannot bypass the check. Query and send intentionally keep
-        // logical-key aliasing, so this check lives here, not in resolveTab.
-        const explicitTabId = (body?.tabId ? String(body.tabId).trim() : '') || getTabIdFromUrl(url) || '';
-        const explicitKey = body?.key ? String(body.key).trim() : '';
-        if (explicitTabId && explicitKey) {
-          const listedTab = getTabMeta(tabs, explicitTabId);
-          if (listedTab && String(listedTab?.key || '') !== explicitKey) {
-            const err = new Error('selector_conflict');
-            err.data = {
-              tabId: explicitTabId,
-              key: explicitKey,
-              tabKey: listedTab?.key || null
-            };
-            throw err;
-          }
-        }
+        // Read-page can navigate to the key's saved chat, so a key that is not the
+        // tab's own must not re-route it.
+        assertTabHasKey({ tabs, body, url });
         const tabId = await resolveTab({ tabs, defaultTabId, body, url, showTabsByDefault: governor.showTabsByDefault, createIfMissing: true, vendors });
         assertTabNotBusy(tabId);
         reserveOperationScopes({ heldScopes, scopes: scopesForListedTab(tabId), operation: op, tabId });
@@ -300,6 +309,75 @@ export function createConversationRoutes({
           text: String(page?.text || ''),
           truncated: page?.truncated ?? null,
           totalChars: Number.isFinite(Number(page?.totalChars)) ? Number(page.totalChars) : null
+        });
+      } finally {
+        releaseOperationScopes(heldScopes, op.id);
+      }
+    },
+
+    'POST /conversations/list': async ({ req, res, url, governor }) => {
+      await projectsReady;
+      const body = await parseBody(req);
+      const limit = positiveIntOr(body.limit, 20, 100);
+      const search = trimOrNull(body.search);
+      const askedVendor = resolveVendor({ body, vendors });
+      assertTabHasKey({ tabs, body, url });
+      const askedTabId = trimOrNull(body.tabId) || getTabIdFromUrl(url);
+      const askedKey = requestKey(body);
+      const isNamed = !!(askedTabId || askedKey);
+      const namedTab = askedTabId ? getTabMeta(tabs, askedTabId) : tabs.listTabs().find((tab) => tab.key === askedKey);
+      // A tab that a caller names is read as it is. It is never opened or moved here.
+      if (isNamed && !namedTab) throw new Error('tab_not_found');
+      if (namedTab && askedVendor && namedTab.vendorId !== askedVendor.id) throw new Error('key_vendor_mismatch');
+      const vendorId = isNamed ? namedTab.vendorId : askedVendor?.id || 'gemini';
+      if (!PROVIDER_DESCRIPTORS[vendorId]?.listsConversations) {
+        throw conversationListError('conversations_unsupported', { vendorId, vendor: (isNamed ? namedTab.vendorName : askedVendor?.name) || vendorId });
+      }
+      const target = isNamed ? { tabId: namedTab.id } : { key: LIST_KEY, name: 'Gemini chat list', vendorId };
+      const { scope, scopes: initialScopes } = requestOperationScopes(target, { requestUrl: url });
+      const op = {
+        id: crypto.randomUUID(),
+        kind: 'list-conversations',
+        tabId: null,
+        startedAt: Date.now(),
+        source: requestSourceForBody(body),
+        phase: 'resolving_tab',
+        scope
+      };
+      const heldScopes = new Set();
+      reserveOperationScopes({ heldScopes, scopes: initialScopes, operation: op });
+      try {
+        const tabId = namedTab?.id || await resolveTab({ tabs, defaultTabId, body: target, url, showTabsByDefault: governor.showTabsByDefault, createIfMissing: true, vendors });
+        assertTabNotBusy(tabId);
+        reserveOperationScopes({ heldScopes, scopes: scopesForListedTab(tabId), operation: op, tabId });
+        let reload = false;
+        if (!isNamed) {
+          const isOpen = listTab.tabId === tabId;
+          // A list that was still loading when the last call gave up gets that time.
+          reload = isOpen && !listTab.unfinished && Date.now() - listTab.loadedAt > LIST_FRESH_MS;
+          if (!isOpen || reload) listTab = { tabId, loadedAt: Date.now(), unfinished: false };
+        }
+        const controller = tabs.getControllerById(tabId);
+        let list;
+        try {
+          list = await controller.listConversations({ reload });
+          if (!isNamed) listTab.unfinished = false;
+        } catch (error) {
+          if (!isNamed) listTab.unfinished = error?.code === 'conversations_not_loaded' && !listTab.unfinished;
+          throw error;
+        }
+        const { conversations: loaded, ...facts } = list;
+        const wanted = search && searchable(search);
+        const matching = wanted ? loaded.filter((chat) => searchable(chat.title).includes(wanted)) : loaded;
+        return sendJson(res, 200, {
+          ok: true,
+          tabId,
+          vendorId,
+          ...facts,
+          loadedCount: loaded.length,
+          ...(search ? { matchCount: matching.length } : {}),
+          hasMore: matching.length > limit,
+          conversations: matching.slice(0, limit).map((chat) => ({ ...chat, title: cutTitle(chat.title) }))
         });
       } finally {
         releaseOperationScopes(heldScopes, op.id);

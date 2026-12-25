@@ -13,7 +13,8 @@
     { "id": "transcript", "anchorIds": ["exchange", "latest-exchange", "user-turn", "assistant-turn", "turn-attachment-item", "answer-error", "stop-button", "turn-status", "idle-signal"] },
     { "id": "picker", "anchorIds": ["mode-trigger", "mode-trigger-label", "menu", "mode-option", "mode-option-label", "mode-option-sublabel", "effort-trigger", "effort-option", "tools-menu-button", "tool-menu-item", "icon"] },
     { "id": "tool-use", "anchorIds": ["sources-list", "thoughts-panel"] },
-    { "id": "image", "anchorIds": ["tools-menu-button", "tool-menu-item", "image-tool-chip", "composer-placeholder", "image-menu-button", "image-menu-item", "image-output", "image-output-img", "image-download"] }
+    { "id": "image", "anchorIds": ["tools-menu-button", "tool-menu-item", "image-tool-chip", "composer-placeholder", "image-menu-button", "image-menu-item", "image-output", "image-output-img", "image-download"] },
+    { "id": "chat-list", "anchorIds": ["chat-row", "chat-title", "chat-list", "chat-list-more", "sidebar", "sidebar-toggle"] }
   ],
   "anchors": [
     {
@@ -320,6 +321,61 @@
       "branches": [
         { "id": "download-full-size", "kind": "legacy", "source": "live-page", "selector": "button[aria-label=\"Download full size image\"]" },
         { "id": "download-test-id", "kind": "legacy", "source": "live-page", "selector": "[data-test-id=\"download-generated-image-button\"] button" }
+      ]
+    },
+    {
+      "id": "chat-row",
+      "branches": [
+        { "id": "conversation-test-id", "kind": "canonical", "source": "public-code", "selector": "[data-test-id=\"conversation\"]" }
+      ]
+    },
+    {
+      "id": "chat-title",
+      "branches": [
+        { "id": "title-text", "kind": "canonical", "source": "public-code", "selector": ".title-text" },
+        { "id": "conversation-title-test-id", "kind": "canonical", "source": "public-code", "selector": "[data-test-id=\"conversation-title\"]" },
+        { "id": "conversation-title", "kind": "legacy", "source": "public-code", "selector": ".conversation-title" },
+        { "id": "conversation-title-text", "kind": "legacy", "source": "public-code", "selector": ".conversation-title-text" }
+      ]
+    },
+    {
+      "id": "chat-list",
+      "branches": [
+        { "id": "all-conversations", "kind": "canonical", "source": "public-code", "selector": "[data-test-id=\"all-conversations\"]" },
+        { "id": "chats-section", "kind": "canonical", "source": "public-code", "selector": "[data-test-id=\"chats-expandable-section\"]" },
+        { "id": "conversations-list", "kind": "canonical", "source": "public-code", "selector": "conversations-list" },
+        { "id": "conversations-list-test-id", "kind": "legacy", "source": "public-code", "selector": "[data-test-id=\"conversations-list\"]" },
+        { "id": "conversations-container", "kind": "legacy", "source": "public-code", "selector": ".conversations-container" }
+      ]
+    },
+    {
+      "id": "chat-list-more",
+      "branches": [
+        { "id": "show-more", "kind": "canonical", "source": "public-code", "selector": "[data-test-id=\"show-more-button\"]" },
+        { "id": "load-more", "kind": "legacy", "source": "public-code", "selector": "[data-test-id=\"load-more-button\"]" }
+      ]
+    },
+    {
+      "id": "sidebar",
+      "branches": [
+        { "id": "overflow-container", "kind": "canonical", "source": "public-code", "selector": "[data-test-id=\"overflow-container\"]" },
+        { "id": "navigation", "kind": "canonical", "source": "public-code", "selector": "nav" },
+        { "id": "navigation-role", "kind": "canonical", "source": "public-code", "selector": "[role=\"navigation\"]" },
+        { "id": "aside", "kind": "canonical", "source": "public-code", "selector": "aside" },
+        { "id": "sidenav", "kind": "legacy", "source": "public-code", "selector": "bard-sidenav" },
+        { "id": "side-nav", "kind": "legacy", "source": "public-code", "selector": "side-nav" },
+        { "id": "sidenav-content", "kind": "legacy", "source": "public-code", "selector": "side-navigation-content" }
+      ]
+    },
+    {
+      "id": "sidebar-toggle",
+      "branches": [
+        { "id": "open-sidebar", "kind": "canonical", "source": "public-code", "selector": "button[aria-label=\"Open sidebar\"]" },
+        { "id": "close-sidebar", "kind": "canonical", "source": "public-code", "selector": "button[aria-label=\"Close sidebar\"]" },
+        { "id": "sparkle-button", "kind": "canonical", "source": "public-code", "selector": "[data-test-id=\"side-nav-sparkle-button\"]" },
+        { "id": "menu-button", "kind": "legacy", "source": "public-code", "selector": "[data-test-id=\"side-nav-menu-button\"]" },
+        { "id": "sparkle-host", "kind": "legacy", "source": "public-code", "selector": "side-nav-sparkle-button" },
+        { "id": "menu-host", "kind": "legacy", "source": "public-code", "selector": "side-nav-menu-button" }
       ]
     }
   ]

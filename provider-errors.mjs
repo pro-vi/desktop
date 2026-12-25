@@ -10,6 +10,52 @@ export const hiddenWindowNote = (d) => (d?.pageVisibility === 'hidden'
 // want of a slot, and to one that concerns the check's ID.
 export const MODE_CHECK_RUNNING = 'A check of the ChatGPT modes (npm run check-modes) is running, and no run can start beside it. Try again in a few minutes.';
 
+// Why a list of chats could not be read, with what to do. A listing makes no run, so
+// these have no label in `run-failure.mjs`.
+const NOT_EMPTY = 'This does not mean that there are no chats.';
+const LIST_WAITS = Object.freeze({
+  page_did_not_open: 'The page did not open.',
+  page_unreadable: 'The page could not be read.',
+  other_site: 'The tab shows another site.',
+  still_loading: 'The page was still loading.',
+  rows_empty: 'The page showed places for chats, with nothing in them yet.'
+});
+const LIST_CHANGES = Object.freeze({
+  rows_without_links: 'It shows chats, but names no link or id for them.',
+  sidebar_closed: 'Its sidebar is closed and did not open.',
+  no_rows_found: 'No list of chats was found on it.'
+});
+
+export const CONVERSATION_LIST_ERRORS = Object.freeze({
+  conversations_unsupported: {
+    status: 400,
+    detail: (d) => `The chats of ${d?.vendor || 'this site'} cannot be listed yet. Only Gemini's can: pass model "gemini", or no tab.`
+  },
+  conversations_signed_out: {
+    status: 409,
+    detail: () => `Gemini is signed out in this tab, so it shows no chats. ${NOT_EMPTY} Ask the person to show the tab in the Agentify Control Center and sign in, then call again.`
+  },
+  conversations_page_blocked: {
+    status: 409,
+    detail: (d) => `${d?.kind === 'captcha' ? 'Google asks for a check that only a person can pass' : 'Gemini asks a person to accept something first'}, so the chats are not shown. ${NOT_EMPTY} Ask the person to show the tab in the Agentify Control Center and answer it, then call again.`
+  },
+  conversations_not_loaded: {
+    status: 409,
+    detail: (d) => `Gemini's list of chats did not load${d?.waitedMs ? ` within ${Math.round(d.waitedMs / 1000)} s` : ''}. ${LIST_WAITS[d?.reason] || ''} ${NOT_EMPTY} ${d?.reason === 'other_site' ? 'Call again without key and tabId.' : 'Call again in a moment.'}`.replace(/ {2,}/g, ' ')
+  },
+  conversations_page_changed: {
+    status: 409,
+    detail: (d) => `Gemini's page is not built as this tool expects. ${LIST_CHANGES[d?.reason] || ''} ${NOT_EMPTY} Calling again will not help. The structure report says what the page holds, without any title or text: give it to whoever maintains Agentify Desktop.`.replace(/ {2,}/g, ' ')
+  }
+});
+
+export function conversationListError(code, data = {}) {
+  const error = new Error(code);
+  error.code = code;
+  error.data = data;
+  return error;
+}
+
 export const PROVIDER_ERRORS = Object.freeze({
   site_not_queryable: {
     status: 400,

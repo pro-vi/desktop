@@ -266,7 +266,7 @@ test('gemini adapter: the profile has every required anchor, tries the React pag
   assert.deepEqual(geminiAdapter.selectors.assistantTurn, ['section[data-test-id="model-response"]', 'model-response']);
   assert.equal(validateProviderAdapter(geminiAdapter), geminiAdapter);
   assert.equal(validateProviderAdapter(createGeminiAdapter()).id, 'gemini');
-  assert.deepEqual(Object.keys(geminiAdapter.capabilities).sort(), ['conversationArtifacts', 'imageGen']);
+  assert.deepEqual(Object.keys(geminiAdapter.capabilities).sort(), ['conversationArtifacts', 'conversationList', 'imageGen']);
   assert.deepEqual(Object.keys(GEMINI_MODE_INTENTS), ['fast', 'thinking', 'pro', 'deeper', 'code']);
 });
 

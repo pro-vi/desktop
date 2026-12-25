@@ -203,6 +203,20 @@ export function assertQueryableTab(tabs, tabId) {
   assertQueryableSite(getTabMeta(tabs, tabId) ?? {});
 }
 
+// An explicit tabId and an explicit key are two claims about one tab, so a listed tab
+// with another key is refused before anything reaches it. The tabId is read as
+// resolveTab reads it: from the body, else from the address. Query and send
+// intentionally keep logical-key aliasing, so this check is not in resolveTab.
+export function assertTabHasKey({ tabs, body, url }) {
+  const tabId = (body?.tabId ? String(body.tabId).trim() : '') || getTabIdFromUrl(url);
+  const key = requestKey(body);
+  const listedTab = tabId && key ? getTabMeta(tabs, tabId) : null;
+  if (!listedTab || String(listedTab.key || '') === key) return;
+  const err = new Error('selector_conflict');
+  err.data = { tabId, key, tabKey: listedTab.key || null };
+  throw err;
+}
+
 // beforeEnsureTab(vendor) runs before resolveTab asks for a tab it may open,
 // so a caller can refuse a vendor without loading its page.
 export async function resolveTab({ tabs, defaultTabId, body, url, showTabsByDefault = false, createIfMissing = true, vendors = [], beforeEnsureTab = null }) {

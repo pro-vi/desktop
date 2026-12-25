@@ -10,6 +10,7 @@ import {
 import { redactForbiddenSecrets } from '../../privacy-projection.mjs';
 import { compareStagedPrompt } from '../../provider-core.mjs';
 import { createGeminiCapture, geminiPageFunction, messageIdFor } from './capture.mjs';
+import { createGeminiConversations } from './conversations.mjs';
 import { createGeminiImages } from './images.mjs';
 import { geminiLocation, locationFromConversationUrl } from './location.mjs';
 import { closeGeminiMenus, createGeminiPicker, geminiError, openGeminiToolsMenu, readMenus, waitFor } from './picker.mjs';
@@ -22,6 +23,7 @@ const BLOCKED_URLS = Object.freeze([/^https?:\/\/[^/]*\bgoogle\.[a-z.]+\/sorry\/
 // both only delay completion if an answer is exactly that.
 const PROGRESS_LABELS = Object.freeze(['just a sec', 'thinking']);
 
+const START_URL = 'https://gemini.google.com/app';
 const PROFILE_URL = new URL('./profile.json', import.meta.url);
 // Without these an answer cannot be told from an old one, nor a model chosen.
 const REQUIRED_ANCHORS = Object.freeze([...PROVIDER_REQUIRED_ANCHORS, 'exchange', 'mode-trigger', 'mode-option']);
@@ -347,7 +349,7 @@ export function createGeminiAdapter({ profile: givenProfile } = {}) {
   return Object.freeze({
     id: 'gemini',
     name: 'Gemini',
-    defaultUrl: 'https://gemini.google.com/app',
+    defaultUrl: START_URL,
     profile,
     selectors,
     location: geminiLocation,
@@ -378,6 +380,7 @@ export function createGeminiAdapter({ profile: givenProfile } = {}) {
     }),
     capabilities: Object.freeze({
       imageGen: images,
+      conversationList: createGeminiConversations({ selectors, startUrl: START_URL }),
       conversationArtifacts: Object.freeze({
         download: capture.downloadConversationArtifacts,
         downloadOne: capture.downloadConversationArtifact

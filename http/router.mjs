@@ -5,7 +5,7 @@ import { DOT_HTTP_ERROR_STATUS, parseDotRunFields } from '../chatgpt-recipient.m
 import { parseResponseDebug, parseResponseRecovery } from '../run-store.mjs';
 import { createProviderSlotLeases } from '../provider-slot-leases.mjs';
 import { catalogHttpStatusForErrorCode, transcriptHttpStatusForErrorCode } from '../library-http-errors.mjs';
-import { MODE_CHECK_RUNNING, PROVIDER_ERRORS } from '../provider-errors.mjs';
+import { CONVERSATION_LIST_ERRORS, MODE_CHECK_RUNNING, PROVIDER_ERRORS } from '../provider-errors.mjs';
 import { redactForbiddenSecrets, sanitizeErrorPayload } from '../privacy-projection.mjs';
 import { reconcileTimeoutDetail, stagingFailureFields } from './run-outcomes.mjs';
 
@@ -106,6 +106,10 @@ function mapErrorToHttp(error) {
   if (msg === 'account_limited') return { code: PROVIDER_ERRORS[msg].status, body: { error: msg, detail: PROVIDER_ERRORS[msg].detail(safeData), data: safeData } };
   // An MCP client shows its caller `message`, so the whole sentence goes there.
   if (msg === 'site_not_queryable') return { code: PROVIDER_ERRORS[msg].status, body: { error: msg, message: `${msg}: ${PROVIDER_ERRORS[msg].detail(safeData)}`, data: safeData } };
+  if (Object.hasOwn(CONVERSATION_LIST_ERRORS, msg)) {
+    const { status, detail } = CONVERSATION_LIST_ERRORS[msg];
+    return { code: status, body: { error: msg, message: `${msg}: ${detail(safeData)}`, data: safeData } };
+  }
   if (Object.hasOwn(PROVIDER_ERRORS, msg)) return { code: PROVIDER_ERRORS[msg].status, body: { error: msg, data: safeData } };
   if (msg === 'invalid_chatgpt_url') return { code: 400, body: { error: 'invalid_chatgpt_url', data: safeData } };
   if (msg === 'chatgpt_location_conflict') return { code: 400, body: { error: 'chatgpt_location_conflict', data: safeData } };

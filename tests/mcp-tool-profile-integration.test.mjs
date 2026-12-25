@@ -302,7 +302,7 @@ function catalogVerificationFixture() {
 test('mcp server tools/list exposes only the selected core profile', async () => {
   const toolDefinitions = await listedToolDefinitions('core');
   const tools = toolDefinitions.map((tool) => tool.name);
-  assert.equal(tools.length, 16);
+  assert.equal(tools.length, 17);
   assert.ok(tools.includes('agentify_query'));
   assert.ok(tools.includes('agentify_provider_options'));
   assert.ok(tools.includes('agentify_query_transcript'));

@@ -51,7 +51,8 @@ export const PROVIDER_CAPABILITIES = Object.freeze([
   'dot',
   'imageGen',
   'backendTranscript',
-  'conversationArtifacts'
+  'conversationArtifacts',
+  'conversationList'
 ]);
 
 const DEFAULT_TIMINGS = Object.freeze({
@@ -67,7 +68,8 @@ const DEFAULT_TIMINGS = Object.freeze({
   controlMs: 10_000,
   hardResponseMs: 2 * 60 * 60_000,
   idleSettleMs: 30_000,
-  imageDownloadMs: 120_000
+  imageDownloadMs: 120_000,
+  conversationListMs: 30_000
 });
 
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
@@ -1052,6 +1054,16 @@ export class ProviderCore {
       const ctx = this.adapterContext();
       const result = await cap.download(ctx, options);
       assertNoForbiddenSecrets(result, { field: 'downloadConversationArtifacts' });
+      return result;
+    });
+  }
+
+  // Lists the chats the page shows beside a conversation. Sends nothing and opens none.
+  async listConversations(options = {}) {
+    const { list } = this.requireCapability('conversationList');
+    return await this.runExclusive(async () => {
+      const result = await list(this.adapterContext(), options);
+      assertNoForbiddenSecrets(result, { field: 'listConversations' });
       return result;
     });
   }

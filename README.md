@@ -928,7 +928,7 @@ AGENTIFY_MCP_TOOL_PROFILE=core,library,context node mcp-server.mjs
 
 Available profiles:
 
-- `core` (16 tools): `agentify_query`, `agentify_provider_options`, `agentify_query_transcript`, `agentify_dot_talk`, `agentify_dot_read`, `agentify_dot_wait`, `agentify_research`, `agentify_read_page`, `agentify_read_conversation`, `agentify_download_conversation_artifacts`, `agentify_status`, `agentify_stop_query`, `agentify_list_runs`, `agentify_get_run`, `agentify_wait_run`, and `agentify_image_gen`.
+- `core` (17 tools): `agentify_query`, `agentify_provider_options`, `agentify_query_transcript`, `agentify_dot_talk`, `agentify_dot_read`, `agentify_dot_wait`, `agentify_research`, `agentify_read_page`, `agentify_list_conversations`, `agentify_read_conversation`, `agentify_download_conversation_artifacts`, `agentify_status`, `agentify_stop_query`, `agentify_list_runs`, `agentify_get_run`, `agentify_wait_run`, and `agentify_image_gen`.
 - `library`: native-picker ChatGPT export import, bounded import/recovery status, confirmed scope reassignment, catalog listing and route verification, plus transcript track, sync, retrieval, and local forgetting.
 - `browser`: navigation, readiness, window visibility, and tab controls.
 - `context`: watch folders, bundles, and artifact management.

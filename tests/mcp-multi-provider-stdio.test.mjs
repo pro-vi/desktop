@@ -1404,7 +1404,7 @@ test('transcript text exposes clipping and a usable cursor for another match in 
   assert.deepEqual(stub.received.at(-1).body, { chatUrl, search: 'size', cursor });
 });
 
-test('mcp stdio core (16 tools) and library (12 tools) expose multi-provider query, options, and transcript tools with privacy protection', async (t) => {
+test('mcp stdio core (17 tools) and library (12 tools) expose multi-provider query, options, and transcript tools with privacy protection', async (t) => {
   const stub = await startStubDesktop(t, {
     'POST /provider-options': async ({ body }) => ({
       status: 200,
@@ -1493,7 +1493,7 @@ test('mcp stdio core (16 tools) and library (12 tools) expose multi-provider que
 
   const coreClient = await connectMcp(t, { stateDir: stub.stateDir, profile: 'core', clients: stub.clients });
   const coreTools = (await coreClient.listTools()).tools;
-  assert.equal(coreTools.length, 16);
+  assert.equal(coreTools.length, 17);
   const coreNames = coreTools.map((tool) => tool.name);
   assert.ok(coreNames.includes('agentify_provider_options'));
   assert.ok(coreNames.includes('agentify_query_transcript'));

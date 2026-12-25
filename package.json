@@ -166,6 +166,7 @@
       "providers/chatgpt/wait.mjs",
       "providers/gemini/adapter.mjs",
       "providers/gemini/capture.mjs",
+      "providers/gemini/conversations.mjs",
       "providers/gemini/images.mjs",
       "providers/gemini/location.mjs",
       "providers/gemini/picker.mjs",

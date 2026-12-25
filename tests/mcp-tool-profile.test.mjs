@@ -16,7 +16,7 @@ test('mcp tool profiles default to the full compatibility surface', () => {
   const resolved = resolveMcpToolProfile({ argv: [], env: {} });
   assert.deepEqual(resolved.profiles, ['full']);
   assert.deepEqual(new Set(resolved.tools), new Set(ALL_MCP_TOOL_NAMES));
-  assert.equal(resolved.tools.length, 53);
+  assert.equal(resolved.tools.length, 54);
 });
 
 test('mcp tool profiles expose the transcript and import library workflow', () => {
@@ -52,6 +52,7 @@ test('mcp tool profiles expose a narrow core workflow', () => {
     'agentify_dot_wait',
     'agentify_research',
     'agentify_read_page',
+    'agentify_list_conversations',
     'agentify_read_conversation',
     'agentify_download_conversation_artifacts',
     'agentify_status',

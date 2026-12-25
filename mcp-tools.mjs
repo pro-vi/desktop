@@ -1365,6 +1365,61 @@ registerTool(
   }
 );
 
+const LIST_REFUSALS = Object.freeze({
+  not_found: 'The running Agentify Desktop app is older than this tool and cannot list chats. Restart the app when no run is active, then call again.',
+  tab_not_found: 'No tab is open under this key or tabId. Leave both out: the tool opens a tab of its own.',
+  tab_busy: 'Another call is using this tab. Call again in a few seconds.'
+});
+
+function conversationListText({ accountIndex, status, conversations, loadedCount, matchCount, unreadablePositions, mayBeIncomplete }) {
+  const account = `Gemini, account ${accountIndex}: `;
+  if (status === 'no_chats') return `${account}the sidebar shows an empty list, so there are no chats.`;
+  const pin = { true: '[pinned] ', false: '', null: '[pinned?] ' };
+  return [
+    account + (matchCount === undefined
+      ? `${conversations.length} of ${loadedCount} loaded chats.`
+      : `${matchCount} of ${loadedCount} loaded titles match, ${conversations.length} shown. Only the loaded part of the sidebar was searched.`),
+    mayBeIncomplete ? 'The sidebar loads in parts, so older chats can be missing.' : null,
+    unreadablePositions?.length ? `Left out, because the page names no link for them: position ${unreadablePositions.join(', ')}.` : null,
+    conversations.some((chat) => chat.pinned === null) ? 'The page marks no chat as pinned, so [pinned?] is unknown.' : null,
+    ...conversations.map((chat) => `${chat.position}. ${pin[chat.pinned]}${chat.title === null ? '(no title shown)' : JSON.stringify(chat.title)} ${chat.chatUrl}${chat.date ? ` ${chat.date}` : ''}`)
+  ].filter(Boolean).join('\n');
+}
+
+registerTool(
+  'agentify_list_conversations',
+  {
+    description: 'List the chats in Gemini\'s sidebar with title and chatUrl, in its order. The latest is the first that is not pinned. Read one with agentify_read_conversation({chatUrl}). Sends nothing and opens no chat.',
+    inputSchema: {
+      model: z.string().optional().describe('Only "gemini", the default.'),
+      search: z.string().max(200).optional().describe('Text in the title, any case. Covers the loaded chats only.'),
+      limit: z.number().int().positive().max(100).optional().describe('Default 20.'),
+      key: z.string().optional().describe('Read this open tab as it is, for example for another account. Default: a tab of the tool\'s own.'),
+      tabId: z.string().optional()
+    }
+  },
+  async ({ model, search, limit, key, tabId }, caller) => {
+    const app = await caller.connect();
+    let data;
+    try {
+      data = await app.request({ method: 'POST', path: '/conversations/list', body: { source: 'mcp', model, search, limit, key, tabId } });
+    } catch (error) {
+      const body = error?.data?.body;
+      const code = String(body?.error || '');
+      if (Object.hasOwn(LIST_REFUSALS, code)) throw new Error(`${code}: ${LIST_REFUSALS[code]}`);
+      if (!code.startsWith('conversations_')) throw error;
+      const { structure } = body.data || {};
+      return {
+        isError: true,
+        content: [{ type: 'text', text: body.message + (structure ? `\nstructure=${JSON.stringify(structure)}` : '') }],
+        structuredContent: { error: code, ...body.data }
+      };
+    }
+    assertNoForbiddenSecrets(data, { field: 'mcp.conversationList' });
+    return { content: [{ type: 'text', text: conversationListText(data) }], structuredContent: data };
+  }
+);
+
 registerTool(
   'agentify_provider_options',
   {
