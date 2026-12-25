@@ -13,7 +13,7 @@ export const CHATS = Object.freeze([
 ]);
 
 const pin = '<mat-icon fonticon="push_pin" class="mat-icon google-symbols">push_pin</mat-icon>';
-const menu = '<button aria-label="Open menu for conversation actions." data-test-id="actions-menu-button"><mat-icon fonticon="more_vert" class="mat-icon google-symbols">more_vert</mat-icon><div aria-haspopup="menu"></div></button>';
+const menu = '<button aria-label="Open menu for conversation actions." data-test-id="actions-menu-button"><mat-icon fonticon="more_vert" class="mat-icon google-symbols">more_vert</mat-icon><div aria-haspopup="menu" aria-expanded="false"></div></button>';
 
 // The form of 2025: the row itself is a button, and only `jslog` names the chat.
 export const jslogRow = ({ id, title, pinned }) => `<div class="conversation-items-container"><div role="button" tabindex="0" data-test-id="conversation" class="conversation"

@@ -81,7 +81,7 @@ export function readSidebar(a, h) {
   const isButton = (node) => /button$/i.test(node.tagName) || attr(node, 'role') === 'button';
   const isIcon = (node) => /icon$/i.test(node.tagName) || node.hasAttribute('fonticon') || node.hasAttribute('data-mat-icon-name') ||
     /(?:^|[\s-])(?:symbols|mat-icon|material-icons)/.test(attr(node, 'class'));
-  const opensMenu = (node) => isButton(node) && [node, ...node.querySelectorAll('*')].some((each) => each.hasAttribute('aria-haspopup'));
+  const opensMenu = (node) => isButton(node) && [node, ...node.querySelectorAll('*')].some((inner) => inner.hasAttribute('aria-haspopup'));
   const isSkipped = (node) => /^(?:svg|style|script|template|time)$/i.test(node.tagName) || isIcon(node) || opensMenu(node);
   const wordsOf = (root) => {
     const pieces = [];
@@ -179,7 +179,9 @@ export function readSidebar(a, h) {
   const regions = each(a.sidebar).filter((node) => !below(node, a.messages));
   const shownRegions = regions.filter(h.visible);
   const lists = each(a.chatList).filter((node) => !below(node, a.messages));
-  const foldedIn = (roots) => roots.flatMap((root) => each(['[aria-expanded="false"]'], root)).filter((node) => !opensMenu(node)).length;
+  // A closed menu is no folded section.
+  const foldedIn = (roots) => roots.flatMap((root) => each(['[aria-expanded="false"]'], root))
+    .filter((node) => !node.hasAttribute('aria-haspopup') && !opensMenu(node)).length;
   const toggle = toggles()[0] || null;
 
   // Whether the rows stand in a box that scrolls. Null when no such box is found.
