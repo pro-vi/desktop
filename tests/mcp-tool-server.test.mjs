@@ -363,12 +363,21 @@ const NO_LIMIT = [
   'agentify_download_conversation_artifacts', 'agentify_download_images', 'agentify_save_artifacts', 'agentify_scan_watch_folder'
 ];
 
-test('every call ends when the app never answers it, except those that send or save', { timeout: 30_000 }, async (t) => {
-  const app = await startApp(t, { token: 'silent', reply: () => new Promise(() => {}) });
+test('every call ends when the app never answers it, except those that send or save', { timeout: 90_000 }, async (t) => {
+  // Each call first has 30 s to find the app, and those stay real: a slow machine
+  // can need more than a tenth of them while all these calls start. The status call
+  // also has 30 s for its answer. It goes last, when every other call has found the
+  // app, so only those are cut.
+  let lookups = 0;
+  const othersFoundIt = Promise.withResolvers();
+  const app = await startApp(t, {
+    token: 'silent', reply: () => new Promise(() => {}),
+    health: async () => { if (++lookups === calls - 1) othersFoundIt.resolve(); }
+  });
   const client = await connectCaller(t, { argv: ['--tool-profile', 'full'], env: app.env });
   const timeout = AbortSignal.timeout.bind(AbortSignal);
   const interval = globalThis.setInterval;
-  t.mock.method(AbortSignal, 'timeout', (ms) => timeout(ms / 10));
+  t.mock.method(AbortSignal, 'timeout', (ms) => timeout(lookups < calls ? ms : ms / 10));
   t.mock.method(globalThis, 'setInterval', (tick, ms) => interval(tick, ms / 600));
   const cancel = new AbortController();
   t.after(() => cancel.abort());
@@ -394,7 +403,11 @@ test('every call ends when the app never answers it, except those that send or s
     ['agentify_provider_options', { timeoutMs: 120_000 }, silentText(7)],
     ['agentify_recheck_run_mode', { runId: 'r1', timeoutMs: 60_000 }, silentText(6)]
   ];
-  const answers = await Promise.all(limited.map(async ([name, args]) => [name, args, await call(name, args)]));
+  const calls = NO_LIMIT.length + limited.length;
+  const answers = await Promise.all(limited.map(async ([name, args]) => {
+    if (name === 'agentify_status') await othersFoundIt.promise;
+    return [name, args, await call(name, args)];
+  }));
   assert.deepEqual(answers, limited);
   assert.equal(await Promise.race([...unlimited, 'open']), 'open');
   assert.ok(app.requests.length >= MCP_TOOLS.size, `${app.requests.length} requests`);

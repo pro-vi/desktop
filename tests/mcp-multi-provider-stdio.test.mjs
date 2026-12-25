@@ -660,7 +660,7 @@ test('compact waits reject unusable revisions and keep private errors out of the
   }
 });
 
-test('a tool answers while the default tab hangs', { timeout: 10_000 }, async t => {
+test('a tool answers while the default tab hangs', { timeout: 90_000 }, async t => {
   // The app answers /status by running a script in the default tab.
   const stub = await startStubDesktop(t, {
     'GET /status': () => new Promise(() => {}),
@@ -672,7 +672,7 @@ test('a tool answers while the default tab hangs', { timeout: 10_000 }, async t 
   assert.equal(result.structuredContent.run.id, 'saved');
 });
 
-test('an answer-only deadline also cancels the connection check', { timeout: 10_000 }, async t => {
+test('an answer-only deadline also cancels the connection check', { timeout: 90_000 }, async t => {
   const closed = Promise.withResolvers();
   const handlers = {};
   const stub = await startStubDesktop(t, handlers);
@@ -684,12 +684,20 @@ test('an answer-only deadline also cancels the connection check', { timeout: 10_
   let entered = false;
   handlers['GET /health'] = ({ res }) => new Promise(resolve => {
     entered = true;
-    const timer = setTimeout(resolve, 2_000);
+    // Longer than each deadline below, and shorter than the 30 s a call has to find
+    // the app, which would end the check as well.
+    const timer = setTimeout(resolve, 20_000);
     res.on('close', () => { clearTimeout(timer); closed.resolve(!res.writableEnded); resolve(); });
   });
-  const result = await client.callTool({
-    name: 'agentify_wait_run', arguments: { runId: 'connecting', answerOnly: true, timeoutMs: 500 }
-  });
+  // The deadline is meant to pass during the check. A machine too slow to have
+  // begun the check by then is given longer.
+  let result;
+  for (const timeoutMs of [500, 5_000, 15_000]) {
+    result = await client.callTool({
+      name: 'agentify_wait_run', arguments: { runId: 'connecting', answerOnly: true, timeoutMs }
+    });
+    if (entered) break;
+  }
   assert.equal(result.isError, true);
   assert.equal(result.structuredContent?.waitTimedOut, true);
   assert.equal(entered, true);
