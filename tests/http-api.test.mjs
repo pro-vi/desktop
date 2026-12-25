@@ -6234,7 +6234,7 @@ test('http-api: research without tab/key does not lock an unrelated default non-
   });
 });
 
-test('http-api: unkeyed run reopen and retry prefer the recorded tab over another vendor tab', async (t) => {
+test('http-api: an unkeyed run is reopened and retried in its own tab, or in a new one, never in another', async (t) => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentify-http-runs-unkeyed-'));
   const providerTabOperations = createProviderTabOperationLeases();
   const recordedProjectUrl = 'https://chatgpt.com/g/g-p-old/project';
@@ -6286,10 +6286,24 @@ test('http-api: unkeyed run reopen and retry prefer the recorded tab over anothe
     { id: 't-old', key: null, vendorId: 'chatgpt', vendorName: 'ChatGPT', projectUrl: null }
   ];
   const metadataUpdates = [];
+  const created = [];
   const tabs = {
     listTabs: () => listedTabs,
     ensureTab: async () => 't-old',
-    createTab: async () => 't-created',
+    createTab: async () => {
+      const id = `t-created-${created.length + 1}`;
+      created.push(id);
+      currentUrls.set(id, 'https://chatgpt.com/');
+      controllers[id] = {
+        runExclusive: async (fn) => await fn(),
+        navigate: async (to) => { currentUrls.set(id, to); },
+        ensureReady: async () => ({ ok: true }),
+        query: async () => ({ text: 'created', codeBlocks: [], meta: { completionEvidence: { source: 'assistant-node', observedAt: 1 } } }),
+        getUrl: async () => currentUrls.get(id)
+      };
+      listedTabs.push({ id, key: null, vendorId: 'chatgpt', vendorName: 'ChatGPT', projectUrl: null });
+      return id;
+    },
     updateTabMeta: (tabId, patch) => {
       metadataUpdates.push({ tabId, patch: { ...patch } });
       const row = listedTabs.find((item) => item.id === tabId);
@@ -6358,8 +6372,8 @@ test('http-api: unkeyed run reopen and retry prefer the recorded tab over anothe
   });
   assert.equal(durableRun.res.status, 200);
 
-  // A stale recorded tab can fall back to another tab for the same provider.
-  // Selection must stay read-only until the fallback tab lease is acquired.
+  // Its own tab is closed. The one open tab has a key, whose next prompt goes
+  // where that tab is, so the run gets a tab of its own.
   listedTabs.splice(0, listedTabs.length, {
     id: 't-active',
     key: 'active-key',
@@ -6397,17 +6411,18 @@ test('http-api: unkeyed run reopen and retry prefer the recorded tab over anothe
       assert.fail(`active query ended before provider admission: ${res.status} ${JSON.stringify(data)}`);
     })
   ]);
-  const metadataBeforeConflict = JSON.parse(JSON.stringify(listedTabs[0]));
-  const updateCountBeforeConflict = metadataUpdates.length;
+  const activeTab = JSON.parse(JSON.stringify(listedTabs[0]));
+  const activeUrl = currentUrls.get('t-active');
+  metadataUpdates.length = 0;
 
-  const blockedOpen = await req({
+  const reopened = await req({
     port,
     token: 'secret',
     method: 'POST',
     pth: '/runs/open',
     body: { runId }
   });
-  const blockedRetry = await req({
+  const retriedAgain = await req({
     port,
     token: 'secret',
     method: 'POST',
@@ -6415,14 +6430,14 @@ test('http-api: unkeyed run reopen and retry prefer the recorded tab over anothe
     body: { runId }
   });
 
-  assert.equal(blockedOpen.res.status, 409, JSON.stringify(blockedOpen.data));
-  assert.equal(blockedOpen.data.error, 'tab_busy');
-  assert.equal(blockedRetry.res.status, 409);
-  assert.equal(blockedRetry.data.error, 'tab_busy');
-  assert.deepEqual(listedTabs[0], metadataBeforeConflict);
-  assert.equal(metadataUpdates.length, updateCountBeforeConflict);
-  assert.equal(JSON.stringify([blockedOpen.data, blockedRetry.data]).includes('private busy prompt sentinel'), false);
-  assert.equal(JSON.stringify([blockedOpen.data, blockedRetry.data]).includes('promptPreview'), false);
+  assert.equal(reopened.res.status, 200, JSON.stringify(reopened.data));
+  assert.equal(retriedAgain.res.status, 200, JSON.stringify(retriedAgain.data));
+  assert.deepEqual([reopened.data.tabId, retriedAgain.data.tabId], created);
+  assert.equal(currentUrls.get(reopened.data.tabId), 'https://chatgpt.com/c/original-1');
+  assert.deepEqual(listedTabs[0], activeTab);
+  assert.equal(currentUrls.get('t-active'), activeUrl);
+  assert.equal(metadataUpdates.some(({ tabId }) => tabId === 't-active'), false);
+  assert.equal(JSON.stringify([reopened.data, retriedAgain.data]).includes('private busy prompt sentinel'), false);
   releaseActiveQuery();
   assert.equal((await activeQueryPromise).res.status, 200);
 });
