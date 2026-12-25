@@ -238,17 +238,17 @@ export function createActiveQueries({
   const closeIdleTabs = async () => {
     for (const tabId of tabs.idleTabIds?.({ idleMs: idleTabCloseMs }) || []) {
       if (tabId === defaultTabId || activeQueries.has(tabId)) continue;
-      // A request may have used this tab while an earlier close was awaited.
-      if (!tabs.idleTabIds({ idleMs: idleTabCloseMs }).includes(tabId)) continue;
-      await closeUnusedTab(tabId);
+      await closeUnusedTab(tabId, { idleMs: idleTabCloseMs });
     }
   };
 
-  // A tab that a request has taken stays open.
-  const closeUnusedTab = async (tabId) => {
+  // A tab that a request has taken stays open, and so does one whose window a person
+  // has open or is asked to look at.
+  const closeUnusedTab = async (tabId, { idleMs }) => {
     const operation = { id: `idle-tab-close:${tabId}`, kind: 'idle_tab_close', tabId, startedAt: Date.now() };
     const heldScopes = new Set();
     try {
+      if (!tabs.idleTabIds({ idleMs }).includes(tabId)) return;
       reserveOperationScopes({ heldScopes, scopes: scopesForListedTab(tabId), operation, tabId });
       await tabs.closeTab(tabId);
     } catch {

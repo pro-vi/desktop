@@ -892,7 +892,7 @@ export function createQueryRun({
       // A retry that ends before it begins, for want of a slot or stopped in the queue,
       // has opened its tab for nothing, and the next one opens another. The close can wait
       // behind a tab that is still loading, so nothing waits for it.
-      if (openedTab && !hasBegun) closeUnusedTab(tabId);
+      if (openedTab && !hasBegun) closeUnusedTab(tabId, { idleMs: 0 });
     };
     try {
       if (original.vendorId === 'gemini' && destination.kind === 'new-chat') {

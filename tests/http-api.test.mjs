@@ -11928,12 +11928,14 @@ test('http-api: idle sweep closes unused tabs but not the default tab or one who
   const tabRows = [
     { id: 't0', key: 'default', vendorId: 'chatgpt' },
     { id: 't1', key: 'finished-call', vendorId: 'chatgpt' },
-    { id: 't2', key: 'busy-call', vendorId: 'chatgpt' }
+    { id: 't2', key: 'busy-call', vendorId: 'chatgpt' },
+    { id: 't3', key: 'used-during-a-close', vendorId: 'chatgpt' }
   ];
   const open = () => tabRows.filter((row) => !closed.includes(row.id));
   const tabs = {
     listTabs: () => open(),
-    idleTabIds: () => open().map((row) => row.id),
+    // Asked with any other age than the sweep's, it lists a tab that is in use.
+    idleTabIds: ({ idleMs }) => open().map((row) => row.id).filter((id) => id !== 't3' || !closed.includes('t1') || idleMs !== 1),
     ensureTab: async () => 't0',
     createTab: async () => 't0',
     closeTab: async (id) => { closed.push(id); return true; },

@@ -110,14 +110,14 @@ async function startWindows(t, { tabs: firstTabs = {}, savedRuns = [], savedKeys
       })
     };
   };
-  const openTab = async ({ key = null, vendorId = 'chatgpt', url, projectUrl = null }) => {
+  const openTab = async ({ key = null, vendorId = 'chatgpt', url, projectUrl = null, show: isShown = false }) => {
     const open = key && [...tabs.values()].find((tab) => tab.key === key);
     if (open) return open.id;
     if (tabs.size >= state.maxTabs) throw new Error('max_tabs_reached');
     state.tabsOpened += 1;
     state.openedAt.push(url || homes[vendorId]);
     const id = `opened-${state.tabsOpened}`;
-    tabs.set(id, { id, key, vendorId, url: url || homes[vendorId], projectUrl });
+    tabs.set(id, { id, key, vendorId, url: url || homes[vendorId], projectUrl, isShown });
     return id;
   };
   const server = await startHttpApi({
@@ -129,6 +129,8 @@ async function startWindows(t, { tabs: firstTabs = {}, savedRuns = [], savedKeys
     vendors: Object.entries(homes).map(([id, url]) => ({ id, name: id, url })),
     tabs: {
       listTabs: () => [...tabs.values()].map((tab) => ({ ...tab })),
+      // No test here lasts as long as the idle sweep waits.
+      idleTabIds: ({ idleMs }) => (idleMs ? [] : [...tabs.values()].filter((tab) => tab.id !== 'default' && !tab.isShown).map((tab) => tab.id)),
       updateTabMeta: (id, patch) => { Object.assign(tabs.get(id), patch); },
       ensureTab: openTab,
       createTab: openTab,
@@ -434,7 +436,7 @@ test('a retry that ends before it begins leaves no tab behind', async (t) => {
   app.state.answer = async () => { isHeld(); await held; };
   const running = app.post('/query', { key: 'long', prompt: 'Take your time.' });
   await began;
-  const refuse = async (runId) => assert.equal((await app.retry(runId)).data.reason, 'provider_slot');
+  const refuse = async (runId, body) => assert.equal((await app.retry(runId, body)).data.reason, 'provider_slot');
   const settled = async (ids) => {
     for (let looks = 0; looks < 200 && String([...app.tabs.keys()]) !== String(ids); looks += 1) await new Promise((resolve) => setTimeout(resolve, 10));
     assert.deepEqual([...app.tabs.keys()], ids);
@@ -446,6 +448,12 @@ test('a retry that ends before it begins leaves no tab behind', async (t) => {
   const before = [...app.tabs.keys()];
   for (let tries = 0; tries < 3; tries += 1) await refuse(failed.data.runId);
   await settled(before);
+  // A person can be at work in a tab that was opened on screen. The next one still closes.
+  await refuse(failed.data.runId, { show: true });
+  const shown = [...app.tabs.keys()].at(-1);
+  await refuse(failed.data.runId);
+  await settled([...before, shown]);
+  app.tabs.delete(shown);
   // A queued retry that is stopped before its turn.
   const queued = await app.retry(failed.data.runId, { fireAndForget: true });
   assert.equal(app.tabs.size, before.length + 1);
