@@ -198,7 +198,7 @@ export function createSavedRuns({
     if (saved?.recipient?.kind === 'dot' || (saved?.vendorId && saved.vendorId !== parent.vendorId) ||
         (saved?.conversationUrl && scopedConversationKeyFromUrl(saved.conversationUrl) !== expected)) {
       throw Object.assign(new Error('run_location_mismatch'), {
-        detail: 'the key of this run has gone on to another chat, so nothing was sent. To send the prompt in the chat of this run, pass its chatUrl to agentify_query with another key.'
+        detail: 'the place saved for the key of this run is no longer its chat, so nothing was sent. To send the prompt in the chat of this run, pass its chatUrl to agentify_query with another key.'
       });
     }
     return { key, chatUrl, profileScopeId: identity.profileScopeId, ...(liveSourceId ? { liveSourceId } : {}) };

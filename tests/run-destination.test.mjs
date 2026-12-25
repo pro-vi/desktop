@@ -417,15 +417,14 @@ test('a reply to a run whose key has gone on to another chat says what to do', a
   await app.post('/query', { key: 'letter', chatUrl: OTHER, prompt: 'Start another letter.' });
   const refused = await app.post('/query/compose', { replyToRunId: first.data.runId, prompt: PROMPT });
   assert.equal(refused.status, 409);
-  assert.match(refused.data.message, /^run_location_mismatch: .*nothing was sent.*chatUrl to agentify_query/);
+  assert.match(refused.data.message, /^run_location_mismatch: .*no longer its chat, so nothing was sent.*chatUrl to agentify_query/);
   assert.equal(app.sent.length, 2);
 });
 
-test('a retry that is refused before it starts leaves no tab behind', async (t) => {
+test('a retry that ends before it begins leaves no tab behind', async (t) => {
   const app = await startWindows(t, { settings: { maxInflightQueries: 1 }, tabs: { default: { url: HOME }, asked: { url: HOME } } });
   app.fail('send_not_triggered');
   const failed = await app.post('/query', { tabId: 'asked', prompt: PROMPT });
-  app.tabs.delete('asked');
   app.fail('send_not_triggered');
   const keyed = await app.post('/query', { key: 'letter', prompt: PROMPT });
   let release;
@@ -435,15 +434,27 @@ test('a retry that is refused before it starts leaves no tab behind', async (t) 
   app.state.answer = async () => { isHeld(); await held; };
   const running = app.post('/query', { key: 'long', prompt: 'Take your time.' });
   await began;
+  const refuse = async (runId) => assert.equal((await app.retry(runId)).data.reason, 'provider_slot');
+  const settled = async (ids) => {
+    for (let looks = 0; looks < 200 && String([...app.tabs.keys()]) !== String(ids); looks += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual([...app.tabs.keys()], ids);
+  };
+  // The tab that the run was asked in was not opened by its retry.
+  await refuse(failed.data.runId);
+  assert.ok(app.tabs.has('asked'));
+  app.tabs.delete('asked');
   const before = [...app.tabs.keys()];
-  for (let tries = 0; tries < 3; tries += 1) {
-    const refused = await app.retry(failed.data.runId);
-    assert.equal(refused.data.reason, 'provider_slot', JSON.stringify(refused.data));
-  }
-  assert.deepEqual([...app.tabs.keys()], before);
+  for (let tries = 0; tries < 3; tries += 1) await refuse(failed.data.runId);
+  await settled(before);
+  // A queued retry that is stopped before its turn.
+  const queued = await app.retry(failed.data.runId, { fireAndForget: true });
+  assert.equal(app.tabs.size, before.length + 1);
+  await app.post('/query/stop', { runId: queued.data.runId });
+  await app.ended(queued.data.runId);
+  await settled(before);
   // A key's tab is one tab however often it is retried, and another call can use it.
   app.tabs.delete([...app.tabs.values()].find((tab) => tab.key === 'letter')?.id);
-  for (let tries = 0; tries < 2; tries += 1) assert.equal((await app.retry(keyed.data.runId)).data.reason, 'provider_slot');
+  for (let tries = 0; tries < 2; tries += 1) await refuse(keyed.data.runId);
   assert.deepEqual([...app.tabs.values()].slice(1).map((tab) => tab.key).sort(), ['letter', 'long']);
   release();
   assert.equal((await running).status, 200);

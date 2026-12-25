@@ -41,7 +41,7 @@ async function assertElectronVersion() {
   const wanted = majorOf(devDependencies?.electron);
   const found = majorOf(await fs.readFile(path.join(__dirname, 'node_modules', 'electron', 'dist', 'version'), 'utf8').catch(() => ''));
   if (wanted && found !== wanted) {
-    throw new Error(`wrong_electron_version: this commit needs Electron ${wanted}, and the installed version is ${found ?? 'unknown'}. When no app or session uses ${__dirname}, run "npm ci" there`);
+    throw new Error(`wrong_electron_version: this commit needs Electron ${wanted}, and the installed version is ${found ?? 'unknown'}. Do not install in place while sessions use the packages in ${await fs.realpath(path.join(__dirname, 'node_modules'))}. "Packages of a checkout in use" in CLAUDE.md has the steps`);
   }
 }
 

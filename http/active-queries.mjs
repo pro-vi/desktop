@@ -240,16 +240,21 @@ export function createActiveQueries({
       if (tabId === defaultTabId || activeQueries.has(tabId)) continue;
       // A request may have used this tab while an earlier close was awaited.
       if (!tabs.idleTabIds({ idleMs: idleTabCloseMs }).includes(tabId)) continue;
-      const operation = { id: `idle-tab-close:${tabId}`, kind: 'idle_tab_close', tabId, startedAt: Date.now() };
-      const heldScopes = new Set();
-      try {
-        reserveOperationScopes({ heldScopes, scopes: scopesForListedTab(tabId), operation, tabId });
-        await tabs.closeTab(tabId);
-      } catch {
-        // Busy or already closed; the next sweep looks again.
-      } finally {
-        releaseOperationScopes(heldScopes, operation.id);
-      }
+      await closeUnusedTab(tabId);
+    }
+  };
+
+  // A tab that a request has taken stays open.
+  const closeUnusedTab = async (tabId) => {
+    const operation = { id: `idle-tab-close:${tabId}`, kind: 'idle_tab_close', tabId, startedAt: Date.now() };
+    const heldScopes = new Set();
+    try {
+      reserveOperationScopes({ heldScopes, scopes: scopesForListedTab(tabId), operation, tabId });
+      await tabs.closeTab(tabId);
+    } catch {
+      // Busy or already closed; the next sweep looks again.
+    } finally {
+      releaseOperationScopes(heldScopes, operation.id);
     }
   };
 
@@ -607,7 +612,7 @@ export function createActiveQueries({
 
   return {
     activeQueries, lastOutcomes, markRunStatusUnconfirmed, throwRunFailure, durableRunFinalizeFromOutcome,
-    runtimeSnapshot, emitRuntimeChanged, setActiveQuery, assertTabNotBusy, closeIdleTabs, patchActiveQuery,
+    runtimeSnapshot, emitRuntimeChanged, setActiveQuery, assertTabNotBusy, closeIdleTabs, closeUnusedTab, patchActiveQuery,
     setLastOutcome, clearActiveQuery, assertProviderSendAllowed, withProviderSlot,
     stopActiveQuery
   };

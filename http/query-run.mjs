@@ -389,7 +389,7 @@ export function createQueryRun({
   activeQueries, outcomeFromError, throwRunFailure, durableRunFinalizeFromOutcome, projectsReady, resolveRunTab,
   ensureRunLocation, openNewChat, assertResearchTab, finalizeResearchOutputs, providerImageArgs, finalizeQueryOutputs, setActiveQuery,
   scopesForListedTab, distinctScopes, reserveOperationScopes, releaseOperationScopes, assertTabNotBusy,
-  patchActiveQuery, setLastOutcome, clearActiveQuery, assertProviderSendAllowed, withProviderSlot,
+  patchActiveQuery, setLastOutcome, clearActiveQuery, closeUnusedTab, assertProviderSendAllowed, withProviderSlot,
   getRunRecordOrThrow, talkDotAction
 }) {
   const checkReplyTarget = async (id, { key, chatUrl, profileScopeId, liveSourceId }) => {
@@ -886,6 +886,14 @@ export function createQueryRun({
     let detachedRetryStarted = false;
     let openedTab = false;
     let hasBegun = false;
+    const finish = () => {
+      if (tabId) clearActiveQuery(tabId, op.id);
+      releaseOperationScopes(heldScopes, op.id);
+      // A retry that ends before it begins, for want of a slot or stopped in the queue,
+      // has opened its tab for nothing, and the next one opens another. The close can wait
+      // behind a tab that is still loading, so nothing waits for it.
+      if (openedTab && !hasBegun) closeUnusedTab(tabId);
+    };
     try {
       if (original.vendorId === 'gemini' && destination.kind === 'new-chat') {
         const { location } = getProviderDescriptor('gemini');
@@ -1087,10 +1095,7 @@ export function createQueryRun({
           const outcome = outcomeFromError(error, op);
           setLastOutcome(tabId, outcome);
           return durableRunFinalizeFromOutcome(op.id, outcome);
-        }).catch(() => markRunStatusUnconfirmed(op, tabId)).finally(() => {
-          clearActiveQuery(tabId, op.id);
-          releaseOperationScopes(heldScopes, op.id);
-        });
+        }).catch(() => markRunStatusUnconfirmed(op, tabId)).finally(finish);
         return { ok: true, async: true, tabId, runId: op.id, retryOf: original.id };
       }
 
@@ -1123,13 +1128,7 @@ export function createQueryRun({
       }
       throw error;
     } finally {
-      if (!detachedRetryStarted) {
-        if (tabId) clearActiveQuery(tabId, op.id);
-        // A retry refused for want of a slot has used its tab for nothing, and the next
-        // one opens another.
-        if (openedTab && !hasBegun) await tabs.closeTab?.(tabId).catch(() => {});
-        releaseOperationScopes(heldScopes, op.id);
-      }
+      if (!detachedRetryStarted) finish();
     }
   };
 
