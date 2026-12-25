@@ -62,6 +62,7 @@ export function createChatOnlyMenuPage({
   disabledModels = [],
   creditsRow = false,
   limitTexts = [],
+  toggleInList = false,
   olderRow = false,
   slideIn = [],
   openLevels = null,
@@ -74,11 +75,11 @@ export function createChatOnlyMenuPage({
   fast = null,
   statusFor = (name, step, count) => `${name}, ${step + 1} of ${count}.`
 } = {}) {
-  const state = { open: false, view: 'simple', closedAt: 0, model, step: levels[model].indexOf(level), history: [], creditsShown: creditsRow === true, creditsClicks: 0, hiddenModel: null, slid: 0, fast, dialog: false, dialogClicks: 0, composerText: '', composerClicks: 0, sends: 0 };
+  const state = { open: false, view: 'simple', closedAt: 0, model, step: levels[model].indexOf(level), history: [], creditsShown: creditsRow === true, creditsClicks: 0, hiddenModel: null, slid: 0, fast, dialog: false, dialogClicks: 0, disabledModels, openLevels, composerText: '', composerClicks: 0, sends: 0 };
   const names = () => levels[state.model];
   const moveTo = (step) => {
     const next = Math.max(0, Math.min(names().length - 1, step));
-    if (openLevels && !openLevels.includes(names()[next])) {
+    if (state.openLevels && !state.openLevels.includes(names()[next])) {
       state.dialog = Boolean(closedLevelDialog);
       if (closedLevelDialog === 'closes the menu') close();
       return;
@@ -166,18 +167,27 @@ export function createChatOnlyMenuPage({
     const older = olderRow
       ? [node('div', { attrs: { role: 'menuitem', 'aria-haspopup': 'menu' }, text: 'Older models', rect: rowAt(credits.length) })]
       : [];
-    const above = [...credits, ...older];
+    // The merged menu's own toggle can stand in both views.
+    const toggle = toggleInList
+      ? [node('div', {
+          attrs: { role: 'menuitem', 'aria-label': 'Select model', 'data-model-picker-view-toggle': 'true' },
+          text: level,
+          rect: rowAt(credits.length + older.length),
+          onClick: only('advanced', () => { state.view = 'simple'; })
+        })]
+      : [];
+    const above = [...credits, ...older, ...toggle];
     const list = inView('advanced', {}, [...above, ...Object.keys(levels).filter((name) => name !== state.hiddenModel).map((name, i) => node('div', {
       attrs: {
         role: 'menuitemradio',
         'aria-checked': String(name === state.model),
         ...(name === state.model ? { 'data-model-selected': 'true' } : {}),
-        ...(disabledModels.includes(name) ? { 'aria-disabled': 'true' } : {})
+        ...(state.disabledModels.includes(name) ? { 'aria-disabled': 'true' } : {})
       },
       text: name === 'GPT-5.6' ? 'GPT-5.6 Leaving on December 23' : name,
       rect: rowAt(above.length + i),
       onClick: only('advanced', () => {
-        if (disabledModels.includes(name)) return;
+        if (state.disabledModels.includes(name)) return;
         if (ignoreModelClicks && name !== state.model) {
           if (ignoreModelClicks === 'closes') Object.assign(state, { open: false, view: 'simple', closedAt: Date.now() });
           return;
@@ -202,6 +212,7 @@ export function createChatOnlyMenuPage({
   const page = createFakePage({ state, render, url, hitTest: Boolean(closedLevelDialog) || tooltip });
   page.sendKey = async (key) => {
     page.keys.push(key);
+    if (key === 'Escape' && closedLevelDialog === 'closes on Escape') state.dialog = false;
     if (key === 'Escape' && state.open) close();
     if (state.open && state.view === 'simple' && key === 'ArrowRight') moveTo(state.step + 1);
     if (state.open && state.view === 'simple' && key === 'ArrowLeft') moveTo(state.step - 1);

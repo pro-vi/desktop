@@ -1110,7 +1110,6 @@ export async function applyChatGptTwoViewPicker(page, {
   timeoutMs = 15_000
 } = {}) {
   const menuWaitMs = Math.max(80, Math.min(1_500, Math.floor(timeoutMs / 4)));
-  const triggerWaitMs = Math.max(80, Math.min(2_500, Math.floor(timeoutMs / 3)));
 
   // Reject incompatible requests before opening the picker. The live plan
   // also checks the surface implied by a discovered slider step.
@@ -1128,10 +1127,27 @@ export async function applyChatGptTwoViewPicker(page, {
     }
   }
 
-  const { activeMode, snapshot: availableOptions } = await discoverChatGptProviderOptions(page, {
-    tabId,
-    waitMs: menuWaitMs
-  });
+  const discover = () => discoverChatGptProviderOptions(page, { tabId, waitMs: menuWaitMs });
+  const select = (discovered) => selectInTwoViewPicker(page, discovered, { pickerIntent, research, timeoutMs, menuWaitMs });
+  const first = await discover();
+  try {
+    return await select(first);
+  } catch (error) {
+    // A page that has just loaded can show the full menu until it learns that the
+    // account is limited (seen 2026-12-25). What was refused by that menu is asked
+    // of the one that took its place. A dialog could take this reading's presses.
+    if (!error.data?.availableOptions || first.snapshot.accountLimited || error.data.reason === 'dialog_opened') throw error;
+    // The menu can have closed on the model list. Opened again within 300 ms it still
+    // stands there (2026-12-23), and the reading would press its way out of the list.
+    await sleep(500);
+    const now = await discover().catch(() => null);
+    if (!now?.snapshot.accountLimited) throw error;
+    return await select(now);
+  }
+}
+
+async function selectInTwoViewPicker(page, { activeMode, snapshot: availableOptions }, { pickerIntent, research, timeoutMs, menuWaitMs }) {
+  const triggerWaitMs = Math.max(80, Math.min(2_500, Math.floor(timeoutMs / 3)));
   const plan = resolveChatGptPickerPlan({
     pickerIntent,
     options: availableOptions,

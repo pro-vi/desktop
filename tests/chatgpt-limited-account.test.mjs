@@ -236,11 +236,45 @@ test('a dialog over an account that is not limited does not make the level a mis
   const page = createChatOnlyMenuPage({ level: 'Medium', openLevels: ['Instant', 'Medium'], closedLevelDialog: true });
   const error = await refusal(page, { effort: 2 });
   assert.deepEqual([error.code, error.data.reason, page.state.dialogClicks], ['picker_confirmation_failed', 'dialog_opened', 0]);
+
+  // Nor is the menu opened again, as it is after another refusal of an early menu.
+  const closing = createChatOnlyMenuPage({ level: 'Medium', openLevels: ['Instant', 'Medium'], closedLevelDialog: 'closes on Escape' });
+  assert.equal((await refusal(closing, { effort: 2 })).data.reason, 'dialog_opened');
+  assert.equal(closing.clicks.filter(([, y]) => y === 158).length, 2);
 });
 
 test('a dialog elsewhere and a hint over the slider do not stop a selection', async () => {
   const page = createChatOnlyMenuPage({ level: 'Medium', tooltip: true });
   assert.equal((await apply(page, { modeIntent: 'extended-pro' })).effort, 'Pro');
+});
+
+test('what the menu of a page that did not know the limit yet refuses is asked of the limited menu', async () => {
+  for (const [request, reason, supported] of [
+    [{ modeIntent: 'extended-pro' }, 'level_not_on_slider', ['Instant']],
+    [{ effort: 1 }, undefined, ['Instant']],
+    [{ modelIntent: 'GPT-6.3 Astra' }, 'option_disabled', ['GPT-6.2 Sol']]
+  ]) {
+    const page = createChatOnlyMenuPage({
+      model: 'Default', level: 'High', mergedPicker: 'true', toggleInList: true,
+      levels: { Default: ['Instant', 'Medium', 'High', 'Light', 'Medium', 'Pro'], ...SHORT_LEVELS }
+    });
+    // The page learns of the limit once the menu has been read and closed.
+    const { evaluate, state } = page;
+    let wasOpen = false;
+    page.evaluate = async (js) => {
+      if (wasOpen && !state.open && state.model === 'Default') {
+        Object.assign(state, {
+          model: 'GPT-6.2 Sol', step: 0, hiddenModel: 'Default', creditsShown: true,
+          disabledModels: ['GPT-6.3 Astra', 'GPT-6.1 Terra'], openLevels: ['Instant']
+        });
+      }
+      wasOpen = state.open;
+      return await evaluate(js);
+    };
+    const error = await refusal(page, request);
+    assert.deepEqual([error.code, error.data.reason, error.data.supported], ['account_limited', reason, supported], JSON.stringify(request));
+    assert.deepEqual([page.levelName(), state.creditsClicks], ['Instant', 0]);
+  }
 });
 
 test('a closed level of the six-level slider is refused as a limited account', async () => {
