@@ -112,11 +112,14 @@ test('rows outside the sidebar are no chats of the list, whatever they are calle
 });
 
 test('a copy of the list out of sight never adds to the one on show', async () => {
-  for (const hidden of [some(1, 2, 3, 4, 5, 6, 7), some(99, 2, 3)]) {
-    const page = sidebarPage(signedIn(sidebar(all(linkRow, hidden), { hidden: true }) + sidebar(all(linkRow, some(1, 2, 3)))));
-    const result = await list(page);
-    assert.deepEqual(result.conversations.map(({ position, title }) => [position, title]), [[1, 'Chat 1'], [2, 'Chat 2'], [3, 'Chat 3']]);
-    assert.equal(result.mayBeIncomplete, true);
+  for (const copy of [some(1, 2, 3, 4, 5, 6, 7), some(99, 2, 3)]) {
+    // Hidden, or moved out of the window to the left.
+    for (const place of [{ hidden: true }, { left: -400 }]) {
+      const page = sidebarPage(signedIn(sidebar(all(linkRow, copy), place) + sidebar(all(linkRow, some(1, 2, 3)))));
+      const result = await list(page);
+      assert.deepEqual(result.conversations.map(({ position, title }) => [position, title]), [[1, 'Chat 1'], [2, 'Chat 2'], [3, 'Chat 3']]);
+      assert.deepEqual([result.mayBeIncomplete, result.unreadablePositions, result.latestMayBeLeftOut], [true, [], false]);
+    }
   }
   // Two copies and neither on show: nothing says which is current.
   const both = sidebarPage(signedIn(sidebar(all(linkRow, some(99, 2)), { hidden: true }) + sidebar(all(linkRow, some(1, 2)), { hidden: true })));
@@ -134,6 +137,31 @@ test('a row without a readable link keeps its place, in an open sidebar and in a
     const pinnedFirst = await list(sidebarPage(signedIn(sidebar(all(linkRow, some(1, 2)) + NO_ROW_LINK, { hidden }))));
     assert.deepEqual([pinnedFirst.unreadablePositions, pinnedFirst.latestMayBeLeftOut], [[3], false]);
   }
+});
+
+test('a row that the list on show hides keeps its place, and is not passed over in silence', async () => {
+  const [newest, ...rest] = some(2, 3, 4);
+  for (const attrs of ['aria-hidden="true"', 'inert', 'hidden']) {
+    const rows = linkRow({ ...made(1), pinned: true }) + linkRow({ ...newest, attrs }) + all(linkRow, rest);
+    const result = await list(sidebarPage(signedIn(sidebar(rows))));
+    assert.deepEqual([result.conversations.map((chat) => chat.position), result.unreadablePositions, result.latestMayBeLeftOut], [[1, 3, 4], [2], true], attrs);
+  }
+});
+
+test('a plain link counts only inside a list of chats', async () => {
+  const resume = '<a href="/app/5566778899aabbcc">Resume: your report is ready</a>';
+  for (const row of [linkRow, plainRow]) {
+    assert.deepEqual(urls(await list(sidebarPage(signedIn(`<nav>${resume}</nav>${sidebar(all(row))}`)))), EXPECTED.map((chat) => chat.chatUrl));
+  }
+  const { data } = await refusal(sidebarPage(signedIn(`<nav>${resume}</nav>`)), 'conversations_page_changed');
+  assert.deepEqual([data.reason, data.structure.chatLinksInNavigation], ['no_rows_found', 1]);
+});
+
+test('only a link on the site itself names a chat, and two ids in one attribute name none', async () => {
+  const insecure = linkRow({ ...made(1), path: `http://gemini.google.com/app/${made(1).id}` });
+  const twice = `<div data-test-id="conversation" jslog='x:["c_${made(2).id}","c_${made(3).id}"]'><span class="title-text">Two</span></div>`;
+  const result = await list(sidebarPage(signedIn(sidebar(insecure + twice + linkRow(made(4))))));
+  assert.deepEqual([result.unreadablePositions, result.conversations.map((chat) => chat.title)], [[1, 2], ['Chat 4']]);
 });
 
 test('a link around the row is one chat with it', async () => {
@@ -169,10 +197,20 @@ test('a title is masked, and a date is given only when the page has one', async 
 test('a list that scrolls, offers more or holds unfilled places may be incomplete', async () => {
   const more = '<button data-test-id="show-more-button">Show more</button>';
   const empty = '<gem-nav-list-item data-test-id="conversation"></gem-nav-list-item>';
-  for (const options of [{ box: '900/400' }, { box: '0/0' }, { after: more }, { after: empty }]) {
+  const folded = '<button aria-expanded="false">Recent</button>';
+  for (const options of [{ box: '900/400' }, { box: '0/0' }, { after: more }, { after: empty }, { after: folded }, { before: folded }]) {
     const result = await list(sidebarPage(signedIn(sidebar(all(linkRow), options))));
     assert.equal(result.mayBeIncomplete, true, JSON.stringify(options));
     assert.equal(result.conversations.length, 4);
+  }
+});
+
+test('a list that is still loading, or shows pinned chats only, is given at the end of the time and said to be incomplete', async () => {
+  for (const rows of [all(linkRow) + '<div role="progressbar"></div>', all(linkRow, [CHATS[0]])]) {
+    const page = sidebarPage(signedIn(sidebar(rows)));
+    const result = await list(page);
+    assert.equal(result.mayBeIncomplete, true);
+    assert.ok(page.evaluations.length >= 6, 'it waited for more');
   }
 });
 
@@ -251,10 +289,57 @@ test('a click that the page gets to too late does nothing', async () => {
     late.push(js);
     return await new Promise(() => {});
   };
-  await refusal(page, 'conversations_page_changed', { conversationReadMs: 30 });
+  assert.equal((await refusal(page, 'conversations_not_loaded', { conversationReadMs: 30 })).data.reason, 'page_unreadable');
   assert.equal(late.length, 1);
   await read(late[0]);
   assert.deepEqual([page.state.clicks, page.state.open], [[], false]);
+});
+
+test('the sidebar is put back also when the page is slow to answer, and never opened by it', async () => {
+  const labelled = ({ open }) => `<button data-click="toggle" aria-label="${open ? 'Close' : 'Open'} sidebar"></button>`;
+  const slow = collapsing(labelled);
+  const read = slow.evaluate;
+  let unanswered = 2;
+  slow.evaluate = (js) => (js.includes('"press":"back"') && unanswered-- > 0 ? new Promise(() => {}) : read(js));
+  assert.equal((await list(slow, {}, { conversationReadMs: 40 })).conversations.length, 4);
+  assert.equal(slow.state.open, false);
+
+  // A person closes the sidebar, and something new appears beside it.
+  const closed = sidebarPage((state) => signedIn(labelled(state) + sidebar(state.open ? '<div role="progressbar"></div>' : '', { hidden: !state.open }) + (state.more ? '<aside><p>News</p></aside>' : '')),
+    { state: { open: false }, onClick: { toggle: (state) => { state.open = !state.open; } } });
+  const readClosed = closed.evaluate;
+  closed.evaluate = async (js) => {
+    if (js.includes('"press":"back"')) Object.assign(closed.state, { open: false, more: true });
+    return await readClosed(js);
+  };
+  await refusal(closed, 'conversations_not_loaded');
+  assert.deepEqual([closed.state.clicks.length, closed.state.open], [1, false]);
+});
+
+test('a sign-in is believed after three readings, and nothing is clicked in it', async () => {
+  const button = '<button data-click="toggle" aria-label="Open sidebar"></button>';
+  const passing = (state) => {
+    state.reads = (state.reads || 0) + 1;
+    return state.reads < 4 ? `${SIGN_IN}<nav></nav><main>${COMPOSER}</main>` : signedIn(sidebar(all(linkRow)));
+  };
+  assert.equal((await list(sidebarPage(passing), {}, { conversationListMs: 5_000 })).conversations.length, 4);
+  for (const from of [1, 2]) {
+    const page = sidebarPage((state) => {
+      state.reads = (state.reads || 0) + 1;
+      return `${state.reads < from ? '' : SIGN_IN}${button}<nav></nav><main>${COMPOSER}</main>`;
+    }, { onClick: { toggle: () => {} } });
+    await refusal(page, 'conversations_signed_out');
+    assert.deepEqual(page.state.clicks, []);
+  }
+});
+
+test('a page that answers slowly every time is given up at the end of the whole call', async () => {
+  const page = sidebarPage((state) => { state.reads = (state.reads || 0) + 1; return signedIn(`<nav><p>${state.reads}</p></nav>`); });
+  const read = page.evaluate;
+  page.evaluate = async (js) => { await new Promise((resolve) => { setTimeout(resolve, 25); }); return await read(js); };
+  const started = Date.now();
+  await refusal(page, 'conversations_page_changed', { conversationListMs: 10_000, conversationCallMs: 150 });
+  assert.ok(Date.now() - started < 5_000);
 });
 
 test('a switch that opens nothing is pressed once, and the refusal says so', async () => {
@@ -285,8 +370,13 @@ test('signed out, blocked, still loading and elsewhere are told apart', async ()
   assert.deepEqual([named.data.reason, named.data.structure], ['other_site', undefined]);
   assert.match(named.sentence, /Call again without key and tabId/);
   const own = await refusal(sidebarPage(elsewhere, { url: 'https://example.org/' }), 'conversations_not_loaded', {}, { ownTab: true });
-  assert.deepEqual([own.data.reason, own.data.structure], ['own_tab_moved', undefined]);
+  assert.deepEqual([own.data.reason, own.data.structure, own.data.tabId], ['other_site', undefined, undefined]);
+  assert.match(own.sentence, /finish there or to close the tab "Gemini chat list"/);
   assert.doesNotMatch(own.sentence, /without key/);
+  // A server's error page at Gemini's address is not a rebuilt Gemini.
+  const broken = await refusal(sidebarPage('<h1>502</h1><p>That is an error.</p>'), 'conversations_not_loaded', {}, { ownTab: true });
+  assert.equal(broken.data.reason, 'not_the_app');
+  assert.match(broken.sentence, /Call again in half a minute/);
   const failing = sidebarPage('');
   failing.evaluate = async () => { throw new Error('no page'); };
   assert.equal((await refusal(failing, 'conversations_not_loaded')).data.reason, 'page_unreadable');
@@ -304,7 +394,9 @@ test('a page that never answers is given up, also while it is loaded again', asy
   const quick = { conversationListMs: 60, conversationReadMs: 20 };
   const hung = sidebarPage('');
   hung.evaluate = () => new Promise(() => {});
-  assert.equal((await refusal(hung, 'conversations_not_loaded', quick)).data.reason, 'page_unreadable');
+  const given = await refusal(hung, 'conversations_not_loaded', quick);
+  assert.equal(given.data.reason, 'page_unreadable');
+  assert.match(given.sentence, /Call again without key and tabId/);
   // The tool's own tab that hangs on Gemini's start page is loaded again, and elsewhere it is left alone.
   for (const [url, navigations] of [['https://gemini.google.com/app', 1], ['https://accounts.google.com/v3/signin', 0]]) {
     const own = sidebarPage(signedIn(sidebar(all(linkRow))), { url });
@@ -377,10 +469,14 @@ test('only an old page of the tool\'s own that nobody can be busy with is loaded
   const password = '<form><input type="password"></form>';
   const spinner = signedIn('<nav><div role="progressbar"></div></nav>');
   const start = 'https://gemini.google.com/app';
-  for (const [name, { body = listed, url = start, age = 60, ownTab = true }, navigations] of [
+  const draft = signedIn(sidebar(all(linkRow))).replace(COMPOSER, COMPOSER.replace('></div>', '>An unfinished thought</div>'));
+  for (const [name, { body = listed, url = start, age = 60, took = 1, ownTab = true }, navigations] of [
     ['an old start page', {}, [start]],
     ['another account\'s start page', { url: 'https://gemini.google.com/u/2/app' }, ['https://gemini.google.com/u/2/app']],
     ['a fresh page', { age: 5 }, []],
+    ['a page that took 40 s to load, 5 s ago', { age: 45, took: 40 }, []],
+    ['the same page later', { age: 65, took: 40 }, [start]],
+    ['a draft in the prompt box', { body: draft, age: 3600 }, []],
     ['a page the caller named', { ownTab: false }, []],
     ['a chat', { url: `${start}/1122334455667788` }, []],
     ['a sign-in page', { url: 'https://accounts.google.com/v3/signin/challenge/pwd', body: password, age: 3600 }, []],
@@ -393,6 +489,7 @@ test('only an old page of the tool\'s own that nobody can be busy with is loaded
   ]) {
     const page = sidebarPage(body, { url });
     page.loadedAt = Date.now() - age * 1000;
+    page.loadTookMs = took * 1000;
     const result = await list(page, { ownTab }).catch((error) => error);
     assert.deepEqual(page.navigations, navigations, name);
     // The age is that of the page that was read.

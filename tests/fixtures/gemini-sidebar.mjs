@@ -35,9 +35,9 @@ export const OPEN_SWITCH = '<button aria-label="Close sidebar"></button>';
 const NAVIGATION = `<a href="/app" data-test-id="new-chat-button">New chat</a><a href="/search">Search chats</a><a href="/gems/view" data-test-id="gems-side-nav-entry-button">Gems</a>
 <a href="/gem/storyteller">Storyteller</a><a href="/app/download">Get the app</a><a href="/share/77aa88bb99cc00dd">Shared</a><a href="/u/1/settings/7766554433221100">Settings</a><a href="https://example.org/app/7766554433221100">Elsewhere</a>`;
 
-export function sidebar(rows, { box = '400/400', before = NAVIGATION, after = '', hidden = false, list = true } = {}) {
+export function sidebar(rows, { box = '400/400', before = NAVIGATION, after = '', hidden = false, left = 0, list = true } = {}) {
   const listed = list ? `<conversations-list data-test-id="all-conversations">${rows}</conversations-list>` : rows;
-  return `<bard-sidenav ${hidden ? 'hidden' : ''}><nav>${before}<div data-test-id="overflow-container"><infinite-scroller data-box="${box}">${listed}${after}</infinite-scroller></div></nav></bard-sidenav>`;
+  return `<bard-sidenav ${hidden ? 'hidden' : ''} data-left="${left}"><nav>${before}<div data-test-id="overflow-container"><infinite-scroller data-box="${box}">${listed}${after}</infinite-scroller></div></nav></bard-sidenav>`;
 }
 
 // `body` is the page's HTML, or a function of the state that returns it.

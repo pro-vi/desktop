@@ -195,12 +195,36 @@ async function finalizePreparedArtifactOutcome({
 export function createConversationRoutes({
   stateDir, tabs, defaultTabId, vendors, projectsReady, getPersistedKeyMeta, assertChatTarget,
   persistKeyLocation, scopesForListedTab, requestOperationScopes, reserveOperationScopes,
-  releaseOperationScopes, assertTabNotBusy, localArtifactIndex = null
+  releaseOperationScopes, assertTabNotBusy, localArtifactIndex = null, chatListOpenMs
 }) {
   // The list of chats is read in a tab of its own, so that it takes no tab from a run.
   // One key keeps repeated calls in one window, and the app closes it when it has been
   // idle. The adapter loads its page again when it is old.
   const LIST_KEY = 'conversation-list:gemini';
+  const openListTab = async ({ url, show }) => {
+    const open = tabs.listTabs().find((tab) => tab.key === LIST_KEY);
+    if (open && tabs.getControllerById(open.id).isQuarantined?.()) {
+      // Its last load never ended, and until it does every read of it is refused.
+      assertTabNotBusy(open.id);
+      await tabs.closeTab(open.id);
+    }
+    const opening = resolveTab({ tabs, defaultTabId, body: { key: LIST_KEY, name: 'Gemini chat list', vendorId: 'gemini' }, url, showTabsByDefault: show, createIfMissing: true, vendors });
+    // A load that never ends must not hold this key for good. If it does end, the next
+    // call finds the tab open.
+    let timer = null;
+    const limit = new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(conversationListError('conversations_not_loaded', { vendorId: 'gemini', reason: 'page_did_not_open' })), chatListOpenMs);
+    });
+    try {
+      return await Promise.race([opening, limit]);
+    } catch (error) {
+      // The browser's own words for a load that failed, such as ERR_INTERNET_DISCONNECTED (-106).
+      if (!/^ERR_[A-Z_]+ \(-\d+\)/.test(error?.message || '')) throw error;
+      throw conversationListError('conversations_not_loaded', { vendorId: 'gemini', reason: 'page_did_not_open' });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
 
   return {
     'POST /navigate': async ({ req, res, url, governor }) => {
@@ -329,7 +353,7 @@ export function createConversationRoutes({
       if (!PROVIDER_DESCRIPTORS[vendorId]?.listsConversations) {
         throw conversationListError('conversations_unsupported', { vendorId, vendor: (isNamed ? namedTab.vendorName : askedVendor?.name) || vendorId });
       }
-      const target = isNamed ? { tabId: namedTab.id } : { key: LIST_KEY, name: 'Gemini chat list', vendorId };
+      const target = isNamed ? { tabId: namedTab.id } : { key: LIST_KEY, vendorId };
       const { scope, scopes: initialScopes } = requestOperationScopes(target, { requestUrl: url });
       const op = {
         id: crypto.randomUUID(),
@@ -343,11 +367,7 @@ export function createConversationRoutes({
       const heldScopes = new Set();
       reserveOperationScopes({ heldScopes, scopes: initialScopes, operation: op });
       try {
-        const tabId = namedTab?.id || await resolveTab({ tabs, defaultTabId, body: target, url, showTabsByDefault: governor.showTabsByDefault, createIfMissing: true, vendors })
-          .catch((error) => {
-            // The browser's own words for a load that failed, such as ERR_INTERNET_DISCONNECTED (-106).
-            throw /^ERR_[A-Z_]+ \(-\d+\)/.test(error?.message || '') ? conversationListError('conversations_not_loaded', { vendorId, reason: 'page_did_not_open' }) : error;
-          });
+        const tabId = namedTab?.id || await openListTab({ url, show: governor.showTabsByDefault });
         assertTabNotBusy(tabId);
         reserveOperationScopes({ heldScopes, scopes: scopesForListedTab(tabId), operation: op, tabId });
         const list = await tabs.getControllerById(tabId).listConversations({ ownTab: !isNamed });
@@ -356,7 +376,9 @@ export function createConversationRoutes({
         const matching = wanted ? loaded.filter((chat) => searchable(chat.title).includes(wanted)) : loaded;
         return sendJson(res, 200, {
           ok: true,
-          tabId,
+          // The tool's own tab is not given out: a caller that went on in it would take it
+          // off the list for all others.
+          ...(isNamed ? { tabId } : {}),
           vendorId,
           ...facts,
           loadedCount: loaded.length,

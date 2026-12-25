@@ -17,8 +17,8 @@ import { locationFromConversationUrl } from './location.mjs';
 //   the same element around a link to /app/<id> or /gem/<gem>/<id>, or with
 //     `data-conversation-id` on it or on its link (Nagi-ovo/voyager,
 //     nativeConversationIds.ts and selector-data/sidebar.json);
-//   a plain link to /app/<id> inside the navigation
-//     (hirakujira/AI-Chat-Bulk-Deleter, src/selectors.js).
+//   a plain link to /app/<id> (hirakujira/AI-Chat-Bulk-Deleter, src/selectors.js),
+//     here only inside a list of chats: elsewhere in the navigation it can be anything.
 // sho7650/obsidian-AI-exporter (e2e/tools/gemini-pick-url.ts) met rows that name no
 // chat at all, only a click handler. Those are refused, with a report of what the
 // page holds.
@@ -32,7 +32,7 @@ const FRESH_MS = 20_000;
 const LOADING_FRESH_MS = 120_000;
 
 // Refusals about a page that cannot be described, or that is not Gemini's.
-const NO_REPORT = ['page_did_not_open', 'page_unreadable', 'other_site', 'own_tab_moved'];
+const NO_REPORT = ['page_did_not_open', 'page_unreadable', 'other_site'];
 
 const isStartPage = (url) => /^https:\/\/gemini\.google\.com(?:\/u\/\d+)?\/(?:app\/?)?(?:[?#]|$)/.test(String(url || ''));
 
@@ -131,13 +131,20 @@ export function readSidebar(a, h) {
     return oneLine((words.length ? words : shown).join(' '));
   };
 
+  // A copy of the list can stand beside the window instead of being hidden.
+  const isInWindow = (node) => {
+    const box = node.getBoundingClientRect();
+    return !window.innerWidth || (box.left + box.width > 0 && box.left < window.innerWidth);
+  };
+  const isOnShow = (node, parts = [node]) => parts.some((part) => h.visible(part) && isInWindow(part)) && !h.isOccluded(node);
+
   const isRowHost = (node) => h.matchesAny(node, a.chatRow);
   const rowNodes = () => each([...a.chatRow, 'a[href]']).filter((node) => {
     if (!inSidebar(node) || below(node, a.messages)) return false;
     // One element for each chat: the innermost host, or the link when it is around the
     // host or stands alone.
     if (isRowHost(node)) return !chain(node).slice(1).some(chatLink) && !Array.from(node.querySelectorAll('*')).some(isRowHost);
-    return !!chatLink(node) && !below(node, a.chatRow);
+    return !!chatLink(node) && !below(node, a.chatRow) && below(node, a.chatList);
   });
 
   const markedPinned = (row, parts, isShown) => {
@@ -171,7 +178,7 @@ export function readSidebar(a, h) {
     const titled = parts.filter((node) => h.matchesAny(node, a.chatTitle)).map(wordsOf).find(Boolean);
     const labelled = parts.filter((node) => node === row || node.hasAttribute('href'))
       .map((node) => oneLine(attr(node, 'aria-label') || attr(node, 'title'))).find(Boolean);
-    const isShown = parts.some(h.visible) && !h.isOccluded(row);
+    const isShown = isOnShow(row, parts);
     const time = parts.find((node) => /^time$/i.test(node.tagName) && Number.isFinite(Date.parse(attr(node, 'datetime'))));
     return {
       id: agreed ? ids[0] : null,
@@ -196,7 +203,13 @@ export function readSidebar(a, h) {
   };
 
   const nodes = rowNodes();
-  const rows = nodes.map(readRow);
+  const read = nodes.map(readRow);
+  // The nearest element that also holds another row is the row's list.
+  const isInShownList = (row) => {
+    const list = chain(row).slice(1).find((at) => nodes.some((other) => other !== row && at.contains(other)));
+    return !!list && (isOnShow(list) || nodes.some((other, index) => read[index].shown && list.contains(other)));
+  };
+  const rows = read.map((row, index) => ({ ...row, hiddenInShownList: !row.shown && isInShownList(nodes[index]) }));
   const regions = each(a.sidebar).filter((node) => !below(node, a.messages));
   const shownRegions = regions.filter(h.visible);
   const view = JSON.stringify([
@@ -207,7 +220,8 @@ export function readSidebar(a, h) {
   ]);
 
   if (a.press) {
-    const isDue = Date.now() < a.before && (a.press === 'back' ? view !== a.view : sidebarState() === 'closed');
+    const isClosed = sidebarState() === 'closed';
+    const isDue = Date.now() < a.before && (a.press === 'back' ? view !== a.view && !(isClosed && !rows.some((row) => row.shown)) : isClosed);
     const target = isDue && (switches().find(a.press === 'back' ? saysOpen : saysClosed) || switches()[0]);
     if (target) target.click();
     return { pressed: !!target, view };
@@ -216,7 +230,7 @@ export function readSidebar(a, h) {
   const lists = each(a.chatList).filter((node) => inSidebar(node) && !below(node, a.messages));
   // A closed menu is no folded section.
   const foldedIn = (roots) => roots.flatMap((root) => each(['[aria-expanded="false"]'], root))
-    .filter((node) => !node.hasAttribute('aria-haspopup') && !opensMenu(node)).length;
+    .filter((node) => !node.hasAttribute('aria-haspopup') && !opensMenu(node) && !switches().includes(node)).length;
 
   // Whether the rows stand in a box that scrolls. Null when no such box is on show.
   const scrolls = (() => {
@@ -230,16 +244,19 @@ export function readSidebar(a, h) {
     isErrorPage: location.protocol === 'chrome-error:',
     page: /^(?:\/u\/\d+)?\/(?:app\/?)?$/.test(location.pathname) ? 'start' : /^(?:\/u\/\d+)?\/(?:app|gem\/[^/]+)\/[^/]+/.test(location.pathname) ? 'chat' : 'other',
     ageMs: Math.max(0, Math.round(Date.now() - performance.timeOrigin)),
+    loadTookMs: Math.round(performance.getEntriesByType('navigation')[0]?.loadEventEnd || 0),
     slot: /^\/u\/(\d+)(?:\/|$)/.exec(location.pathname)?.[1] ?? null,
     readyState: String(document.readyState || ''),
     composer: !!h.first(a.composer),
+    hasDraft: !!oneLine(h.textOf(h.first(a.composer))),
+    hasSidebar: regions.length > 0,
     signInLink: location.hostname === 'accounts.google.com' || each(['a[href^="https://accounts.google.com/ServiceLogin"]', 'a[href^="https://accounts.google.com/v3/signin"]'])
       .some((node) => h.visible(node) && !below(node, a.messages)),
     signedIn: each(['a[href^="https://accounts.google.com/SignOutOptions"]']).length > 0,
     rows,
     loading: shownRegions.some((region) => each(['[role="progressbar"]', 'mat-spinner', 'mat-progress-spinner', '[aria-busy="true"]'], region).some(h.visible)),
     more: each(a.chatListMore).some(h.visible),
-    folded: foldedIn(lists) > 0,
+    folded: foldedIn(regions) > 0,
     scrolls,
     listIsEmpty: lists.length > 0 && lists.every(holdsNothing) && lists.some((list) => chain(list).some((node) => h.matchesAny(node, a.sidebar) && h.visible(node))),
     sidebar: sidebarState(),
@@ -342,8 +359,12 @@ function chatUrlOf(row, pageSlot) {
 export function chatsFrom(state) {
   const all = state.rows.map((row) => ({ ...row, chatUrl: row.id ? chatUrlOf(row, state.slot) : null }));
   const shown = all.filter((row) => row.shown);
-  // A page can keep an older copy of the list out of sight.
-  let rows = shown.length ? shown : all;
+  // A page can keep an older copy of the list out of sight. A single row that is out of
+  // sight in the list on show is another matter: it keeps its place, without its link.
+  const urlsShown = new Set(shown.map((row) => row.chatUrl).filter(Boolean));
+  let rows = !shown.length ? all : all
+    .filter((row) => row.shown || (row.hiddenInShownList && !urlsShown.has(row.chatUrl)))
+    .map((row) => (row.shown ? row : { ...row, chatUrl: null }));
   const named = rows.map((row) => row.chatUrl).filter(Boolean);
   // With no row on show and a chat named twice, nothing says which copy is current.
   if (!shown.length && new Set(named).size < named.length) rows = [];
@@ -410,7 +431,7 @@ export function createGeminiConversations({ selectors, startUrl }) {
   // `ownTab` says that the tab is this tool's own, so an old page may be loaded again.
   // A tab that the caller names is read as it stands.
   async function list(ctx, { ownTab = false } = {}) {
-    const { conversationListMs: waitMs, conversationReadMs: readMs, pollMs } = ctx.timings;
+    const { conversationListMs: waitMs, conversationReadMs: readMs, conversationCallMs: callMs, pollMs } = ctx.timings;
     const tryRead = (extra = {}) => within(readMs, () => ctx.evalScript(readSidebar, { ...args, ...extra }));
     const press = (which, view = null) => tryRead({ press: which, view, before: Date.now() + readMs });
     const challengeKind = async () => {
@@ -420,18 +441,22 @@ export function createGeminiConversations({ selectors, startUrl }) {
     const refuse = async (code, data = {}) => {
       const isGemini = code !== 'conversations_signed_out' && code !== 'conversations_page_blocked' && !NO_REPORT.includes(data.reason);
       const structure = isGemini ? (await tryRead({ report: true }))?.structure : null;
-      throw conversationListError(code, { vendorId: 'gemini', tabId: ctx.tabId, ...data, ...(structure ? { structure } : {}) });
+      // Only a tab that the caller named is named back. A caller that went on in the
+      // tool's own tab would take it off the list for all others.
+      throw conversationListError(code, { vendorId: 'gemini', ...(ownTab ? {} : { tabId: ctx.tabId }), ...data, ...(structure ? { structure } : {}) });
     };
 
     // The page to load again, or null to read the one that is open. Only a page that
-    // nobody can be busy with is replaced: Gemini's start page without a question to a
-    // person on it, or the browser's page for a failed load.
+    // nobody can be busy with is replaced: Gemini's start page without a draft or a
+    // question to a person on it, or the browser's page for a failed load.
     const pageToLoad = async () => {
       const state = await tryRead();
       if (!state) return isStartPage(await within(readMs, () => ctx.core.getUrl())) ? startUrl : null;
       if (state.isErrorPage) return startUrl;
       const isLoading = state.loading || state.readyState !== 'complete';
-      if (!state.onSite || state.page !== 'start' || state.ageMs <= (isLoading ? LOADING_FRESH_MS : FRESH_MS)) return null;
+      // Counted from the end of the load, or a page that is slow to load is old at once.
+      const isFresh = isLoading ? state.ageMs <= LOADING_FRESH_MS : state.ageMs - state.loadTookMs <= FRESH_MS;
+      if (!state.onSite || state.page !== 'start' || state.hasDraft || isFresh) return null;
       if (['captcha', 'ui', 'password'].includes(await challengeKind())) return null;
       return state.slot === null ? startUrl : `https://${args.host}/u/${state.slot}/app`;
     };
@@ -444,9 +469,12 @@ export function createGeminiConversations({ selectors, startUrl }) {
       }
     }
 
+    // The most this can take, however slowly the page answers.
+    const end = Date.now() + callMs;
     let deadline = Date.now() + waitMs;
     let state = null;
     let viewBefore = null;
+    let clickAnswered = true;
     let previous = null;
     let steady = 0;
     let login = 0;
@@ -477,19 +505,21 @@ export function createGeminiConversations({ selectors, startUrl }) {
           !!state?.onSite && state.sidebar === 'closed' && state.readyState === 'complete' && !login;
         if (mayOpen && steady >= STEADY_READS) {
           viewBefore = state.view;
-          if ((await press('open'))?.pressed === false) viewBefore = '';
+          const click = await press('open');
+          clickAnswered = !!click;
+          if (click?.pressed === false) viewBefore = '';
           deadline = Math.max(deadline, Date.now() + waitMs / 3);
           reads = 0;
           steady = 0;
           continue;
         }
 
-        const isLate = Date.now() >= deadline && (reads >= 2 * STEADY_READS || unanswered >= 2);
+        const isLate = Date.now() >= end || (Date.now() >= deadline && (reads >= 2 * STEADY_READS || unanswered >= 2));
         // Pinned chats can show before the others do.
         const isWhole = hasChats && !state.loading && !chats.unreadablePositions.length &&
           chats.conversations.some((chat) => chat.title) && chats.conversations.some((chat) => chat.pinned !== true);
         if (hasChats && (isLate || (isWhole && steady >= STEADY_READS))) return listed(state, chats);
-        if (isLate) await refuseWithoutRows({ state, chats, refuse, waitMs, ownTab });
+        if (isLate) await refuseWithoutRows({ state, chats, refuse, waitMs, clickAnswered });
         await ctx.sleep(pollMs);
       }
     } finally {
@@ -508,13 +538,15 @@ export function createGeminiConversations({ selectors, startUrl }) {
   }
 
   // No chat could be read in the time given.
-  async function refuseWithoutRows({ state, chats, refuse, waitMs, ownTab }) {
+  async function refuseWithoutRows({ state, chats, refuse, waitMs, clickAnswered }) {
     const waited = { waitedMs: waitMs };
     if (!state) return await refuse('conversations_not_loaded', { reason: 'page_unreadable', ...waited });
     if (state.isErrorPage) return await refuse('conversations_not_loaded', { reason: 'page_did_not_open' });
-    if (!state.onSite) return await refuse('conversations_not_loaded', { reason: ownTab ? 'own_tab_moved' : 'other_site' });
+    if (!state.onSite) return await refuse('conversations_not_loaded', { reason: 'other_site' });
     if (state.readyState !== 'complete' || state.loading) return await refuse('conversations_not_loaded', { reason: 'still_loading', ...waited });
+    if (!state.composer && !state.hasSidebar) return await refuse('conversations_not_loaded', { reason: 'not_the_app' });
     if (chats.unreadablePositions.length) return await refuse('conversations_page_changed', { reason: 'rows_without_links' });
+    if (state.sidebar === 'closed' && !clickAnswered) return await refuse('conversations_not_loaded', { reason: 'page_unreadable', ...waited });
     if (state.sidebar === 'closed') return await refuse('conversations_page_changed', { reason: 'sidebar_closed' });
     if (chats.unfilled) return await refuse('conversations_not_loaded', { reason: 'rows_empty', ...waited });
     if (state.listIsEmpty && state.signedIn && state.sidebar === 'open' && !state.folded && !state.more) return await refuse('conversations_none_shown');

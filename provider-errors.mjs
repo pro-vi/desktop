@@ -17,14 +17,19 @@ const LIST_WAITS = Object.freeze({
   page_did_not_open: 'The page did not open. The network may be down.',
   page_unreadable: 'The page did not answer.',
   other_site: 'The tab shows another site.',
-  own_tab_moved: 'The tool\'s own tab, "Gemini chat list", shows another site, and is left alone in case a person is using it.',
+  not_the_app: 'The page shows neither a sidebar nor a prompt box, so it is probably an error page.',
   still_loading: 'The page was still loading.',
   rows_empty: 'The page showed places for chats, with nothing in them yet.'
 });
-const LIST_NEXT = Object.freeze({
-  other_site: 'Call again without key and tabId.',
-  own_tab_moved: 'Ask the person to finish there or to close that tab in the Agentify Control Center, then call again.'
-});
+// Only a refusal about a tab that the caller named holds a tabId. The tool loads its own
+// tab again by itself, unless a person may be using it.
+const OWN_TAB = 'the tab "Gemini chat list" in the Agentify Control Center';
+function nextForList({ reason, tabId } = {}) {
+  if (reason === 'still_loading' || reason === 'rows_empty') return 'Call again in a moment.';
+  if (tabId) return 'Call again without key and tabId.';
+  if (reason === 'other_site') return `It is left alone in case a person is using it. Ask the person to finish there or to close ${OWN_TAB}, then call again.`;
+  return `Call again in half a minute. If that does not help, ask the person to close ${OWN_TAB}.`;
+}
 const LIST_CHANGES = Object.freeze({
   rows_without_links: 'It shows chats, but names no link or id for them.',
   sidebar_closed: 'Its sidebar is closed and did not open.',
@@ -38,15 +43,15 @@ export const CONVERSATION_LIST_ERRORS = Object.freeze({
   },
   conversations_signed_out: {
     status: 409,
-    detail: () => `Gemini is signed out in this tab, so it shows no chats. ${NOT_EMPTY} Ask the person to show the tab in the Agentify Control Center and sign in, then call again.`
+    detail: (d) => `Gemini is signed out in this tab, so it shows no chats. ${NOT_EMPTY} Ask the person to show ${d?.tabId ? 'the tab' : OWN_TAB} and sign in, then call again.`
   },
   conversations_page_blocked: {
     status: 409,
-    detail: (d) => `${d?.kind === 'captcha' ? 'Google asks for a check that only a person can pass' : 'Gemini asks a person to accept something first'}, so the chats are not shown. ${NOT_EMPTY} Ask the person to show the tab in the Agentify Control Center and answer it, then call again.`
+    detail: (d) => `${d?.kind === 'captcha' ? 'Google asks for a check that only a person can pass' : 'Gemini asks a person to accept something first'}, so the chats are not shown. ${NOT_EMPTY} Ask the person to show ${d?.tabId ? 'the tab' : OWN_TAB} and answer it, then call again.`
   },
   conversations_not_loaded: {
     status: 409,
-    detail: (d) => `Gemini's list of chats did not load${d?.waitedMs ? ` within ${Math.round(d.waitedMs / 1000)} s` : ''}. ${LIST_WAITS[d?.reason] || ''} ${NOT_EMPTY} ${LIST_NEXT[d?.reason] || 'Call again in a moment.'}`.replace(/ {2,}/g, ' ')
+    detail: (d) => `Gemini's list of chats did not load${d?.waitedMs ? ` within ${Math.round(d.waitedMs / 1000)} s` : ''}. ${LIST_WAITS[d?.reason] || ''} ${NOT_EMPTY} ${nextForList(d)}`.replace(/ {2,}/g, ' ')
   },
   // Nobody has recorded how Gemini shows an account without chats.
   conversations_none_shown: {

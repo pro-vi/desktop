@@ -54,7 +54,8 @@ const VOID_TAGS = new Set(['input', 'img', 'br', 'hr']);
 const unescape = (text) => text.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
 
 // `onClick` answers a click on an element that carries data-click="<name>".
-// data-box="<scrollHeight>/<clientHeight>" makes a box that scrolls.
+// data-box="<scrollHeight>/<clientHeight>" makes a box that scrolls, and
+// data-left="<x>" moves an element with all it holds.
 export function parseHtml(html, { onClick = {} } = {}) {
   const root = { tag: null, attrs: {}, children: [] };
   const open = [root];
@@ -72,13 +73,15 @@ export function parseHtml(html, { onClick = {} } = {}) {
     }
   }
   if (open.length !== 1) throw new Error(`<${open.at(-1).tag}> is not closed`);
-  const build = ({ tag, attrs, children }, hiddenAbove) => {
+  const build = ({ tag, attrs, children }, hiddenAbove, leftAbove = 0) => {
+    const left = leftAbove + Number(attrs['data-left'] || 0);
     const hidden = hiddenAbove || 'hidden' in attrs;
     const [scrollHeight, clientHeight] = (attrs['data-box'] || '0/0').split('/').map(Number);
     const node = el(tag, {
       attrs,
       hidden,
-      children: children.map((child) => (typeof child === 'string' ? child : build(child, hidden))),
+      children: children.map((child) => (typeof child === 'string' ? child : build(child, hidden, left))),
+      rect: { x: left, y: 0, w: 100, h: 20 },
       props: { scrollHeight, clientHeight, ...(attrs['data-box'] ? { overflowY: 'auto' } : {}) },
       onClick: onClick[attrs['data-click']] || null
     });

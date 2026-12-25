@@ -58,6 +58,7 @@ export function startHttpApi({
   providerTabOperations,
   idleTabCloseMs = 15 * 60_000,
   idleTabSweepMs = 60_000,
+  chatListOpenMs = 45_000,
   modeCheckTimings
 }) {
   if (
@@ -79,7 +80,7 @@ export function startHttpApi({
     onWatchFoldersList, onAddWatchFolder, onRemoveWatchFolder, onOpenWatchFolder, onScanWatchFolder,
     getStatus, getCompatibilityStatus, getSettings, onRuntimeChanged, onRunsChanged, transcriptSync,
     transcriptRead, transcriptQuery, localArtifactIndex, catalogSync, requestExportGrant, idleTabCloseMs,
-    modeCheckTimings,
+    modeCheckTimings, chatListOpenMs,
     operationScopes: providerTabOperations,
     runStore: createRunStore(stateDir),
     // Read when a slot changes, because a later factory provides it.

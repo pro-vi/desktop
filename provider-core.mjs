@@ -70,7 +70,8 @@ const DEFAULT_TIMINGS = Object.freeze({
   idleSettleMs: 30_000,
   imageDownloadMs: 120_000,
   conversationListMs: 30_000,
-  conversationReadMs: 10_000
+  conversationReadMs: 10_000,
+  conversationCallMs: 90_000
 });
 
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;

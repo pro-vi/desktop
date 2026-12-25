@@ -11,7 +11,7 @@ function textNode(value) {
 }
 
 // Engine timings scaled down for stub pages.
-export const FAST_TIMINGS = Object.freeze({ pollMs: 1, stableMs: 15, sendAckMs: 200, sendEnableMs: 20, uploadMs: 200, uiCheckMs: 50, promptDeliveryMs: 200, menuMs: 50, controlMs: 100, hardResponseMs: 600, idleSettleMs: 30, imageDownloadMs: 100, conversationListMs: 120, conversationReadMs: 2_000 });
+export const FAST_TIMINGS = Object.freeze({ pollMs: 1, stableMs: 15, sendAckMs: 200, sendEnableMs: 20, uploadMs: 200, uiCheckMs: 50, promptDeliveryMs: 200, menuMs: 50, controlMs: 100, hardResponseMs: 600, idleSettleMs: 30, imageDownloadMs: 100, conversationListMs: 120, conversationReadMs: 2_000, conversationCallMs: 20_000 });
 
 export function el(tag, {
   attrs = {},
@@ -85,7 +85,7 @@ function descendants(root) {
   return out;
 }
 
-export function createDocument({ url = 'https://site.example/', readyState = 'complete', visibilityState = 'visible', body = [], hitTest = false, loadedAt = Date.now() } = {}) {
+export function createDocument({ url = 'https://site.example/', readyState = 'complete', visibilityState = 'visible', body = [], hitTest = false, loadedAt = Date.now(), loadTookMs = 0 } = {}) {
   const bodyNode = el('body', { children: body, rect: { x: 0, y: 0, w: 1200, h: 800 } });
   const focused = () => descendants(bodyNode).find((node) => node.focused) || bodyNode;
   return {
@@ -93,6 +93,7 @@ export function createDocument({ url = 'https://site.example/', readyState = 'co
     readyState,
     visibilityState,
     loadedAt,
+    loadTookMs,
     body: bodyNode,
     get activeElement() { return focused(); },
     querySelectorAll: (selector) => bodyNode.querySelectorAll(selector),
@@ -133,8 +134,9 @@ export async function runInDocument(js, document) {
   const context = {
     document,
     location: new URL(document.url),
-    performance: { timeOrigin: document.loadedAt },
+    performance: { timeOrigin: document.loadedAt, getEntriesByType: () => [{ loadEventEnd: document.loadTookMs }] },
     window: {
+      innerWidth: 1200,
       getComputedStyle: (node) => ({ visibility: node.hidden ? 'hidden' : 'visible', display: 'block', ...(node.overflowY ? { overflowY: node.overflowY } : {}) })
     },
     URL,
@@ -162,11 +164,12 @@ export function createFakePage({ state, render, url = 'https://site.example/', o
     moves: [],
     navigations: [],
     loadedAt: Date.now(),
+    loadTookMs: 0,
     lastDocument: null,
     async evaluate(js) {
       page.evaluations.push(js);
       onEvaluate?.(js, page);
-      const document = createDocument({ url: page.url, visibilityState: page.state.visibilityState, body: render(page.state, page), hitTest, loadedAt: page.loadedAt });
+      const document = createDocument({ url: page.url, visibilityState: page.state.visibilityState, body: render(page.state, page), hitTest, loadedAt: page.loadedAt, loadTookMs: page.loadTookMs });
       page.lastDocument = document;
       return await runInDocument(js, document);
     },
