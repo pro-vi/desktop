@@ -60,9 +60,11 @@ async function electronLaunch({ platform, env, needsBinary }) {
 
   const link = path.resolve(__dirname, 'node_modules', '.bin', 'electron');
   if (needsBinary) {
-    // Whoever replaces the packages of a checkout in use takes this link away first.
-    if (platform !== 'win32' && await fileExists(path.join(__dirname, 'node_modules', 'electron')) && !(await fileExists(link))) {
-      throw new Error(`packages_being_replaced: the link that starts Electron is missing in ${__dirname}, as it is while its packages are replaced. Try again in a few minutes, and install nothing there`);
+    // Whoever replaces the packages of a checkout in use takes this link away first, and
+    // for a moment the whole folder. This process has loaded packages from it, so it is
+    // no checkout in which nobody has installed anything.
+    if (!(await fileExists(platform === 'win32' ? path.join(__dirname, 'node_modules', 'electron') : link))) {
+      throw new Error(`packages_being_replaced: the link that starts Electron is missing in ${__dirname}, as it is while its packages are replaced. Try again in a few minutes, and install nothing there meanwhile. If nobody is replacing them, run "npm ci" there`);
     }
     if (!(await electronInstalled())) {
       throw new Error(`missing_electron_binary: in one session only, run "npm run prepare" in ${__dirname}`);

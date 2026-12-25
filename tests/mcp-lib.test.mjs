@@ -212,10 +212,13 @@ import('node:fs').then((fs) => { fs.writeFileSync(${JSON.stringify(ran)}, ''); p
   // Someone replaces the packages: the link through which every session starts the app is
   // away, while the old version still lies there.
   const link = path.join(checkout, 'node_modules', '.bin', 'electron');
-  if (process.platform !== 'win32') {
-    await fs.rename(link, `${link}.away`);
-    await assert.rejects(start({ stateDir: dir, start: true }), /^Error: packages_being_replaced: .*Try again in a few minutes.*install nothing/);
-    await fs.rename(`${link}.away`, link);
+  // So it is while one folder of packages takes the other's place, and for good where an
+  // install was cut off.
+  for (const away of [...(process.platform === 'win32' ? [] : [link]), electron, path.join(checkout, 'node_modules')]) {
+    await fs.rename(away, `${away}.away`);
+    await assert.rejects(start({ stateDir: dir, start: true }),
+      /^Error: packages_being_replaced: .*Try again in a few minutes.*install nothing.*If nobody is replacing them, run "npm ci"/, away);
+    await fs.rename(`${away}.away`, away);
   }
   await fs.writeFile(path.join(electron, 'dist', 'version'), `${wanted}.0.0`);
   assert.equal(await hasRun(), false);
