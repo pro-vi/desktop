@@ -142,7 +142,7 @@ function openLocked(folder) {
 // The app claims its state folder, because Electron's own lock is not enough. On
 // macOS and Linux a starting app deletes the lock of one that does not answer
 // yet, and an ending app deletes the lock whoever holds it by then (Electron
-// 39.8.10). The kernel holds a claim, on the folder itself. It ends with the
+// 45.8.2). The kernel holds a claim, on the folder itself. It ends with the
 // process, however that ends, so nothing is left behind that could be taken for
 // a live app.
 //

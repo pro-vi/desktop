@@ -202,7 +202,7 @@ async function main() {
   });
 
   // An app whose Electron lock met one that was just ending never gets ready on
-  // macOS (Electron 39.8.10). It ends, so that the folder is free for the next.
+  // macOS (Electron 45.8.2). It ends, so that the folder is free for the next.
   // No caller waits longer than this for an app.
   const neverReady = setTimeout(() => app.exit(0), 30_000);
   await app.whenReady();

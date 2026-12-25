@@ -352,7 +352,7 @@ sub become_server {
   chdir $dir;
   umask $client_umask;
   # One session must not choose how the app starts for all. With its
-  # ELECTRON_RUN_AS_NODE, Electron 39 runs as plain Node.js and no app starts.
+  # ELECTRON_RUN_AS_NODE, Electron 45 runs as plain Node.js and no app starts.
   delete @ENV{grep { /^(AGENTIFY_|NODE_|ELECTRON_)/ } keys %ENV};
   open(STDIN, '<', '/dev/null') or POSIX::_exit(126);
   open(STDOUT, '>&', $out) or POSIX::_exit(126);

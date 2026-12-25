@@ -150,8 +150,8 @@ export function createModeCheck({
     await providerSlots.acquire({ runId: op.id, vendorId: 'chatgpt', kind: op.kind, source: op.source, exclusive: true });
   };
 
-  // A page read stays pending for good when its window closes or hangs (seen in
-  // Electron 39.8.10), and the provider slot would be held with it.
+  // A read of a page that hangs stays pending until its window closes (Electron
+  // 45.8.2), and the provider slot would be held with it.
   const withinLimit = async (step) => {
     let timer;
     const limit = new Promise((_, reject) => {

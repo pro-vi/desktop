@@ -266,7 +266,7 @@ test('a session whose folder was deleted before it started still gets its tools'
 // Tests that run a server directly rely on this: a stand-in app that ends too early
 // must not be replaced by the real one, signed out and on the real network.
 test('a call whose stand-in app has ended fails, and starts no app', { timeout: 100_000 }, async (t) => {
-  // A start would look for Electron here and find none (electron 39.8.10).
+  // A start would look for Electron here and find none (electron 45.8.2).
   process.env.ELECTRON_OVERRIDE_DIST_PATH = await tempFolder();
   t.after(() => { delete process.env.ELECTRON_OVERRIDE_DIST_PATH; });
   const app = await startApp(t, { token: 'ended' });
