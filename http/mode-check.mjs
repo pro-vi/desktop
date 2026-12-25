@@ -222,7 +222,7 @@ export function createModeCheck({
   };
 
   const checkPage = async ({ op, projectUrl = null, setting }) => {
-    const report = { page: projectUrl ? 'project' : 'home', limited: false, results: [], changed: false, endedBy: null };
+    const report = { page: projectUrl ? 'project' : 'home', limited: false, limitedUntil: [], results: [], changed: false, endedBy: null };
     // Without a page load, so the setting is back sooner.
     if (op.stopRequested) return { ...report, endedBy: 'query_aborted' };
     const work = async (tab) => {
@@ -248,6 +248,7 @@ export function createModeCheck({
       for (const mode of MODE_REQUESTS) await select(mode);
       const options = await tab.readOptions();
       report.limited = options.accountLimited === true;
+      report.limitedUntil = options.accountLimitedUntil ?? [];
       const reached = new Set(report.results.map((result) => result.position));
       for (const offered of offeredRequests(options, { reached, setting })) await select(offered);
       tab.assertNotStopped();

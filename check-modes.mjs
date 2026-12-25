@@ -51,7 +51,7 @@ function menuLines(menu) {
     tag, ...Object.entries(attributes).map(([name, value]) => `${name}="${value}"`), ...otherAttributes
   ].join(' ')}> ${text}`);
   const words = (found) => found.map((item) => `${item.words.join(' + ')} (in ${item.place})`).join('; ') || 'none seen';
-  const { pointedAt, lateRows, pressedPosition: pressed } = menu;
+  const { pointedAt, lateRows, limitEnds, pressedPosition: pressed } = menu;
   return [
     `  data-merged-picker: ${menu.mergedPicker ?? 'absent'}`,
     '  Rows beside the slider:', ...rows(menu.sliderView),
@@ -60,6 +60,10 @@ function menuLines(menu) {
     ...pointedAt.map(({ text, now }) => `  Pointing at "${text}": ${now === text ? 'its text stayed' : `its text became "${now}"`}`),
     `  Words about a limit, beside the slider: ${words(menu.sliderView.limitWords)}`,
     `  Words about a limit, at the model list: ${words(menu.modelList.limitWords)}`,
+    // An app from before this reading gives none.
+    ...(limitEnds ? [`  What follows "until" in a text about a limit: ${[
+      ...limitEnds.dates, ...limitEnds.shapes.map((shape) => `${shape} (not recognised as a date)`)
+    ].join('; ') || 'none seen'}`] : []),
     ...(pressed ? [
       `  A press on level ${pressed.level}, beside the current one: ${pressed.thumbMoved === null ? 'slider gone' : `thumb ${pressed.thumbMoved ? 'moved' : 'stayed'}, level shown ${pressed.levelShown ?? 'unnamed'}`}, menu ${pressed.menuOpen ? 'open' : 'closed'}, dialogs opened ${pressed.dialogsOpened}, ${pressed.leftPage ? 'LEFT THE PAGE' : 'same page'}`,
       `  Words about a limit after that press: ${words(pressed.limitWords)}`
@@ -109,8 +113,9 @@ function reportText(report) {
   if (earlier) lines.push(earlierText(earlier, noteLeft));
   if (notStarted) lines.push(notStartedText(notStarted));
   if (setting) lines.push(`Setting before the check: ${settingText(setting)}.`);
-  for (const { page, limited, results, endedBy } of pages) {
-    lines.push('', `${page === 'home' ? 'Home page' : 'Project page'}${limited ? ' (ChatGPT is limiting this account, judging by its model menu)' : ''}`);
+  for (const { page, limited, limitedUntil, results, endedBy } of pages) {
+    const until = (limitedUntil || []).map((date) => ` until ${date}`).join(' and');
+    lines.push('', `${page === 'home' ? 'Home page' : 'Project page'}${limited ? ` (ChatGPT is limiting this account${until}, judging by its model menu)` : ''}`);
     lines.push(...results.map(resultText));
     if (endedBy) lines.push(`  Ended early: ${endedBy}. What is not listed was not tried.`);
   }

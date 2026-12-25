@@ -1,4 +1,5 @@
 import { pageScript } from '../../page-script.mjs';
+import { readLimitEnds } from './limit-end.mjs';
 import { sleep } from './page.mjs';
 import {
   clickCenter,
@@ -14,8 +15,9 @@ import {
 
 // How the model menu is marked up, for whoever has to teach the picker a changed
 // one. The result can be shown to anyone: it holds the menu's own row labels, and
-// of the rest of the page only which words of a fixed list stand somewhere,
-// because a sentence, a link or a sidebar entry can hold a name or a chat title.
+// of the rest of the page only which words of a fixed list stand somewhere, and
+// the date at which the menu says a limit ends, because a sentence, a link or a
+// sidebar entry can hold a name or a chat title.
 
 const ROW_STATE_ATTRIBUTES = [
   'role', 'aria-checked', 'aria-disabled', 'aria-expanded', 'aria-haspopup', 'aria-selected',
@@ -100,6 +102,7 @@ export async function describeChatGptModelMenu(page, { limited = false } = {}) {
         lateRows.push({ text, afterMs: Date.now() - shownAt });
       }
     } while (Date.now() - shownAt < LATE_ROW_WATCH_MS);
+    const limitEnds = await readLimitEnds(page);
 
     const pointedAt = [];
     const kinds = [
@@ -134,7 +137,7 @@ export async function describeChatGptModelMenu(page, { limited = false } = {}) {
         limitWords
       };
     }
-    return { mergedPicker: sliderView.mergedPicker, sliderView: view(sliderView), modelList: view(list), lateRows, pointedAt, pressedPosition };
+    return { mergedPicker: sliderView.mergedPicker, sliderView: view(sliderView), modelList: view(list), lateRows, limitEnds, pointedAt, pressedPosition };
   } finally {
     await showPowerView(page, read, await read().catch(() => null), { timeoutMs: 500 }).catch(() => null);
     await dismissOpenMenus(page, read);

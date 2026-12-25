@@ -11,6 +11,7 @@ import {
   normalizeOptionLabel,
   pickerError
 } from '../../picker-contract.mjs';
+import { readLimitEnds } from './limit-end.mjs';
 import { clipText, sleep } from './page.mjs';
 import { fallbackModelForEvidence, modeIntentForResponseModeEvidence } from './response-metadata.mjs';
 
@@ -980,6 +981,12 @@ export async function discoverChatGptProviderOptions(page, { tabId = null, waitM
       }
     }
 
+    // Inferred from two things shown together, because each alone has another
+    // reading: credits can be sold beside a full menu, and a model can be off for
+    // a plan that never had it.
+    const accountLimited = creditsOffered && rawModels.some((m) => m.disabled);
+    const accountLimitedUntil = accountLimited ? (await readLimitEnds(page)).dates : [];
+
     const preliminarySelected = rawModels.find((m) => m.selected);
     const preliminarySelectedLabel = preliminarySelected ? normalizeOptionLabel(preliminarySelected.rawLabel) : null;
     const isDefaultSixLevelSlider = Boolean(
@@ -1064,11 +1071,8 @@ export async function discoverChatGptProviderOptions(page, { tabId = null, waitM
         },
         models,
         efforts,
-        // No text saying the account is limited has been read from the menu. It
-        // is inferred from two things shown together, because each alone has
-        // another reading: credits can be sold beside a full menu, and a model
-        // can be off for a plan that never had it.
-        accountLimited: creditsOffered && models.some((m) => m.disabled),
+        accountLimited,
+        accountLimitedUntil,
         surfaces: [
           { id: 'chat', label: 'Chat', active: currentSurface === 'chat', supported: activeMode === 'chatgpt' },
           { id: 'work', label: 'Work', active: currentSurface === 'work', supported: activeMode === 'chatgpt' && mergedPicker !== false }

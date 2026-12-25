@@ -280,6 +280,7 @@ export function createProviderOptionsSnapshot({
   models = [],
   efforts = [],
   accountLimited = false,
+  accountLimitedUntil = [],
   surfaces = [],
   tools = []
 } = {}) {
@@ -328,6 +329,8 @@ export function createProviderOptionsSnapshot({
     // Present only when the page gives evidence of a limit. Its absence does
     // not say the account has none.
     ...(accountLimited ? { accountLimited: true } : {}),
+    // The dates the page gives for the limit's end, as it writes them.
+    ...(accountLimited && accountLimitedUntil.length ? { accountLimitedUntil: Object.freeze(accountLimitedUntil.map(String)) } : {}),
     surfaces: Object.freeze((Array.isArray(surfaces) ? surfaces : []).map((s) => Object.freeze({
       id: s.id === 'work' ? 'work' : 'chat',
       label: String(s.label || (s.id === 'work' ? 'Work' : 'Chat')),

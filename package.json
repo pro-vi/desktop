@@ -154,6 +154,7 @@
       "providers/chatgpt/capture.mjs",
       "providers/chatgpt/dot.mjs",
       "providers/chatgpt/entry.mjs",
+      "providers/chatgpt/limit-end.mjs",
       "providers/chatgpt/location.mjs",
       "providers/chatgpt/media.mjs",
       "providers/chatgpt/menu-facts.mjs",

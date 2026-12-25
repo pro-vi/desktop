@@ -9,6 +9,7 @@ import {
 } from '../providers/chatgpt/picker.mjs';
 import { chatgptAdapter } from '../providers/chatgpt/adapter.mjs';
 import { ProviderCore } from '../provider-core.mjs';
+import { limitEnd } from '../providers/chatgpt/limit-end.mjs';
 import { queryUsageForResult } from '../http/answer-mode.mjs';
 import { createRunOutcomes } from '../http/run-outcomes.mjs';
 import { createChatOnlyMenuPage, createLimitedAccountMenuPage, LIMITED_LEVELS } from './fixtures/chat-only-model-menu.mjs';
@@ -44,7 +45,7 @@ const usageFor = (modeIntent, evidence = fallbackEvidence) => queryUsageForResul
 });
 
 test('the listed options name a limited account and hold no credits row', async () => {
-  const page = createLimitedAccountMenuPage();
+  const page = createLimitedAccountMenuPage({ limitTexts: ['Usage is paused until Dec 27'] });
   const entry = { detectPageState: async () => ({ url: 'https://chatgpt.com/', readyState: 'complete', visibility: 'visible', composerVisible: true }) };
   const core = new ProviderCore({ page, adapter: { ...chatgptAdapter, entry }, vendorId: 'chatgpt' });
   const snapshot = await core.listProviderOptions();
@@ -52,9 +53,59 @@ test('the listed options name a limited account and hold no credits row', async 
     ['GPT-6.2 Sol', true, false], ['GPT-6.3 Astra', false, true], ['GPT-6.1 Terra', false, true]
   ]);
   assert.equal(snapshot.accountLimited, true);
+  assert.deepEqual(snapshot.accountLimitedUntil, ['Dec 27']);
   assert.equal(snapshot.current.effort, 'Instant');
   assert.equal(snapshot.efforts[0].impliedSurface, 'chat');
   assert.equal(page.state.creditsClicks, 0);
+});
+
+test('the date after "until" is read, and nothing else of the sentence', () => {
+  for (const [text, date] of [
+    ['Dec 27', 'Dec 27'],
+    ['Dec 27, 2026, 3:00 PM', 'Dec 27, 2026, 3:00 PM'],
+    ['3:00 PM', '3:00 PM'],
+    ['tomorrow at 3 PM', 'tomorrow at 3 PM'],
+    ['Friday. Add credits', 'Friday'],
+    ['Fri., Dec 27', 'Fri., Dec 27'],
+    ['Dec 27, 3:00\u202fPM PST. Ada may add credits.', 'Dec 27, 3:00 PM PST'],
+    ['Friday, December 27th at 15:00 GMT+1, Ada', 'Friday, December 27th at 15:00 GMT+1'],
+    ['3 p.m. on Jan. 2 for Ada', '3 p.m. on Jan. 2'],
+    ['27 December 2026', '27 December 2026'],
+    ['12/27/2026, 3:00 PM', '12/27/2026, 3:00 PM']
+  ]) assert.deepEqual(limitEnd(text), { date }, text);
+  for (const [text, shape] of [
+    ['May', '<word>'],
+    ['May Smith has 3 more', '<word> <word> <word> <number> <word>'],
+    ['your limit resets on Dec 27, 3 PM', '<word> <word> <word> <word> Dec 27, 3 PM'],
+    ['3 more messages, Ada', '<number> <word> <word> <word>'],
+    ['Sunny is back in 24h', '<word> <word> <word> <word> <number>'],
+    // Names whose first letters are a weekday's.
+    ['Satō pays', '<word> <word>'],
+    ['Sun-hee pays 3/5', '<word> <word> <number>'],
+    ['sun_lee pays', '<word> <word>']
+  ]) assert.deepEqual(limitEnd(text), { shape }, text);
+});
+
+test('the listed options give the dates at which the menu says the limit ends', async () => {
+  const until = async (limitTexts, options = {}) => {
+    const page = createLimitedAccountMenuPage({ limitTexts, ...options });
+    const { snapshot } = await discoverChatGptProviderOptions(page);
+    return { snapshot, page };
+  };
+  const { snapshot, page } = await until([
+    'Usage limit reached', 'Astra usage is paused until Dec 27, 3:00 PM. Add credits to go on.', 'Terra usage is paused until Dec 27, 3:00 PM.',
+    'Sol usage is open until Friday', 'A chat called until Monday',
+    { hidden: true, props: { innerText: 'Usage is paused until Dec 1' } },
+    { rect: { x: 690, y: 500, w: 0, h: 0 }, children: ['Luna usage is paused until Jan 2.'] }
+  ]);
+  assert.deepEqual(snapshot.accountLimitedUntil, ['Dec 27, 3:00 PM', 'Friday', 'Jan 2']);
+  assert.deepEqual(page.clicks, (await until([])).page.clicks);
+
+  for (const [texts, options] of [
+    [[]], [['Usage is paused until May says so']], [['Usage is paused until Dec 27'], { creditsRow: false }],
+    // The date at which a model goes, in the model's own row.
+    [[], { levels: { ...LIMITED_LEVELS, 'GPT-5 Usage until Dec 23': ['Instant'] } }]
+  ]) assert.equal(Object.hasOwn((await until(texts, options)).snapshot, 'accountLimitedUntil'), false);
 });
 
 test('a model whose row mentions credits is still a model', async () => {

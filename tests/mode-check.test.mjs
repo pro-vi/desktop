@@ -237,10 +237,14 @@ describe('check-modes', { concurrency: 8 }, () => {
   test('a limited account is reported as limited, its menu is described, and no dialog is pressed', async (t) => {
     const state = await setup(t);
     const levels = { 'GPT-6.2 Sol': ['Instant', 'Medium', 'High'], 'GPT-6.3 Astra': ['Light', 'Pro'], 'GPT-6.1 Terra': ['Light'] };
-    const app = await state.startApp({ limited: true, menu: { levels, closedLevelDialog: true } });
+    const limitTexts = ['Astra usage is paused until Dec 27, 3:00 PM. Add credits to go on.', 'Terra usage is paused until Ada returns on day 3.'];
+    const app = await state.startApp({ limited: true, menu: { levels, closedLevelDialog: true, limitTexts } });
     const { out, code } = await state.run().done;
     assert.equal(code, 4, out);
     assert.match(out, /NO SELECTION CHANGED WHAT THE MENU SHOWS/);
+    assert.match(out, /^Home page \(ChatGPT is limiting this account until Dec 27, 3:00 PM, judging by its model menu\)$/m);
+    assert.match(out, /^  What follows "until" in a text about a limit: Dec 27, 3:00 PM; <word> <word> <word> <word> <number> \(not recognised as a date\)$/m);
+    assert.doesNotMatch(out, /paused|Ada/);
     assert.match(out, /^  LIMITED +extended-pro +account_limited: dialog_opened; found open: Instant$/m);
     assert.match(out, line('LIMITED', 'thinking'));
     assert.match(out, line('works', 'instant'));

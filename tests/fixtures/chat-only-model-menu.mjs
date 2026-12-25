@@ -46,6 +46,12 @@ function node(tag, options) {
   return made;
 }
 
+// A text beside the rows, or the options of an element that can hold more of them.
+const sentence = (said) => {
+  const options = typeof said === 'string' ? { text: said } : said;
+  return node('p', { rect: { x: 690, y: 500, w: 246, h: 32 }, ...options, children: (options.children || []).map(sentence) });
+};
+
 export function createChatOnlyMenuPage({
   model = 'Latest',
   level = 'Medium',
@@ -55,6 +61,7 @@ export function createChatOnlyMenuPage({
   mergedPicker = 'false',
   disabledModels = [],
   creditsRow = false,
+  limitTexts = [],
   olderRow = false,
   slideIn = [],
   openLevels = null,
@@ -187,7 +194,7 @@ export function createChatOnlyMenuPage({
       rect: { x: 680, y: 180, w: 254, h: 170 },
       children: [node('div', {
         attrs: { role: 'group', 'data-model-picker-view': state.view, ...(mergedPicker === null ? {} : { 'data-merged-picker': mergedPicker }) },
-        children: [power, list]
+        children: [power, list, ...limitTexts.map(sentence)]
       })]
     }), ...hint, ...dialog];
   };
