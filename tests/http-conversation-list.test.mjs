@@ -113,7 +113,7 @@ test('repeated calls keep one tab, load an old page again, and say how old the p
   page.loadedAt = Date.now() - 15_000;
   assert.match((await app.list()).content[0].text, /The page was loaded 1\d s ago\. A chat started elsewhere since then is missing\./);
   assert.deepEqual([app.geminiPages().length, page.navigations], [1, []]);
-  page.loadedAt = Date.now() - 21_000;
+  page.loadedAt = Date.now() - 61_000;
   await app.list();
   assert.deepEqual([app.geminiPages().length, page.navigations], [1, ['https://gemini.google.com/app']]);
   await app.tabs.closeTab(app.ownTab().id);
@@ -151,12 +151,23 @@ test('a load that never ends blocks no later call', async (t) => {
   const app = await startApp(t, { timings: { navigationMs: 30 } });
   await app.list();
   const [page] = app.geminiPages();
-  page.loadedAt = Date.now() - 60_000;
+  page.loadedAt = Date.now() - 90_000;
   page.navigate = () => new Promise(() => {});
   assert.equal((await app.list()).structuredContent.reason, 'page_did_not_open');
   // The tab whose load is stuck is closed, and another one opened.
   assert.equal((await app.list()).structuredContent.conversations.length, 4);
   assert.deepEqual([app.geminiPages().length, app.tabs.listTabs().length], [2, 2]);
+});
+
+test('a stuck tab that cannot be closed ends the call too', async (t) => {
+  const app = await startApp(t, { timings: { navigationMs: 30 }, chatListOpenMs: 40 });
+  await app.list();
+  const [page] = app.geminiPages();
+  page.loadedAt = Date.now() - 90_000;
+  page.navigate = () => new Promise(() => {});
+  await app.list();
+  t.mock.method(app.tabs, 'closeTab', () => new Promise(() => {}));
+  for (let tries = 0; tries < 2; tries += 1) assert.equal((await app.list()).structuredContent.reason, 'page_did_not_open');
 });
 
 test('an opening that never ends is given up, and a later one is found open', async (t) => {
@@ -199,7 +210,7 @@ test('a chat that the page gives no link for is named as the latest', async (t) 
   const row = '<gem-nav-list-item data-test-id="conversation"><span>New</span></gem-nav-list-item>';
   const app = await startApp(t, { html: () => `${ACCOUNT}${sidebar(row + CHATS.slice(1).map(linkRow).join(''))}<main>${COMPOSER}</main>` });
   const { content: [{ text }] } = await app.list();
-  assert.match(text, /Left out, because the page names no link for them or hides them: position 1\. The latest chat can be one of these\./);
+  assert.match(text, /Left out, because the page names no link for them or hides them: position 1\.\nThe latest chat can be missing from this list\./);
 });
 
 test('no tab of another caller is read, moved or waited for', async (t) => {

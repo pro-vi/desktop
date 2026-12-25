@@ -201,22 +201,24 @@ export function createConversationRoutes({
   // One key keeps repeated calls in one window, and the app closes it when it has been
   // idle. The adapter loads its page again when it is old.
   const LIST_KEY = 'conversation-list:gemini';
-  const openListTab = async ({ url, show }) => {
+  const listTabOnce = async ({ url, show }) => {
     const open = tabs.listTabs().find((tab) => tab.key === LIST_KEY);
     if (open && tabs.getControllerById(open.id).isQuarantined?.()) {
       // Its last load never ended, and until it does every read of it is refused.
       assertTabNotBusy(open.id);
       await tabs.closeTab(open.id);
     }
-    const opening = resolveTab({ tabs, defaultTabId, body: { key: LIST_KEY, name: 'Gemini chat list', vendorId: 'gemini' }, url, showTabsByDefault: show, createIfMissing: true, vendors });
-    // A load that never ends must not hold this key for good. If it does end, the next
-    // call finds the tab open.
+    return await resolveTab({ tabs, defaultTabId, body: { key: LIST_KEY, name: 'Gemini chat list', vendorId: 'gemini' }, url, showTabsByDefault: show, createIfMissing: true, vendors });
+  };
+  // A load that never ends must not hold this key for good. If it does end, the next
+  // call finds the tab open.
+  const openListTab = async (options) => {
     let timer = null;
     const limit = new Promise((resolve, reject) => {
       timer = setTimeout(() => reject(conversationListError('conversations_not_loaded', { vendorId: 'gemini', reason: 'page_did_not_open' })), chatListOpenMs);
     });
     try {
-      return await Promise.race([opening, limit]);
+      return await Promise.race([listTabOnce(options), limit]);
     } catch (error) {
       // The browser's own words for a load that failed, such as ERR_INTERNET_DISCONNECTED (-106).
       if (!/^ERR_[A-Z_]+ \(-\d+\)/.test(error?.message || '')) throw error;

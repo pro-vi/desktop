@@ -28,7 +28,7 @@ function nextForList({ reason, tabId } = {}) {
   if (reason === 'still_loading' || reason === 'rows_empty') return 'Call again in a moment.';
   if (tabId) return 'Call again without key and tabId.';
   if (reason === 'other_site') return `It is left alone in case a person is using it. Ask the person to finish there or to close ${OWN_TAB}, then call again.`;
-  return `Call again in half a minute. If that does not help, ask the person to close ${OWN_TAB}.`;
+  return `Call again in half a minute. If that does not help, ask the person to close ${OWN_TAB}, or to restart the app when no run is active.`;
 }
 const LIST_CHANGES = Object.freeze({
   rows_without_links: 'It shows chats, but names no link or id for them.',

@@ -28,7 +28,7 @@ const STEADY_READS = 3;
 // How old this tool's own page may be before it is loaded again. Google answers a quick
 // series of loads with a check that a person must pass (BLOCKED_URLS in adapter.mjs), and
 // a page that is still loading would never finish if each call began it anew.
-const FRESH_MS = 20_000;
+const FRESH_MS = 60_000;
 const LOADING_FRESH_MS = 120_000;
 
 // Refusals about a page that cannot be described, or that is not Gemini's.
@@ -144,7 +144,7 @@ export function readSidebar(a, h) {
     // One element for each chat: the innermost host, or the link when it is around the
     // host or stands alone.
     if (isRowHost(node)) return !chain(node).slice(1).some(chatLink) && !Array.from(node.querySelectorAll('*')).some(isRowHost);
-    return !!chatLink(node) && !below(node, a.chatRow) && below(node, a.chatList);
+    return !!chatLink(node) && !below(node, a.chatRow) && (below(node, a.chatList) || each(a.chatRow, node).length > 0);
   });
 
   const markedPinned = (row, parts, isShown) => {
@@ -204,12 +204,18 @@ export function readSidebar(a, h) {
 
   const nodes = rowNodes();
   const read = nodes.map(readRow);
-  // The nearest element that also holds another row is the row's list.
-  const isInShownList = (row) => {
-    const list = chain(row).slice(1).find((at) => nodes.some((other) => other !== row && at.contains(other)));
-    return !!list && (isOnShow(list) || nodes.some((other, index) => read[index].shown && list.contains(other)));
+  // A page can keep a second copy of the list out of sight. The largest element around a
+  // hidden row that holds no row on show is a copy when it names a chat that is on show.
+  // Any other hidden row may be a chat that only stands there.
+  const shownNodes = nodes.filter((node, index) => read[index].shown);
+  const shownIds = read.filter((row) => row.shown && row.id).map((row) => row.id);
+  const isInCopy = (row) => {
+    const path = chain(row);
+    const block = path[path.findIndex((at) => shownNodes.some((other) => at.contains(other))) - 1];
+    return !!block && nodes.some((other, index) => block.contains(other) && shownIds.includes(read[index].id));
   };
-  const rows = read.map((row, index) => ({ ...row, hiddenInShownList: !row.shown && isInShownList(nodes[index]) }));
+  const rows = read.map((row, index) => ({ ...row, isCopy: !row.shown && isInCopy(nodes[index]) }));
+  const isStray = (node) => inSidebar(node) && !below(node, a.messages) && !nodes.some((row) => row.contains(node));
   const regions = each(a.sidebar).filter((node) => !below(node, a.messages));
   const shownRegions = regions.filter(h.visible);
   const view = JSON.stringify([
@@ -254,6 +260,8 @@ export function readSidebar(a, h) {
       .some((node) => h.visible(node) && !below(node, a.messages)),
     signedIn: each(['a[href^="https://accounts.google.com/SignOutOptions"]']).length > 0,
     rows,
+    // Chats that the navigation links to outside every list.
+    strayIds: distinct(each(['a[href]']).filter(isStray).map((node) => chatLink(node)?.id).filter(Boolean)),
     loading: shownRegions.some((region) => each(['[role="progressbar"]', 'mat-spinner', 'mat-progress-spinner', '[aria-busy="true"]'], region).some(h.visible)),
     more: each(a.chatListMore).some(h.visible),
     folded: foldedIn(regions) > 0,
@@ -359,12 +367,9 @@ function chatUrlOf(row, pageSlot) {
 export function chatsFrom(state) {
   const all = state.rows.map((row) => ({ ...row, chatUrl: row.id ? chatUrlOf(row, state.slot) : null }));
   const shown = all.filter((row) => row.shown);
-  // A page can keep an older copy of the list out of sight. A single row that is out of
-  // sight in the list on show is another matter: it keeps its place, without its link.
-  const urlsShown = new Set(shown.map((row) => row.chatUrl).filter(Boolean));
-  let rows = !shown.length ? all : all
-    .filter((row) => row.shown || (row.hiddenInShownList && !urlsShown.has(row.chatUrl)))
-    .map((row) => (row.shown ? row : { ...row, chatUrl: null }));
+  // Beside rows on show, a row out of sight keeps its place without its link, unless it
+  // belongs to a second copy of the list.
+  let rows = !shown.length ? all : all.filter((row) => !row.isCopy).map((row) => (row.shown ? row : { ...row, chatUrl: null }));
   const named = rows.map((row) => row.chatUrl).filter(Boolean);
   // With no row on show and a chat named twice, nothing says which copy is current.
   if (!shown.length && new Set(named).size < named.length) rows = [];
@@ -394,13 +399,14 @@ export function chatsFrom(state) {
   });
   const accounts = [...new Set(placed.filter((row) => row.chatUrl).map((row) => Number(row.slot ?? state.slot ?? 0)))];
   const latest = placed.find((row) => !row.pinned);
+  const strays = (state.strayIds || []).some((id) => !placed.some((row) => row.id === id));
   return {
     conversations,
     unreadablePositions,
-    latestMayBeLeftOut: !!latest && !latest.chatUrl,
+    latestMayBeLeftOut: strays || (!!latest && !latest.chatUrl),
     accountIndex: accounts.length === 1 ? accounts[0] : null,
     unfilled: rows.some((row) => !row.chatUrl && row.title === null),
-    leftHidden: rows.length < all.length
+    leftOut: strays || rows.length < all.length
   };
 }
 
@@ -528,11 +534,11 @@ export function createGeminiConversations({ selectors, startUrl }) {
     }
   }
 
-  function listed(state, { unfilled, leftHidden, ...chats }) {
+  function listed(state, { unfilled, leftOut, ...chats }) {
     return {
       ...chats,
       pageAgeSeconds: Math.round(state.ageMs / 1000),
-      mayBeIncomplete: state.scrolls !== false || state.more || state.loading || state.folded || unfilled || leftHidden ||
+      mayBeIncomplete: state.scrolls !== false || state.more || state.loading || state.folded || unfilled || leftOut ||
         !chats.conversations.some((chat) => chat.pinned !== true)
     };
   }

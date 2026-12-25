@@ -1381,7 +1381,8 @@ function conversationListText({ accountIndex, conversations, loadedCount, matchC
       : `${matchCount} of ${loadedCount} loaded titles match, ${conversations.length} shown. Only the loaded part of the sidebar was searched.`),
     `The page was loaded ${ageText(pageAgeSeconds)} ago. A chat started elsewhere since then is missing.`,
     mayBeIncomplete ? 'The sidebar loads in parts, so older chats can be missing.' : null,
-    unreadablePositions.length ? `Left out, because the page names no link for them or hides them: position ${unreadablePositions.join(', ')}.${latestMayBeLeftOut ? ' The latest chat can be one of these.' : ''}` : null,
+    unreadablePositions.length ? `Left out, because the page names no link for them or hides them: position ${unreadablePositions.join(', ')}.` : null,
+    latestMayBeLeftOut ? 'The latest chat can be missing from this list.' : null,
     conversations.some((chat) => chat.pinned === null) ? 'The page marks no chat as pinned, so [pinned?] is unknown.' : null,
     ...conversations.map((chat) => `${chat.position}. ${pin[chat.pinned]}${chat.title === null ? '(no title shown)' : JSON.stringify(chat.title)} ${chat.chatUrl}${chat.date ? ` ${chat.date}` : ''}`)
   ].filter(Boolean).join('\n');

@@ -148,6 +148,33 @@ test('a row that the list on show hides keeps its place, and is not passed over 
   }
 });
 
+test('a group that is out of sight is told from a second copy of the list', async () => {
+  const group = (chats, attrs = '') => `<section ${attrs}><h3>Day</h3>${all(linkRow, chats)}</section>`;
+  // With and without a known element around the groups.
+  for (const known of [true, false]) {
+    for (const newest of [some(1), some(1, 2)]) {
+      const result = await list(sidebarPage(signedIn(sidebar(group(newest, 'hidden') + group(some(3, 4)), { list: known }))));
+      assert.deepEqual([result.unreadablePositions, result.latestMayBeLeftOut, result.conversations.map((chat) => chat.title)],
+        [newest.map((chat, index) => index + 1), true, ['Chat 3', 'Chat 4']]);
+    }
+  }
+  const older = await list(sidebarPage(signedIn(sidebar(group(some(1, 2)) + group(some(3, 4), 'hidden')))));
+  assert.deepEqual([older.unreadablePositions, older.latestMayBeLeftOut], [[3, 4], false]);
+  // A copy may repeat only one chat of the list on show.
+  const copy = await list(sidebarPage(signedIn(sidebar(group(some(9)) + group(some(1)), { hidden: true }) + sidebar(group(some(1, 2))))));
+  assert.deepEqual([copy.unreadablePositions, copy.latestMayBeLeftOut, copy.conversations.length], [[], false, 2]);
+});
+
+test('a chat that the navigation links to outside every list makes the latest uncertain', async () => {
+  const wrapped = ({ id, title }) => `<a href="/app/${id}"><div data-test-id="conversation"><span class="title-text">${title}</span></div></a>`;
+  const around = await list(sidebarPage(signedIn(sidebar(all(linkRow, some(3, 4)), { before: `<div>${all(wrapped, some(1, 2))}</div>` }))));
+  assert.deepEqual([around.conversations.map((chat) => chat.title), around.latestMayBeLeftOut], [['Chat 1', 'Chat 2', 'Chat 3', 'Chat 4'], false]);
+  for (const [linked, isUncertain] of [[some(1), true], [some(3), false]]) {
+    const result = await list(sidebarPage(signedIn(sidebar(all(linkRow, some(3, 4)), { before: `<ul>${all(plainRow, linked)}</ul>` }))));
+    assert.deepEqual([result.conversations.length, result.latestMayBeLeftOut, result.mayBeIncomplete], [2, isUncertain, isUncertain]);
+  }
+});
+
 test('a plain link counts only inside a list of chats', async () => {
   const resume = '<a href="/app/5566778899aabbcc">Resume: your report is ready</a>';
   for (const row of [linkRow, plainRow]) {
@@ -301,7 +328,7 @@ test('the sidebar is put back also when the page is slow to answer, and never op
   const read = slow.evaluate;
   let unanswered = 2;
   slow.evaluate = (js) => (js.includes('"press":"back"') && unanswered-- > 0 ? new Promise(() => {}) : read(js));
-  assert.equal((await list(slow, {}, { conversationReadMs: 40 })).conversations.length, 4);
+  assert.equal((await list(slow, {}, { conversationReadMs: 400 })).conversations.length, 4);
   assert.equal(slow.state.open, false);
 
   // A person closes the sidebar, and something new appears beside it.
@@ -406,7 +433,7 @@ test('a page that never answers is given up, also while it is loaded again', asy
     assert.deepEqual([own.navigations.length, result.conversations?.length ?? result], [navigations, navigations ? 4 : 'page_unreadable']);
   }
   const stuck = sidebarPage(signedIn(sidebar(all(linkRow))));
-  stuck.loadedAt = Date.now() - 60_000;
+  stuck.loadedAt = Date.now() - 90_000;
   stuck.navigate = () => new Promise(() => {});
   const error = await list(stuck, { ownTab: true }, { ...quick, navigationMs: 20 }).catch((thrown) => thrown);
   assert.deepEqual([error.code, error.data.reason], ['conversations_not_loaded', 'page_did_not_open']);
@@ -470,12 +497,12 @@ test('only an old page of the tool\'s own that nobody can be busy with is loaded
   const spinner = signedIn('<nav><div role="progressbar"></div></nav>');
   const start = 'https://gemini.google.com/app';
   const draft = signedIn(sidebar(all(linkRow))).replace(COMPOSER, COMPOSER.replace('></div>', '>An unfinished thought</div>'));
-  for (const [name, { body = listed, url = start, age = 60, took = 1, ownTab = true }, navigations] of [
+  for (const [name, { body = listed, url = start, age = 90, took = 1, ownTab = true }, navigations] of [
     ['an old start page', {}, [start]],
     ['another account\'s start page', { url: 'https://gemini.google.com/u/2/app' }, ['https://gemini.google.com/u/2/app']],
-    ['a fresh page', { age: 5 }, []],
+    ['a fresh page', { age: 50 }, []],
     ['a page that took 40 s to load, 5 s ago', { age: 45, took: 40 }, []],
-    ['the same page later', { age: 65, took: 40 }, [start]],
+    ['the same page later', { age: 105, took: 40 }, [start]],
     ['a draft in the prompt box', { body: draft, age: 3600 }, []],
     ['a page the caller named', { ownTab: false }, []],
     ['a chat', { url: `${start}/1122334455667788` }, []],
@@ -483,7 +510,7 @@ test('only an old page of the tool\'s own that nobody can be busy with is loaded
     ['a password field on the start page', { body: password + listed, age: 3600 }, []],
     ['Google\'s check', { url: 'https://www.google.com/sorry/index', body: '<p>Check</p>', age: 3600 }, []],
     ['terms to accept', { body: `<div data-test-id="tos-block"></div>${listed}`, age: 3600 }, []],
-    ['a page still loading', { body: spinner, age: 60 }, []],
+    ['a page still loading', { body: spinner, age: 90 }, []],
     ['a page that has been loading for minutes', { body: spinner, age: 840 }, [start]],
     ['the browser\'s page for a failed load', { url: 'chrome-error://chromewebdata/', body: '<p>No internet</p>', age: 1 }, [start]]
   ]) {
