@@ -116,6 +116,11 @@ test('repeated calls keep one tab, load an old page again, and say how old the p
   page.loadedAt = Date.now() - 61_000;
   await app.list();
   assert.deepEqual([app.geminiPages().length, page.navigations], [1, ['https://gemini.google.com/app']]);
+  page.url = 'https://gemini.google.com/app/1122334455667788';
+  page.loadedAt = Date.now() - 1_800_000;
+  const kept = await app.list();
+  assert.equal(kept.structuredContent.keptBecause, 'other_page');
+  assert.match(kept.content[0].text, /loaded 30 min ago\. .*It was not loaded again, because its tab shows another page\. Closing the tab "Gemini chat list"/);
   await app.tabs.closeTab(app.ownTab().id);
   await app.list();
   assert.deepEqual(app.geminiPages().map(({ navigations }) => navigations.length), [1, 0]);

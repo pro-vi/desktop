@@ -254,7 +254,8 @@ export function readSidebar(a, h) {
     slot: /^\/u\/(\d+)(?:\/|$)/.exec(location.pathname)?.[1] ?? null,
     readyState: String(document.readyState || ''),
     composer: !!h.first(a.composer),
-    hasDraft: !!oneLine(h.textOf(h.first(a.composer))),
+    // Text alone proves no draft: the prompt box can show words of its own.
+    isInUse: document.hasFocus() && !!oneLine(h.textOf(h.first(a.composer))),
     hasSidebar: regions.length > 0,
     signInLink: location.hostname === 'accounts.google.com' || each(['a[href^="https://accounts.google.com/ServiceLogin"]', 'a[href^="https://accounts.google.com/v3/signin"]'])
       .some((node) => h.visible(node) && !below(node, a.messages)),
@@ -436,7 +437,8 @@ export function createGeminiConversations({ selectors, startUrl }) {
 
   // `ownTab` says that the tab is this tool's own, so an old page may be loaded again.
   // A tab that the caller names is read as it stands.
-  async function list(ctx, { ownTab = false } = {}) {
+  // `report` adds the structure report to a list that could be read.
+  async function list(ctx, { ownTab = false, report = false } = {}) {
     const { conversationListMs: waitMs, conversationReadMs: readMs, conversationCallMs: callMs, pollMs } = ctx.timings;
     const tryRead = (extra = {}) => within(readMs, () => ctx.evalScript(readSidebar, { ...args, ...extra }));
     const press = (which, view = null) => tryRead({ press: which, view, before: Date.now() + readMs });
@@ -452,21 +454,22 @@ export function createGeminiConversations({ selectors, startUrl }) {
       throw conversationListError(code, { vendorId: 'gemini', ...(ownTab ? {} : { tabId: ctx.tabId }), ...data, ...(structure ? { structure } : {}) });
     };
 
-    // The page to load again, or null to read the one that is open. Only a page that
-    // nobody can be busy with is replaced: Gemini's start page without a draft or a
-    // question to a person on it, or the browser's page for a failed load.
+    // The page to load again, or why an old one is read as it is. Only a page that nobody
+    // can be busy with is replaced: Gemini's start page without a person writing in it or
+    // a question to one, or the browser's page for a failed load.
     const pageToLoad = async () => {
       const state = await tryRead();
-      if (!state) return isStartPage(await within(readMs, () => ctx.core.getUrl())) ? startUrl : null;
-      if (state.isErrorPage) return startUrl;
+      if (!state) return isStartPage(await within(readMs, () => ctx.core.getUrl())) ? { url: startUrl } : {};
+      if (state.isErrorPage) return { url: startUrl };
       const isLoading = state.loading || state.readyState !== 'complete';
       // Counted from the end of the load, or a page that is slow to load is old at once.
-      const isFresh = isLoading ? state.ageMs <= LOADING_FRESH_MS : state.ageMs - state.loadTookMs <= FRESH_MS;
-      if (!state.onSite || state.page !== 'start' || state.hasDraft || isFresh) return null;
-      if (['captcha', 'ui', 'password'].includes(await challengeKind())) return null;
-      return state.slot === null ? startUrl : `https://${args.host}/u/${state.slot}/app`;
+      if (isLoading ? state.ageMs <= LOADING_FRESH_MS : state.ageMs - state.loadTookMs <= FRESH_MS) return {};
+      if (!state.onSite || state.page !== 'start') return { keptBecause: 'other_page' };
+      if (state.isInUse) return { keptBecause: 'in_use' };
+      if (['captcha', 'ui', 'password'].includes(await challengeKind())) return { keptBecause: 'question' };
+      return { url: state.slot === null ? startUrl : `https://${args.host}/u/${state.slot}/app` };
     };
-    const url = ownTab ? await pageToLoad() : null;
+    const { url = null, keptBecause = null } = ownTab ? await pageToLoad() : {};
     if (url) {
       try {
         await ctx.core.navigate(url);
@@ -524,7 +527,10 @@ export function createGeminiConversations({ selectors, startUrl }) {
         // Pinned chats can show before the others do.
         const isWhole = hasChats && !state.loading && !chats.unreadablePositions.length &&
           chats.conversations.some((chat) => chat.title) && chats.conversations.some((chat) => chat.pinned !== true);
-        if (hasChats && (isLate || (isWhole && steady >= STEADY_READS))) return listed(state, chats);
+        if (hasChats && (isLate || (isWhole && steady >= STEADY_READS))) {
+          const structure = report ? (await tryRead({ report: true }))?.structure : null;
+          return { ...listed(state, chats), ...(keptBecause ? { keptBecause } : {}), ...(structure ? { structure } : {}) };
+        }
         if (isLate) await refuseWithoutRows({ state, chats, refuse, waitMs, clickAnswered });
         await ctx.sleep(pollMs);
       }

@@ -481,6 +481,14 @@ test('a changed page is refused with its structure, and with no title, id, addre
   for (const { data } of [handlers, changed]) assert.doesNotMatch(JSON.stringify(data), /quilt|zebra|ledger|7f6e5d4c|2553427333|mira|tarn|example\.org|https?:/i);
 });
 
+test('a list that can be read gives its structure on request, and no title or id with it', async () => {
+  const page = () => sidebarPage(signedIn(sidebar(all(linkRow))));
+  assert.equal('structure' in await list(page()), false);
+  const { conversations, structure } = await list(page(), { report: true });
+  assert.deepEqual([conversations.length, structure.rowsWithId, structure.linkShapes.includes('/app/<id> x4')], [4, 4, true]);
+  assert.doesNotMatch(JSON.stringify(structure), /garden|bread|a1b2c3d4|mira|tarn/i);
+});
+
 test('a structure report prints only names it knows', async () => {
   const names = ['quiltedZebraLedger', 'menu-quilted-zebra-ledger', 'muller-diagnosis', 'avatar-mira-tarn', 'account.mira.tarn.example.org',
     'row-7f6e5d4c-12ab-4cde-8f0a-3b2a19087f6e', 'abcdefabcdefabcd', 'chat-zebra'];
@@ -497,28 +505,32 @@ test('only an old page of the tool\'s own that nobody can be busy with is loaded
   const spinner = signedIn('<nav><div role="progressbar"></div></nav>');
   const start = 'https://gemini.google.com/app';
   const draft = signedIn(sidebar(all(linkRow))).replace(COMPOSER, COMPOSER.replace('></div>', '>An unfinished thought</div>'));
-  for (const [name, { body = listed, url = start, age = 90, took = 1, ownTab = true }, navigations] of [
+  for (const [name, { body = listed, url = start, age = 90, took = 1, ownTab = true, focused = false, kept }, navigations] of [
     ['an old start page', {}, [start]],
     ['another account\'s start page', { url: 'https://gemini.google.com/u/2/app' }, ['https://gemini.google.com/u/2/app']],
     ['a fresh page', { age: 50 }, []],
     ['a page that took 40 s to load, 5 s ago', { age: 45, took: 40 }, []],
     ['the same page later', { age: 105, took: 40 }, [start]],
-    ['a draft in the prompt box', { body: draft, age: 3600 }, []],
+    // A prompt box can show words of its own, so only a person at the window counts.
+    ['words in the prompt box of a window nobody is in', { body: draft }, [start]],
+    ['a person writing in the prompt box', { body: draft, age: 3600, focused: true, kept: 'in_use' }, []],
+    ['a window in front with an empty prompt box', { focused: true }, [start]],
     ['a page the caller named', { ownTab: false }, []],
-    ['a chat', { url: `${start}/1122334455667788` }, []],
+    ['a chat', { url: `${start}/1122334455667788`, kept: 'other_page' }, []],
     ['a sign-in page', { url: 'https://accounts.google.com/v3/signin/challenge/pwd', body: password, age: 3600 }, []],
-    ['a password field on the start page', { body: password + listed, age: 3600 }, []],
+    ['a password field on the start page', { body: password + listed, age: 3600, kept: 'question' }, []],
     ['Google\'s check', { url: 'https://www.google.com/sorry/index', body: '<p>Check</p>', age: 3600 }, []],
-    ['terms to accept', { body: `<div data-test-id="tos-block"></div>${listed}`, age: 3600 }, []],
+    ['terms to accept', { body: `<div data-test-id="tos-block"></div>${listed}`, age: 3600, kept: 'question' }, []],
     ['a page still loading', { body: spinner, age: 90 }, []],
     ['a page that has been loading for minutes', { body: spinner, age: 840 }, [start]],
     ['the browser\'s page for a failed load', { url: 'chrome-error://chromewebdata/', body: '<p>No internet</p>', age: 1 }, [start]]
   ]) {
-    const page = sidebarPage(body, { url });
+    const page = sidebarPage(body, { url, state: { windowFocused: focused } });
     page.loadedAt = Date.now() - age * 1000;
     page.loadTookMs = took * 1000;
     const result = await list(page, { ownTab }).catch((error) => error);
     assert.deepEqual(page.navigations, navigations, name);
+    assert.equal(result.keptBecause, kept, name);
     // The age is that of the page that was read.
     if (result.conversations && !navigations.length) assert.ok(result.pageAgeSeconds >= age && result.pageAgeSeconds < age + 30, name);
   }

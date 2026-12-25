@@ -85,7 +85,7 @@ function descendants(root) {
   return out;
 }
 
-export function createDocument({ url = 'https://site.example/', readyState = 'complete', visibilityState = 'visible', body = [], hitTest = false, loadedAt = Date.now(), loadTookMs = 0 } = {}) {
+export function createDocument({ url = 'https://site.example/', readyState = 'complete', visibilityState = 'visible', body = [], hitTest = false, loadedAt = Date.now(), loadTookMs = 0, windowFocused = false } = {}) {
   const bodyNode = el('body', { children: body, rect: { x: 0, y: 0, w: 1200, h: 800 } });
   const focused = () => descendants(bodyNode).find((node) => node.focused) || bodyNode;
   return {
@@ -94,6 +94,7 @@ export function createDocument({ url = 'https://site.example/', readyState = 'co
     visibilityState,
     loadedAt,
     loadTookMs,
+    hasFocus: () => windowFocused,
     body: bodyNode,
     get activeElement() { return focused(); },
     querySelectorAll: (selector) => bodyNode.querySelectorAll(selector),
@@ -169,7 +170,7 @@ export function createFakePage({ state, render, url = 'https://site.example/', o
     async evaluate(js) {
       page.evaluations.push(js);
       onEvaluate?.(js, page);
-      const document = createDocument({ url: page.url, visibilityState: page.state.visibilityState, body: render(page.state, page), hitTest, loadedAt: page.loadedAt, loadTookMs: page.loadTookMs });
+      const document = createDocument({ url: page.url, visibilityState: page.state.visibilityState, body: render(page.state, page), hitTest, loadedAt: page.loadedAt, loadTookMs: page.loadTookMs, windowFocused: page.state.windowFocused });
       page.lastDocument = document;
       return await runInDocument(js, document);
     },

@@ -1371,15 +1371,20 @@ const LIST_REFUSALS = Object.freeze({
   tab_busy: 'Another call is using this tab. Call again in a few seconds.'
 });
 
+const LIST_KEPT = Object.freeze({
+  other_page: 'its tab shows another page',
+  in_use: 'a person may be writing in its tab',
+  question: 'its tab asks a person something'
+});
 const ageText = (seconds) => (seconds < 120 ? `${seconds} s` : seconds < 7200 ? `${Math.round(seconds / 60)} min` : `${Math.round(seconds / 3600)} h`);
 
-function conversationListText({ accountIndex, conversations, loadedCount, matchCount, unreadablePositions, latestMayBeLeftOut, mayBeIncomplete, pageAgeSeconds }) {
+function conversationListText({ accountIndex, conversations, loadedCount, matchCount, unreadablePositions, latestMayBeLeftOut, mayBeIncomplete, pageAgeSeconds, keptBecause }) {
   const pin = { true: '[pinned] ', false: '', null: '[pinned?] ' };
   return [
     `Gemini${accountIndex === null ? '' : `, account ${accountIndex}`}: ` + (matchCount === undefined
       ? `${conversations.length} of ${loadedCount} loaded chats.`
       : `${matchCount} of ${loadedCount} loaded titles match, ${conversations.length} shown. Only the loaded part of the sidebar was searched.`),
-    `The page was loaded ${ageText(pageAgeSeconds)} ago. A chat started elsewhere since then is missing.`,
+    `The page was loaded ${ageText(pageAgeSeconds)} ago. A chat started elsewhere since then is missing.${keptBecause ? ` It was not loaded again, because ${LIST_KEPT[keptBecause]}. Closing the tab "Gemini chat list" in the Agentify Control Center gives a new page.` : ''}`,
     mayBeIncomplete ? 'The sidebar loads in parts, so older chats can be missing.' : null,
     unreadablePositions.length ? `Left out, because the page names no link for them or hides them: position ${unreadablePositions.join(', ')}.` : null,
     latestMayBeLeftOut ? 'The latest chat can be missing from this list.' : null,

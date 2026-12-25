@@ -372,7 +372,7 @@ export function createConversationRoutes({
         const tabId = namedTab?.id || await openListTab({ url, show: governor.showTabsByDefault });
         assertTabNotBusy(tabId);
         reserveOperationScopes({ heldScopes, scopes: scopesForListedTab(tabId), operation: op, tabId });
-        const list = await tabs.getControllerById(tabId).listConversations({ ownTab: !isNamed });
+        const list = await tabs.getControllerById(tabId).listConversations({ ownTab: !isNamed, report: body.report === true });
         const { conversations: loaded, ...facts } = list;
         const wanted = search && searchable(search);
         const matching = wanted ? loaded.filter((chat) => searchable(chat.title).includes(wanted)) : loaded;
