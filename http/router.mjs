@@ -308,7 +308,7 @@ export function createHttpRouter({ host, serverId, tokenRef, getGovernor, provid
       : {};
   };
 
-  return http.createServer(async (req, res) => {
+  const answerRequest = async (req, res) => {
     try {
       if (!isLoopback(req.socket?.remoteAddress)) return sendJson(res, 403, { error: 'forbidden' });
       if (req.method === 'OPTIONS') return sendJson(res, 200, { ok: true });
@@ -357,5 +357,10 @@ export function createHttpRouter({ host, serverId, tokenRef, getGovernor, provid
         ...runFailure
       });
     }
-  });
+  };
+  // Whatever is wrong with the error itself, the caller must not wait forever.
+  return http.createServer((req, res) => answerRequest(req, res).catch(() => {
+    if (!res.headersSent) sendJson(res, 500, { error: 'internal_error', message: 'internal_error', data: null });
+    else if (!res.writableEnded) res.destroy();
+  }));
 }

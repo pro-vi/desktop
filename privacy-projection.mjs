@@ -238,14 +238,25 @@ function sanitizeSafeValue(value, depth = 0) {
   return null;
 }
 
+// Called while an error is handled, so it must not throw another.
 export function sanitizeErrorPayload(errorLike) {
+  try {
+    return describeError(errorLike);
+  } catch {
+    return { code: 'internal_error', message: 'internal_error' };
+  }
+}
+
+function describeError(errorLike) {
   const code = typeof errorLike?.code === 'string' && errorLike.code.trim()
     ? redactForbiddenSecrets(errorLike.code.trim()).slice(0, 120)
     : typeof errorLike?.message === 'string' && /^[a-z0-9_:-]{1,120}$/i.test(errorLike.message.trim())
       ? errorLike.message.trim()
       : 'internal_error';
   const rawMessage = typeof errorLike?.message === 'string' ? errorLike.message : String(errorLike || code);
-  const message = redactForbiddenSecrets(rawMessage).replace(/[^\x20-\x7E\n]+/g, ' ').trim().slice(0, 400) || code;
+  // Masked again after characters are dropped, because what is left can be a secret.
+  const message = redactForbiddenSecrets(redactForbiddenSecrets(rawMessage).replace(/[^\x20-\x7E\n]+/g, ' '))
+    .trim().slice(0, 400) || code;
   const data = {};
   if (errorLike?.data && typeof errorLike.data === 'object' && !Array.isArray(errorLike.data)) {
     for (const key of SAFE_ERROR_DATA_KEYS) {

@@ -249,6 +249,18 @@ test('privacy projection leaves alone what looks like a secret and is none of th
   }
 });
 
+test('privacy projection describes any error without throwing another', () => {
+  // The cookie's name comes near its value only once the token between them is masked.
+  const joined = `Cookie: ${'x'.repeat(35)} __Secure-next-auth.session-token=S3cretValue01,a=bcdef`;
+  for (const text of ['Cookie: a\rb=S3cretValue01', joined]) {
+    assert.equal(sanitizeErrorPayload(new Error(text)).message, '[redacted-secret]');
+  }
+  const unreadable = { get message() { throw new Error('no'); } };
+  for (const error of [{ message: 'x', data: { detail: joined } }, Object.create(null), unreadable]) {
+    assert.deepEqual(sanitizeErrorPayload(error), { code: 'internal_error', message: 'internal_error' });
+  }
+});
+
 // The process that masks a reply serves every session, and does nothing else
 // meanwhile.
 test('the time that masking takes grows only as its text does, also for text that is made to be slow', () => {
