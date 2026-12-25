@@ -36,7 +36,7 @@ print('outputs n/median/p90/max:', len(ol), ol[len(ol)//2], ol[int(len(ol)*.9)],
 
 Each row describes the code of 2026-09-15 (P-STATUS: 2026-12-15). Shipped
 improvement paths have since changed P-INLINE-OUTPUT, P-SYNC-DUP, P-READ-PAGE,
-P-WAIT-NOISE and P-STATUS. On 2026-12-24 there are 53 tools, 16 of them in the
+P-WAIT-NOISE and P-STATUS. On 2026-12-24 there are 54 tools, 17 of them in the
 core profile.
 
 | Path | Mechanism | Est. cost |
