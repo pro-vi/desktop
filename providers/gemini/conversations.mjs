@@ -249,7 +249,9 @@ export function readSidebar(a, h) {
   const state = {
     onSite: location.hostname === a.host,
     isErrorPage: location.protocol === 'chrome-error:',
-    page: /^(?:\/u\/\d+)?\/(?:app\/?)?$/.test(location.pathname) ? 'start' : /^(?:\/u\/\d+)?\/(?:app|gem\/[^/]+)\/[^/]+/.test(location.pathname) ? 'chat' : 'other',
+    // A question can stand on the start page before its chat has an address, or in a
+    // chat that gets none. Loading the page again would lose it.
+    page: /^(?:\/u\/\d+)?\/(?:app\/?)?$/.test(location.pathname) ? (h.first(a.userTurn) ? 'chat' : 'start') : /^(?:\/u\/\d+)?\/(?:app|gem\/[^/]+)\/[^/]+/.test(location.pathname) ? 'chat' : 'other',
     ageMs: Math.max(0, Math.round(Date.now() - performance.timeOrigin)),
     loadTookMs: Math.round(performance.getEntriesByType('navigation')[0]?.loadEventEnd || 0),
     slot: /^\/u\/(\d+)(?:\/|$)/.exec(location.pathname)?.[1] ?? null,
@@ -456,8 +458,8 @@ export function createGeminiConversations({ selectors, startUrl }) {
     };
 
     // The page to load again, or why an old one is read as it is. Only a page that nobody
-    // can be busy with is replaced: Gemini's start page without a person writing in it or
-    // a question to one, or the browser's page for a failed load.
+    // can be busy with is replaced: Gemini's start page without a person writing in it, a
+    // question to one or a chat, or the browser's page for a failed load.
     const pageToLoad = async () => {
       const state = await tryRead();
       if (!state) return isStartPage(await within(readMs, () => ctx.core.getUrl())) ? { url: startUrl } : {};

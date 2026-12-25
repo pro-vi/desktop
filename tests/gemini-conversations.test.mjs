@@ -513,6 +513,7 @@ test('only an old page of the tool\'s own that nobody can be busy with is loaded
   const spinner = signedIn('<nav><div role="progressbar"></div></nav>');
   const start = 'https://gemini.google.com/app';
   const draft = signedIn(sidebar(all(linkRow))).replace(COMPOSER, COMPOSER.replace('></div>', '>An unfinished thought</div>'));
+  const asked = signedIn(sidebar(all(linkRow)), '<section data-test-id="user-query">A question</section>');
   for (const [name, { body = listed, url = start, age = 90, took = 1, ownTab = true, focused = false, kept }, navigations] of [
     ['an old start page', {}, [start]],
     ['another account\'s start page', { url: 'https://gemini.google.com/u/2/app' }, ['https://gemini.google.com/u/2/app']],
@@ -525,6 +526,8 @@ test('only an old page of the tool\'s own that nobody can be busy with is loaded
     ['a window in front with an empty prompt box', { focused: true }, [start]],
     ['a page the caller named', { ownTab: false }, []],
     ['a chat', { url: `${start}/1122334455667788`, kept: 'other_page' }, []],
+    // A chat can show no address of its own yet, or ever.
+    ['a question asked on the start page', { body: asked, age: 3600, kept: 'other_page' }, []],
     ['a sign-in page', { url: 'https://accounts.google.com/v3/signin/challenge/pwd', body: password, age: 3600 }, []],
     ['a password field on the start page', { body: password + listed, age: 3600, kept: 'question' }, []],
     ['Google\'s check', { url: 'https://www.google.com/sorry/index', body: '<p>Check</p>', age: 3600 }, []],
