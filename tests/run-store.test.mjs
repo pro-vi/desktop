@@ -399,6 +399,9 @@ test('flexible whitespace filters requests and verified answers without exposing
   assert.equal(page.runs[0].answerMatch.matchTruncated, true);
   assert.equal(page.runs[0].answerMatch.matchEnd, wide.length);
   assert.equal(page.runs[0].answerMatch.text, wide.slice(0, 384));
+  // The excerpt ends before a character that would not fit whole.
+  const cut = 'first last' + 'x'.repeat(373) + '🌱 and more';
+  assert.equal((await store.listAnswerPage({ answerSearch: 'first last' }, async () => cut)).runs[0].answerMatch.text, cut.slice(0, 383));
   for (const invalid of [{ flexibleWhitespace: true }, { search, flexibleWhitespace: 'true' }]) {
     assert.throws(() => store.listPage(invalid), /invalid_run_filter/);
   }

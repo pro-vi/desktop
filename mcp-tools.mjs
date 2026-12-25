@@ -52,7 +52,7 @@ import { LIVE_RUN_STATUSES, RUN_STATUSES, isFailedRunStatus, matchesRunFilters, 
 import { RUN_STEPS, runFailureLine } from './run-failure.mjs';
 import { isSafeLibraryHttpErrorCode } from './library-http-errors.mjs';
 import {
-  computeFilterHash, nextTextMatch, parseTranscriptQuery, searchFitsPreview, transcriptSearchPattern, TRANSCRIPT_SEARCH_PREVIEW_CHARS
+  computeFilterHash, parseTranscriptQuery, searchFitsPreview, TRANSCRIPT_SEARCH_PREVIEW_CHARS
 } from './transcript-query.mjs';
 import { parseSavedSearch, SAVED_SEARCH_CURSOR } from './saved-transcript-search.mjs';
 import { CONTEXT_LIMIT_CAPS } from './context-packer.mjs';
@@ -1522,32 +1522,24 @@ function matchPosition(hit) {
   return position;
 }
 
-function checkExcerpt(search, flexibleWhitespace, width, { firstOnly = false, includeEnd = flexibleWhitespace } = {}) {
-  const pattern = transcriptSearchPattern(search, flexibleWhitespace);
-  return ({ text, textStart, matchStart, matchEnd, matchTruncated }, size) => {
-    if (!Number.isSafeInteger(size) || !Number.isSafeInteger(textStart) || !Number.isSafeInteger(matchStart) ||
-      textStart < 0 || matchStart < textStart || !text.isWellFormed() || text.length > width || textStart + text.length > size) return false;
-    const at = matchStart - textStart;
-    pattern.lastIndex = firstOnly ? 0 : at;
-    if (!includeEnd) {
-      return matchEnd === undefined && matchTruncated === undefined && pattern.exec(text)?.index === at;
-    }
-    if (!Number.isSafeInteger(matchEnd) || matchEnd <= matchStart || matchEnd > size) return false;
-    if (matchTruncated === undefined) {
-      return pattern.exec(text)?.index === at && textStart + pattern.lastIndex === matchEnd;
-    }
-    // A long indent can push the last word outside the returned text.
-    // Check the visible prefix and whether the missing suffix can fit.
-    if (!flexibleWhitespace || matchTruncated !== true || at || matchEnd - matchStart <= width || text.length < width - 1) return false;
-    const needle = search.replace(/\s+/gu, ' ');
-    const seen = text.replace(/\s+/gu, ' ');
-    if (seen.length > needle.length || transcriptSearchPattern(seen).exec(needle)?.index !== 0) return false;
-    const suffix = needle.slice(seen.length);
-    const remaining = matchEnd - matchStart - text.length;
-    if (text.length < width && !(suffix.codePointAt(0) > 0xffff)) return false;
-    const canExtend = suffix.includes(' ') || (text.length === width && seen.endsWith(' '));
-    return remaining === suffix.length || (remaining > suffix.length && canExtend);
-  };
+// Only the app works out where a search matches. These two functions check that
+// its reply answers the request and that the offsets lie inside the text.
+// Searching the text again here could only repeat the app's work or contradict it.
+function excerptFits({ text, textStart, matchStart, matchEnd, matchTruncated }, size, width, withEnd) {
+  const end = textStart + text.length;
+  return text.isWellFormed() && text.length <= width && textStart <= matchStart && matchStart < end && end <= size &&
+    (withEnd ? matchEnd > matchStart && matchEnd <= size : matchEnd === undefined && matchTruncated === undefined);
+}
+
+// An app that ignored the occurrence would quote the first match instead, and one that
+// ignored a wider excerpt would stop before the text does. One unit short is an excerpt
+// that keeps a surrogate pair whole.
+function matchFits(hit, size, width, { matchStart = hit.matchStart, occurrence }) {
+  const { nextMatchStart } = hit;
+  if (occurrence === 'last' ? !hit.occurrence || nextMatchStart !== undefined : hit.occurrence !== occurrence) return false;
+  return hit.matchStart === matchStart && excerptFits(hit, size, width, true) &&
+    (hit.text.length >= width - 1 || hit.textStart + hit.text.length === size) &&
+    (nextMatchStart === undefined || (nextMatchStart > matchStart && nextMatchStart < size));
 }
 
 const savedSearchPage = z.object({
@@ -1588,14 +1580,14 @@ async function querySavedChats(caller, request) {
   if (nextCursor) lines.push('nextCursor=' + nextCursor);
   const snapshots = new Map();
   const passages = new Set();
-  const valid = checkExcerpt(query.search, query.flexibleWhitespace, query.previewChars);
   for (const t of turns) {
     const id = t.conversation.providerConversationId;
     const pin = JSON.stringify(t.snapshot);
     const key = JSON.stringify([id, t.turnId, t.matchStart]);
     if (t.conversation.provider !== provider || t.conversation.profileScopeId !== profileScopeId ||
       (snapshots.has(id) && snapshots.get(id) !== pin) || passages.has(key) ||
-      (query.roles && !query.roles.includes(t.role)) || !valid(t, t.fullTextChars)) invalid();
+      (query.roles && !query.roles.includes(t.role)) ||
+      !excerptFits(t, t.fullTextChars, query.previewChars, query.flexibleWhitespace)) invalid();
     snapshots.set(id, pin);
     passages.add(key);
     lines.push(`chat=${id} [${t.turnId}] (${t.role} ${matchPosition(t)} ${t.textStart}..${t.textStart + t.text.length}/${t.fullTextChars}) ${JSON.stringify(t.text)}`);
@@ -1605,13 +1597,20 @@ async function querySavedChats(caller, request) {
   return { content: [{ type: 'text', text: lines.join('\n') }], structuredContent: data };
 }
 
+// A turn that no search selected has no matchStart.
+const foundTurn = z.object({
+  turnId: z.string().min(1), role: z.string().min(1), text: z.string(),
+  fullTextChars: savedCount.max(TRANSCRIPT_TURN_MAX_TEXT_CHARS).optional(),
+  textStart: savedCount, matchStart: savedCount, ...matchRange
+});
+
 function validSearchPage(data, request) {
   if (data.coverage !== 'complete' || typeof data.hasEarlier !== 'boolean' || typeof data.hasLater !== 'boolean') {
     return false;
   }
   const { turns, nextCursor, prevCursor, hasEarlier, hasLater } = data;
   const query = parseTranscriptQuery(request);
-  const { search, roles, direction, order, limit, previewChars, flexibleWhitespace } = query;
+  const { roles, direction, order, limit, previewChars, flexibleWhitespace } = query;
   if (data.flexibleWhitespace !== flexibleWhitespace) return false;
   if (!turns.length) {
     return !request.cursor && !hasEarlier && !hasLater && !data.truncatedByBytes && nextCursor == null && prevCursor == null;
@@ -1627,12 +1626,8 @@ function validSearchPage(data, request) {
     const edge = turns.at(fromEnd ? -1 : 0);
     if (cursor.anchorTurnId !== edge?.turnId || cursor.matchStart !== edge?.matchStart) return false;
   }
-  const valid = checkExcerpt(search, flexibleWhitespace, previewChars);
-  return turns.every(t => {
-    if (!t?.turnId || !t.role || (roles && !roles.includes(t.role)) || typeof t.text !== 'string') return false;
-    const size = t.fullTextChars ?? t.text.length;
-    return size <= TRANSCRIPT_TURN_MAX_TEXT_CHARS && valid(t, size);
-  });
+  return turns.every(t => foundTurn.safeParse(t).success && (!roles || roles.includes(t.role)) &&
+    excerptFits(t, t.fullTextChars ?? t.text.length, previewChars, flexibleWhitespace));
 }
 
 registerTool(
@@ -2221,7 +2216,7 @@ const runListIdentity = z.object({
     origin: z.enum(['original', 'preview']), fullTextChars: savedCount, ...textMatchFields
   }).strict().optional(),
   answerMatch: z.object({
-    textStart: runCount, matchStart: runCount, outputChars: runCount, ...matchRange,
+    textStart: savedCount, matchStart: savedCount, outputChars: savedCount, ...matchRange,
     text: z.string().min(1).max(TRANSCRIPT_SEARCH_PREVIEW_CHARS)
   }).strict().optional()
 });
@@ -2251,84 +2246,6 @@ const runPageSchema = z.object({
 }).strict();
 const detailedRunPageSchema = runPageSchema.extend({ runs: z.array(runListIdentity.passthrough()) });
 
-function checkTextMatch({ search, flexibleWhitespace, matchStart, occurrence }, previewChars = TRANSCRIPT_SEARCH_PREVIEW_CHARS) {
-  const firstOnly = matchStart === undefined && (occurrence === undefined || occurrence === 1);
-  const valid = checkExcerpt(search, flexibleWhitespace, previewChars, { firstOnly, includeEnd: true });
-  const pattern = transcriptSearchPattern(search, flexibleWhitespace);
-  const needle = flexibleWhitespace ? search.replace(/\s+/gu, ' ') : search;
-  // If two matches overlap, the end of the first must also match the
-  // beginning of the second. Keep the search's Unicode case rules.
-  const overlaps = (gap, right) => {
-    pattern.lastIndex = 0;
-    return pattern.test(needle.slice(0, gap) + right.slice(0, needle.length - gap));
-  };
-  const minimumGap = right => {
-    for (let gap = 1; gap < needle.length; gap++) if (overlaps(gap, right)) return gap;
-    return needle.length;
-  };
-  return (hit, fullTextChars) => {
-    if (!valid(hit, fullTextChars) || (matchStart !== undefined && hit.matchStart !== matchStart)) return false;
-    if (occurrence === 'last' ? (!hit.occurrence || hit.nextMatchStart !== undefined) : hit.occurrence !== occurrence) return false;
-    const { text, textStart, nextMatchStart } = hit;
-    const at = hit.matchStart - textStart;
-    const remaining = fullTextChars - textStart - text.length;
-    const cutPair = remaining > 0 && text.length < previewChars;
-    if (cutPair && (text.length !== previewChars - 1 || remaining < 2)) return false;
-    if (hit.occurrence && !firstOnly) {
-      let visible = 1;
-      pattern.lastIndex = 0;
-      for (let prev = pattern.exec(text); prev && prev.index < at; prev = nextTextMatch(text, pattern, prev.index)) {
-        if (++visible > hit.occurrence) return false;
-      }
-      const hidden = hit.occurrence - visible;
-      if (hidden > textStart) return false;
-      if (hidden * needle.length > textStart) {
-        // The last hidden hit can overlap the excerpt. Earlier hits can
-        // overlap each other by a different amount.
-        const prefix = hit.matchTruncated ? needle : flexibleWhitespace ? text.replace(/\s+/gu, ' ') : text;
-        const earlier = hidden > 1 ? (hidden - 1) * minimumGap(needle) : 0;
-        if (earlier + minimumGap(prefix) > textStart) return false;
-      }
-    }
-    const next = nextTextMatch(text, pattern, at);
-    if (next) return nextMatchStart === textStart + next.index;
-    if (nextMatchStart === undefined) return true;
-    if (nextMatchStart <= hit.matchStart || nextMatchStart + needle.length > fullTextChars) return false;
-    const start = nextMatchStart - textStart;
-    // Even when two hits touch, an overlap can force an earlier start.
-    if (nextMatchStart === hit.matchEnd && nextTextMatch(needle + needle, pattern, 0)?.index !== needle.length) return false;
-    if (hit.matchTruncated && nextMatchStart < hit.matchEnd) {
-      // A clipped match has flexible spacing. Only its separators can
-      // consume extra units on either side of the proposed next start.
-      const seen = text.slice(0, start).replace(/\s+/gu, ' ');
-      const before = Math.max(0, start - text.length);
-      const after = hit.matchEnd - nextMatchStart;
-      const fits = (part, size, extend = false) => part.length === size ||
-        (part.length < size && (extend || part.includes(' ')));
-      let possible = false;
-      // The second hit needs at least gap more units after the first.
-      const maxGap = Math.min(needle.length - 1, seen.length + before, fullTextChars - hit.matchEnd);
-      for (let gap = seen.length; gap <= maxGap; gap++) {
-        if (!fits(needle.slice(seen.length, gap), before, !cutPair && seen.endsWith(' ')) ||
-          !fits(needle.slice(gap), after) || !overlaps(gap, needle)) continue;
-        if (nextTextMatch(needle.slice(0, gap) + needle, pattern, 0)?.index !== gap) continue;
-        possible = true;
-        break;
-      }
-      if (!possible) return false;
-    }
-    // A short, nonfinal excerpt stopped just before a surrogate pair.
-    if (start > text.length) return !cutPair || start !== text.length + 1;
-    if (flexibleWhitespace && needle.startsWith(' ') && /\s/u.test(text[start - 1])) return false;
-    const tail = text.slice(start);
-    const prefix = flexibleWhitespace ? tail.replace(/\s+/gu, ' ') : tail;
-    if (cutPair && !(needle.codePointAt(prefix.length) > 0xffff)) return false;
-    if (!prefix) return true;
-    return prefix.length < needle.length && transcriptSearchPattern(prefix).exec(needle)?.index === 0 &&
-      needle.length - prefix.length <= remaining;
-  };
-}
-
 // Older apps ignore filters and send the entire summary array. In particular
 // an empty first page from one must never be read as "nothing was sent".
 function checkRunPage(data, options) {
@@ -2349,10 +2266,8 @@ function checkRunPage(data, options) {
   if (data.searchCoverage && data.searchCoverage.original + data.searchCoverage.previewOnly < data.total) invalid();
   if (!!options.answerSearch !== !!data.answerCoverage) invalid();
   if (data.answerCoverage && (data.activeCount || data.answerCoverage.verified < data.total)) invalid();
-  const valid = options.answerSearch && checkExcerpt(options.answerSearch, options.flexibleWhitespace, TRANSCRIPT_SEARCH_PREVIEW_CHARS, { firstOnly: true });
-  const validRequest = data.requestMatch && checkTextMatch(options, options.previewChars);
   const remaining = { ...data.searchCoverage };
-  if (validRequest) {
+  if (data.requestMatch) {
     const searched = remaining.original + remaining.previewOnly;
     if (options.runId && searched + remaining.unavailable > 1) invalid();
     if (data.answerCoverage && data.answerCoverage.verified + data.answerCoverage.unavailable > searched) invalid();
@@ -2368,16 +2283,18 @@ function checkRunPage(data, options) {
     if (!matchesRunFilters(run, options) || (options.search && run.recipient?.kind === 'dot')) invalid();
     if (options.runId && run.id !== options.runId) invalid();
     const request = run.requestMatch;
-    if (!!request !== !!validRequest) invalid();
+    if (!!request !== !!data.requestMatch) invalid();
     if (request) {
       const preview = request.origin === 'preview';
-      if ((preview && run.retryOf !== undefined) || !validRequest(request, request.fullTextChars)) invalid();
+      if ((preview && run.retryOf !== undefined) ||
+        !matchFits(request, request.fullTextChars, options.previewChars ?? TRANSCRIPT_SEARCH_PREVIEW_CHARS, options)) invalid();
       if (--remaining[preview ? 'previewOnly' : 'original'] < 0) invalid();
     }
     const hit = run.answerMatch;
-    if (!!valid !== !!hit) invalid();
+    if (!!hit !== !!options.answerSearch) invalid();
     if (hit && (run.status !== 'success' || !['query', 'research'].includes(run.kind) || run.recipient?.kind === 'dot' ||
-      run.terminalStatusUnconfirmed || !valid(hit, hit.outputChars))) invalid();
+      run.terminalStatusUnconfirmed ||
+      !excerptFits(hit, hit.outputChars, TRANSCRIPT_SEARCH_PREVIEW_CHARS, options.flexibleWhitespace))) invalid();
     if (detail) {
       if ('logicalRequest' in run || 'materializedReplay' in run) invalid();
       continue;
@@ -2550,7 +2467,7 @@ async function getVerifiedAnswer(app, { runId, answerOnly, textStart = 0, maxOut
     const hit = data.answerMatch;
     const occurrence = selector.matchStart === undefined ? selector.occurrence ?? 1 : undefined;
     if (data.flexibleWhitespace !== (selector.flexibleWhitespace || undefined) ||
-      (hit && !checkTextMatch({ ...selector, occurrence }, maxOutputChars)(hit, data.outputChars))) {
+      (hit && !matchFits(hit, data.outputChars, maxOutputChars, { ...selector, occurrence }))) {
       throw new Error('run_answer_response_invalid');
     }
     const header = [

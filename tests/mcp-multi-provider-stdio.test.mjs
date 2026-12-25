@@ -20,7 +20,7 @@ import {
 import { conversationUrlForLocation, locationFromConversationUrl } from '../provider-location.mjs';
 import { writeState, writeToken } from '../state.mjs';
 import { normalizeLiveCapture, normalizeLiveCaptureV2 } from '../transcript-contract.mjs';
-import { queryTranscript, textMatchExcerpt, transcriptSearchPattern } from '../transcript-query.mjs';
+import { findTextOccurrence, queryTranscript, textMatchExcerpt, transcriptSearchPattern } from '../transcript-query.mjs';
 import { createRunStore } from '../run-store.mjs';
 import { createTranscriptReadService } from '../transcript-read.mjs';
 import { createTranscriptStore } from '../transcript-store.mjs';
@@ -294,7 +294,7 @@ test('MCP answer search returns the same verified passage on get and wait, inclu
     { answerVerified: false }, { run: { ...run, id: 'different' } }, { run: { ...run, kind: 'send' } },
     { run: { ...run, status: 'error' } }, { outputChars: 20 }, { flexibleWhitespace: undefined },
     { answerMatch: undefined, outputText: 'unrequested' }, { answerMatch: null, flexibleWhitespace: undefined },
-    ...[{ occurrence: 1 }, { text: hit.text.replace('RETRY', 'FOUND') }, { matchStart: 0 }, { matchEnd: 21 },
+    ...[{ occurrence: undefined }, { matchStart: 21 }, { matchEnd: 11 }, { matchEnd: 22 },
       { nextMatchStart: 20 }, { logicalRequest: 'unrequested' }].map(change => ({ answerMatch: { ...hit, ...change } }))
   ]) {
     data = { ...reply, ...patch };
@@ -327,123 +327,6 @@ test('MCP answer search rejects ambiguous selectors before connecting to a run',
     }
   }
   assert.deepEqual(stub.received, []);
-});
-
-test('answer search checks the reported occurrence against earlier visible matches on get and wait', async t => {
-  const run = { id: 'result', kind: 'query', status: 'success' };
-  let answerMatch;
-  const stub = await startStubDesktop(t, {
-    'POST /runs/wait': async () => ({ body: { ok: true, run: { ...run, completionReceipt: {
-      version: 1, kind: 'assistant-response', responsePath: '/fixture/answer.md',
-      responseSha256: 'a'.repeat(64), capturedAt: 1
-    } } } }),
-    'POST /runs/get': async () => ({ body: { ok: true, run, answerVerified: true, outputChars: 6, answerMatch } })
-  });
-  const client = await connectMcp(t, { ...stub, profile: 'core' });
-  for (const name of ['agentify_get_run', 'agentify_wait_run']) {
-    const read = (search, occurrence, maxOutputChars) => client.callTool({
-      name, arguments: { runId: run.id, answerOnly: { search, occurrence }, maxOutputChars }
-    });
-    answerMatch = { text: 'aba', textStart: 3, matchStart: 5, matchEnd: 6, occurrence: 2 };
-    assert.deepEqual((await read('a', 'last', 5)).structuredContent.answerMatch, answerMatch);
-    for (const n of [1, 6]) {
-      answerMatch.occurrence = n;
-      assert.equal((await read('a', 'last', 5)).isError, true);
-    }
-    answerMatch = { text: 'aaaa', textStart: 2, matchStart: 4, matchEnd: 6, occurrence: 3 };
-    assert.deepEqual((await read('aa', 3, 6)).structuredContent.answerMatch, answerMatch);
-    answerMatch.occurrence = 2;
-    assert.equal((await read('aa', 2, 6)).isError, true);
-  }
-});
-
-test('answer search rejects next offsets contradicted by a clipped character or separator', async t => {
-  let data;
-  const stub = await startStubDesktop(t, { 'POST /runs/get': async () => ({ body: data }) });
-  const client = await connectMcp(t, { ...stub, profile: 'core' });
-  const check = async (source, search, maxOutputChars, next, invalid) => {
-    const flexibleWhitespace = search.includes(' ');
-    const pattern = transcriptSearchPattern(search, flexibleWhitespace);
-    const hit = textMatchExcerpt(source, pattern, { matchStart: 0, occurrence: 1 }, maxOutputChars);
-    assert.equal(hit.nextMatchStart, next);
-    data = {
-      ok: true, answerVerified: true, run: { id: 'saved', status: 'success', kind: 'query' },
-      outputChars: source.length, answerMatch: hit, ...(flexibleWhitespace ? { flexibleWhitespace } : {})
-    };
-    const read = () => client.callTool({ name: 'agentify_get_run',
-      arguments: { runId: 'saved', answerOnly: { search, flexibleWhitespace }, maxOutputChars } });
-    assert.deepEqual((await read()).structuredContent.answerMatch, hit);
-    for (const at of invalid) {
-      assert.equal(textMatchExcerpt(source, pattern, { matchStart: at }, maxOutputChars), null);
-      hit.nextMatchStart = at;
-      assert.equal((await read()).isError, true, search + ' at ' + at);
-    }
-  };
-  await check('aa🌱aa', 'aa', 3, 4, [1, 2, 3]);
-  await check('🌱🌱', '🌱', 3, 2, [3]);
-  await check('a🌱a🌱a', 'a🌱a', 5, 3, [4]);
-  await check('a' + ' '.repeat(12) + 'a a', 'a a', 4, 13, [4, 6, 12]);
-  await check('a' + ' '.repeat(12) + 'b a b', 'a b', 4, 15, [4, 6, 13]);
-});
-
-test('answer search rejects overlaps that cannot fit across either edge of an excerpt', async t => {
-  let data;
-  const stub = await startStubDesktop(t, { 'POST /runs/get': async () => ({ body: data }) });
-  const client = await connectMcp(t, { ...stub, profile: 'core' });
-  const read = async (search, source, target, width, bad) => {
-    const flexibleWhitespace = search.includes(' ');
-    const pattern = transcriptSearchPattern(search, flexibleWhitespace);
-    const hit = textMatchExcerpt(source, pattern, target, width);
-    data = {
-      ok: true, answerVerified: true, run: { id: 'saved', status: 'success', kind: 'query' },
-      outputChars: source.length, answerMatch: hit, ...(flexibleWhitespace ? { flexibleWhitespace } : {})
-    };
-    const ask = () => client.callTool({ name: 'agentify_get_run', arguments: { runId: 'saved',
-      answerOnly: { search, flexibleWhitespace, occurrence: target.occurrence === 1 ? 1 : 'last' }, maxOutputChars: width } });
-    assert.deepEqual((await ask()).structuredContent.answerMatch, hit);
-    for (const patch of bad) {
-      data.answerMatch = { ...hit, ...patch };
-      assert.equal((await ask()).isError, true, JSON.stringify(patch));
-    }
-  };
-  await read('ab', 'xabab', { matchStart: 3, occurrence: 2 }, 6, [{ occurrence: 3 }]);
-  await read('ab', 'ababab', { matchStart: 4, occurrence: 3 }, 2, [{ occurrence: 4 }]);
-  await read('aba', 'ababa', { matchStart: 2, occurrence: 2 }, 5, [{ occurrence: 3 }]);
-  await read('a b c', 'a' + ' '.repeat(12) + 'b c a b c', { matchStart: 0, occurrence: 1 }, 5,
-    [{ nextMatchStart: 7 }, { nextMatchStart: 13 }]);
-  await read('a b a', 'a' + ' '.repeat(12) + 'B a b a', { matchStart: 0, occurrence: 1 }, 5,
-    [{ nextMatchStart: 7 }, { nextMatchStart: 14 }]);
-  await read('a b ', 'a' + ' '.repeat(8) + 'b a b ', { matchStart: 0, occurrence: 1 }, 4, []);
-  await read('a a ', 'a' + ' '.repeat(8) + 'a a a ', { matchStart: 0, occurrence: 1 }, 4,
-    [{ nextMatchStart: 11 }]);
-});
-
-test('a clipped answer must point to the first subsequent match that fits the saved text', async t => {
-  let data;
-  const stub = await startStubDesktop(t, { 'POST /runs/get': async () => ({ body: data }) });
-  const client = await connectMcp(t, { ...stub, profile: 'core' });
-  const rejected = [];
-  for (const [search, source, next, wrong] of [
-    ['a a a', 'a    a    a', undefined, 5],
-    ['🌱 🌱 🌱', '🌱      🌱      🌱', undefined, 8],
-    ['a a a', 'a' + ' '.repeat(9) + 'a a a a', 10, 12],
-    [' a ', ' a  X a  ', 5, 4]
-  ]) {
-    const pattern = transcriptSearchPattern(search, true);
-    const hit = textMatchExcerpt(source, pattern, { matchStart: 0, occurrence: 1 }, search.length);
-    assert.equal(hit.matchTruncated, true);
-    assert.equal(hit.nextMatchStart, next);
-    data = {
-      ok: true, answerVerified: true, run: { id: 'saved', status: 'success', kind: 'query' },
-      outputChars: source.length, answerMatch: hit, flexibleWhitespace: true
-    };
-    const read = () => client.callTool({ name: 'agentify_get_run',
-      arguments: { runId: 'saved', answerOnly: { search, flexibleWhitespace: true }, maxOutputChars: search.length } });
-    assert.deepEqual((await read()).structuredContent.answerMatch, hit);
-    hit.nextMatchStart = wrong;
-    rejected.push(!!(await read()).isError);
-  }
-  assert.deepEqual(rejected, [true, true, true, true]);
 });
 
 test('answer search requires the exact run ID before get or wait', async t => {
@@ -789,7 +672,7 @@ test('MCP flexible whitespace refuses a cursor issued for literal spacing or an 
   assert.equal(pages.length, 0);
 });
 
-test('MCP flexible whitespace verifies original ranges and refuses unsupported or misleading searches', async t => {
+test('MCP flexible whitespace shows original ranges and refuses an unconfirmed search or an impossible range', async t => {
   let alter;
   const stub = await startStubDesktop(t, {
     'POST /runs/list': async ({ body }) => {
@@ -844,30 +727,17 @@ test('MCP flexible whitespace verifies original ranges and refuses unsupported o
     });
     alter = wide;
     assert.match((await call(name, args)).content[0].text, /matchEnd=500 matchTruncated=true/);
-    const pair = { ...args, [args.search ? 'search' : 'answerSearch']: 'a 🌕' };
-    const clipped = (_, hit) => Object.assign(hit, {
-      textStart: 0, matchStart: 0, text: 'a'.padEnd(width - 1), matchEnd: width + 1, matchTruncated: true
-    });
-    alter = clipped;
-    assert.equal((await call(name, pair)).structuredContent?.flexibleWhitespace, true);
-    alter = (page, hit) => { clipped(page, hit); hit.matchEnd += 10; };
-    assert.equal((await call(name, pair)).isError, true);
     for (const change of [
       page => { empty(page); delete page.flexibleWhitespace; },
-      (_, hit) => { hit.matchEnd--; },
       (_, hit) => { delete hit.matchEnd; },
-      (_, hit) => { hit.matchTruncated = true; },
-      (_, hit) => { hit.text = 'A WharfX\r\n  bay'; },
-      (_, hit) => { wide(_, hit); hit.text = 'Wrong.'.padEnd(width); },
-      (_, hit) => { wide(_, hit); hit.matchEnd = 801; },
-      (_, hit) => { wide(_, hit); delete hit.matchTruncated; },
-      (_, hit) => { wide(_, hit); hit.text = 'Wharf.'; },
-      (_, hit) => { wide(_, hit); hit.matchEnd = 6 + width + 1; }
+      (_, hit) => { hit.matchEnd = 6; },
+      (_, hit) => { wide(_, hit); hit.text += ' '; },
+      (_, hit) => { wide(_, hit); hit.matchEnd = 801; }
     ]) {
       alter = change;
       const refused = await call(name, args);
       assert.equal(refused.isError, true, String(change));
-      assert.doesNotMatch(JSON.stringify(refused), /Wharf|Wrong|selected|owned/);
+      assert.doesNotMatch(JSON.stringify(refused), /Wharf|selected|owned/);
     }
   }
   assert.ok(stub.received.every(r => r.body.flexibleWhitespace === true));
@@ -927,14 +797,12 @@ test('MCP request matches return quoted excerpts and distinguish a later occurre
   assert.equal((await list()).structuredContent.total, 0);
   for (const change of [
     page => { empty(page); delete page.requestMatch; },
-    (_, hit) => { hit.matchStart++; },
-    (_, hit) => { hit.matchEnd--; },
+    (_, hit) => { hit.matchStart = 17; },
+    (_, hit) => { hit.matchEnd = 18; },
     (_, hit) => { delete hit.matchEnd; },
-    (_, hit) => { hit.text = 'other'; },
     (_, hit) => { hit.fullTextChars = 2; },
     (_, hit) => { hit.nextMatchStart = 0; },
-    (_, hit) => { delete hit.nextMatchStart; },
-    (_, hit) => { hit.nextMatchStart = 11; },
+    (_, hit) => { hit.nextMatchStart = 17; },
     (_, hit) => { hit.origin = 'preview'; },
     (_, hit) => { hit.path = '/private'; },
     (_, hit, r) => { delete r.requestMatch; },
@@ -949,27 +817,6 @@ test('MCP request matches return quoted excerpts and distinguish a later occurre
   assert.equal((await list({ requestMatch: target })).isError, true);
   alter = () => {};
   assert.equal((await list({ requestMatch: false })).isError, true);
-});
-
-test('MCP request matches reject a next offset inside a clipped whitespace run', async t => {
-  const store = createRunStore('/unused', { writeFile: async () => {} });
-  const prompt = ' a' + 'x'.repeat(350) + ' '.repeat(80) + 'a';
-  await store.create({ id: 'one', status: 'running', logicalRequest: { prompt } });
-  let next;
-  const stub = await startStubDesktop(t, {
-    'POST /runs/list': async ({ body }) => {
-      const page = store.listPage(body);
-      if (next !== undefined) page.runs[0].requestMatch.nextMatchStart = next;
-      return { body: { ok: true, ...page } };
-    }
-  });
-  const client = await connectMcp(t, { ...stub, profile: 'core' });
-  const call = () => client.callTool({ name: 'agentify_list_runs',
-    arguments: { search: ' a', flexibleWhitespace: true, requestMatch: true } });
-  assert.equal((await call()).structuredContent.runs[0].requestMatch.nextMatchStart, 352);
-  const refused = [];
-  for (next of [353, 383, 384]) refused.push((await call()).isError);
-  assert.deepEqual(refused, [true, true, true]);
 });
 
 test('MCP request matches verify an ordinal and reject a mismatched occurrence', async t => {
@@ -1002,8 +849,6 @@ test('MCP request matches verify an ordinal and reject a mismatched occurrence',
   for (const invalid of [-1, 0, '2', 'latest', 1.1, null]) assert.equal((await call(invalid)).isError, true);
   assert.equal((await call(1, { matchStart: 3 })).isError, true);
   assert.equal(stub.received.length, sent);
-  alter = match => { match.matchStart = 3; match.matchEnd = 6; match.nextMatchStart = 5; };
-  assert.equal((await call(2)).isError, true);
   alter = match => { match.occurrence = 1; };
   assert.equal((await call(2)).isError, true);
   alter = match => { delete match.occurrence; };
@@ -1062,8 +907,7 @@ test('MCP answer search validates the excerpt, coverage and offsets before retur
         answerCoverage: { verified: 10, unavailable: 2 } };
       if (body.key === 'old') delete page.answerCoverage;
       if (body.key === 'no-match') delete run.answerMatch;
-      if (body.key === 'position') run.answerMatch.matchStart++;
-      if (body.key === 'unrelated') run.answerMatch.text = 'Unrelated';
+      if (body.key === 'position') run.answerMatch.matchStart = 24;
       if (body.key === 'length') run.answerMatch.outputChars = 5;
       if (body.key === 'unverified') run.status = 'unverified';
       if (body.key === 'empty') page.answerCoverage.verified = 0;
@@ -1081,7 +925,7 @@ test('MCP answer search validates the excerpt, coverage and offsets before retur
   assert.match(r.content[0].text, /verifiedAnswers=10 unavailableAnswers=2/);
   assert.match(r.content[0].text, /sources_incomplete.*answer=4\.\.24\/800.*Wharf\./);
   assert.doesNotMatch(r.content[0].text, /\nrunId=decoy/);
-  for (const key of ['old', 'no-match', 'position', 'unrelated', 'length', 'unverified', 'empty', 'extra']) {
+  for (const key of ['old', 'no-match', 'position', 'length', 'unverified', 'empty', 'extra']) {
     const refused = await list(key);
     assert.equal(refused.isError, true, key);
     assert.doesNotMatch(JSON.stringify(refused), /decoy|Unrelated|selected/);
@@ -1150,6 +994,69 @@ test('MCP run discovery keeps the failure checkpoint, supports detail and refuse
   const desc = (await ops.listTools()).tools.find(r => r.name === 'agentify_list_runs').description;
   assert.doesNotMatch(desc, /agentify_query_transcript|agentify_get_run/);
   assert.match(desc, /detail/);
+});
+
+// An app that does not know an option can answer as if it had not been given.
+test('MCP search refuses a reply that ignored a search option', async t => {
+  const store = createRunStore('/unused', { writeFile: async () => {} });
+  const text = 'Tide\n table, tide table, TIDE TABLE' + ', and then low water'.repeat(40);
+  for (const key of ['first', 'second']) {
+    await store.create({ id: key, key, status: 'running', kind: 'query', logicalRequest: { prompt: text } });
+    await store.finalize(key, { status: 'success', completionReceipt: {
+      version: 1, kind: 'assistant-response', responsePath: '/unused/' + key, responseSha256: 'a'.repeat(64), capturedAt: 1
+    } });
+  }
+  const run = { id: 'first', kind: 'query', status: 'success' };
+  const turns = ['user', 'assistant'].map(role => ({ turnId: 'provider:' + role, role, text }));
+  let ignored = [];
+  const app = {
+    '/runs/list': async ({ view, ...q }) => ({ ok: true, ...q.answerSearch
+      ? await store.listAnswerPage({ view, ...q }, async () => text) : store.listPage({ view, ...q }) }),
+    '/runs/get': ({ search, flexibleWhitespace, matchStart, occurrence = 1, maxOutputChars = 384 }) => {
+      if (!search) return { ok: true, run };
+      const pattern = transcriptSearchPattern(search, flexibleWhitespace);
+      const target = matchStart === undefined ? findTextOccurrence(text, pattern, occurrence) : { matchStart };
+      return { ok: true, answerVerified: true, run, outputChars: text.length,
+        ...(flexibleWhitespace ? { flexibleWhitespace } : {}), answerMatch: textMatchExcerpt(text, pattern, target, maxOutputChars) };
+    },
+    '/transcripts/query': ({ chatUrl, ...query }) =>
+      queryTranscript({ identity: 'chatgpt/profile-main/owned', snapshotHash: 'c'.repeat(64), turns, query })
+  };
+  const stub = await startStubDesktop(t, Object.fromEntries(Object.entries(app).map(([route, answer]) => ['POST ' + route, async ({ body }) => ({
+    body: await answer(Object.fromEntries(Object.entries(body).filter(([option]) => !ignored.includes(option))))
+  })])));
+  const client = await connectMcp(t, { ...stub, profile: 'core' });
+  const search = 'tide table';
+  const chatUrl = 'https://chatgpt.com/c/owned';
+  for (const [name, args, options] of [
+    ['agentify_list_runs', { search, answerSearch: search, flexibleWhitespace: true, key: 'first' },
+      ['search', 'answerSearch', 'flexibleWhitespace', 'key']],
+    ['agentify_list_runs', { search, requestMatch: true, limit: 1 }, ['view', 'limit']],
+    ['agentify_list_runs', { search, requestMatch: { runId: 'first', occurrence: 2, previewChars: 16 } },
+      [['runId', 'occurrence', 'previewChars']]],
+    ['agentify_get_run', { runId: 'first', answerOnly: { search, occurrence: 2 }, maxOutputChars: 12 },
+      ['search', 'occurrence', 'maxOutputChars']],
+    ['agentify_get_run', { runId: 'first', answerOnly: { search, occurrence: 'last', flexibleWhitespace: true } },
+      ['occurrence', 'flexibleWhitespace']],
+    ['agentify_get_run', { runId: 'first', answerOnly: { search, matchStart: 25 } }, ['matchStart']],
+    // Wider than what the app returns unasked.
+    ['agentify_get_run', { runId: 'first', answerOnly: { search }, maxOutputChars: 600 }, ['maxOutputChars']],
+    ['agentify_list_runs', { search, requestMatch: { runId: 'first', occurrence: 1, previewChars: 600 } }, ['previewChars']],
+    ['agentify_query_transcript', { chatUrl, search, roles: ['assistant'], previewChars: 16, limit: 1 },
+      ['search', 'roles', 'previewChars', 'limit']],
+    ['agentify_query_transcript', { chatUrl, search, flexibleWhitespace: true }, ['flexibleWhitespace']]
+  ]) {
+    ignored = [];
+    const right = await client.callTool({ name, arguments: args });
+    assert.equal(right.isError, undefined, JSON.stringify(args));
+    assert.match(JSON.stringify(right.structuredContent), /[Tt]ide table|TIDE TABLE/);
+    for (const option of options) {
+      ignored = [option].flat();
+      const refused = await client.callTool({ name, arguments: args });
+      assert.equal(refused.isError, true, name + ' without ' + option);
+      assert.match(refused.content[0].text, /^(run_list|run_answer|transcript_mcp)_response_invalid$/);
+    }
+  }
 });
 
 test('provider options explain a hidden menu without echoing provider data or opening a tab', async (t) => {
@@ -1280,7 +1187,7 @@ test('saved search through MCP returns scoped passages and rejects private or in
     (_, hit) => { hit.path = '/unrequested'; },
     (_, hit) => { hit.role = 'user'; },
     (_, hit) => { hit.snapshot.hash = 'invalid'; },
-    (_, hit) => { hit.matchStart++; },
+    (_, hit) => { hit.matchStart = 17; },
     (_, hit) => { hit.fullTextChars = 2; },
     (_, hit) => { hit.text += ' https://oaiusercontent.com/file-fixture'; }
   ]) {
@@ -1314,7 +1221,7 @@ test('Gemini incomplete history offers a visible retry without retrying or revea
   assert.doesNotMatch(other.content[0].text, /show=true/);
 });
 
-test('search verifies the literal and the presence of the next page in each direction', async (t) => {
+test('search refuses an unfiltered turn or a missing next page in each direction', async (t) => {
   const hit = { turnId: 'provider:a', text: 'size 10', textStart: 0, matchStart: 0, role: 'assistant' };
   const only = { coverage: 'complete', turns: [hit], hasEarlier: false, hasLater: false, nextCursor: null, prevCursor: null };
   const pages = [
@@ -1322,7 +1229,7 @@ test('search verifies the literal and the presence of the next page in each dire
     { ...only, hasLater: true },
     { ...only, hasEarlier: true, nextCursor: {} },
     { ...only, turns: [], nextCursor: {} },
-    { ...only, turns: [{ ...hit, matchStart: 2 }] }
+    { ...only, turns: [{ ...hit, textStart: undefined, matchStart: undefined }] }
   ];
   const stub = await startStubDesktop(t, {
     'POST /transcripts/query': async () => ({ body: pages.shift() })

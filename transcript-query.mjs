@@ -409,7 +409,7 @@ export function transcriptSearchPattern(search, flexibleWhitespace = false) {
   return new RegExp(start + literal.replace(/\s+/gu, '\\s+'), 'giu');
 }
 
-export function nextTextMatch(text, pattern, at) {
+function nextTextMatch(text, pattern, at) {
   // A repeated phrase can overlap the current one.
   pattern.lastIndex = at + (text.codePointAt(at) > 0xffff ? 2 : 1);
   return pattern.exec(text);

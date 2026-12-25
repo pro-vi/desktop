@@ -15,8 +15,11 @@ import { createTailCaptureCache } from '../tail-capture-cache.mjs';
 import { normalizeLiveCaptureV2 } from '../transcript-contract.mjs';
 import {
   TRANSCRIPT_QUERY_DEFAULT_AROUND,
+  findTextOccurrence,
   parseTranscriptQuery,
-  queryTranscript
+  queryTranscript,
+  textMatchExcerpt,
+  transcriptSearchPattern
 } from '../transcript-query.mjs';
 import { createTranscriptQueryService } from '../transcript-query-service.mjs';
 import { createTranscriptStore } from '../transcript-store.mjs';
@@ -659,6 +662,52 @@ test('overlapping literals remain visible across excerpt edges without splitting
     const result = queryTranscript({ ...input, turns, query: { search, previewChars: 16 } });
     assert.deepEqual(result.turns.map(t => t.matchStart), [0, unit.length]);
     for (const t of result.turns) assert.equal(t.text, search);
+  }
+});
+
+test('a quoted match keeps its place among all matches, however little of the text is quoted', () => {
+  const gap = ' '.repeat(12);
+  for (const [text, search, width, spans] of [
+    ['aa🌱aa', 'aa', 3, [[0, 2], [4, 6]]],
+    ['🌱🌱', '🌱', 3, [[0, 2], [2, 4]]],
+    ['a🌱a🌱a', 'a🌱a', 5, [[0, 4], [3, 7]]],
+    ['xabab', 'ab', 6, [[1, 3], [3, 5]]],
+    ['ababab', 'ab', 2, [[0, 2], [2, 4], [4, 6]]],
+    ['ababa', 'aba', 5, [[0, 3], [2, 5]]],
+    ['a' + gap + 'a a', 'a a', 4, [[0, 14], [13, 16]]],
+    ['a' + gap + 'b a b', 'a b', 4, [[0, 14], [15, 18]]],
+    ['a' + gap + 'b c a b c', 'a b c', 5, [[0, 16], [17, 22]]],
+    ['a' + gap + 'B a b a', 'a b a', 5, [[0, 16], [15, 20]]],
+    ['a' + gap + 'b a b ', 'a b ', 4, [[0, 15], [15, 19]]],
+    ['a' + gap + 'a a a ', 'a a ', 4, [[0, 15], [13, 17], [15, 19]]],
+    ['a' + gap + 'a' + gap + 'a', 'a a a', 5, [[0, 27]]],
+    ['🌱' + gap + '🌱' + gap + '🌱', '🌱 🌱 🌱', 8, [[0, 30]]],
+    ['a' + gap + 'a a a a', 'a a a', 5, [[0, 16], [13, 18], [15, 20]]],
+    ['a' + gap + '🌕', 'a 🌕', 14, [[0, 15]]],
+    [' a  X a  ', ' a ', 3, [[0, 4], [5, 9]]],
+    [' a' + 'x'.repeat(350) + ' '.repeat(80) + 'a', ' a', 384, [[0, 2], [352, 433]]]
+  ]) {
+    const pattern = transcriptSearchPattern(search, search.includes(' '));
+    const label = JSON.stringify([text, search, width]);
+    for (const [i, [matchStart, matchEnd]] of spans.entries()) {
+      const found = findTextOccurrence(text, pattern, i + 1);
+      assert.deepEqual(found, { matchStart, occurrence: i + 1 }, label);
+      const { text: quote, textStart, ...place } = textMatchExcerpt(text, pattern, found, width);
+      const clipped = matchEnd - matchStart > width;
+      assert.deepEqual(place, {
+        matchStart, matchEnd, occurrence: i + 1,
+        ...(clipped ? { matchTruncated: true } : {}), ...(spans[i + 1] ? { nextMatchStart: spans[i + 1][0] } : {})
+      }, label);
+      const end = textStart + quote.length;
+      assert.equal(quote, text.slice(textStart, end), label);
+      assert.ok(quote.isWellFormed() && quote.length <= width, label);
+      assert.ok(clipped ? textStart === matchStart && quote.length >= width - 1 : textStart <= matchStart && matchEnd <= end, label);
+    }
+    assert.deepEqual(findTextOccurrence(text, pattern, 'last'), { matchStart: spans.at(-1)[0], occurrence: spans.length }, label);
+    assert.equal(findTextOccurrence(text, pattern, spans.length + 1), null, label);
+    for (let at = 0; at <= text.length; at++) {
+      if (!spans.some(([start]) => start === at)) assert.equal(textMatchExcerpt(text, pattern, { matchStart: at }, width), null, label + at);
+    }
   }
 });
 
