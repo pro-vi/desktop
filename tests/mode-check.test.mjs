@@ -19,7 +19,7 @@ import { startModeCheckApp } from './fixtures/mode-check-app.mjs';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const HOME_URL = 'https://chatgpt.com/';
 const PROJECT_URL = 'https://chatgpt.com/g/g-p-00000000000000000000000000000000/project';
-// DEFAULT_TIMINGS.stepMs in http/mode-check.mjs.
+// STEP_MS in http/mode-check.mjs.
 const STEP_LIMIT_MS = 120_000;
 // Few levels, because each selection reads the page dozens of times.
 const LEVELS = { Latest: ['Instant', 'Medium', 'High', 'Pro'], 'GPT-6.2': ['Instant', 'Medium'] };

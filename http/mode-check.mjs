@@ -17,14 +17,12 @@ import { envShowTabsDefault, resolveVendor, runExclusive } from './tab-targets.m
 // as it is now and the report says so. A check cut off in between leaves the
 // file, and the next one puts back what it names.
 
-const DEFAULT_TIMINGS = {
-  // The longest one step may take, such as one selection or one page load.
-  stepMs: 120_000,
-  // How long a page gets to save a selection to the account before it is loaded
-  // again or closed. A guess, not measured on the live page (2026-12-24): what
-  // decides is the reading after the reload, and a second try waits longer.
-  saveMs: 2_000
-};
+// The longest one step may take, such as one selection or one page load.
+const STEP_MS = 120_000;
+// How long a page gets to save a selection to the account before it is loaded
+// again or closed. A guess, not measured on the live page (2026-12-24): what
+// decides is the reading after the reload, and a second try waits longer.
+const SAVE_MS = 2_000;
 
 const MODE_REQUESTS = CHATGPT_MODE_INTENTS.map((modeIntent) => ({ asked: modeIntent, request: { modeIntent } }));
 
@@ -115,10 +113,8 @@ function offeredRequests({ models, efforts, surfaces }, { reached, setting }) {
 
 export function createModeCheck({
   stateDir, tabs, vendors, runStore, runsReady, providerSlots, getGovernor, activeQueries, setActiveQuery,
-  patchActiveQuery, clearActiveQuery, scopesForListedTab, reserveOperationScopes, releaseOperationScopes,
-  modeCheckTimings
+  patchActiveQuery, clearActiveQuery, scopesForListedTab, reserveOperationScopes, releaseOperationScopes
 }) {
-  const { stepMs, saveMs } = { ...DEFAULT_TIMINGS, ...modeCheckTimings };
   const notePath = () => path.join(stateDir, 'mode-check.json');
   const readNote = async () => {
     try {
@@ -155,7 +151,7 @@ export function createModeCheck({
   const withinLimit = async (step) => {
     let timer;
     const limit = new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new CheckError('page_not_answering')), stepMs);
+      timer = setTimeout(() => reject(new CheckError('page_not_answering')), STEP_MS);
     });
     try {
       return await Promise.race([step, limit]);
@@ -261,7 +257,7 @@ export function createModeCheck({
       }
     };
     try {
-      await withOwnTab(op, projectUrl, (tab) => work(tab).finally(() => sleep(saveMs)));
+      await withOwnTab(op, projectUrl, (tab) => work(tab).finally(() => sleep(SAVE_MS)));
     } catch (error) {
       report.endedBy = codeOf(error);
     }
@@ -274,7 +270,7 @@ export function createModeCheck({
   // the picker can name, so nothing is asked of the first reading.
   const putSettingBack = async (op, setting) => {
     let result;
-    for (const waitMs of [saveMs, 3 * saveMs]) {
+    for (const waitMs of [SAVE_MS, 3 * SAVE_MS]) {
       result = { confirmed: false, found: null, code: null };
       try {
         await withOwnTab(op, null, async (tab) => {
