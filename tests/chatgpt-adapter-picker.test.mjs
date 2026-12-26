@@ -16,7 +16,8 @@ import {
 // - View 1 holds the 6-level Power slider + `Fast` checkbox (only on Astra levels 3-5)
 // - View 2 sits inside an `opacity: 0` wrapper while View 1 is active (MUST NOT be clicked before toggling View 2!)
 // - `Older models` submenu holds sunset-badged models (`GPT-5.2 Pro leaving on Dec 23`)
-function createFakeTwoViewChatGptPage({ initialStep = 5, initialFast = true, activeMode = 'chatgpt' } = {}) {
+// `olderRowDelayMs`: how long after the model list the "Older models" row is drawn.
+function createFakeTwoViewChatGptPage({ initialStep = 5, initialFast = true, activeMode = 'chatgpt', olderRowDelayMs = 0 } = {}) {
   const state = {
     url: 'https://chatgpt.com/',
     activeMode,
@@ -29,6 +30,8 @@ function createFakeTwoViewChatGptPage({ initialStep = 5, initialFast = true, act
     occludedClicks: 0,
     escapeCount: 0
   };
+
+  let listShownAt = 0;
 
   const stepLabels = [
     'Instant, 1 of 6.',
@@ -133,7 +136,7 @@ function createFakeTwoViewChatGptPage({ initialStep = 5, initialFast = true, act
         attrs: { role: 'menuitem', 'data-model-picker-view-toggle': 'true' },
         text: state.view === 1 ? 'Choose model' : 'Back',
         rect: { x: 100, y: 280, width: 200, height: 30 },
-        onClick: () => { state.view = state.view === 1 ? 2 : 1; state.olderOpen = false; }
+        onClick: () => { state.view = state.view === 1 ? 2 : 1; state.olderOpen = false; listShownAt = Date.now(); }
       }));
 
       const primaryModels = [
@@ -160,7 +163,7 @@ function createFakeTwoViewChatGptPage({ initialStep = 5, initialFast = true, act
         }));
       });
 
-      register(makeNode({
+      if (Date.now() - listShownAt >= olderRowDelayMs) register(makeNode({
         attrs: { role: 'menuitem', 'aria-haspopup': 'menu', 'aria-expanded': state.olderOpen ? 'true' : 'false' },
         text: 'Older models',
         rect: { x: 100, y: 320, width: 200, height: 28 },
@@ -312,6 +315,13 @@ test('two-view ChatGPT picker applies model, numeric 0 effort, fast false, Older
     }),
     (err) => err.code === 'picker_intent_ambiguous' && err.data.candidates.length === 2
   );
+});
+
+test('an older model is selected when its row is drawn after the rest of the list', async () => {
+  // 106 and 107 ms on the live page (2026-12-26).
+  const page = createFakeTwoViewChatGptPage({ olderRowDelayMs: 107 });
+  const applied = await applyChatGptTwoViewPicker(page, { pickerIntent: parsePickerRequest({ modelIntent: 'GPT-5.2 Pro' }) });
+  assert.deepEqual([applied.confirmed, page.state.selectedModel], [true, 'GPT-5.2 Pro']);
 });
 
 test('chatgpt_surface_guard_non_firing_cases and firing incompatibilities', async () => {

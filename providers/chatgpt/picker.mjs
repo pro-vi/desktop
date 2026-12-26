@@ -1175,9 +1175,13 @@ async function selectInTwoViewPicker(page, { activeMode, snapshot: availableOpti
         await clickCenter(page, state.viewToggle.rect);
         state = await waitForPickerState(read, (s) => Boolean((s?.modelItems?.length > 0) && !s?.slider), { timeoutMs: menuWaitMs });
       }
-      if (plan.requiresOlderModels && state?.olderTrigger?.rect && !state.olderTrigger.expanded) {
-        const beforeCount = state?.modelItems?.length || 0;
-        state = await openOlderModelsSubmenu(page, read, state.olderTrigger, beforeCount, { timeoutMs: Math.min(menuWaitMs, 1_200) });
+      if (plan.requiresOlderModels) {
+        // Its row is drawn about 100 ms after the rest of the list (2026-12-26).
+        state = await waitForPickerState(read, (s) => Boolean(s?.olderTrigger?.rect), { timeoutMs: menuWaitMs });
+        if (state?.olderTrigger?.rect && !state.olderTrigger.expanded) {
+          const beforeCount = state?.modelItems?.length || 0;
+          state = await openOlderModelsSubmenu(page, read, state.olderTrigger, beforeCount, { timeoutMs: Math.min(menuWaitMs, 1_200) });
+        }
       }
       // The label came from this list, so nothing less than all of it is the row.
       const targetRow = (s) => s?.modelItems?.find((item) => normalizeOptionLabel(item.rawLabel) === plan.targetModel.label);
