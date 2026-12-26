@@ -21,7 +21,7 @@ Exit codes:
   64 usage, 75 a run is active, 130 stopped by a signal
 
 On an account that ChatGPT is limiting, a level that is closed and one that was renamed look the same. Both are
-LIMITED, and neither fails the check.
+LIMITED, and neither fails the check. If the menu shows the limit only after the check has begun, the check ends there.
 `;
 
 const NOTE = 'mode-check.json in the state folder';

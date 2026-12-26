@@ -221,7 +221,7 @@ export function createModeCheck({
     }
   };
 
-  const checkPage = async ({ op, projectUrl = null, setting }) => {
+  const checkPage = async ({ op, projectUrl = null, setting, limitKnown }) => {
     const report = { page: projectUrl ? 'project' : 'home', limited: false, limitedUntil: [], results: [], changed: false, endedBy: null };
     // Without a page load, so the setting is back sooner.
     if (op.stopRequested) return { ...report, endedBy: 'query_aborted' };
@@ -234,7 +234,14 @@ export function createModeCheck({
           confirmed = await tab.select(request);
         } catch (error) {
           if (!isRefusal(error)) throw error;
-          report.results.push({ asked, ...refusal(error) });
+          const refused = refusal(error);
+          report.results.push({ asked, ...refused });
+          // The setting was noted from a menu without a limit. A limited one may not
+          // offer that setting, so what is selected from here on could stay.
+          if (refused.status === 'limited' && !limitKnown) {
+            Object.assign(report, { limited: true, limitedUntil: error.data.availableOptions.accountLimitedUntil ?? [] });
+            throw new CheckError('account_limited');
+          }
           // A refusal can leave a dialog open, which would fail the next mode too.
           await tab.open({ reload: true });
           return;
@@ -351,7 +358,7 @@ export function createModeCheck({
       throw new CheckError('model_setting_not_selectable', { setting, code, reason });
     }
     await atomicWriteJson(notePath(), { startedAt: op.startedAt, setting }, { mode: 0o600 });
-    return setting;
+    return { setting, limitKnown: options.accountLimited === true };
   };
 
   // Once the slot is taken every end is a report, because it must say what
@@ -364,10 +371,11 @@ export function createModeCheck({
     try {
       report.earlier = await settleEarlierNote(op);
       if (!report.earlier || report.earlier.putBack.confirmed) {
-        const setting = await withOwnTab(op, null, (tab) => noteSetting(op, tab));
+        const { setting, limitKnown } = await withOwnTab(op, null, (tab) => noteSetting(op, tab));
         report.setting = setting;
-        report.pages.push(await checkPage({ op, setting }));
-        if (projectUrl) report.pages.push(await checkPage({ op, projectUrl, setting }));
+        const home = await checkPage({ op, setting, limitKnown });
+        report.pages.push(home);
+        if (projectUrl && home.endedBy !== 'account_limited') report.pages.push(await checkPage({ op, projectUrl, setting, limitKnown }));
         report.putBack = await putSettingBack(op, setting);
         if (report.putBack.confirmed) await removeNote();
       }

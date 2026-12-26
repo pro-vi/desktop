@@ -269,6 +269,32 @@ describe('check-modes', { concurrency: 8 }, () => {
     assert.match(out, line('works', 'thinking'));
   });
 
+  test('a limit that shows only at the first mode ends the check before it changes the setting', async (t) => {
+    const state = await setup(t, { model: 'Latest', level: 'High' });
+    await state.startApp({
+      menu: { levels: LEVELS, limitTexts: ['Usage is paused until Dec 27, 3:00 PM.'] },
+      // The page the modes are checked on learns of the limit once its menu has been read and closed.
+      onPage: (page, number) => {
+        if (number !== 3) return;
+        const { evaluate, state: shown } = page;
+        let wasOpen = false;
+        page.evaluate = async (js) => {
+          if (wasOpen && !shown.open) Object.assign(shown, { creditsShown: true, disabledModels: ['GPT-6.2'], openLevels: ['Instant'] });
+          wasOpen = shown.open;
+          return await evaluate(js);
+        };
+      }
+    });
+    const { out, code } = await state.run('--project', PROJECT_URL).done;
+    assert.equal(code, 2, out);
+    assert.match(out, line('LIMITED', 'extended-pro'));
+    assert.doesNotMatch(out, /thinking|Project page/);
+    assert.match(out, /^Home page \(ChatGPT is limiting this account until Dec 27, 3:00 PM, judging by its model menu\)$/m);
+    assert.match(out, /Ended early: account_limited/);
+    assert.match(out, /The setting is back, read from a newly loaded page: Latest, High \(level 3\)/);
+    assert.equal(await state.levelNow(), 'High');
+  });
+
   test('an app killed between two modes leaves a note, and the next check puts that setting back', async (t) => {
     const state = await setup(t);
     const app = spawn(process.execPath, [
