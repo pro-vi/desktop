@@ -15,6 +15,9 @@ import { createConversationCatalogService } from '../conversation-catalog-sync.m
 import { createChatGptExportReader } from '../chatgpt-export-reader.mjs';
 import { createElectronExportImportGrants } from '../export-import-grants.mjs';
 import { buildZip } from './fixtures/zip-archive.mjs';
+import { createTurnFileDescriptor } from '../conversation-artifact-contract.mjs';
+import { createLocalArtifactIndex } from '../local-artifact-index.mjs';
+import { buildLiveCaptureSnapshotV2 } from '../transcript-sync.mjs';
 import { createPrivateLibraryBlobStore, makeTranscriptSnapshotV2 } from '../library-blob-store.mjs';
 import { normalizeLiveCaptureV2 } from '../transcript-contract.mjs';
 import { locationFromConversationUrl } from '../providers/chatgpt/location.mjs';
@@ -663,4 +666,144 @@ test('an import, a prior run and an orphan blob cannot restore forgotten content
   assert.equal(result.rawRecords, 1);
   assert.equal(result.verifiedAnswers, 0);
   assert.equal(result.withSnapshot, 2);
+});
+
+function attachment(source, index, bytes, image = false) {
+  return createTurnFileDescriptor({
+    identity: source.identity, turnId: 'provider:message-' + (image ? 1 : 0),
+    ownership: image ? 'assistant-artifact' : 'user-attachment', occurrenceWithinMessage: index,
+    kind: image ? 'image' : 'file', name: 'private repeated name', bytes
+  });
+}
+
+async function registerFile(f, s, descriptor, bytes, changes = {}) {
+  const index = createLocalArtifactIndex({ stateDir: f.stateDir });
+  const file = path.join(f.stateDir, 'artifacts', descriptor.fileKey);
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  await fs.writeFile(file, bytes);
+  await index.recordDownload({
+    fileKey: descriptor.fileKey, identity: s.identity, path: file,
+    localArtifactId: 'asset-local', name: descriptor.name, kind: descriptor.kind,
+    bytes: bytes.length, sha256: hash(bytes), ...changes
+  });
+  return { index, file };
+}
+
+test('stream verified attachments once, preserving every turn reference and independent version', async t => {
+  const f = await fixture(t);
+  const s = await f.register();
+  const bytes = Buffer.alloc(2 * 1024 * 1024 + 7, 0xa5);
+  bytes.write('first');
+  bytes.write('last', bytes.length - 4);
+  const image = Buffer.from([0, 255, 3, 127]);
+  const a = attachment(s, 0, bytes.length);
+  const b = attachment(s, 0, image.length, true);
+  const prepare = (input, turns) => {
+    turns[0].attachments = [a];
+    turns[1].artifacts = [b];
+  };
+  const first = await f.capture(s, [prompt, answer], prepare);
+  const initial = await fs.readFile(first.file);
+  await f.capture(s, [prompt, 'new text'], prepare);
+  const missing = await f.run();
+  assert.equal(missing.status, 'partial');
+  assert.equal(missing.missingFiles, 2);
+  const { file } = await registerFile(f, s, a, bytes);
+  await registerFile(f, s, b, image);
+  const result = await f.run();
+  assert.equal(result.status, 'saved', JSON.stringify(result));
+  assert.equal(result.filesCopied, 2);
+  assert.equal(result.missingFiles, 0);
+  const { root, read, data } = await openCopy(result);
+  const refs = data.chats[0].sources.filter(r => r.kind === 'asset');
+  assert.equal(refs.length, 4);
+  assert.equal(new Set(refs.map(r => r.snapshotHash)).size, 2);
+  for (const ref of refs) {
+    assert.deepEqual(await read(ref.file), ref.fileKey === a.fileKey ? bytes : image);
+    assert.equal(ref.turnId, ref.fileKey === a.fileKey ? 'provider:message-0' : 'provider:message-1');
+  }
+  assert.equal((await fs.readdir(path.join(root, 'members'))).filter(n => n.endsWith('.bin')).length, 2);
+  assert.deepEqual(await fs.readFile(first.file), initial);
+  bytes[0] ^= 1;
+  await fs.writeFile(file, bytes);
+  const changed = await f.run();
+  assert.equal(changed.status, 'partial');
+  assert.equal(changed.missingFiles, 1);
+  assert.equal(changed.gaps, 1);
+  assert.equal(changed.filesCopied, 1);
+  const altered = await openCopy(changed);
+  assert.equal(altered.data.chats[0].sources.find(r => r.fileKey === a.fileKey).file.reason, 'changed');
+  assert.equal((await read(refs.find(ref => ref.fileKey === a.fileKey).file))[0], 'f'.charCodeAt(0));
+});
+
+test('invalid registration, wrong identity, missing digest and file changes never authorize a copy', async t => {
+  const f = await fixture(t);
+  const source = await f.register();
+  const bytes = Buffer.from('artifact content');
+  const files = Array.from({ length: 7 }, (_, index) => attachment(source, index, bytes.length));
+  await f.capture(source, [prompt, answer], (_, turns) => { turns[0].attachments = files; });
+  await registerFile(f, source, files[0], bytes, { sha256: null });
+  await registerFile(f, source, files[1], bytes, { identity: { ...source.identity, profileScopeId: 'other' } });
+  await registerFile(f, source, files[2], bytes, { bytes: bytes.length + 1 });
+  const out = path.join(f.stateDir, 'outside');
+  await fs.writeFile(out, bytes);
+  const linked = await registerFile(f, source, files[3], bytes);
+  await fs.unlink(linked.file);
+  await fs.symlink(out, linked.file);
+  await registerFile(f, source, files[4], bytes, { path: out });
+  const missing = await registerFile(f, source, files[5], bytes);
+  await fs.unlink(missing.file);
+  const changed = await registerFile(f, source, files[6], bytes);
+  await fs.appendFile(changed.file, 'x');
+  const result = await f.run();
+  assert.equal(result.filesCopied, 0);
+  assert.equal(result.missingFiles, 7);
+  const { root, data } = await openCopy(result);
+  const byKey = new Map(data.chats[0].sources.filter(s => s.kind === 'asset').map(r => [r.fileKey, r.file]));
+  assert.deepEqual(files.map(f => byKey.get(f.fileKey).reason),
+    ['incomplete', 'invalid', 'changed', 'invalid', 'invalid', 'missing', 'changed']);
+  assert.equal((await fs.readdir(path.join(root, 'members'))).some(n => n.endsWith('.bin')), false);
+  await fs.writeFile(changed.index.indexPath, '{}');
+  assert.equal((await f.run()).reason, 'unavailable');
+});
+
+test('the real sync default for an empty file list never proves provider coverage', async t => {
+  const f = await fixture(t);
+  const s = await f.register();
+  const capture = async filesStateByTurn => {
+    const { snapshot } = buildLiveCaptureSnapshotV2({
+      conversationUrl: url('thread'), turns: [{ role: 'user', text: prompt, providerMessageId: 'only' }],
+      capturedAt: '2026-12-15T00:00:00.000Z', filesStateByTurn
+    }, { identity: s.identity });
+    const ref = await f.blobs.putSnapshot(snapshot);
+    const attempt = await f.store.beginAttempt(s.id);
+    await f.store.commitComplete(attempt.id, ref, ref.contentHash);
+    return snapshot;
+  };
+  const first = await capture();
+  assert.equal(first.observation.filesStateByTurn['provider:only'], 'verified_empty');
+  const empty = await f.run();
+  assert.equal(empty.attachmentCoverage, 'unknown');
+  assert.equal(empty.missingFiles, 0);
+  for (const state of ['partial_unavailable', 'enumeration_unverified']) {
+    await capture({ 'provider:only': state });
+    const result = await f.run();
+    assert.equal(result.status, 'partial');
+    const { data } = await openCopy(result);
+    const ref = data.chats[0].sources.find(s => s.latest);
+    assert.deepEqual(ref.snapshot.incompleteFiles, [{ turnId: 'provider:only', state }]);
+  }
+});
+
+test('a changed download registration prevents publication', async t => {
+  const f = await fixture(t);
+  const s = await f.register();
+  const descriptor = attachment(s, 0, 4);
+  await f.capture(s, [prompt], (_, turns) => { turns[0].attachments = [descriptor]; });
+  const { index } = await registerFile(f, s, descriptor, Buffer.from('file'));
+  const observed = atManifestWrite(t, () => index.removeByFileKey(descriptor.fileKey));
+  const result = await f.run();
+  observed();
+  assert.equal(result.reason, 'source_changed');
+  assert.equal((await f.run()).missingFiles, 1);
 });

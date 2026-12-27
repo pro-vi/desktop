@@ -5,6 +5,8 @@ import { createHash } from 'node:crypto';
 import { formatConversationIdentity, identityFromOwnedLocation, parseProfileScopeId, sameConversationIdentity } from './conversation-identity.mjs';
 import { locationFromConversationUrl } from './provider-location.mjs';
 import { artifactsRoot } from './artifact-store.mjs';
+import { createLocalArtifactIndex } from './local-artifact-index.mjs';
+import { parseTurnFileDescriptor } from './conversation-artifact-contract.mjs';
 import { assertWithin } from './path-containment.mjs';
 import { savedRunEvidence, storedRunFiles } from './run-store.mjs';
 import { verifiedAnswer } from './http/saved-runs.mjs';
@@ -21,9 +23,15 @@ class ExportError extends Error {}
 const fail = reason => { throw new ExportError(reason); };
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
-async function hashFile(handle, signal) {
+async function hashFile(handle, signal, output) {
   const hash = createHash('sha256');
-  for await (const chunk of handle.createReadStream({ autoClose: false, signal })) hash.update(chunk);
+  for await (const chunk of handle.createReadStream({ autoClose: false, signal })) {
+    hash.update(chunk);
+    if (output) {
+      try { await output.writeFile(chunk, { signal }); }
+      catch { fail('io'); }
+    }
+  }
   return hash.digest('hex');
 }
 
@@ -90,7 +98,13 @@ function sourceFiles(stateDir, signal) {
     if (runs && JSON.stringify(runs) !== JSON.stringify(await storedRunFiles(stateDir))) rejectChange();
     signal?.throwIfAborted();
   }
-  return { read, readJson, recheck, listRuns: async () => runs = await storedRunFiles(stateDir) };
+  async function stream(file, member, output) {
+    return observe(file, { privateMode: false, maxBytes: member.bytes }, async (handle, stat) => {
+      const digest = await hashFile(handle, signal, output);
+      return { digest, value: digest === member.sha256 && stat.size === member.bytes };
+    });
+  }
+  return { read, readJson, recheck, stream, listRuns: async () => runs = await storedRunFiles(stateDir) };
 }
 
 function problem(error) {
@@ -148,6 +162,36 @@ async function stageCopy(stateDir, profileScopeId, signal) {
   const own = await directory(staging);
   const files = path.join(staging, 'members');
   const written = new Set();
+
+  async function writeBinary(inputs, file, member) {
+    const target = path.join(staging, member.path);
+    let output;
+    if (!written.has(member.path)) {
+      await directory(files, { create: true });
+      output = await fs.open(target, 'wx', 0o600);
+      written.add(member.path);
+    }
+    let gap;
+    try {
+      if (!await inputs.stream(file, member, output)) gap = { reason: 'changed' };
+    } catch (error) {
+      gap = error.code === 'private_file_size_limit' ? { reason: 'changed' } : problem(error);
+    } finally {
+      if (output) {
+        try { if (!gap) await output.sync(); }
+        finally { await output.close(); }
+      }
+    }
+    if (output && gap) {
+      await fs.unlink(target);
+      written.delete(member.path);
+    } else if (output) {
+      const digest = await disk.withStoredFile(target, { boundaryPath: stateDir, maxBytes: member.bytes },
+        handle => hashFile(handle, signal));
+      if (digest !== member.sha256) fail('archive_invalid');
+    }
+    return gap ?? member;
+  }
 
   async function write(type, bytes) {
     signal?.throwIfAborted();
@@ -218,7 +262,41 @@ async function stageCopy(stateDir, profileScopeId, signal) {
     if (written.has('manifest.json')) await fs.unlink(path.join(staging, 'manifest.json'));
     await fs.rmdir(staging);
   }
-  return { write, publish, discard };
+  return { write, writeBinary, publish, discard };
+}
+
+async function copyAsset(ctx, chat, descriptor) {
+  const registration = ctx.downloads[descriptor.fileKey];
+  if (!registration) return { reason: 'missing' };
+  if (registration.identityKey !== formatConversationIdentity(chat.identity) ||
+      registration.kind !== descriptor.kind) return { reason: 'invalid' };
+  if (registration.bytes === null || !registration.sha256) return { reason: 'incomplete' };
+  if (descriptor.bytes !== null && registration.bytes !== descriptor.bytes) return { reason: 'changed' };
+  let file;
+  try { file = artifactPath(ctx.stateDir, registration.path); }
+  catch { return { reason: 'invalid' }; }
+  const member = memberFor('bin', registration.sha256, registration.bytes);
+  return (await ctx.getStage()).writeBinary(ctx.inputs, file, member);
+}
+
+async function copyFiles(ctx, chat, snapshot) {
+  const { snapshotHash, turns, observation } = snapshot;
+  const incomplete = [];
+  for (const turn of turns) {
+    const { turnId } = turn;
+    const state = observation?.filesStateByTurn[turnId];
+    if (state === 'enumeration_unverified' || state === 'partial_unavailable') incomplete.push({ turnId, state });
+    for (const value of [...(turn.attachments ?? []), ...(turn.artifacts ?? [])]) {
+      const descriptor = parseTurnFileDescriptor(value, { expectedIdentity: chat.identity, expectedTurnId: turnId });
+      const fileKey = descriptor.fileKey;
+      const locator = snapshotHash + '/' + turnId + '/' + fileKey;
+      if (ctx.seenAssets.has(locator)) continue;
+      ctx.seenAssets.add(locator);
+      const file = await copyAsset(ctx, chat, descriptor);
+      chat.sources.push({ kind: 'asset', snapshotHash, turnId, fileKey, file });
+    }
+  }
+  return incomplete;
 }
 
 async function copySnapshot(ctx, chat, read, check) {
@@ -235,8 +313,10 @@ async function copySnapshot(ctx, chat, read, check) {
   }
   const { snapshotHash, contentHash, capturedAt } = file.snapshot;
   const stage = await ctx.getStage();
+  const incompleteFiles = await copyFiles(ctx, chat, file.snapshot);
   return {
     snapshotHash, contentHash, capturedAt,
+    ...(incompleteFiles.length && { incompleteFiles }),
     original: await stage.write('json', file.bytes),
     text: await stage.write('txt', Buffer.from(renderTranscript(file.snapshot)))
   };
@@ -418,6 +498,7 @@ async function selectSources(stateDir, profileScopeId, inputs) {
   const store = createTranscriptStore({ stateDir, blobs });
   const { sources, deleted } = await store.readInventory(inputs.readJson);
   const catalog = await createConversationCatalogStore({ stateDir, blobs }).readInventory(profileScopeId, inputs.readJson);
+  const downloads = await createLocalArtifactIndex({ stateDir }).readInventory(inputs.readJson);
   const selected = id => id.provider === 'chatgpt' && id.profileScopeId === profileScopeId;
   const live = new Map(sources.filter(s => selected(s.identity)).map(s => [formatConversationIdentity(s.identity), s]));
   const forgotten = new Set(deleted.filter(s => selected(s.identity)).map(s => formatConversationIdentity(s.identity)));
@@ -427,7 +508,7 @@ async function selectSources(stateDir, profileScopeId, inputs) {
   const runFiles = await inputs.listRuns();
   return {
     stateDir, inputs, runFiles, blobs, live, forgotten, boundSources, profileScopeId, catalog, unassigned: [],
-    excluded: excluded.size, unreadable: 0, chats: new Map()
+    downloads, seenAssets: new Set(), excluded: excluded.size, unreadable: 0, chats: new Map()
   };
 }
 

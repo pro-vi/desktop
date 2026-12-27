@@ -6,6 +6,7 @@ import { LIBRARY_LOCAL_ID_PATTERN, PROFILE_SCOPE_ID_PATTERN, PROVIDER_CONVERSATI
   formatConversationIdentity } from './conversation-identity.mjs';
 import { canonicalJson } from './library-blob-store.mjs';
 import { CATALOG_IMPORT_PROBLEM_REASONS } from './conversation-catalog-contract.mjs';
+import { parseArtifactKey } from './conversation-artifact-contract.mjs';
 import { assertNoForbiddenSecrets } from './privacy-projection.mjs';
 
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -67,6 +68,9 @@ const member = type => strict({
 }).refine(file => file.path === memberFor(type, file.sha256, file.bytes).path);
 const snapshot = z.union([gap, strict({
   snapshotHash: digest, contentHash: digest, capturedAt: z.string().datetime(),
+  incompleteFiles: z.array(strict({
+    turnId: z.string().min(1), state: z.enum(['partial_unavailable', 'enumeration_unverified'])
+  })).optional(),
   original: member('json'), text: member('txt')
 })]);
 const fragment = z.union([gap, member('txt')]);
@@ -77,6 +81,14 @@ const warnings = strict({
 
 const importLocator = { kind: z.literal('import'), importId: localId, recordIndex: count };
 const source = z.discriminatedUnion('kind', [
+  strict({
+    kind: z.literal('asset'), snapshotHash: digest, turnId: z.string().min(1),
+    fileKey: z.string().refine(key => {
+      try { return parseArtifactKey(key, 'fileKey', { allowV1: false }) === key; }
+      catch { return false; }
+    }),
+    file: z.union([member('bin'), gap])
+  }),
   strict({
     ...importLocator, raw: z.union([member('json'), gap]), snapshot,
     problem: z.enum(CATALOG_IMPORT_PROBLEM_REASONS).nullable()
@@ -134,6 +146,7 @@ function sourceKey(item) {
     case 'tracked': return [item.kind, item.sourceId, item.attemptId ?? ''];
     case 'run': return [item.kind, item.runId, item.revision];
     case 'import': return [item.kind, item.importId, item.recordIndex];
+    case 'asset': return [item.kind, item.snapshotHash, item.turnId, item.fileKey];
     default: throw new Error('invalid_source');
   }
 }
@@ -185,11 +198,30 @@ function account(data) {
     let prior;
     let hasSnapshot = false;
     let hasFragment = false;
+    const files = new Map();
+    const versions = new Set();
+    const incomplete = new Set();
     for (const ref of chat.sources) {
       if (prior && compareSources(prior, ref) >= 0) throw new Error('invalid_reference_order');
       prior = ref;
       switch (ref.kind) {
         case 'tracked': break;
+        case 'asset': {
+          const value = canonicalJson(ref.file);
+          if (files.has(ref.fileKey)) {
+            if (files.get(ref.fileKey) !== value) throw new Error('conflicting_asset');
+            break;
+          }
+          files.set(ref.fileKey, value);
+          if (ref.file.reason) {
+            counts.missingFiles++;
+            counts.gaps++;
+          } else {
+            counts.filesCopied++;
+            collect(ref.file);
+          }
+          break;
+        }
         case 'import':
           checkRecord(ref);
           if (ref.raw.reason) counts.gaps++;
@@ -216,10 +248,16 @@ function account(data) {
         counts.gaps++;
       } else {
         hasSnapshot = true;
+        versions.add(ref.snapshot.snapshotHash);
+        for (const { turnId } of ref.snapshot.incompleteFiles || []) {
+          incomplete.add(ref.snapshot.snapshotHash + '/' + turnId);
+        }
         collect(ref.snapshot.original);
         collect(ref.snapshot.text);
       }
     }
+    if (chat.sources.some(s => s.kind === 'asset' && !versions.has(s.snapshotHash))) throw new Error('unbound_asset');
+    counts.gaps += incomplete.size;
     if (chat.missingTranscript === hasSnapshot) throw new Error('invalid_coverage');
     if (hasSnapshot) counts.withSnapshot++;
     else {

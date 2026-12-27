@@ -102,6 +102,26 @@ export function createLocalArtifactIndex({ stateDir } = {}) {
     }
   }
 
+  function parseEntries(parsed) {
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
+        parsed.schemaVersion !== INDEX_SCHEMA_VERSION || !parsed.entries ||
+        typeof parsed.entries !== 'object' || Array.isArray(parsed.entries)) {
+      throw indexError('local_artifact_index_corrupt');
+    }
+    const entries = {};
+    for (const [key, value] of Object.entries(parsed.entries)) {
+      const normalized = normalizeRecord(value);
+      if (normalized.fileKey !== key) throw indexError('local_artifact_index_corrupt');
+      entries[key] = normalized;
+    }
+    return entries;
+  }
+
+  async function readInventory(readJson) {
+    const raw = await readJson(indexPath, Number.MAX_SAFE_INTEGER);
+    return raw === undefined ? {} : parseEntries(raw);
+  }
+
   async function loadEntries() {
     const startEpoch = writeEpoch;
     const preStatSig = await readStatSignature();
@@ -141,26 +161,9 @@ export function createLocalArtifactIndex({ stateDir } = {}) {
       cachedStatSig = null;
       throw indexError('local_artifact_index_corrupt');
     }
-    if (
-      !parsed ||
-      typeof parsed !== 'object' ||
-      Array.isArray(parsed) ||
-      parsed.schemaVersion !== INDEX_SCHEMA_VERSION ||
-      !parsed.entries ||
-      typeof parsed.entries !== 'object' ||
-      Array.isArray(parsed.entries)
-    ) {
-      cachedEntries = null;
-      cachedStatSig = null;
-      throw indexError('local_artifact_index_corrupt');
-    }
-    const entries = {};
+    let entries;
     try {
-      for (const [key, value] of Object.entries(parsed.entries)) {
-        const normalized = normalizeRecord(value);
-        if (normalized.fileKey !== key) throw indexError('local_artifact_index_corrupt');
-        entries[key] = normalized;
-      }
+      entries = parseEntries(parsed);
     } catch (error) {
       cachedEntries = null;
       cachedStatSig = null;
@@ -279,6 +282,7 @@ export function createLocalArtifactIndex({ stateDir } = {}) {
     recordDownloads,
     lookupByFileKey,
     lookupMany,
+    readInventory,
     removeByIdentity,
     removeByFileKey
   });
