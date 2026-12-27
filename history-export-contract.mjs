@@ -53,6 +53,12 @@ export function decodeJson(bytes, { inspect = false } = {}) {
 const strict = shape => z.object(shape).strict();
 const count = z.number().int().nonnegative().safe();
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
+
+export function hasSnapshotEvidence(pin) {
+  return pin.hasSnapshotPath || pin.answerId != null ||
+    digest.safeParse(pin.snapshotHash).success || digest.safeParse(pin.contentHash).success;
+}
+
 const scope = z.string().regex(PROFILE_SCOPE_ID_PATTERN);
 const localId = z.string().regex(LIBRARY_LOCAL_ID_PATTERN);
 const identity = strict({

@@ -16,7 +16,9 @@ import { privateFileSystem as disk } from './private-filesystem.mjs';
 import { assertNoForbiddenSecrets } from './privacy-projection.mjs';
 import { renderTranscript } from './transcript-contract.mjs';
 import { createTranscriptStore } from './transcript-store.mjs';
-import { buildManifest, decodeJson, encode, failure, memberFor, resultFor, sha256 } from './history-export-contract.mjs';
+import {
+  buildManifest, decodeJson, encode, failure, hasSnapshotEvidence, memberFor, resultFor, sha256
+} from './history-export-contract.mjs';
 
 class ExportError extends Error {}
 const fail = reason => { throw new ExportError(reason); };
@@ -144,32 +146,47 @@ async function directory(directoryPath, { create = false, privateMode = true } =
   return stat;
 }
 
-async function treeNames(root, files, count) {
+async function checkNames(root, members) {
   const entries = await fs.readdir(root);
   if (entries.length !== 2 || !entries.includes('manifest.json') || !entries.includes('members')) fail('archive_invalid');
-  const names = await fs.readdir(files);
-  if (names.length !== count) fail('archive_invalid');
-  return names;
+  const names = await fs.readdir(path.join(root, 'members'));
+  if (names.length !== members.size || names.some(name => !members.has('members/' + name))) fail('archive_invalid');
 }
 
-async function checkTree(root, stateDir, manifest, signal) {
-  await directory(root);
-  const files = path.join(root, 'members');
-  await directory(files);
-  const names = await treeNames(root, files, manifest.members.size);
-  const manifestPath = path.join(root, 'manifest.json');
-  const bytes = await disk.readPrivateFile(manifestPath, { boundaryPath: stateDir, maxBytes: manifest.bytes.length });
-  if (!bytes.equals(manifest.bytes)) fail('archive_invalid');
-  for (const name of names) {
+async function checkRevisions(root, revisions, signal) {
+  for (const [name, expected] of revisions) {
     signal?.throwIfAborted();
-    const member = manifest.members.get('members/' + name);
-    if (!member) fail('archive_invalid');
-    const hash = await disk.withStoredFile(path.join(files, name), {
-      boundaryPath: stateDir, maxBytes: member.bytes
-    }, (handle, stat) => stat.size === member.bytes && hashFile(handle, signal));
+    const stat = await fs.lstat(path.join(root, name)).catch(() => fail('archive_invalid'));
+    if (fileStamp(stat) !== expected) fail('archive_invalid');
+  }
+}
+
+async function checkTree(root, stateDir, manifest, signal, written) {
+  await directory(root);
+  await directory(path.join(root, 'members'));
+  const revisions = written ?? new Map();
+  const read = (name, maxBytes, consume) => disk.withStoredFile(path.join(root, name), {
+    boundaryPath: stateDir, maxBytes
+  }, (handle, stat) => {
+    const revision = fileStamp(stat);
+    if (written && written.get(name) !== revision) fail('archive_invalid');
+    if (!written) revisions.set(name, revision);
+    return consume(handle, stat);
+  });
+
+  const bytes = await read('manifest.json', manifest.bytes.length, handle => handle.readFile({ signal }));
+  if (!bytes.equals(manifest.bytes)) fail('archive_invalid');
+  for (const [name, member] of manifest.members) {
+    signal?.throwIfAborted();
+    const hash = await read(name, member.bytes, (handle, stat) => stat.size === member.bytes && hashFile(handle, signal));
     if (hash !== member.sha256) fail('archive_invalid');
   }
-  return resultFor(bytes, manifestPath);
+  const result = resultFor(bytes, path.join(root, 'manifest.json'));
+  // Staging has a later revision check, after the sources are rechecked.
+  if (!written) await checkRevisions(root, revisions, signal);
+  await checkNames(root, manifest.members);
+  signal?.throwIfAborted();
+  return result;
 }
 
 async function stageCopy(stateDir, profileScopeId, signal) {
@@ -178,7 +195,7 @@ async function stageCopy(stateDir, profileScopeId, signal) {
   const root = await directory(stateDir, { privateMode: false });
   for (const dir of [exportsDir, parent]) {
     if ((await directory(dir, { create: true })).dev !== root.dev) fail('unsafe_storage');
-    await disk.syncDirectory(path.dirname(dir));
+    await disk.syncDirectory(path.dirname(dir), { required: true });
   }
   const staging = await fs.mkdtemp(path.join(parent, '.stage-'));
   const own = await directory(staging);
@@ -251,18 +268,14 @@ async function stageCopy(stateDir, profileScopeId, signal) {
   async function publish(manifest, recheck) {
     const target = path.join(parent, sha256(manifest.bytes));
     await checkStage();
-    await disk.syncDirectory(files);
+    await disk.syncDirectory(files, { required: true });
     await stageFile('manifest.json', handle => handle.writeFile(manifest.bytes, { signal }));
-    await disk.syncDirectory(staging);
-    await checkTree(staging, stateDir, manifest, signal);
+    await disk.syncDirectory(staging, { required: true });
+    await checkTree(staging, stateDir, manifest, signal, written);
     await recheck();
     await checkStage();
-    await treeNames(staging, files, manifest.members.size);
-    for (const [name, expected] of written) {
-      signal?.throwIfAborted();
-      const stat = await fs.lstat(path.join(staging, name)).catch(() => fail('archive_invalid'));
-      if (fileStamp(stat) !== expected) fail('archive_invalid');
-    }
+    await checkRevisions(staging, written, signal);
+    await checkNames(staging, manifest.members);
     signal?.throwIfAborted();
     const kind = await disk.pathKind(target, { boundaryPath: stateDir });
     if (kind === 'missing') {
@@ -276,7 +289,7 @@ async function stageCopy(stateDir, profileScopeId, signal) {
       fail('archive_invalid');
     }
     // A prior writer can lose its acknowledgement between rename and sync.
-    await disk.syncDirectory(parent);
+    await disk.syncDirectory(parent, { required: true });
     try {
       return await checkTree(target, stateDir, manifest, signal);
     } catch {
@@ -442,9 +455,10 @@ async function copyRuns(ctx) {
     const bindings = [run.liveSourceId, run.pin?.sourceId].filter(id => id != null);
     // A live continuation or published snapshot requires a retained source
     // or its tombstone. A newly initialized library can be missing both.
-    if ((bindings.length && !ctx.hasTranscriptState) ||
-        (run.liveSourceId != null && !ctx.boundSources.has(run.liveSourceId)) ||
-        (run.pin?.snapshotHash && !ctx.boundSources.has(run.pin.sourceId))) fail('unavailable');
+    if (bindings.length && !ctx.hasTranscriptState) fail('unavailable');
+    if (run.liveSourceId != null && !ctx.boundSources.has(run.liveSourceId)) fail('unavailable');
+    if (run.pin && !ctx.boundSources.has(run.pin.sourceId) &&
+        ((source && run.pin.sourceId) || hasSnapshotEvidence(run.pin))) fail('unavailable');
     if (source?.enabled === false || (ctx.forgotten.has(key) &&
         (!source || !bindings.length || bindings.some(id => id !== source.id)))) continue;
     const entry = {

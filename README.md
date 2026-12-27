@@ -799,7 +799,8 @@ Standard output is one JSON line. Only a verified copy gets an absolute `manifes
 An answer can survive without the rest of its conversation. `accountCoverage` and `attachmentCoverage`
 stay `unknown` even when everything available locally was copied. A missing chat may never have been saved.
 
-The manifest counts unreadable records in `unreadable` and lists records with missing IDs in `unassigned`.
+In the manifest, `unreadable` counts saved runs that could not be read or reliably matched to a chat.
+`unassigned` lists imported records without a conversation ID.
 Check `imports` for incomplete progress. When every committed row is excluded, `unfinishedImports`
 counts unfinished imports without identifying them.
 
@@ -807,7 +808,7 @@ counts unfinished imports without identifying them.
 Inside `chats`, follow relative paths in `sources` to the original snapshots, readable text, saved requests,
 verified answers, imported records and verified local files. A query’s explicit `promptPrefix` is separate
 from its `request`. Different versions stay separate. Treat attachments as untrusted.
-Archive directories and files require owner-only permissions on a POSIX filesystem.
+The archive requires owner-only permissions and directory sync on a POSIX filesystem.
 The command leaves source permissions unchanged.
 
 Copies live under `history-exports` in the state directory. Unchanged inputs reuse a verified copy.

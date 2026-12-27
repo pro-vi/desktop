@@ -25,14 +25,14 @@ export function createPrivateFileSystem({
   randomId = crypto.randomUUID,
   processId = process.pid
 } = {}) {
-  async function syncDirectory(directoryPath) {
+  async function syncDirectory(directoryPath, { required = false } = {}) {
     let handle = null;
     try {
       const noFollow = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
       handle = await operations.open(directoryPath, fsConstants.O_RDONLY | noFollow);
       await handle.sync();
     } catch (error) {
-      if (!['EINVAL', 'ENOTSUP'].includes(error?.code)) throw error;
+      if (required || !['EINVAL', 'ENOTSUP'].includes(error?.code)) throw error;
     } finally {
       if (handle) await handle.close().catch(() => {});
     }

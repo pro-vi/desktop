@@ -151,7 +151,10 @@ export async function offlineCli(stateDir, {
   else if (!expectLaunch) assert.equal(stderr, '');
   assert.equal(signal, interrupt ? 'SIGKILL' : null);
   const run = { stdout, code, peakKiB, elapsedMs: Math.round(performance.now() - start) };
-  const help = args.length === 2 && args[0] === 'export-history' && ['--help', '-h'].includes(args[1]);
+  const isHelp = arg => arg === '--help' || arg === '-h';
+  const help = args[0] === 'export-history'
+    ? args.length === 2 && isHelp(args[1])
+    : args[0] === 'help' || args.some(isHelp);
   if (interrupt || help || expectLaunch || input) return run;
   assert.equal(stdout.split('\n').length, 2);
   assert.doesNotMatch(stdout, /sentinel|never export|private title|private last turn|private repeated name/i);

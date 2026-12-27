@@ -1340,3 +1340,142 @@ for (const binding of ['ready snapshot', 'explicit source']) {
     assert.equal(result.manifestPath, undefined);
   });
 }
+
+for (const evidence of ['content hash', 'path', 'answer ID', 'conflicting source']) {
+  test('a damaged ready pin still needs deletion history for its ' + evidence, async t => {
+    const f = await fixture(t);
+    const old = await f.register();
+    const { ref, file } = await f.capture(old);
+    const pin = { state: 'ready', liveSourceId: old.id };
+    if (evidence === 'content hash') pin.contentHash = ref.contentHash;
+    if (evidence === 'path') pin.snapshotPath = file;
+    if (evidence === 'answer ID') pin.providerMessageId = 'message-1';
+    await saveRun(f, 'old', { transcript: pin });
+    assert.equal((await f.run()).verifiedAnswers, 1);
+    await f.store.forget(old.id);
+    assert.equal((await f.run()).status, 'empty');
+    await fs.unlink(f.store.statePath);
+    await fs.unlink(f.store.generationsPath);
+    const fresh = historyFixture(f.stateDir);
+    const thread = evidence === 'conflicting source' ? 'thread' : 'unrelated';
+    await fresh.capture(await fresh.register(thread), ['fresh']);
+    const { result } = await offlineCli(f.stateDir);
+    assert.equal(result.reason, 'unavailable');
+    assert.equal(result.manifestPath, undefined);
+  });
+}
+
+test('invalid source IDs leave anonymous gaps without blocking unrelated evidence', async t => {
+  const f = await fixture(t);
+  await f.capture(await f.register('visible'));
+  await saveRun(f, 'valid', { thread: 'visible' });
+  const bad = [[], '', {}, ['looks-valid']];
+  for (const [index, id] of bad.entries()) {
+    const run = await saveRun(f, 'broken-' + index, { thread: 'bad-' + index });
+    if (index % 2 === 0) await alterRecord(run.file, r => { r.logicalRequest.liveSourceId = id; });
+    else await run.store.attachTranscript('broken-' + index, { state: 'ready', liveSourceId: id, snapshotHash: {} });
+  }
+  const { result } = await offlineCli(f.stateDir);
+  const { data, bytes } = await openCopy(result);
+  assert.equal(result.knownChats, 1);
+  assert.equal(result.verifiedAnswers, 1);
+  assert.equal(result.gaps, bad.length);
+  assert.equal(data.unreadable, bad.length);
+  assert.equal(bytes.includes('broken-'), false);
+});
+
+test('a malformed optional hash cannot erase the run or identify a missing source', async t => {
+  const f = await fixture(t);
+  await f.capture(await f.register());
+  await f.capture(await f.register('unrelated'));
+  const run = await saveRun(f, 'tracked');
+  await run.store.attachTranscript('tracked', { state: 'ready', snapshotHash: [] });
+  const { result } = await offlineCli(f.stateDir);
+  const { data, read } = await openCopy(result);
+  assert.equal(result.knownChats, 2);
+  assert.equal(result.verifiedAnswers, 1);
+  assert.equal(result.gaps, 1);
+  const entry = data.chats.flatMap(chat => chat.sources).find(s => s.kind === 'run');
+  assert.equal(entry.snapshot.reason, 'invalid');
+  assert.deepEqual(await read(entry.answer), Buffer.from(answer));
+});
+
+for (const reuse of [false, true]) {
+  for (const change of ['add member', 'alter manifest']) {
+    test('final verification rejects a concurrent ' + change + (reuse ? ' on reuse' : ' on first publication'), async t => {
+      const f = await fixture(t);
+      await f.capture(await f.register());
+      if (reuse) assert.equal((await f.run()).status, 'saved');
+      const open = fs.open;
+      let root;
+      let changed = false;
+      t.mock.method(fs, 'open', async (file, ...args) => {
+        if (path.basename(file) === 'manifest.json' && /^[a-f0-9]{64}$/.test(path.basename(path.dirname(file)))) {
+          root = path.dirname(file);
+          if (change === 'add member' && !changed) {
+            changed = true;
+            await fs.writeFile(path.join(root, 'members', 'extra'), 'extra', { mode: 0o600, flag: 'wx' });
+          }
+        } else if (root && path.dirname(file) === path.join(root, 'members') && !changed) {
+          changed = true;
+          const manifest = path.join(root, 'manifest.json');
+          await fs.writeFile(manifest, Buffer.alloc((await fs.stat(manifest)).size));
+        }
+        return open(file, ...args);
+      });
+      const result = await f.run();
+      assert.ok(changed);
+      assert.equal(result.reason, 'archive_invalid');
+      assert.equal(result.manifestPath, undefined);
+      assert.equal((await f.run()).reason, 'archive_invalid');
+    });
+  }
+}
+
+for (const code of ['ENOTSUP', 'EINVAL', 'EIO']) {
+  test('unsupported or failed directory sync with ' + code + ' prevents acknowledgement', async t => {
+    const f = await fixture(t);
+    await f.capture(await f.register());
+    const open = fs.open;
+    const base = path.join(f.stateDir, 'history-exports');
+    let afterRename = false;
+    let failing = true;
+    let attempts = 0;
+    t.mock.method(fs, 'open', async (file, ...args) => {
+      const handle = await open(file, ...args);
+      if (failing && (afterRename ? path.dirname(file) === base : file === f.stateDir)) {
+        handle.sync = async () => {
+          attempts++;
+          throw Object.assign(new Error('sync failed'), { code });
+        };
+      }
+      return handle;
+    });
+    const first = await f.run();
+    assert.equal(attempts, 1);
+    assert.equal(first.reason, 'io');
+    assert.equal(first.manifestPath, undefined);
+    afterRename = true;
+    for (let i = 0; i < 2; i++) {
+      const result = await f.run();
+      assert.equal(attempts, i + 2);
+      assert.equal(result.reason, 'io');
+      assert.equal(result.manifestPath, undefined);
+    }
+    failing = false;
+    const { root } = await openCopy(await f.run());
+    assert.deepEqual(await fs.readdir(path.dirname(root)), [path.basename(root)]);
+  });
+}
+
+test('standalone help works for the launcher and its existing command names', async t => {
+  const f = await fixture(t);
+  const dir = await fs.realpath(f.stateDir);
+  const [launcher] = await declaredBins(dir);
+  for (const args of [['--help'], ['-h'], ['help'], ['gui', '--help'], ['mcp', '-h']]) {
+    const { code, stdout } = await offlineCli(dir, { launcher, args, chain: true });
+    assert.equal(code, 0);
+    assert.match(stdout, /export-history \[--profile-scope-id ID\]/);
+  }
+  assert.deepEqual(await fs.readdir(dir), ['bin']);
+});
