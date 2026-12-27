@@ -21,7 +21,7 @@ import { buildManifest, decodeJson, encode, failure, memberFor, resultFor, sha25
 
 class ExportError extends Error {}
 const fail = reason => { throw new ExportError(reason); };
-const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const fileStamp = stat => [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs, stat.mode, stat.nlink].join('/');
 
 async function hashFile(handle, signal, output) {
   const hash = createHash('sha256');
@@ -56,7 +56,7 @@ function sourceFiles(stateDir, signal) {
     try {
       result = await disk.withStoredFile(file, { ...options, boundaryPath: stateDir }, async (handle, stat) => {
         const { digest, value } = await consume(handle, stat);
-        stamp = [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs, digest].join('/');
+        stamp = fileStamp(stat) + '/' + digest;
         return value;
       });
     } catch (cause) {
@@ -95,7 +95,10 @@ function sourceFiles(stateDir, signal) {
         // observe already compared the original error with this one.
       }
     }
-    if (runs && JSON.stringify(runs) !== JSON.stringify(await storedRunFiles(stateDir))) rejectChange();
+    if (runs) {
+      const current = await storedRunFiles(stateDir).catch(rejectChange);
+      if (JSON.stringify(runs) !== JSON.stringify(current)) rejectChange();
+    }
     signal?.throwIfAborted();
   }
   async function stream(file, member, output) {
@@ -161,31 +164,52 @@ async function stageCopy(stateDir, profileScopeId, signal) {
   const staging = await fs.mkdtemp(path.join(parent, '.stage-'));
   const own = await directory(staging);
   const files = path.join(staging, 'members');
-  const written = new Set();
+  const members = await directory(files, { create: true });
+  const written = new Map();
+
+  async function checkStage() {
+    for (const [dir, original] of [[staging, own], [files, members]]) {
+      const current = await directory(dir);
+      if (current.dev !== original.dev || current.ino !== original.ino) fail('unsafe_storage');
+    }
+  }
+
+  async function stageFile(name, writeContents) {
+    await checkStage();
+    const handle = await fs.open(path.join(staging, name), 'wx', 0o600);
+    try {
+      const gap = await writeContents(handle);
+      if (!gap) await handle.sync();
+      return gap;
+    } finally {
+      try { written.set(name, fileStamp(await handle.stat())); }
+      finally { await handle.close(); }
+    }
+  }
+
+  async function removeOwnFile(name) {
+    const file = path.join(staging, name);
+    const stat = await fs.lstat(file);
+    if (fileStamp(stat) !== written.get(name)) return;
+    await fs.unlink(file);
+    written.delete(name);
+  }
 
   async function writeBinary(inputs, file, member) {
-    const target = path.join(staging, member.path);
-    let output;
-    if (!written.has(member.path)) {
-      await directory(files, { create: true });
-      output = await fs.open(target, 'wx', 0o600);
-      written.add(member.path);
-    }
-    let gap;
-    try {
-      if (!await inputs.stream(file, member, output)) gap = { reason: 'changed' };
-    } catch (error) {
-      gap = error.code === 'private_file_size_limit' ? { reason: 'changed' } : problem(error);
-    } finally {
-      if (output) {
-        try { if (!gap) await output.sync(); }
-        finally { await output.close(); }
+    async function transfer(output) {
+      try {
+        if (!await inputs.stream(file, member, output)) return { reason: 'changed' };
+      } catch (error) {
+        return error.code === 'private_file_size_limit' ? { reason: 'changed' } : problem(error);
       }
     }
-    if (output && gap) {
-      await fs.unlink(target);
-      written.delete(member.path);
-    } else if (output) {
+    if (written.has(member.path)) return await transfer() ?? member;
+    const gap = await stageFile(member.path, transfer);
+    if (gap) {
+      await checkStage();
+      await removeOwnFile(member.path);
+    } else {
+      const target = path.join(staging, member.path);
       const digest = await disk.withStoredFile(target, { boundaryPath: stateDir, maxBytes: member.bytes },
         handle => hashFile(handle, signal));
       if (digest !== member.sha256) fail('archive_invalid');
@@ -197,16 +221,8 @@ async function stageCopy(stateDir, profileScopeId, signal) {
     signal?.throwIfAborted();
     const member = memberFor(type, sha256(bytes), bytes.length);
     if (!written.has(member.path)) {
-      await directory(files, { create: true });
       const file = path.join(staging, member.path);
-      const handle = await fs.open(file, 'wx', 0o600);
-      written.add(member.path);
-      try {
-        await handle.writeFile(bytes, { signal });
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
+      await stageFile(member.path, handle => handle.writeFile(bytes, { signal }));
       const actual = await disk.readPrivateFile(file, { boundaryPath: stateDir, maxBytes: bytes.length });
       if (!bytes.equals(actual)) fail('archive_invalid');
     }
@@ -215,20 +231,13 @@ async function stageCopy(stateDir, profileScopeId, signal) {
 
   async function publish(manifest, recheck) {
     const target = path.join(parent, sha256(manifest.bytes));
-    await directory(files, { create: true });
+    await checkStage();
     await disk.syncDirectory(files);
-    const manifestPath = path.join(staging, 'manifest.json');
-    const handle = await fs.open(manifestPath, 'wx', 0o600);
-    written.add('manifest.json');
-    try {
-      await handle.writeFile(manifest.bytes, { signal });
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
+    await stageFile('manifest.json', handle => handle.writeFile(manifest.bytes, { signal }));
     await disk.syncDirectory(staging);
     await checkTree(staging, stateDir, manifest, signal);
     await recheck();
+    await checkStage();
     signal?.throwIfAborted();
     const kind = await disk.pathKind(target, { boundaryPath: stateDir });
     if (kind === 'missing') {
@@ -250,16 +259,10 @@ async function stageCopy(stateDir, profileScopeId, signal) {
   }
 
   async function discard() {
-    const stat = await directory(staging);
-    if (stat.dev !== own.dev || stat.ino !== own.ino) return;
-    if (await disk.pathKind(files, { boundaryPath: stateDir }) === 'directory') {
-      await directory(files);
-      for (const name of written) {
-        if (name !== 'manifest.json') await fs.unlink(path.join(staging, name));
-      }
-      await fs.rmdir(files);
-    }
-    if (written.has('manifest.json')) await fs.unlink(path.join(staging, 'manifest.json'));
+    if (await disk.pathKind(files, { boundaryPath: stateDir }) !== 'directory') return;
+    await checkStage();
+    for (const name of written.keys()) await removeOwnFile(name);
+    await fs.rmdir(files);
     await fs.rmdir(staging);
   }
   return { write, writeBinary, publish, discard };
@@ -306,8 +309,9 @@ async function copySnapshot(ctx, chat, read, check) {
     if (!sameConversationIdentity(file.snapshot.identity, chat.identity) || !check(file.snapshot)) {
       return { reason: 'invalid' };
     }
-    assertNoForbiddenSecrets(utf8.decode(file.bytes));
-    assertNoForbiddenSecrets(file.snapshot, { maxDepth: Infinity });
+    // Canonical JSON can still contain escaped, unpaired UTF-16 surrogates.
+    // Inspect decoded values before UTF-8 rendering can replace them.
+    decodeJson(file.bytes, { inspect: true });
   } catch (error) {
     return problem(error);
   }

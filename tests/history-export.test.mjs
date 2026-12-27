@@ -3,68 +3,20 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
 
+import { declaredBins, offlineCli, sourceTree } from '../scripts/e2e-history-export.mjs';
 import { exportHistory } from '../history-export.mjs';
 import { decodeJson, resultFor } from '../history-export-contract.mjs';
-import { createTranscriptStore } from '../transcript-store.mjs';
-import { createRunStore, runRecordPath } from '../run-store.mjs';
 import { createSavedRuns } from '../http/saved-runs.mjs';
-import { createConversationCatalogStore } from '../conversation-catalog-store.mjs';
-import { createConversationCatalogService } from '../conversation-catalog-sync.mjs';
-import { createChatGptExportReader } from '../chatgpt-export-reader.mjs';
-import { createElectronExportImportGrants } from '../export-import-grants.mjs';
-import { buildZip } from './fixtures/zip-archive.mjs';
-import { createTurnFileDescriptor } from '../conversation-artifact-contract.mjs';
-import { createLocalArtifactIndex } from '../local-artifact-index.mjs';
 import { buildLiveCaptureSnapshotV2 } from '../transcript-sync.mjs';
-import { createPrivateLibraryBlobStore, makeTranscriptSnapshotV2 } from '../library-blob-store.mjs';
-import { normalizeLiveCaptureV2 } from '../transcript-contract.mjs';
-import { locationFromConversationUrl } from '../providers/chatgpt/location.mjs';
-import { identityFromOwnedLocation } from '../conversation-identity.mjs';
-
-const hash = bytes => createHash('sha256').update(bytes).digest('hex');
-const url = id => 'https://chatgpt.com/c/' + id;
-const prompt = 'private sentinel\nfirst line 🦊';
-const answer = '保留换行\nprivate last turn';
+import {
+  answer, attachment, hash, historyFixture, importZip, prompt, record, registerFile, saveRun, url
+} from './fixtures/history.mjs';
 
 async function fixture(t, options = {}) {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'history-test-'));
   t.after(() => fs.rm(stateDir, { recursive: true, force: true }));
-  const blobs = createPrivateLibraryBlobStore({ stateDir });
-  const store = createTranscriptStore({ stateDir, blobs, ...options });
-  async function register(id = 'thread', scope = 'profile-main') {
-    const location = locationFromConversationUrl(url(id));
-    return store.register({
-      identity: identityFromOwnedLocation(scope, location), label: 'private title', tags: [],
-      key: scope + '-' + id, target: { kind: 'owned-conversation', location }
-    });
-  }
-  async function capture(source, texts = [prompt, answer], prepare = () => {}) {
-    const rawTurns = texts.map((text, index) => ({
-      text, role: index % 2 ? 'assistant' : 'user', providerMessageId: 'message-' + index
-    }));
-    const { identity } = source;
-    const input = {
-      identity, capturedAt: '2026-12-20T00:00:00.000Z',
-      origin: {
-        kind: 'live-capture', conversationUrl: url(identity.providerConversationId),
-        captureEvidence: {
-          topBoundary: true, bottomBoundary: true, orderedWindowStitching: true,
-          scrollPasses: 1, windowCount: 1, messageCount: texts.length, providerIdCount: texts.length,
-          byteCount: rawTurns.reduce((sum, turn) => sum + Buffer.byteLength(turn.text + turn.role + turn.providerMessageId), 0)
-        }
-      }
-    };
-    prepare(input, rawTurns);
-    const normalizedTranscript = normalizeLiveCaptureV2({ identity, rawTurns });
-    const snapshot = makeTranscriptSnapshotV2({ ...input, normalizedTranscript });
-    const attempt = await store.beginAttempt(source.id);
-    const ref = await blobs.putSnapshot(snapshot);
-    await store.commitComplete(attempt.id, ref, ref.contentHash);
-    return { ref, file: blobs.pathFor(ref), rawTurns, snapshot };
-  }
-  return { stateDir, store, blobs, register, capture, run: options => exportHistory({ stateDir, ...options }) };
+  return { ...historyFixture(stateDir, options), run: input => exportHistory({ stateDir, ...input }) };
 }
 
 async function openCopy(result) {
@@ -332,31 +284,6 @@ test('loss of acknowledgement after rename is recoverable without duplicate outp
   assert.deepEqual(await fs.readdir(path.dirname(committed)), [path.basename(committed)]);
 });
 
-async function saveRun(f, id, {
-  thread = 'thread', receiptId = thread, kind = 'query', text = answer, request = prompt,
-  scope, transcript, archived = false, warnings = false
-} = {}) {
-  const store = createRunStore(f.stateDir);
-  await store.load();
-  const responsePath = path.join(f.stateDir, 'artifacts', id + '.md');
-  await fs.mkdir(path.dirname(responsePath), { recursive: true });
-  await fs.writeFile(responsePath, text);
-  await store.create({
-    id, kind, status: 'running', vendorId: 'chatgpt',
-    logicalRequest: { prompt: request, ...(scope !== undefined && { profileScopeId: scope }) },
-    materializedReplay: { prompt: 'replay must stay out' }, promptPreview: 'never export preview'
-  });
-  await store.finalize(id, {
-    status: 'success', conversationUrl: url(thread),
-    completionReceipt: {
-      version: 1, kind: kind === 'query' ? 'assistant-response' : 'research-report',
-      responsePath, responseSha256: hash(text), capturedAt: 42, conversationUrl: url(receiptId)
-    },
-    outputManifest: { transcript, ...(warnings && { modeVerification: 'unverified', captureNotes: { sourcesComplete: false } }) }
-  });
-  if (archived) await store.archive(id);
-  return { store, responsePath, file: runRecordPath(f.stateDir, id) };
-}
 
 async function alterRecord(file, edit) {
   const record = JSON.parse(await fs.readFile(file));
@@ -504,50 +431,6 @@ test('a stale pin leaves its independent answer while a conflicting account cann
   assert.equal(data.chats[0].sources[0].snapshot.reason, 'invalid');
 });
 
-function record(id, text = 'older branch') {
-  const node = (key, role, content, parent, children) => ({
-    id: key, parent, children, message: {
-      id: key, author: { role }, content: { content_type: 'text', parts: [content] }
-    }
-  });
-  return {
-    id, title: 'private title', current_node: 'a', create_time: 1,
-    mapping: {
-      u: node('u', 'user', prompt, null, ['a', 'b']),
-      a: node('a', 'assistant', text, 'u', []),
-      b: node('b', 'assistant', 'alternate reply kept only in raw', 'u', [])
-    }
-  };
-}
-
-async function importZip(f, records, { numbered = false, profileScopeId = 'profile-main' } = {}) {
-  const raw = records.map(item => JSON.stringify(item, null, 2));
-  const bytes = buildZip(numbered
-    ? raw.map((data, index) => ({
-        name: 'personal/conversations/conversations-' + String(index).padStart(3, '0') + '.json',
-        data: '[' + data + ']', method: 'deflate'
-      })).reverse()
-    : [{ name: 'conversations.json', data: '[' + raw.join(',\n') + ']', method: 'deflate' }]);
-  const archive = path.join(f.stateDir, hash(bytes) + '.zip');
-  await fs.writeFile(archive, bytes, { mode: 0o600 });
-  const grants = createElectronExportImportGrants({ dialog: {
-    showOpenDialog: async () => ({ canceled: false, filePaths: [archive] })
-  } });
-  const store = createConversationCatalogStore({ stateDir: f.stateDir, blobs: f.blobs });
-  const service = createConversationCatalogService({
-    store, blobs: f.blobs, grants, exportReader: createChatGptExportReader(),
-    routeVerifier: { verify: async () => assert.fail('unexpected route verification') }
-  });
-  try {
-    const { grant } = await grants.request({ profileScopeId });
-    const outcome = await service.importExport({ profileScopeId, grantId: grant.grantId });
-    assert.ok(['partial', 'complete'].includes(outcome.status), outcome.reason);
-    return { store, outcome, raw: raw.map(text => Buffer.from(text)), archive, bytes };
-  } finally {
-    await grants.closeAll();
-  }
-}
-
 test('original ZIP rows stay paired by index across duplicates, branches, imports and saved runs', async t => {
   const f = await fixture(t);
   const live = await f.capture(await f.register());
@@ -668,27 +551,6 @@ test('an import, a prior run and an orphan blob cannot restore forgotten content
   assert.equal(result.withSnapshot, 2);
 });
 
-function attachment(source, index, bytes, image = false) {
-  return createTurnFileDescriptor({
-    identity: source.identity, turnId: 'provider:message-' + (image ? 1 : 0),
-    ownership: image ? 'assistant-artifact' : 'user-attachment', occurrenceWithinMessage: index,
-    kind: image ? 'image' : 'file', name: 'private repeated name', bytes
-  });
-}
-
-async function registerFile(f, s, descriptor, bytes, changes = {}) {
-  const index = createLocalArtifactIndex({ stateDir: f.stateDir });
-  const file = path.join(f.stateDir, 'artifacts', descriptor.fileKey);
-  await fs.mkdir(path.dirname(file), { recursive: true });
-  await fs.writeFile(file, bytes);
-  await index.recordDownload({
-    fileKey: descriptor.fileKey, identity: s.identity, path: file,
-    localArtifactId: 'asset-local', name: descriptor.name, kind: descriptor.kind,
-    bytes: bytes.length, sha256: hash(bytes), ...changes
-  });
-  return { index, file };
-}
-
 test('stream verified attachments once, preserving every turn reference and independent version', async t => {
   const f = await fixture(t);
   const s = await f.register();
@@ -806,4 +668,377 @@ test('a changed download registration prevents publication', async t => {
   observed();
   assert.equal(result.reason, 'source_changed');
   assert.equal((await f.run()).missingFiles, 1);
+});
+
+test('offline launcher and package bins preserve dispatch, scope, help and exit codes', async t => {
+  const f = await fixture(t);
+  const dir = await fs.realpath(f.stateDir);
+  const [launcher, gui, mcp] = await declaredBins(dir);
+  const run = (args, options) => offlineCli(dir, { launcher, chain: true, args, ...options });
+  const help = await run(['export-history', '--help']);
+  assert.match(help.stdout, /export-history \[--profile-scope-id ID\]/);
+  assert.match(help.stdout, /plaintext/);
+  assert.equal(help.code, 0);
+  const empty = await run();
+  assert.equal(empty.code, 4);
+  assert.equal(empty.result.status, 'empty');
+  assert.deepEqual(await fs.readdir(dir), ['bin']);
+  for (const args of [['--unknown'], ['--profile-scope-id'], ['--profile-scope-id', ''],
+    ['--profile-scope-id', 'a', '--profile-scope-id', 'b'], ['--profile-scope-id', url('sentinel')],
+    ['--profile-scope-id', dir], ['--destination', dir], ['sentinel']]) {
+    const invalid = await run(['export-history', ...args]);
+    assert.equal(invalid.code, 2);
+    assert.deepEqual(invalid.result, {
+      status: 'failed', reason: 'invalid_input', accountCoverage: 'unknown', attachmentCoverage: 'unknown'
+    });
+  }
+  const absent = await offlineCli(path.join(dir, 'absent'), { chain: true });
+  assert.equal(absent.code, 1);
+  assert.equal(absent.result.reason, 'unavailable');
+  await f.capture(await f.register());
+  const scoped = await f.capture(await f.register('thread', 'work'), ['other sentinel']);
+  const denied = await run(undefined, { denyWrite: true });
+  assert.equal(denied.code, 1);
+  assert.equal(denied.result.reason, 'io');
+  const saved = await run(undefined, { relative: true });
+  assert.equal(saved.code, 0);
+  assert.equal(saved.result.knownChats, 1);
+  assert.equal((await openCopy(saved.result)).data.profileScopeId, 'profile-main');
+  assert.deepEqual((await offlineCli(dir)).result, saved.result);
+  const other = await run(['export-history', '--profile-scope-id', 'work']);
+  assert.equal(other.code, 0);
+  const { data, read } = await openCopy(other.result);
+  assert.equal(data.profileScopeId, 'work');
+  assert.deepEqual(await read(data.chats[0].sources[0].snapshot.original), await fs.readFile(scoped.file));
+  await fs.writeFile(f.store.statePath, '{');
+  assert.equal((await run()).result.reason, 'unavailable');
+
+  const input = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }) + '\n';
+  for (const [bin, args] of [[mcp, ['export-history']], [launcher, ['mcp']]]) {
+    const reply = await offlineCli(dir, { launcher: bin, args, input });
+    assert.equal(reply.code, 0);
+    const tools = JSON.parse(reply.stdout).result.tools.map(tool => tool.name);
+    assert.ok(tools.length);
+    assert.ok(!tools.some(name => name.includes('export_history')));
+  }
+  for (const [bin, args] of [[gui, ['export-history']], [launcher, []], [launcher, ['gui']], [launcher, ['start']]]) {
+    const blocked = await offlineCli(dir, { launcher: bin, args, expectLaunch: true });
+    assert.notEqual(blocked.code, 0);
+  }
+});
+
+test('CLI saves every independent version and keeps verified members when other sources break', async t => {
+  const f = await fixture(t);
+  const source = await f.register();
+  const original = await f.capture(source, [prompt, ...Array(115).fill('repeated 你好\nagain'), answer]);
+  const bytes = await fs.readFile(original.file);
+  const tuples = original.rawTurns.map(turn => [turn.role, turn.providerMessageId, turn.text]);
+  const expectedText = original.rawTurns.map(turn =>
+    (turn.role === 'user' ? 'User\n' : 'Assistant\n') + turn.text).join('\n\n');
+  const run = async (code = 0) => {
+    const before = sourceTree(f.stateDir);
+    const cli = await offlineCli(f.stateDir, { chain: true });
+    assert.deepEqual(sourceTree(f.stateDir), before);
+    assert.equal(cli.code, code, cli.stdout);
+    assert.equal(cli.result.knownChats, 1);
+    const copy = await openCopy(cli.result);
+    const { sources } = copy.data.chats[0];
+    const parts = new Set();
+    for (const ref of sources) {
+      for (const m of [ref.file, ref.raw, ref.request, ref.answer, ref.snapshot?.original, ref.snapshot?.text]) {
+        if (m?.path) {
+          await copy.read(m);
+          parts.add(path.basename(m.path));
+        }
+      }
+    }
+    assert.deepEqual((await fs.readdir(path.join(copy.root, 'members'))).sort(), [...parts].sort());
+    const retained = sources.find(r => r.snapshot?.snapshotHash === original.ref.hash);
+    if (retained) {
+      const member = await copy.read(retained.snapshot.original);
+      assert.deepEqual(member, bytes);
+      assert.deepEqual(JSON.parse(member).turns.map(r => [r.role, r.identity.providerMessageId, r.text]), tuples);
+      assert.equal((await copy.read(retained.snapshot.text)).toString(), expectedText);
+    }
+    return { ...copy, sources, result: cli.result, retained };
+  };
+  assert.ok((await run()).retained);
+  const { responsePath } = await saveRun(f, 'saved');
+  const paired = await run();
+  assert.ok(paired.retained);
+  assert.equal(paired.result.verifiedAnswers, 1);
+  const branch = await importZip(f, [record('thread')]);
+  const joined = await run();
+  assert.ok(joined.retained);
+  assert.deepEqual(await joined.read(joined.sources.find(r => r.kind === 'import').raw), branch.raw[0]);
+  const file = Buffer.from('bytes in the registered file');
+  const descriptor = attachment(source, 0, file.length);
+  await f.capture(source, [prompt, 'newer'], (_, turns) => { turns[0].attachments = [descriptor]; });
+  const { file: registered } = await registerFile(f, source, descriptor, file);
+  const all = await run();
+  assert.ok(all.retained);
+  assert.deepEqual(all.sources.map(r => r.kind), ['asset', 'import', 'run', 'tracked', 'tracked']);
+  assert.deepEqual(await all.read(all.sources[0].file), file);
+  assert.equal(all.result.filesCopied, 1);
+  const state = JSON.parse(await fs.readFile(branch.store.statePath));
+  const rawFile = f.blobs.pathFor(state.records[0].rawRecord);
+  const damage = [
+    [original.file, bytes, null, copy => assert.ok(copy.sources.some(r => r.snapshot?.reason === 'missing'))],
+    [responsePath, answer, 'tampered', copy => assert.equal(copy.result.verifiedAnswers, 0)],
+    [rawFile, branch.raw[0], 'corrupt', copy => assert.equal(copy.result.rawRecords, 0)],
+    [registered, file, Buffer.alloc(file.length), copy => assert.equal(copy.result.missingFiles, 1)]
+  ];
+  const breakFile = (name, replacement) => replacement ? fs.writeFile(name, replacement) : fs.unlink(name);
+  for (const [name, saved, replacement, verify] of damage) {
+    await breakFile(name, replacement);
+    const copy = await run(3);
+    assert.equal(copy.result.gaps, 1);
+    verify(copy);
+    await fs.writeFile(name, saved, { mode: 0o600 });
+  }
+  for (const [name, , replacement] of damage) await breakFile(name, replacement);
+  const partial = await run(3);
+  assert.equal(partial.result.gaps, damage.length);
+  for (const [, , , verify] of damage) verify(partial);
+  assert.equal(partial.result.withSnapshot, 1);
+  assert.deepEqual(await partial.read(partial.sources.find(r => r.kind === 'run').request), Buffer.from(prompt));
+  assert.deepEqual(await all.read(all.retained.snapshot.original), bytes);
+});
+
+test('CLI cannot attach revoked runs or catalog versions to a new lifetime', async t => {
+  const f = await fixture(t);
+  const old = await f.register('revoked');
+  const first = await f.capture(old);
+  const pin = {
+    state: 'ready', snapshotPath: first.file, liveSourceId: old.id,
+    snapshotHash: first.ref.hash, contentHash: first.ref.contentHash, providerMessageId: 'message-1'
+  };
+  await saveRun(f, 'prior', { thread: 'revoked', transcript: pin });
+  await f.capture(await f.register('revoked', 'other'));
+  const off = await f.register('disabled');
+  await f.capture(off);
+  await f.store.setEnabled(off.id, false);
+  await f.capture(await f.register('active'));
+  const { outcome, store } = await importZip(f, [record('revoked'), record('disabled'), record('active')]);
+  const { result } = await offlineCli(f.stateDir, { beforeRecheck: () => f.store.forget(old.id) });
+  assert.equal(result.reason, 'source_changed');
+  const scoped = await openCopy((await offlineCli(f.stateDir)).result);
+  assert.equal(scoped.data.chats.length, 1);
+  assert.equal(scoped.data.counts.rawRecords, 1);
+  for (const hidden of [old.id, off.id, first.ref.hash, 'revoked', 'prior', 'disabled']) {
+    assert.equal(scoped.bytes.includes(hidden), false);
+  }
+  await f.capture(await f.register('revoked'), ['re-tracked']);
+  const changed = await offlineCli(f.stateDir, {
+    beforeRecheck: () => store.reassignScope(outcome.importId, 'reassigned', true)
+  });
+  assert.equal(changed.result.reason, 'source_changed');
+  const current = await openCopy((await offlineCli(f.stateDir)).result);
+  assert.equal(current.data.chats.length, 2);
+  assert.equal(current.data.counts.rawRecords, 0);
+  assert.equal(current.data.counts.verifiedAnswers, 0);
+  assert.ok(!current.bytes.includes(first.ref.hash));
+  const next = await offlineCli(f.stateDir, { args: ['export-history', '--profile-scope-id', 'reassigned'] });
+  assert.equal(next.code, 3);
+  assert.equal(next.result.rawRecords, 3);
+  assert.equal(next.result.withSnapshot, 0);
+  const only = await fixture(t);
+  const { store: runs } = await saveRun(only, 'sole');
+  const fragment = await offlineCli(only.stateDir, { chain: true });
+  assert.equal(fragment.code, 3);
+  assert.equal(fragment.result.fragmentsOnly, 1);
+  assert.equal(fragment.result.verifiedAnswers, 1);
+  await runs.archive('sole');
+  assert.equal((await offlineCli(only.stateDir)).code, 4);
+});
+
+test('CLI interruption on either side of rename, competing writers and damaged destinations', async t => {
+  const f = await fixture(t);
+  const source = await f.register();
+  await f.capture(source);
+  const run = options => offlineCli(f.stateDir, options);
+  const before = await run({ interrupt: 'before' });
+  assert.equal(before.stdout, '');
+  const base = path.join(f.stateDir, 'history-exports');
+  const [scope] = await fs.readdir(base);
+  const parent = path.join(base, scope);
+  const [abandoned] = await fs.readdir(parent);
+  assert.match(abandoned, /^\.stage-/);
+  const abandonedManifest = path.join(parent, abandoned, 'manifest.json');
+  const original = await fs.readFile(abandonedManifest);
+  const [a, b] = await Promise.all([run(), run()]);
+  assert.equal(a.code, 0);
+  assert.deepEqual(a.result, b.result);
+  const { root } = await openCopy(a.result);
+  assert.deepEqual((await fs.readdir(parent)).sort(), [abandoned, path.basename(root)].sort());
+  await f.capture(source, ['new']);
+  const after = await run({ interrupt: 'after' });
+  assert.equal(after.stdout, '');
+  const published = await fs.readdir(parent);
+  assert.equal(published.length, 3);
+  const repeat = await run();
+  assert.equal(repeat.code, 0);
+  assert.notDeepEqual(repeat.result, a.result);
+  const copy = await openCopy(repeat.result);
+  assert.deepEqual((await fs.readdir(parent)).sort(), published.sort());
+  const member = path.join(copy.root, copy.data.chats[0].sources[0].snapshot.original.path);
+  await fs.writeFile(member, 'damaged');
+  const retry = await run();
+  assert.equal(retry.code, 1);
+  assert.equal(retry.result.reason, 'archive_invalid');
+  assert.equal(await fs.readFile(member, 'utf8'), 'damaged');
+  assert.deepEqual(await fs.readFile(abandonedManifest), original);
+  await openCopy(a.result);
+});
+
+test('revocations without the corresponding deletion history block re-export of a forgotten answer', async t => {
+  const f = await fixture(t);
+  const other = await f.register('unrelated');
+  await f.store.forget(other.id);
+  const source = await f.register();
+  const run = await saveRun(f, 'old-run');
+  assert.equal((await f.run()).verifiedAnswers, 1);
+  await f.store.forget(source.id);
+  assert.equal((await f.run()).status, 'empty');
+  await alterRecord(f.store.statePath, state => {
+    assert.equal(state.deletedSources.length, 2);
+    state.deletedSources.pop();
+  });
+  const untouched = await fs.readFile(run.responsePath);
+  const result = await offlineCli(f.stateDir);
+  assert.equal(result.result.reason, 'unavailable');
+  assert.equal(result.code, 1);
+  assert.deepEqual(await fs.readFile(run.responsePath), untouched);
+});
+
+test('malformed text in a canonical snapshot cannot silently become a replacement character', async t => {
+  const f = await fixture(t);
+  const s = await f.register();
+  await f.capture(s, ['whole']);
+  const broken = await f.capture(s, ['bad\ud805text']);
+  const result = await f.run();
+  const { data, root } = await openCopy(result);
+  assert.equal(result.status, 'partial');
+  assert.equal(result.withSnapshot, 1);
+  assert.equal(result.gaps, 1);
+  assert.equal(data.chats[0].sources.find(r => r.latest).snapshot.reason, 'invalid');
+  const names = await fs.readdir(path.join(root, 'members'));
+  assert.equal(names.length, 2);
+  assert.ok(!names.includes(hash(await fs.readFile(broken.file)) + '.json'));
+});
+
+test('malformed run provenance never authorizes a copy through input coercion', async t => {
+  const f = await fixture(t);
+  await saveRun(f, 'ok');
+  const changes = [
+    row => { row.vendorId = ['chatgpt']; },
+    row => { delete row.kind; },
+    row => { row.conversationUrl = [row.conversationUrl]; },
+    row => { row.completionReceipt.conversationUrl = [row.conversationUrl]; },
+    row => { row.completionReceipt.responsePath = [row.completionReceipt.responsePath]; },
+    row => { row.revision = -1; }
+  ];
+  for (const [i, edit] of changes.entries()) {
+    const { file } = await saveRun(f, 'invalid-' + i);
+    await alterRecord(file, edit);
+  }
+  const result = await f.run();
+  const { data } = await openCopy(result);
+  assert.equal(result.verifiedAnswers, 1);
+  assert.equal(data.unreadable, changes.length);
+  assert.deepEqual(data.chats[0].sources.map(source => source.runId), ['ok']);
+});
+
+test('CLI on a fresh home never initializes Desktop and reports cancellation before publication', async t => {
+  const home = await fixture(t);
+  const stateDir = path.join(home.stateDir, '.agentify-desktop');
+  const run = options => offlineCli(stateDir, { ...options, useHome: true });
+  const absent = await run();
+  assert.equal(absent.result.reason, 'unavailable');
+  assert.deepEqual(await fs.readdir(home.stateDir), []);
+  await fs.mkdir(stateDir, { mode: 0o700 });
+  const f = historyFixture(stateDir);
+  await f.capture(await f.register());
+  const before = sourceTree(stateDir);
+  for (const signal of ['SIGINT', 'SIGTERM']) {
+    const stopped = await run({ beforeRecheck: child => assert.ok(child.kill(signal)) });
+    assert.equal(stopped.code, 1);
+    assert.equal(stopped.result.reason, 'cancelled');
+    const root = path.join(stateDir, 'history-exports');
+    const [scope] = await fs.readdir(root);
+    assert.deepEqual(await fs.readdir(path.join(root, scope)), []);
+  }
+  const saved = await run();
+  assert.equal(saved.code, 0);
+  assert.equal(saved.result.knownChats, 1);
+  assert.deepEqual(sourceTree(stateDir), before);
+});
+
+test('a replacement in private staging survives cleanup of a rejected copy', async t => {
+  const f = await fixture(t);
+  await f.capture(await f.register());
+  let replacement;
+  const observed = atManifestWrite(t, async () => {
+    const base = path.join(f.stateDir, 'history-exports');
+    const [scope] = await fs.readdir(base);
+    const [stage] = await fs.readdir(path.join(base, scope));
+    const members = path.join(base, scope, stage, 'members');
+    replacement = path.join(members, (await fs.readdir(members))[0]);
+    await fs.rename(replacement, path.join(f.stateDir, 'displaced'));
+    await fs.writeFile(replacement, 'different writer', { mode: 0o600, flag: 'wx' });
+  });
+  const failed = await f.run();
+  observed();
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.manifestPath, undefined);
+  assert.equal(await fs.readFile(replacement, 'utf8'), 'different writer');
+});
+
+test('changing an empty run directory to a link prevents a tracked export', async t => {
+  const f = await fixture(t);
+  await f.capture(await f.register());
+  const runs = path.join(f.stateDir, 'runs');
+  const unrelated = path.join(f.stateDir, 'unrelated');
+  await fs.mkdir(runs);
+  await fs.mkdir(unrelated);
+  const observed = atManifestWrite(t, async () => {
+    await fs.rename(runs, path.join(f.stateDir, 'previous'));
+    await fs.symlink(unrelated, runs);
+  });
+  const changed = await f.run();
+  observed();
+  assert.equal(changed.reason, 'source_changed');
+  assert.deepEqual(await fs.readdir(unrelated), []);
+});
+
+test('a recorded capture needs its own deletion even after a revocation ages out', async t => {
+  const f = await fixture(t);
+  const old = await f.register();
+  const { ref } = await f.capture(old);
+  const attempt = await f.store.beginAttempt(old.id);
+  await f.store.commitUnchangedFreshness(attempt.id, { contentHash: ref.contentHash });
+  await saveRun(f, 'saved');
+  await f.store.forget(old.id);
+  const other = await f.register('other');
+  await f.store.forget(other.id);
+  await alterRecord(f.store.generationsPath, generations => {
+    assert.equal(generations.revokedLifetimes.length, 2);
+    generations.revokedLifetimes.shift();
+  });
+  assert.equal((await f.run()).status, 'empty');
+  await alterRecord(f.store.statePath, state => { state.deletedSources.shift(); });
+  const result = await f.run();
+  assert.equal(result.reason, 'unavailable');
+  assert.equal(result.manifestPath, undefined);
+});
+
+test('a send without a tracked capture does not imply a deletion', async t => {
+  const f = await fixture(t);
+  await f.store.recordMutationStart({
+    provider: 'chatgpt', profileScopeId: 'profile-main', providerConversationId: 'thread'
+  });
+  await saveRun(f, 'ad-hoc');
+  const result = await f.run();
+  assert.equal(result.fragmentsOnly, 1);
+  assert.equal(result.verifiedAnswers, 1);
 });

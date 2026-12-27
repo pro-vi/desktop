@@ -863,9 +863,16 @@ export function createTranscriptStore({
     const byKey = new Map(state.sources.map(source => [formatConversationIdentity(source.identity), source.id]));
     if (generations !== undefined) {
       const { byIdentity, revokedLifetimes } = parseGenerationsPayload(generations);
-      if (raw === undefined && revokedLifetimes.length) throw storeError('transcript_store_corrupt_state');
+      // Forget keeps a tombstone for every revoked lifetime. Revocations
+      // can age out, so the count is a lower bound on the deletion history.
+      if (revokedLifetimes.length > state.deletedSources.length) throw storeError('transcript_store_corrupt_state');
+      const deletedKeys = new Set(state.deletedSources.map(({ source }) => formatConversationIdentity(source.identity)));
       for (const [key, entry] of Object.entries(byIdentity)) {
-        if ((byKey.get(key) ?? null) !== entry.sourceId || revokedLifetimes.includes(entry.sourceLifetimeId)) {
+        // A send can leave a generation without tracking. A recorded
+        // capture, however, belonged to a tracked source for this identity.
+        const captured = entry.freshnessGeneration !== null || entry.lastFreshAt !== null;
+        if ((byKey.get(key) ?? null) !== entry.sourceId || revokedLifetimes.includes(entry.sourceLifetimeId) ||
+            (captured && entry.sourceId === null && !deletedKeys.has(key))) {
           throw storeError('transcript_store_corrupt_state');
         }
       }

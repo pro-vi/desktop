@@ -770,6 +770,46 @@ agentify_query({ liveSourceId: LIVE_SOURCE_ID, key: SOURCE_KEY, chatUrl: CONVERS
 
 When `liveSourceId` is present, use only that exact `liveSourceId` + `key` + canonical `chatUrl` binding. Do not also send `tabId`, `model`, `vendorId`, `projectUrl`, `imageGeneration`, or a `?tabId=` selector. After Agentify observes and records a completed reply, it waits for the same transcript sync before returning. A reply recorded as degraded (a mode, model or other picker setting differed from the request) is not synced. Imported-only conversations do not return live continuation fields.
 
+### Export saved ChatGPT history offline
+
+Run this from a checkout with dependencies installed. Desktop can be closed.
+The command reads the local state directory without starting the app, contacting ChatGPT or downloading files.
+
+```sh
+node bin/agentify-desktop.mjs export-history
+```
+
+The package command is `agentify-desktop export-history`. Both default to `profile-main`.
+Use `--profile-scope-id chatgpt-personal` to select a different local profile.
+`AGENTIFY_DESKTOP_STATE_DIR` selects the state directory as usual.
+
+Standard output is one JSON line. Only a verified copy gets an absolute `manifestPath`.
+
+| Exit | Status | What to do |
+|---:|---|---|
+| 0 | `saved` | Open the manifest for the selected local records. |
+| 3 | `partial` | Keep the copy. Check `gaps` and the reasons on individual sources. |
+| 4 | `empty` | Check the profile and state directory. There was nothing eligible to copy. |
+| 2 | `failed` | Correct the arguments. |
+| 1 | `failed` | Check `reason`. After `source_changed`, retry when local writes have finished. |
+
+`knownChats` counts distinct identities. `withSnapshot`, `fragmentsOnly` and `noText` split that count.
+An answer can survive without the rest of its conversation. `accountCoverage` and `attachmentCoverage`
+stay `unknown` even when everything available locally was copied. A missing chat may never have been saved.
+
+**The archive is private plaintext.** Keep the whole directory containing `manifest.json` together.
+Inside `chats`, follow relative paths in `sources` to the original snapshots, readable text, saved requests,
+verified answers, imported records and verified local files. Different versions stay separate.
+Treat attachments as untrusted. The command requires private directories and files on a POSIX filesystem.
+
+Copies live under `history-exports` in the state directory. Unchanged inputs reuse a verified copy.
+Disabled and forgotten chats are excluded from new copies. Forgetting a chat leaves earlier copies intact.
+After an interruption, repeat the command. It checks the destination again and leaves damaged copies and abandoned staging directories alone.
+
+If you receive a provider ZIP, keep the original, [import it separately](#import-and-direct-route-verification)
+under the intended profile and run the command again. Only committed conversation records are eligible.
+The copy can omit unassigned records, media and content withheld by the privacy checks.
+
 ### Import and direct route verification
 
 Download your ChatGPT export yourself; Agentify does not request it, follow export emails, or download it for you. ZIP history import is optional. Ask your coding agent to import the export under the profile scope you choose. The agent uses this sequence:

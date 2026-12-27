@@ -310,9 +310,20 @@ export function savedRunEvidence(raw, file) {
   const run = parseStoredRun(raw);
   if (run.recipient?.kind === 'dot' || run.archivedAt || run.vendorId !== 'chatgpt' ||
       !['query', 'research'].includes(run.kind)) return null;
-  if (!LIBRARY_LOCAL_ID_PATTERN.test(run.id) || path.basename(file) !== run.id + '.json' ||
+  // Normalization tolerates absent fields and stringifies inputs for the
+  // ordinary run list. A copy needs explicit provenance in the saved record.
+  if (raw.id !== run.id || !LIBRARY_LOCAL_ID_PATTERN.test(run.id) || path.basename(file) !== run.id + '.json' ||
+      raw.kind !== run.kind || raw.vendorId !== run.vendorId || raw.revision !== run.revision ||
       !Number.isSafeInteger(run.revision) || (raw.archivedAt != null && !run.archivedAt) ||
+      (raw.conversationUrl != null && raw.conversationUrl !== run.conversationUrl) ||
       (raw.logicalRequest != null && !run.logicalRequest)) throw new Error('invalid_run_record');
+  if (run.status === 'success') {
+    const receipt = raw.completionReceipt;
+    if (raw.status !== run.status || receipt.kind !== run.completionReceipt.kind ||
+        receipt.responsePath !== run.completionReceipt.responsePath ||
+        receipt.conversationUrl !== run.completionReceipt.conversationUrl ||
+        typeof receipt.responseSha256 !== 'string') throw new Error('invalid_run_record');
+  }
   const text = requestText(run);
   const transcript = run.outputManifest?.transcript;
   return {

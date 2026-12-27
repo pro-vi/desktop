@@ -14,10 +14,14 @@ function printHelp() {
 Usage:
   agentify-desktop [gui] [options]
   agentify-desktop mcp [options]
+  agentify-desktop export-history [--profile-scope-id ID]
 
 Commands:
   gui    Start the Agentify Desktop control center. This is the default.
   mcp    Run the Agentify Desktop MCP server over stdio.
+  export-history    Copy local ChatGPT history offline (default profile-main).
+                    The private directory contains plaintext. Account coverage is unknown.
+                    Exits 0 saved, 3 partial, 4 empty, 2 invalid input, 1 failed.
 
 Examples:
   npx @agentify/desktop
@@ -36,6 +40,7 @@ function resolveMode(invokedName, argv) {
   if (!first || first.startsWith('-')) return { mode: 'gui', args: argv };
   if (first === 'gui' || first === 'start') return { mode: 'gui', args: rest };
   if (first === 'mcp') return { mode: 'mcp', args: rest };
+  if (first === 'export-history') return { mode: 'export-history', args: rest };
   if (first === 'help') return { mode: 'help', args: rest };
   return { mode: 'unknown', args: argv };
 }
@@ -78,6 +83,25 @@ async function runMcp(args) {
   await import(pathToFileURL(serverPath).href);
 }
 
+async function runHistoryExport(args) {
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
+  try {
+    const { failure } = await import('../history-export-contract.mjs');
+    if (args.length && (args.length !== 2 || args[0] !== '--profile-scope-id')) return failure('invalid_input');
+    const { exportHistory } = await import('../history-export.mjs');
+    const { defaultStateDir } = await import('../state.mjs');
+    return await exportHistory({
+      stateDir: path.resolve(defaultStateDir(process.env)), profileScopeId: args[1], signal: controller.signal
+    });
+  } finally {
+    process.off('SIGINT', stop);
+    process.off('SIGTERM', stop);
+  }
+}
+
 function runGui(args) {
   const launch = electronLaunch();
   const child = spawn(launch.command, [...launch.argsPrefix, packageRoot, ...args], {
@@ -110,6 +134,13 @@ if (mode === 'help') {
   printHelp();
 } else if (mode === 'mcp') {
   await runMcp(args);
+} else if (mode === 'export-history') {
+  const result = await runHistoryExport(args).catch(() => ({
+    status: 'failed', reason: 'io', accountCoverage: 'unknown', attachmentCoverage: 'unknown'
+  }));
+  process.exitCode = result.status === 'failed' ? (result.reason === 'invalid_input' ? 2 : 1)
+    : { saved: 0, partial: 3, empty: 4 }[result.status];
+  process.stdout.write(JSON.stringify(result) + '\n');
 } else if (mode === 'gui') {
   runGui(args);
 } else {

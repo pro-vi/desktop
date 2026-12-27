@@ -467,6 +467,73 @@ arguments and both response channels as JSON. These figures exclude
 protocol framing, reasoning and setup. The core tool list grew from
 6,370 to 6,652 tokens.
 
+### Copy saved ChatGPT history offline
+
+For 40 short chats, `export-history` used 197 estimated tokens in one
+command. Listing transcripts and retrieving the same 40 originals used
+5,555 tokens across 41 calls with text replies. For one short chat,
+text-only MCP was cheaper at 139 tokens versus 202 for the command.
+The command writes a private plaintext directory. Account and attachment
+coverage remain unknown even for a `saved` result.
+
+Each cell shows the first run / repeat, or one value when identical.
+Arguments and results are UTF-8 bytes. Peak memory is the child process
+high-water mark in KiB. Disk bytes sum the output files, including the
+manifest and readable text for the CLI. Time is wall time in milliseconds.
+
+| Fixture | Path | Calls | Arguments | Result | Text tokens | Structured tokens | Time | Peak KiB | Disk bytes |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| One short chat | MCP | 2 | 361 | 2,535 | 139 | 1,045 | 2,183 / 1,243 | 104,928 / 104,096 | 1,564 |
+| One short chat | CLI | 1 | 44 / 31 | 498 | 202 / 197 | 202 / 197 | 515 / 551 | 73,040 / 73,456 | 3,057 |
+| Four long chats | MCP | 5 | 1,446 | 22,550 | 1,579 | 6,266 | 1,976 / 1,283 | 107,600 / 107,488 | 722,416 |
+| Four long chats | CLI | 1 | 44 / 31 | 498 | 194 / 189 | 194 / 189 | 1,672 / 1,011 | 93,600 / 93,616 | 1,275,030 |
+| Forty short chats | MCP | 41 | 14,392 | 98,132 | 5,555 | 42,005 | 4,470 / 4,200 | 111,536 / 110,800 | 62,680 |
+| Forty short chats | CLI | 1 | 44 / 31 | 500 | 197 / 192 | 197 / 192 | 7,691 / 6,137 | 80,528 / 81,120 | 100,730 |
+| Mixed import | MCP | 5 | 1,438 | 9,870 | 566 | 4,252 | 6,264 / 931 | 105,488 / 105,008 | 6,649 |
+| Mixed import | CLI | 1 | 44 / 31 | 522 | 205 / 200 | 205 / 200 | 1,804,011 / 1,666,836 | 442,096 / 458,768 | 41,309,456 |
+
+All eight comparisons passed. Both paths recovered every common original
+with matching SHA-256 digests (98 per path across both passes). The four long
+chats had 132 turns each. The short chats and the four tracked chats in
+the mixed fixture had two turns each. The CLI also matched all ordered
+roles, message IDs, full turn text and readable renderings.
+
+The mixed fixture used a synthetic ZIP with 20,000 records and 10,000
+import problems. On each pass the CLI preserved 15,000 raw records,
+including 5,000 with ambiguous branches. It also recovered 10,000 imported
+snapshots, one request with a verified answer and one registered file.
+The 5,000 records without an ID stayed unassigned. The result was `partial`
+with 15,002 gaps. Each ambiguous branch lacked a snapshot and left its
+chat without a transcript. Each unassigned row counted once. The partial
+import and the chat with only a run each added one gap. Only the four
+tracked originals count toward the comparison in this fixture.
+
+The MCP client used the library tools over an in-memory SDK transport and
+the production transcript routes on a loopback stand-in. It called
+`agentify_list_transcripts` once, then `agentify_get_transcript` with a
+pinned snapshot, `limit: 1` and `includePaths: true` once per chat. The
+path sufficed for the entire file. The client copied and verified the
+originals locally. The two relevant tool definitions cost 520 tokens
+(2,129 bytes) together, counted separately. The CLI adds no MCP tools.
+
+The first CLI run counts `node bin/agentify-desktop.mjs export-history`
+and stdout. The repeat counts `agentify-desktop export-history` through
+the declared package link, with exactly the same stdout. MCP tokens
+count serialized arguments plus either the text reply or the structured
+result. MCP result bytes include both views. These are context estimates
+excluding protocol framing, reasoning, schema discovery and fixture setup.
+Timings include child startup and checks. The stand-in runs separately.
+The OS cache was left alone. Timings depend on load and disk speed.
+
+Run `node scripts/e2e-history-export.mjs` after installing project
+dependencies. The offline tokenizer needs uv with tiktoken 0.14.0 and
+`o200k_base` already cached. Measured 2026-12-26 on macOS 26.7.1 arm64
+with Node 24.14.0, MCP SDK 1.32.3 and uv 0.13.3. The large ZIP uses
+the production importer with disposable blob writes during setup. Both
+measured paths read real files. The network, session-file and child-process
+checks detected zero attempts during export. Source bytes and modes stayed
+unchanged. The test uses no personal archive or provider session.
+
 ## Who polls `/runs/wait`
 
 - Measured: `tool-usage.json` held 3,639,412 `/runs/wait` calls, 1 of them an
