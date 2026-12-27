@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
+import { AppClock } from './fixtures/app-clock.mjs';
 
 import { identityFromOwnedLocation } from '../conversation-identity.mjs';
 import { detectForbiddenSecret } from '../privacy-projection.mjs';
@@ -890,14 +891,18 @@ test('captureChatGptConversationV2 in-page older-page fetcher handles AbortError
       });
     }
   }));
+  // Setting up the VM must not consume the gap between the two deadlines.
+  const clock = new AppClock();
+  const pageStart = clock.now();
   const abortStart = Date.now();
-  const abortResult = await captureChatGptConversationV2(abortCase.page, {
+  const abortResult = await clock.run(() => captureChatGptConversationV2(abortCase.page, {
     mode: 'full',
     identity: IDENTITY,
     timeoutMs: 240,
     firstMessageWaitMs: 0
-  });
+  }));
   assert.equal(abortSignalsObserved, 1);
+  assert.equal(clock.now() - pageStart, 240);
   assert.ok(Date.now() - abortStart < 2_000);
   assert.equal(abortCase.wasDomFallbackUsed(), true);
   assert.equal(abortResult.captureSource, 'dom');

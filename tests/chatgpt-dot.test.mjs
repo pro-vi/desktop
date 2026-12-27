@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { AppClock } from './fixtures/app-clock.mjs';
 import { ChatGPTController } from '../chatgpt-controller.mjs';
 import { encodeDotCursor, parseDotCursor, parseDotSubmission, initialDotSubmission } from '../chatgpt-recipient.mjs';
 import { binding, createNativeDotPage } from './fixtures/chatgpt-dot/native-page.mjs';
@@ -99,7 +100,10 @@ for (const opened of [true, false]) {
     const fixture = createNativeDotPage();
     fixture.state.loaded = false;
     if (!opened) fixture.location.origin = 'https://example.test';
-    await assert.rejects(controllerFor(fixture).prepareDotEntry({ timeoutMs: 1 }), (error) => {
+    // Let the first observation happen before the deadline, even on a busy host.
+    const controller = controllerFor(fixture);
+    const opening = new AppClock().run(() => controller.prepareDotEntry({ timeoutMs: 1 }));
+    await assert.rejects(opening, (error) => {
       assert.deepEqual(error.data, { reason: opened ? 'timeline-not-loaded' : 'origin-unexpected' });
       return true;
     });
