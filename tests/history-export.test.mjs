@@ -10,6 +10,11 @@ import { decodeJson, resultFor } from '../history-export-contract.mjs';
 import { createTranscriptStore } from '../transcript-store.mjs';
 import { createRunStore, runRecordPath } from '../run-store.mjs';
 import { createSavedRuns } from '../http/saved-runs.mjs';
+import { createConversationCatalogStore } from '../conversation-catalog-store.mjs';
+import { createConversationCatalogService } from '../conversation-catalog-sync.mjs';
+import { createChatGptExportReader } from '../chatgpt-export-reader.mjs';
+import { createElectronExportImportGrants } from '../export-import-grants.mjs';
+import { buildZip } from './fixtures/zip-archive.mjs';
 import { createPrivateLibraryBlobStore, makeTranscriptSnapshotV2 } from '../library-blob-store.mjs';
 import { normalizeLiveCaptureV2 } from '../transcript-contract.mjs';
 import { locationFromConversationUrl } from '../providers/chatgpt/location.mjs';
@@ -494,4 +499,168 @@ test('a stale pin leaves its independent answer while a conflicting account cann
   assert.equal(data.chats[0].sources.length, 1);
   assert.equal(data.chats[0].sources[0].runId, 'independent');
   assert.equal(data.chats[0].sources[0].snapshot.reason, 'invalid');
+});
+
+function record(id, text = 'older branch') {
+  const node = (key, role, content, parent, children) => ({
+    id: key, parent, children, message: {
+      id: key, author: { role }, content: { content_type: 'text', parts: [content] }
+    }
+  });
+  return {
+    id, title: 'private title', current_node: 'a', create_time: 1,
+    mapping: {
+      u: node('u', 'user', prompt, null, ['a', 'b']),
+      a: node('a', 'assistant', text, 'u', []),
+      b: node('b', 'assistant', 'alternate reply kept only in raw', 'u', [])
+    }
+  };
+}
+
+async function importZip(f, records, { numbered = false, profileScopeId = 'profile-main' } = {}) {
+  const raw = records.map(item => JSON.stringify(item, null, 2));
+  const bytes = buildZip(numbered
+    ? raw.map((data, index) => ({
+        name: 'personal/conversations/conversations-' + String(index).padStart(3, '0') + '.json',
+        data: '[' + data + ']', method: 'deflate'
+      })).reverse()
+    : [{ name: 'conversations.json', data: '[' + raw.join(',\n') + ']', method: 'deflate' }]);
+  const archive = path.join(f.stateDir, hash(bytes) + '.zip');
+  await fs.writeFile(archive, bytes, { mode: 0o600 });
+  const grants = createElectronExportImportGrants({ dialog: {
+    showOpenDialog: async () => ({ canceled: false, filePaths: [archive] })
+  } });
+  const store = createConversationCatalogStore({ stateDir: f.stateDir, blobs: f.blobs });
+  const service = createConversationCatalogService({
+    store, blobs: f.blobs, grants, exportReader: createChatGptExportReader(),
+    routeVerifier: { verify: async () => assert.fail('unexpected route verification') }
+  });
+  try {
+    const { grant } = await grants.request({ profileScopeId });
+    const outcome = await service.importExport({ profileScopeId, grantId: grant.grantId });
+    assert.ok(['partial', 'complete'].includes(outcome.status), outcome.reason);
+    return { store, outcome, raw: raw.map(text => Buffer.from(text)), archive, bytes };
+  } finally {
+    await grants.closeAll();
+  }
+}
+
+test('original ZIP rows stay paired by index across duplicates, branches, imports and saved runs', async t => {
+  const f = await fixture(t);
+  const live = await f.capture(await f.register());
+  await saveRun(f, 'paired');
+  const one = await importZip(f, [record('thread'), record('thread'), record('oldest')], { numbered: true });
+  const two = await importZip(f, [record('thread', 'second import')]);
+  const result = await f.run();
+  const { data, read, root } = await openCopy(result);
+  assert.equal(result.status, 'saved');
+  assert.equal(result.rawRecords, 4);
+  assert.equal(result.knownChats, 2);
+  assert.equal(result.withSnapshot, 2);
+  assert.equal(result.verifiedAnswers, 1);
+  const sources = data.chats.find(chat => chat.identity.providerConversationId === 'thread').sources;
+  const tracked = sources.find(ref => ref.kind === 'tracked');
+  assert.deepEqual(await read(tracked.snapshot.original), await fs.readFile(live.file));
+  for (const imported of [one, two]) {
+    const refs = data.chats.flatMap(chat => chat.sources).filter(ref => ref.importId === imported.outcome.importId)
+      .sort((a, b) => a.recordIndex - b.recordIndex);
+    assert.equal(refs.length, imported.raw.length);
+    for (const [index, ref] of refs.entries()) {
+      assert.deepEqual(await read(ref.raw), imported.raw[index]);
+      const version = JSON.parse(await read(ref.snapshot.original));
+      assert.equal(version.origin.rawRecord.hash, hash(imported.raw[index]));
+      assert.equal(version.origin.importId, ref.importId);
+      assert.equal(version.turns.length, 2);
+      assert.equal((await read(ref.snapshot.text)).includes('alternate reply'), false);
+      assert.equal((await read(ref.raw)).includes('alternate reply'), true);
+    }
+    assert.deepEqual(await fs.readFile(imported.archive), imported.bytes);
+  }
+  const files = await fs.readdir(path.join(root, 'members'));
+  const duplicate = hash(one.raw[0]) + '.json';
+  assert.equal(files.filter(name => name === duplicate).length, 1);
+  assert.deepEqual(await f.run(), result);
+});
+
+test('ambiguous branch, unknown ID and unsafe nested raw text have separate outcomes', async t => {
+  const f = await fixture(t);
+  const deep = JSON.parse('['.repeat(20) + JSON.stringify('Bearer ' + 'x'.repeat(20)) + ']'.repeat(20));
+  const records = [{ ...record('ambiguous'), current_node: null }, { title: 'missing ID' }, { ...record('clean'), deep }];
+  const source = await importZip(f, records);
+  assert.equal(source.outcome.status, 'partial');
+  const result = await f.run();
+  const { data, read, bytes } = await openCopy(result);
+  assert.equal(result.missingIds, 1);
+  assert.equal(result.rawRecords, 1);
+  assert.equal(result.noText, 1);
+  assert.equal(result.withSnapshot, 1);
+  assert.equal(data.unassigned[0].recordIndex, 1);
+  assert.equal(bytes.includes('missing ID'), false);
+  const [first, other] = data.chats.map(chat => chat.sources[0]);
+  assert.equal(first.problem, 'active-branch-ambiguous');
+  assert.equal(first.snapshot.reason, 'unsupported');
+  assert.deepEqual(await read(first.raw), source.raw[0]);
+  assert.equal(other.raw.reason, 'withheld');
+  assert.ok(other.snapshot.original);
+});
+
+test('a damaged or misassigned original cannot replace an independently verified branch', async t => {
+  const f = await fixture(t);
+  const { store } = await importZip(f, [record('a'), record('b')]);
+  const state = JSON.parse(await fs.readFile(store.statePath));
+  await fs.writeFile(f.blobs.pathFor(state.records[0].rawRecord), 'damaged');
+  let copy = await openCopy(await f.run());
+  const retained = copy.data.chats[0].sources[0];
+  assert.equal(retained.raw.reason, 'invalid');
+  assert.ok(retained.snapshot.original);
+  state.records[0].rawRecord = state.records[1].rawRecord;
+  await fs.writeFile(store.statePath, JSON.stringify(state));
+  copy = await openCopy(await f.run());
+  assert.equal(copy.data.chats[0].sources[0].raw.reason, 'invalid');
+  assert.equal(copy.data.chats[0].sources[0].snapshot.reason, 'invalid');
+  assert.equal(copy.data.counts.rawRecords, 1);
+});
+
+test('scope reassignment invalidates an in-flight copy and keeps committed raw rows at cursor zero', async t => {
+  const f = await fixture(t);
+  const records = [record('thread')];
+  const { store, outcome } = await importZip(f, records);
+  const observed = atManifestWrite(t, () => store.reassignScope(outcome.importId, 'new-scope', true));
+  assert.equal((await f.run()).reason, 'source_changed');
+  observed();
+  assert.equal((await f.run()).status, 'empty');
+  const options = { profileScopeId: 'new-scope' };
+  const before = await fs.readFile(store.statePath);
+  const result = await f.run(options);
+  assert.equal(result.status, 'partial');
+  assert.equal(result.rawRecords, 1);
+  assert.equal(result.withSnapshot, 0);
+  const { data } = await openCopy(result);
+  assert.equal(data.imports[0].cursor, 0);
+  assert.equal(data.imports[0].suspension, 'scope-reassigned');
+  assert.deepEqual(await fs.readFile(store.statePath), before);
+  const resumed = await importZip(f, records, options);
+  assert.equal(resumed.outcome.status, 'complete');
+  const after = await f.run(options);
+  assert.equal(after.withSnapshot, 1);
+  assert.equal(after.rawRecords, 1);
+  assert.equal(after.status, 'saved');
+});
+
+test('an import, a prior run and an orphan blob cannot restore forgotten content', async t => {
+  const f = await fixture(t);
+  await importZip(f, [record('hidden'), record('public')]);
+  await saveRun(f, 'earlier', { thread: 'hidden' });
+  const source = await f.register('hidden');
+  await f.capture(source);
+  await f.store.forget(source.id);
+  const before = await f.run();
+  const { bytes } = await openCopy(before);
+  assert.equal(before.rawRecords, 1);
+  assert.equal(bytes.includes('hidden'), false);
+  await f.capture(await f.register('hidden'), ['after re-tracking']);
+  const result = await f.run();
+  assert.equal(result.rawRecords, 1);
+  assert.equal(result.verifiedAnswers, 0);
+  assert.equal(result.withSnapshot, 2);
 });

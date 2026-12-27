@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { LIBRARY_LOCAL_ID_PATTERN, PROFILE_SCOPE_ID_PATTERN, PROVIDER_CONVERSATION_ID_PATTERN,
   formatConversationIdentity } from './conversation-identity.mjs';
 import { canonicalJson } from './library-blob-store.mjs';
+import { CATALOG_IMPORT_PROBLEM_REASONS } from './conversation-catalog-contract.mjs';
 import { assertNoForbiddenSecrets } from './privacy-projection.mjs';
 
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -29,7 +30,7 @@ export function decodeJson(bytes, { inspect = false } = {}) {
   while (pending.length) {
     const item = pending.pop();
     if (typeof item === 'string') {
-      if (!item.isWellFormed()) throw new Error('invalid_string');
+      if (inspect && !item.isWellFormed()) throw new Error('invalid_string');
       if (inspect) assertNoForbiddenSecrets(item);
     } else if (item && typeof item === 'object') {
       if (Array.isArray(item)) {
@@ -74,7 +75,12 @@ const warnings = strict({
   modeDowngraded: z.literal(true).optional(), sourcesIncomplete: z.literal(true).optional()
 });
 
+const importLocator = { kind: z.literal('import'), importId: localId, recordIndex: count };
 const source = z.discriminatedUnion('kind', [
+  strict({
+    ...importLocator, raw: z.union([member('json'), gap]), snapshot,
+    problem: z.enum(CATALOG_IMPORT_PROBLEM_REASONS).nullable()
+  }),
   strict({
     kind: z.literal('tracked'), sourceId: localId, attemptId: localId.optional(),
     latest: z.boolean(), snapshot
@@ -101,6 +107,11 @@ const counters = {
 const manifest = strict({
   ...coverageShape, provider: z.literal('chatgpt'), profileScopeId: scope,
   limitations: z.array(z.string()), excluded: count, unreadable: count,
+  imports: z.array(strict({
+    importId: localId, status: z.enum(['open', 'partial', 'complete']), cursor: count,
+    suspension: z.enum(['interrupted', 'scope-reassigned']).nullable(), readOnlyReason: z.literal('legacy-record-limit').nullable()
+  })),
+  unassigned: z.array(strict({ ...importLocator, reason: z.literal('unassigned') })),
   chats: z.array(strict({ identity, sources: z.array(source).nonempty(), missingTranscript: z.boolean() })),
   counts: strict(counters)
 });
@@ -122,6 +133,7 @@ function sourceKey(item) {
   switch (item.kind) {
     case 'tracked': return [item.kind, item.sourceId, item.attemptId ?? ''];
     case 'run': return [item.kind, item.runId, item.revision];
+    case 'import': return [item.kind, item.importId, item.recordIndex];
     default: throw new Error('invalid_source');
   }
 }
@@ -143,6 +155,22 @@ function account(data) {
     excluded: data.excluded, gaps: data.unreadable
   };
   const members = new Map();
+  const imports = new Map();
+  for (const item of data.imports) {
+    if (imports.has(item.importId)) throw new Error('duplicate_import');
+    imports.set(item.importId, new Set());
+    if (item.status !== 'complete') counts.gaps++;
+  }
+  function checkRecord(ref) {
+    const indices = imports.get(ref.importId);
+    if (!indices || indices.has(ref.recordIndex)) throw new Error('invalid_import_reference');
+    indices.add(ref.recordIndex);
+  }
+  for (const ref of data.unassigned) {
+    checkRecord(ref);
+    counts.missingIds++;
+    counts.gaps++;
+  }
   function collect(file) {
     if (members.has(file.path) && members.get(file.path).bytes !== file.bytes) throw new Error('member_conflict');
     members.set(file.path, file);
@@ -162,6 +190,14 @@ function account(data) {
       prior = ref;
       switch (ref.kind) {
         case 'tracked': break;
+        case 'import':
+          checkRecord(ref);
+          if (ref.raw.reason) counts.gaps++;
+          else {
+            counts.rawRecords++;
+            collect(ref.raw);
+          }
+          break;
         case 'run':
           for (const part of [ref.request, ref.answer]) {
             if (!part) continue;
@@ -195,9 +231,11 @@ function account(data) {
   return { counts, members };
 }
 
-export function buildManifest({ profileScopeId, chats, excluded, unreadable }) {
+export function buildManifest({ profileScopeId, chats, excluded, unreadable, imports, unassigned }) {
   const data = {
     ...coverage, provider: 'chatgpt', profileScopeId, limitations: limits, excluded, unreadable,
+    imports: imports.sort((a, b) => compareKeys(a.importId, b.importId)),
+    unassigned: unassigned.sort(compareSources),
     chats: [...chats.keys()].sort(compareKeys).map(key => {
       const { identity, sources } = chats.get(key);
       return { identity, sources: sources.sort(compareSources), missingTranscript: !sources.some(s => s.snapshot?.original) };

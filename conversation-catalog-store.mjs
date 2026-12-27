@@ -737,6 +737,27 @@ export function createConversationCatalogStore({
     return scoped;
   }
 
+  // The cursor can move back to zero on reassignment. Export every committed
+  // record in its current scope, including those without a usable branch.
+  async function readInventory(profileScopeId, readJson) {
+    const raw = await readJson(filePath, maxStateBytes);
+    if (raw === undefined) return { imports: [], records: [] };
+    const state = parseState(raw);
+    if (capacityProjectionByteLength(state) > maxStateBytes) throw storeError('catalog_store_corrupt_state');
+    const imports = state.imports.filter(item => item.assignment.profileScopeId === profileScopeId)
+      .map(item => ({
+        importId: item.id, status: item.status, cursor: item.cursor.recordIndex,
+        suspension: item.suspension?.reason ?? null, readOnlyReason: item.readOnlyReason
+      }));
+    const ids = new Set(imports.map(item => item.importId));
+    const records = state.records.filter(row => ids.has(row.importId)).map(row => ({
+      importId: row.importId, recordIndex: row.recordIndex, identity: row.identity,
+      rawRecord: row.rawRecord, importedSnapshot: row.importedSnapshot, observedAt: row.observedAt,
+      problem: row.problem?.reason ?? null
+    }));
+    return { imports, records };
+  }
+
   async function loadOnce() {
     try {
       await fileSystem.ensurePrivateDirectory(root, { boundaryPath: stateDir });
@@ -1389,6 +1410,7 @@ export function createConversationCatalogStore({
 
   return Object.freeze({
     load,
+    readInventory,
     beginImport,
     commitPreparedRecords,
     finishImport,

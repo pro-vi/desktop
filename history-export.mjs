@@ -8,6 +8,8 @@ import { artifactsRoot } from './artifact-store.mjs';
 import { assertWithin } from './path-containment.mjs';
 import { savedRunEvidence, storedRunFiles } from './run-store.mjs';
 import { verifiedAnswer } from './http/saved-runs.mjs';
+import { createConversationCatalogStore } from './conversation-catalog-store.mjs';
+import { archiveRecordIdentity } from './chatgpt-export-reader.mjs';
 import { createPrivateLibraryBlobStore } from './library-blob-store.mjs';
 import { privateFileSystem as disk } from './private-filesystem.mjs';
 import { assertNoForbiddenSecrets } from './privacy-projection.mjs';
@@ -363,12 +365,59 @@ async function copyRuns(ctx) {
   }
 }
 
+async function copyRawRecord(ctx, row) {
+  let bytes;
+  try {
+    bytes = await ctx.blobs.readRawFile(row.rawRecord);
+    const record = decodeJson(bytes, { inspect: true });
+    const identity = archiveRecordIdentity(record, ctx.profileScopeId);
+    if (!identity || !sameConversationIdentity(identity, row.identity)) return { reason: 'invalid' };
+  } catch (error) {
+    return problem(error);
+  }
+  return (await ctx.getStage()).write('json', bytes);
+}
+
+async function copyImports(ctx) {
+  const { records, imports } = ctx.catalog;
+  const hidden = new Set();
+  const visible = new Set();
+  for (const row of records) {
+    const { importId, recordIndex, identity } = row;
+    const locator = { kind: 'import', importId, recordIndex };
+    if (identity) {
+      const key = formatConversationIdentity(identity);
+      if (identity.provider !== 'chatgpt') fail('unavailable');
+      if (ctx.forgotten.has(key) || ctx.live.get(key)?.enabled === false) {
+        hidden.add(importId);
+        continue;
+      }
+    }
+    visible.add(importId);
+    if (!identity) {
+      ctx.unassigned.push({ ...locator, reason: 'unassigned' });
+      continue;
+    }
+    const chat = group(ctx, identity);
+    const raw = await copyRawRecord(ctx, row);
+    const snapshot = row.importedSnapshot
+      ? await copySnapshot(ctx, chat, () => ctx.blobs.readSnapshotFile(row.importedSnapshot), value =>
+        value.origin.kind === 'chatgpt-export' && value.origin.importId === importId &&
+        value.origin.rawRecord.hash === row.rawRecord.hash && value.origin.rawRecord.byteLength === row.rawRecord.byteLength &&
+        value.capturedAt === row.observedAt)
+      : { reason: row.problem ? 'unsupported' : 'incomplete' };
+    chat.sources.push({ ...locator, raw, snapshot, problem: row.problem });
+  }
+  ctx.imports = imports.filter(item => !hidden.has(item.importId) || visible.has(item.importId));
+}
+
 async function selectSources(stateDir, profileScopeId, inputs) {
   const blobs = createPrivateLibraryBlobStore({
     stateDir, fileSystem: { readPrivateFile: inputs.read }, maxCacheEntries: 0
   });
   const store = createTranscriptStore({ stateDir, blobs });
   const { sources, deleted } = await store.readInventory(inputs.readJson);
+  const catalog = await createConversationCatalogStore({ stateDir, blobs }).readInventory(profileScopeId, inputs.readJson);
   const selected = id => id.provider === 'chatgpt' && id.profileScopeId === profileScopeId;
   const live = new Map(sources.filter(s => selected(s.identity)).map(s => [formatConversationIdentity(s.identity), s]));
   const forgotten = new Set(deleted.filter(s => selected(s.identity)).map(s => formatConversationIdentity(s.identity)));
@@ -377,7 +426,7 @@ async function selectSources(stateDir, profileScopeId, inputs) {
   for (const [key, source] of live) if (!source.enabled) excluded.add(key);
   const runFiles = await inputs.listRuns();
   return {
-    stateDir, inputs, runFiles, blobs, live, forgotten, boundSources, profileScopeId,
+    stateDir, inputs, runFiles, blobs, live, forgotten, boundSources, profileScopeId, catalog, unassigned: [],
     excluded: excluded.size, unreadable: 0, chats: new Map()
   };
 }
@@ -404,6 +453,7 @@ export async function exportHistory({ stateDir, profileScopeId = 'profile-main',
     }
     ctx.getStage = async () => stage ??= await stageCopy(stateDir, profileScopeId, signal);
     await copyTracked(ctx);
+    await copyImports(ctx);
     await copyRuns(ctx);
     const manifest = buildManifest(ctx);
     if (!manifest.counts.knownChats && !manifest.counts.gaps) {

@@ -703,7 +703,7 @@ function observedAtFor(record) {
   return '1970-01-01T00:00:00.000Z';
 }
 
-function identityForRecord(record, profileScopeId) {
+export function archiveRecordIdentity(record, profileScopeId) {
   const hasId = Object.hasOwn(record, 'id');
   const hasConversationId = Object.hasOwn(record, 'conversation_id');
   if (!hasId && !hasConversationId) return null;
@@ -852,7 +852,7 @@ function decodeActiveBranch(record) {
 function decodeArchiveConversation({ rawRecord, value }, profileScopeId) {
   const observedAt = observedAtFor(value);
   const title = safeTitle(value.title);
-  const identity = identityForRecord(value, profileScopeId);
+  const identity = archiveRecordIdentity(value, profileScopeId);
   if (identity === null) {
     return Object.freeze({
       status: 'catalog-only',

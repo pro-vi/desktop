@@ -818,6 +818,10 @@ export function createPrivateLibraryBlobStore({
       await ensureLayout();
       return await readRawAt(filePathFor('raw', ref.hash), ref);
     },
+    async readRawFile(value) {
+      const ref = parseRawRecordRef(value);
+      return readRawAt(filePathFor('raw', ref.hash), ref);
+    },
     async getSnapshot(value) {
       const ref = parseSnapshotRef(value);
       const filePath = filePathFor('snapshot', ref.hash);
