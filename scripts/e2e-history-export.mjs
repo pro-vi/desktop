@@ -106,7 +106,7 @@ export async function offlineCli(stateDir, {
   input = '', expectLaunch = false, chain = false, beforeRecheck, useHome = false
 } = {}) {
   if (useHome) assert.equal(path.basename(stateDir), '.agentify-desktop');
-  const destination = path.join(stateDir, 'history-exports');
+  const destination = path.join(stateDir, args[0] === 'discover-history' ? 'history-readers' : 'history-exports');
   const flags = [
     ...readFlags(stateDir),
     ...(!denyWrite ? ['--allow-fs-write=' + destination, '--allow-fs-write=' + destination + '/*'] : []),
@@ -152,7 +152,7 @@ export async function offlineCli(stateDir, {
   assert.equal(signal, interrupt ? 'SIGKILL' : null);
   const run = { stdout, code, peakKiB, elapsedMs: Math.round(performance.now() - start) };
   const isHelp = arg => arg === '--help' || arg === '-h';
-  const help = args[0] === 'export-history'
+  const help = args[0] === 'export-history' || args[0] === 'discover-history'
     ? args.length === 2 && isHelp(args[1])
     : args[0] === 'help' || args.some(isHelp);
   if (interrupt || help || expectLaunch || input) return run;

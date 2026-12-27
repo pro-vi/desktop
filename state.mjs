@@ -260,7 +260,7 @@ export function normalizePersistedKeyMeta(input) {
   return normalizePersistedChatGptKeyMeta(input);
 }
 
-function projectsPath(stateDir = defaultStateDir()) {
+export function projectsPath(stateDir = defaultStateDir()) {
   return path.join(stateDir, 'projects.json');
 }
 

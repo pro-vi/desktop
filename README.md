@@ -770,6 +770,48 @@ agentify_query({ liveSourceId: LIVE_SOURCE_ID, key: SOURCE_KEY, chatUrl: CONVERS
 
 When `liveSourceId` is present, use only that exact `liveSourceId` + `key` + canonical `chatUrl` binding. Do not also send `tabId`, `model`, `vendorId`, `projectUrl`, `imageGeneration`, or a `?tabId=` selector. After Agentify observes and records a completed reply, it waits for the same transcript sync before returning. A reply recorded as degraded (a mode, model or other picker setting differed from the request) is not synced. Imported-only conversations do not return live continuation fields.
 
+### Find ChatGPT chats offline
+
+```sh
+node bin/agentify-desktop.mjs discover-history
+```
+
+Open the HTML file at `readerPath` in the one-line result. Use `--profile-scope-id ID` for a different local profile.
+The command checks eligible tracked chats, committed imports, saved runs and saved tab destinations without starting Desktop.
+**Local transcript** means at least one snapshot was readable. **Local record only** can mean a tracked chat,
+an import without a snapshot or a completed run whose receipt agrees with its conversation URL.
+**Unverified links** are recorded addresses without completion proof for that chat. These include failed attempts,
+older runs and a starting address when a run finished elsewhere. An intended destination alone cannot establish
+that a chat exists or a message was sent. Such links count toward `knownChats` and separately toward `unverified`.
+They add no text to an archive. Discovery excludes disabled and forgotten chats from the local scan.
+Runs without a recorded scope count toward `profile-main`. The reader excludes unverified links inferred
+from such runs when another local profile has a claim to the ID. Saved tab shortcuts in `projects.json` have no
+profile. The default reader shows a shortcut as an unverified link only for an otherwise unknown chat.
+It checks for other profile assignments, disabled chats and forgotten chats first. Archiving a run can leave
+an independent tab shortcut intact. Shortcuts never supply titles, text or export entries.
+Each local profile can include more than one account.
+
+- Paste or drag groups of links from the same account. The last group appears first.
+  If a copy contains only titles, try dragging the selected links.
+- Choose UTF-8 HTML bookmarks, text or Markdown URL lists, or `conversations.json` and numbered parts like
+  `conversations-001.json` from an unpacked export. The page accepts files up to 64 MiB each. A record with
+  a clear ID can identify a chat even when it has no messages. Use the separate
+  [ZIP import](#import-and-direct-route-verification) for transcripts.
+- Add an archive's `manifest.json` to compare all known IDs with its entries. The latest manifest sets
+  the comparison. **Archive gaps** includes entries without a transcript and chats absent from the manifest.
+  The page does not open archive members.
+- **Save list** downloads every row as JSON, including rows hidden by filters. Adding a saved list later restores
+  chat IDs, Project links and eligible titles. Recheck local transcripts and add the manifest again to compare.
+
+For a blank list, open [the reader](ui/history-reader.html) from a checkout with dependencies installed.
+The page never visits the links. Only links and records you supply can extend the local list.
+It matches by chat ID within one profile. Old and new links can name different Projects. The reader shows
+both and never assigns chats by title or proximity to a Project heading. Sidebar selections can omit older or
+archived chats. Account coverage stays unknown.
+
+The generated page under `history-readers` in the state directory and any downloaded lists are private plaintext.
+They contain titles or local labels and identifiers. Keep them private. Forgetting a chat leaves earlier copies intact.
+
 ### Export saved ChatGPT history offline
 
 Run this from a checkout with dependencies installed. Desktop can be closed.
@@ -872,7 +914,7 @@ When the app runs from a git checkout, `agentify_status` and the reply about a f
 
 V0 is manual and agent-led: exact live tracking and sync, immutable paginated retrieval with citations, continuation into an existing live-bound thread, human-selected export import and recovery, direct route verification, and confirmed local source forgetting happen through coding-agent tools. The native picker still requires the human to choose the ZIP. The Control Center remains a supported optional fallback.
 
-Deferred work is explicit. Sidebar reconciliation is not present: there is no sidebar discovery, scan, backfill, resurfacing logic, or deletion inference. `agentify_list_conversations` reads a sidebar only to answer the caller: it adds nothing to the library, saves nothing, and identifies no chat by its title. Periodic provider synchronization is not present: there are no timed or background transcript captures. When it is open, the optional Control Center fallback receives content-free local change notifications after durable library mutations so import progress and changes made through HTTP or MCP become visible; those notifications never navigate to ChatGPT or start a sync. Export-request automation, embeddings, psychological classification, and audio-file archiving are also outside V0.
+The offline reader compares links you supply. It never scans the ChatGPT sidebar, opens chats or infers deletion. `agentify_list_conversations` lists loaded Gemini chats without adding them to the library. Periodic provider synchronization is not present: there are no timed or background transcript captures. When it is open, the optional Control Center fallback receives content-free local change notifications after durable library mutations so import progress and changes made through HTTP or MCP become visible; those notifications never navigate to ChatGPT or start a sync. Export-request automation, embeddings, psychological classification, and audio-file archiving are also outside V0.
 
 Transcript capture and route verification use the logged-in provider UI only when you request the operation. Agentify does not bypass login, challenges, rate limits, or other protective measures, and it cannot guarantee account safety. Review the account-risk boundary under [ChatGPT compatibility status](#chatgpt-compatibility-status) before using browser automation.
 

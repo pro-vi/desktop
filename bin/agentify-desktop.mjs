@@ -14,11 +14,13 @@ function printHelp() {
 Usage:
   agentify-desktop [gui] [options]
   agentify-desktop mcp [options]
+  agentify-desktop discover-history [--profile-scope-id ID]
   agentify-desktop export-history [--profile-scope-id ID]
 
 Commands:
   gui    Start the Agentify Desktop control center. This is the default.
   mcp    Run the Agentify Desktop MCP server over stdio.
+  discover-history  Build a private offline chat list. Open readerPath to add copied links.
   export-history    Copy local ChatGPT history offline (default profile-main).
                     The private directory contains plaintext. Account coverage is unknown.
                     Exits 0 saved, 3 partial, 4 empty, 2 invalid input, 1 failed.
@@ -40,7 +42,7 @@ function resolveMode(invokedName, argv) {
   if (!first || first.startsWith('-')) return { mode: 'gui', args: argv };
   if (first === 'gui' || first === 'start') return { mode: 'gui', args: rest };
   if (first === 'mcp') return { mode: 'mcp', args: rest };
-  if (first === 'export-history') return { mode: 'export-history', args: rest };
+  if (first === 'export-history' || first === 'discover-history') return { mode: first, args: rest };
   if (first === 'help') return { mode: 'help', args: rest };
   return { mode: 'unknown', args: argv };
 }
@@ -83,7 +85,7 @@ async function runMcp(args) {
   await import(pathToFileURL(serverPath).href);
 }
 
-async function runHistoryExport(args) {
+async function runHistoryCommand(mode, args) {
   const controller = new AbortController();
   const stop = () => controller.abort();
   process.once('SIGINT', stop);
@@ -91,9 +93,10 @@ async function runHistoryExport(args) {
   try {
     const { failure } = await import('../history-export-contract.mjs');
     if (args.length && (args.length !== 2 || args[0] !== '--profile-scope-id')) return failure('invalid_input');
-    const { exportHistory } = await import('../history-export.mjs');
+    const { exportHistory, discoverHistory } = await import('../history-export.mjs');
     const { defaultStateDir } = await import('../state.mjs');
-    return await exportHistory({
+    const run = mode === 'discover-history' ? discoverHistory : exportHistory;
+    return await run({
       stateDir: path.resolve(defaultStateDir(process.env)), profileScopeId: args[1], signal: controller.signal
     });
   } finally {
@@ -126,16 +129,17 @@ const invokedName = path.basename(process.argv[1] || 'agentify-desktop');
 const argv = process.argv.slice(2);
 const { mode, args } = resolveMode(invokedName, argv);
 const help = argv.includes('--help') || argv.includes('-h');
-if (mode === 'help' || (help && (mode !== 'export-history' || args.length === 1))) {
+const historyCommand = mode === 'export-history' || mode === 'discover-history';
+if (mode === 'help' || (help && (!historyCommand || args.length === 1))) {
   printHelp();
 } else if (mode === 'mcp') {
   await runMcp(args);
-} else if (mode === 'export-history') {
-  const result = await runHistoryExport(args).catch(() => ({
+} else if (historyCommand) {
+  const result = await runHistoryCommand(mode, args).catch(() => ({
     status: 'failed', reason: 'io', accountCoverage: 'unknown', attachmentCoverage: 'unknown'
   }));
   process.exitCode = result.status === 'failed' ? (result.reason === 'invalid_input' ? 2 : 1)
-    : { saved: 0, partial: 3, empty: 4 }[result.status];
+    : { saved: 0, ready: 0, partial: 3, empty: 4 }[result.status];
   process.stdout.write(JSON.stringify(result) + '\n');
 } else if (mode === 'gui') {
   runGui(args);

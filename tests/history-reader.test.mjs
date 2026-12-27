@@ -1,0 +1,813 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import vm from 'node:vm';
+import reader from '../ui/history-reader.cjs';
+
+import { offlineCli } from '../scripts/e2e-history-export.mjs';
+import { attachment, hash, historyFixture, importZip, record, registerFile, saveRun } from './fixtures/history.mjs';
+import { identityFromOwnedLocation } from '../conversation-identity.mjs';
+import { chatGptProjectIdFromUrl, locationFromConversationUrl } from '../providers/chatgpt/location.mjs';
+import { discoverHistory, exportHistory } from '../history-export.mjs';
+
+const { address, links, readJson, readFile, combine } = reader;
+
+async function fixture(t) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'local-reader-'));
+  t.after(() => fs.rm(dir, { force: true, recursive: true }));
+  return historyFixture(dir);
+}
+
+async function discover(f, ...args) {
+  return offlineCli(f.stateDir, { args: ['discover-history', ...args] });
+}
+
+async function readPage(result) {
+  const { readerPath } = result;
+  const html = await fs.readFile(readerPath, 'utf8');
+  assert.equal(path.basename(readerPath), hash(html) + '.html');
+  assert.equal((await fs.stat(readerPath)).mode & 0o777, 0o600);
+  assert.equal((await fs.stat(path.dirname(readerPath))).mode & 0o777, 0o700);
+  assert.doesNotMatch(html, /<script[^>]* src=|sentinel|private last turn|never export preview|replay must stay out|older branch|alternate reply/);
+  const data = JSON.parse(html.match(/<script id="local" type="application\/json">(.+?)<\/script>/)[1]);
+  assert.equal(data.chats.length, result.knownChats);
+  assert.equal(data.chats.filter(chat => chat.snapshot).length, result.withSnapshot);
+  return data;
+}
+
+test('offline discovery lists every eligible local identity without copying prompts or opening a provider', async t => {
+  const f = await fixture(t);
+  const live = await f.register('both');
+  await f.capture(live);
+  const broken = await f.capture(await f.register('broken'));
+  await fs.unlink(broken.file);
+  await f.register('other-profile', 'work');
+  const disabled = await f.register('disabled');
+  await f.store.setEnabled(disabled.id, false);
+  const old = await f.register('dropped');
+  await f.store.forget(old.id);
+  await importZip(f, [record('both'), record('imported'), record('dropped'), record('disabled'), { title: 'no id' }]);
+  await saveRun(f, 'successful', { thread: 'run-only' });
+  await saveRun(f, 'archived', { thread: 'archived-chat', archived: true });
+  await saveRun(f, 'other-run', { thread: 'different', scope: 'work' });
+  await saveRun(f, 'removed', { thread: 'dropped' });
+  await saveRun(f, 'mismatch', { thread: 'wrong', receiptId: 'another' });
+  const { result, stdout } = await discover(f);
+  assert.equal(result.accountCoverage, 'unknown');
+  assert.doesNotMatch(stdout, /\bboth\b|run-only|wrong|other-profile/);
+  assert.equal(result.withSnapshot, 2);
+  assert.equal(result.knownChats, 4);
+  assert.equal(result.unreadable, 1);
+  assert.equal(result.unassigned, 1);
+  const local = await readPage(result);
+  assert.deepEqual(local.chats.map(chat => chat.id).sort(), ['both', 'broken', 'imported', 'run-only']);
+  assert.equal(local.chats.find(chat => chat.id === 'broken').snapshot, false);
+  assert.equal(local.chats.find(chat => chat.id === 'run-only').scopeInferred, true);
+  const work = await readPage((await discover(f, '--profile-scope-id', 'work')).result);
+  assert.deepEqual(work.chats.map(chat => chat.id).sort(), ['different', 'other-profile']);
+  assert.equal(work.profileScopeId, 'work');
+  assert.deepEqual((await discover(f)).result, result);
+});
+
+test('a tracked Project survives in the reader and labels cannot add markup to the file', async t => {
+  const f = await fixture(t);
+  const location = locationFromConversationUrl('https://chatgpt.com/g/g-p-sample/c/demo?discard=yes');
+  const label = '</script><iframe src="https://example.invalid/"></iframe>';
+  await f.store.register({
+    identity: identityFromOwnedLocation('profile-main', location), label, key: 'example', tags: [],
+    target: { kind: 'owned-conversation', location }
+  });
+  const { result, code } = await discover(f);
+  assert.equal(code, 0);
+  const local = await readPage(result);
+  assert.equal(local.chats[0].title, label);
+  assert.deepEqual(local.chats[0].projectIds, ['g-p-sample']);
+  assert.doesNotMatch(await fs.readFile(result.readerPath, 'utf8'), /<iframe|discard=yes/);
+});
+
+test('the reader works with an empty profile and refuses invalid scope and unsafe destinations', async t => {
+  const f = await fixture(t);
+  for (const args of [['--url'], ['--profile-scope-id', '../bad'], ['--profile-scope-id', 'main:acct-1']]) {
+    const { code, result } = await discover(f, ...args);
+    assert.equal(code, 2);
+    assert.equal(result.reason, 'invalid_input');
+    assert.equal(result.readerPath, undefined);
+  }
+  assert.deepEqual(await fs.readdir(f.stateDir), []);
+  const { result } = await discover(f);
+  assert.deepEqual((await readPage(result)).chats, []);
+  const page = await fs.readFile(result.readerPath, 'utf8');
+  const script = page.match(/<script>([\s\S]+?)<\/script>/)[1];
+  const allowed = Buffer.from(hash(script), 'hex').toString('base64');
+  assert.ok(page.includes("script-src 'sha256-" + allowed + "'"));
+  const bundled = vm.runInNewContext(script + '\nlinks', { window: { addEventListener() {} }, structuredClone, crypto });
+  assert.deepEqual(bundled({ text: '[notes [draft] /c/title](/c/real)' }).chats.map(c => c.id), ['real']);
+  await fs.writeFile(result.readerPath, 'broken');
+  const conflict = await discover(f);
+  assert.equal(conflict.code, 1);
+  assert.equal(conflict.result.readerPath, undefined);
+  assert.equal(await fs.readFile(result.readerPath, 'utf8'), 'broken');
+  const unsafe = await fixture(t);
+  await fs.symlink(f.stateDir, path.join(unsafe.stateDir, 'history-readers'));
+  assert.equal((await discover(unsafe)).result.reason, 'unsafe_storage');
+});
+
+test('only conversation links identify chats, matching the provider parser on supported addresses', () => {
+  const base = 'https://chatgpt.com';
+  const project = '/g/g-p-' + 'a'.repeat(32) + '-a-new-slug';
+  for (const url of [base + '/c/alpha?x=ignored#fragment', base + project + '/c/alpha/', base + '/g/g-p-other/c/Case_2']) {
+    const id = identityFromOwnedLocation('profile-main', locationFromConversationUrl(url));
+    assert.equal(address(url).id, id.providerConversationId);
+    assert.equal(address(url).project ?? null, chatGptProjectIdFromUrl(url));
+  }
+  for (const url of [
+    'http://chatgpt.com/c/abc', 'https://chatgpt.com.evil.test/c/abc', 'https://chatgpt.com@other.test/c/abc',
+    'https://other.test/?next=' + base + '/c/abc', base + ':8080/c/abc', base + '/g/g-other/c/abc',
+    base + '/c/local-chatgpt%3A123', base + '/c/a%2Fb', base + '/c/x/y', '/share/abc', '/project', '/c/..'
+  ]) assert.equal(address(url), null, url);
+  assert.throws(() => links({ text: 'Same name\nSame name' }), /Titles alone/);
+  const group = links({ text: '[one](' + base + project + '/c/alpha?x=ignored) <' + base + '/c/alpha>\n/c/Case_2' });
+  const uriList = links({ uris: '# browser drag\r\n' + base + project + '/project\r\n' + base + '/c/case_2' });
+  const data = combine(null, [group, uriList]);
+  assert.deepEqual(Array.from(data.chats, c => c.id), ['alpha', 'Case_2', 'case_2']);
+  assert.equal(data.projects.length, 1);
+  assert.equal(data.chats[0].projectIds[0], 'g-p-' + 'a'.repeat(32));
+  assert.equal(data.chats[1].projectIds.length, 0);
+  assert.doesNotMatch(JSON.stringify(data), /ignored|a-new-slug/);
+});
+
+test('a saved list restores links and conflicting Project evidence, never an old disk check', () => {
+  const first = links({ text: '/g/g-p-one/c/abc /g/g-p-two/c/abc /c/abc /c/def /g/g-p-empty/project' });
+  const saved = combine({ profileScopeId: 'work', chats: [{ id: 'def', snapshot: true }] }, [first]);
+  assert.equal(saved.chats[1].local, 'snapshot');
+  assert.equal(saved.chats[0].local, 'absent');
+  assert.equal(saved.chats[0].chatUrl, 'https://chatgpt.com/c/abc');
+  const added = readJson(JSON.stringify(saved));
+  const reopened = combine(null, [added]);
+  assert.equal(reopened.chats.length, 2);
+  assert.deepEqual(Array.from(reopened.chats[0].projectIds), ['g-p-one', 'g-p-two']);
+  assert.equal(reopened.chats[1].local, null);
+  assert.equal(reopened.projects.length, 3);
+  assert.throws(() => combine({ profileScopeId: 'home', chats: [] }, [added]), /different profile/);
+  assert.throws(() => readJson(JSON.stringify({ ...saved, chats: [{ id: 'abc?secret', projectIds: [] }] })), /Invalid/);
+});
+
+test('a real manifest contributes all chats and separates missing transcript from missing chat', async t => {
+  const f = await fixture(t);
+  await f.capture(await f.register('saved'));
+  await f.register('registered');
+  const { manifestPath } = await exportHistory({ stateDir: f.stateDir });
+  const json = await fs.readFile(manifestPath, 'utf8');
+  const manifest = readJson(json);
+  const list = combine(null, [links({ text: '/c/new /c/registered' }), manifest]);
+  assert.deepEqual(Array.from(list.chats, c => [c.id, c.archive]),
+    [['new', 'absent'], ['registered', 'record'], ['saved', 'snapshot']]);
+  assert.equal(list.accountCoverage, 'unknown');
+  assert.equal(combine(null, [readJson(JSON.stringify(list))]).compared, false);
+  for (const change of [
+    data => data.chats[0].identity.profileScopeId = 'wrong',
+    data => data.chats[0].identity.provider = 'gemini',
+    data => data.chats[0].identity.providerConversationId = 'saved',
+    data => data.chats[1].missingTranscript = true,
+    data => data.counts.knownChats++
+  ]) {
+    const bad = JSON.parse(json);
+    change(bad);
+    assert.throws(() => readJson(JSON.stringify(bad)), /Invalid archive/);
+  }
+});
+
+test('a supplied export contributes identity and title only, skipping ambiguous or unassigned records', async () => {
+  const valid = record('twin');
+  const more = { ...valid, conversation_id: 'sibling', id: undefined };
+  const file = new File([JSON.stringify([valid, more, { ...valid, conversation_id: 'different' }, {}, null])], 'conversations-001.json');
+  const batch = await readFile(file);
+  assert.equal(batch.skipped, 3);
+  assert.equal(batch.chats.length, 2);
+  assert.equal(batch.chats[0].title, batch.chats[1].title);
+  assert.doesNotMatch(JSON.stringify(batch), /mapping|alternate reply|sentinel/);
+  await assert.rejects(readFile(new File([new Uint8Array([255])], 'text.txt')), /UTF-8/);
+  await assert.rejects(readFile(new File(['[]'], 'account.zip')), /Unpack/);
+  await assert.rejects(readFile({ name: 'big.json', size: 64 * 1024 * 1024 + 1 }), /64 MiB/);
+});
+
+test('a large list can be merged twice without truncation or loss of the last identity', () => {
+  const batch = links({ text: Array.from({ length: 20_000 }, (_, n) => '/c/thread-' + n).join('\n') });
+  const view = combine(null, [batch, batch]);
+  assert.equal(view.chats.length, 20_000);
+  assert.equal(view.chats.at(-1).id, 'thread-19999');
+});
+
+test('a verified catalog route contributes its Project only within the assigned profile', async t => {
+  const f = await fixture(t);
+  const { store } = await importZip(f, [record('shared')]);
+  const identity = { provider: 'chatgpt', profileScopeId: 'profile-main', providerConversationId: 'shared' };
+  await store.verifyRoute(identity, {
+    canonicalUrl: 'https://chatgpt.com/g/g-p-import/c/shared', verifiedAt: '2026-12-20T00:00:01.000Z', evidence: 'direct-navigation'
+  });
+  await f.register('shared', 'other');
+  const page = await readPage((await discover(f)).result);
+  assert.deepEqual(page.chats[0].projectIds, ['g-p-import']);
+  const other = await readPage((await discover(f, '--profile-scope-id', 'other')).result);
+  assert.deepEqual(other.chats[0].projectIds, []);
+  await f.store.forget((await f.register('shared')).id);
+  assert.deepEqual((await readPage((await discover(f)).result)).chats, []);
+});
+
+test('every retained origin contributes its Project even if a newer snapshot is readable', async t => {
+  const f = await fixture(t);
+  const source = await f.register('moved');
+  for (const project of ['alpha', 'beta']) {
+    await f.capture(source, ['ask', project], input => {
+      input.conversationUrl = 'https://chatgpt.com/g/g-p-' + project + '/c/moved';
+    });
+  }
+  const { chats } = await readPage((await discover(f)).result);
+  assert.deepEqual(chats[0].projectIds.sort(), ['g-p-alpha', 'g-p-beta']);
+  assert.equal(chats[0].snapshot, true);
+});
+
+test('a Markdown label cannot supply an identity', () => {
+  const batch = links({ text: '[/g/g-p-one/c/real](https://chatgpt.com/g/g-p-two/c/real) [notes /c/title](https://other.invalid/c/notmine)' });
+  const list = combine(null, [batch]);
+  assert.equal(list.chats.length, 1);
+  assert.deepEqual(Array.from(list.chats[0].projectIds), ['g-p-two']);
+});
+
+test('a drag with one URI and multiple text destinations keeps all of them', () => {
+  const batch = links({ uris: 'https://chatgpt.com/c/first', text: 'https://chatgpt.com/c/first\nhttps://chatgpt.com/c/second' });
+  assert.deepEqual(Array.from(combine(null, [batch]).chats, c => c.id), ['first', 'second']);
+});
+
+test('two spellings of one JSON key cannot choose an identity or profile', () => {
+  assert.throws(() => readJson('[{"id":"first","\\u0069d":"second","mapping":{}}]', 'conversations.json'), /duplicate/i);
+  assert.throws(() => readJson('{"kind":"agentify-chat-list","profileScopeId":"work","profileScopeId":"personal","projects":[],"chats":[]}'), /duplicate/i);
+});
+
+test('a conversation shard can identify chats when the message graph is missing', async () => {
+  const file = new File(['[{"id":"first"},{"conversation_id":"second","mapping":null}]'], 'conversations-003.json');
+  assert.deepEqual(Array.from((await readFile(file)).chats, c => c.id), ['first', 'second']);
+  await assert.rejects(readFile(new File(['[{"id":"first"}]'], 'misc.json')));
+});
+
+test('titles lose sensitive fields even after normalization and keep benign embedded links', () => {
+  const secret = 'cf_clearance=' + 'x'.repeat(12);
+  const first = { ...record('first'), title: secret };
+  const second = { ...record('second'), title: 'See https://example.invalid' };
+  const saved = combine(null, [readJson(JSON.stringify([first, second]), 'conversations.json')]);
+  assert.ok(!JSON.stringify(saved).includes(secret), 'cookie assignment persisted');
+  assert.equal(readJson(JSON.stringify(saved)).chats[1].title, second.title);
+});
+
+test('a manifest entry cannot claim a transcript with damaged file references', async t => {
+  const f = await fixture(t);
+  await f.capture(await f.register());
+  const { manifestPath } = await exportHistory({ stateDir: f.stateDir });
+  const original = await fs.readFile(manifestPath, 'utf8');
+  for (const field of ['bytes', 'sha256', 'path']) {
+    for (const part of ['original', 'text']) {
+      const copy = JSON.parse(original);
+      delete copy.chats[0].sources[0].snapshot[part][field];
+      assert.throws(() => readJson(JSON.stringify(copy)), /Invalid archive/);
+    }
+  }
+});
+
+test('only Markdown destinations and plain URLs can supply identities in a mixed selection', () => {
+  for (const text of [
+    '[one [tag] /c/phantom](/c/actual)',
+    '[one\n/c/phantom](/c/actual)',
+    '[one](/c/actual "see /c/phantom")',
+    '[one /c/phantom][ref]\n\n[ref]: /c/actual',
+    '[a /c/phantom](https://example.invalid/other) /c/actual',
+    '![image /c/phantom](/c/picture) /c/actual'
+  ]) {
+    const batch = links({ uris: 'https://chatgpt.com/c/first', text: text + '\n/c/keep_these_underscores' });
+    assert.deepEqual(batch.chats.map(c => c.id).sort(), ['actual', 'first', 'keep_these_underscores'], text);
+  }
+});
+
+test('signed URL fields cannot survive a label round trip across spaces or control characters', () => {
+  for (const field of ['&token=', '&sig=', '\u2066?sig=', '\t?sig=', '\n&sig=', '&amp;sig=']) {
+    const title = 'See https://example.invalid/docs' + field + 'x'.repeat(12);
+    const batch = readJson(JSON.stringify([{ id: 'example', title }]), 'conversations.json');
+    const saved = JSON.stringify(combine(null, [batch]));
+    assert.ok(!saved.includes('x'.repeat(12)), 'signed query must be withheld');
+  }
+});
+
+test('a contradictory or incomplete snapshot cannot count as archive coverage', async t => {
+  const f = await fixture(t);
+  const source = await f.register();
+  await f.capture(source);
+  await f.capture(source);
+  const { manifestPath } = await exportHistory({ stateDir: f.stateDir });
+  const original = await fs.readFile(manifestPath, 'utf8');
+  assert.equal(readJson(original).listed.get('thread'), true);
+  for (const change of [
+    ref => { ref.original.bytes++; }, ref => { ref.text.bytes++; },
+    ref => { ref.reason = 'invalid'; }, ref => { ref.original.reason = 'missing'; },
+    ref => { ref.text.reason = 'invalid'; }, ref => { delete ref.capturedAt; }
+  ]) {
+    const copy = JSON.parse(original);
+    const [a, b] = copy.chats[0].sources;
+    assert.deepEqual(a.snapshot, b.snapshot);
+    change(a.snapshot);
+    assert.throws(() => readJson(JSON.stringify(copy)), /Invalid archive/);
+  }
+});
+
+test('a malformed run pin leaves the healthy tracked snapshot readable', async t => {
+  const f = await fixture(t);
+  const source = await f.register();
+  const live = await f.capture(source);
+  await saveRun(f, 'broken-pin', { transcript: {
+    state: 'ready', liveSourceId: source.id, snapshotPath: live.file,
+    snapshotHash: { toString: null }, contentHash: live.ref.contentHash, providerMessageId: 'message-1'
+  } });
+  const { result } = await discover(f);
+  assert.equal(result.status, 'ready');
+  const page = await readPage(result);
+  assert.equal(page.chats.length, 1);
+  assert.equal(page.chats[0].snapshot, true);
+  assert.equal(page.unavailable, 1);
+});
+
+async function changeRun(f, id, update) {
+  const { file } = await saveRun(f, id, { thread: id });
+  const raw = JSON.parse(await fs.readFile(file, 'utf8'));
+  update(raw);
+  await fs.writeFile(file, JSON.stringify(raw));
+}
+
+test('past links without receipts identify possible chats without changing the archive', async t => {
+  const f = await fixture(t);
+  const before = await f.register('tracked');
+  await f.capture(before);
+  await saveRun(f, 'confirmed');
+  await changeRun(f, 'older', raw => {
+    delete raw.completionReceipt;
+    delete raw.revision;
+    raw.conversationUrl = 'https://chatgpt.com/g/g-p-test/c/older?remove=yes';
+  });
+  await changeRun(f, 'failed', raw => {
+    delete raw.completionReceipt;
+    raw.status = 'error';
+  });
+  await changeRun(f, 'destinations', raw => {
+    delete raw.completionReceipt;
+    raw.status = 'stopped';
+    raw.conversationUrl = null;
+    raw.location = locationFromConversationUrl('https://chatgpt.com/c/located');
+    raw.destination = { kind: 'conversation', url: 'https://chatgpt.com/c/intended' };
+    raw.sourceChatUrl = 'https://chatgpt.com/c/source';
+    raw.logicalRequest.chatUrl = 'https://chatgpt.com/c/source';
+  });
+  await changeRun(f, 'send', raw => {
+    delete raw.completionReceipt;
+    raw.kind = 'send';
+  });
+  await changeRun(f, 'overlap', raw => {
+    delete raw.completionReceipt;
+    raw.conversationUrl = 'https://chatgpt.com/c/thread';
+  });
+  const copy = await exportHistory({stateDir: f.stateDir});
+  const local = await readPage((await discover(f)).result);
+  assert.deepEqual(local.chats.filter(c => c.unverified).map(c => c.id).sort(),
+    ['failed', 'intended', 'located', 'older', 'send', 'source']);
+  assert.equal(local.unverified, 6);
+  assert.equal(local.chats.length, 8);
+  assert.equal(local.chats.find(c => c.id === 'older').projectIds[0], 'g-p-test');
+  assert.ok(local.chats.filter(c => c.unverified).every(c => c.scopeInferred && !c.snapshot && !c.title));
+  assert.equal(combine(local, []).chats.find(c => c.id === 'older').local, 'unverified');
+  assert.equal(copy.knownChats, 2);
+  assert.equal(copy.withSnapshot, 1);
+  assert.deepEqual(await exportHistory({stateDir: f.stateDir}), copy);
+});
+
+test('an old destination must respect exclusions, source lifetimes and profile scope', async t => {
+  const f = await fixture(t);
+  const forgotten = await f.register('forgotten');
+  await f.store.forget(forgotten.id);
+  await f.store.setEnabled((await f.register('disabled')).id, false);
+  for (const id of ['forgotten', 'disabled', 'elsewhere', 'stale', 'invalid', 'foreign', 'shared', 'archived']) {
+    await changeRun(f, id, raw => {
+      delete raw.completionReceipt;
+      delete raw.revision;
+      if (id === 'elsewhere') raw.logicalRequest.profileScopeId = 'work';
+      if (id === 'stale') raw.logicalRequest.liveSourceId = forgotten.id;
+      if (id === 'invalid') raw.completionReceipt = {};
+      if (id === 'foreign') raw.conversationUrl = 'https://example.invalid/c/foreign';
+      if (id === 'shared') raw.conversationUrl = 'https://chatgpt.com/share/public';
+      if (id === 'archived') raw.archivedAt = raw.finishedAt;
+    });
+  }
+  const local = await readPage((await discover(f)).result);
+  assert.deepEqual(local.chats, []);
+  const work = await readPage((await discover(f, '--profile-scope-id', 'work')).result);
+  assert.deepEqual(work.chats.map(c => c.id), ['elsewhere']);
+  assert.equal(work.chats[0].unverified, true);
+  assert.equal(work.chats[0].scopeInferred, undefined);
+});
+
+test('a late change to a rechecked run prevents publishing the reader', async t => {
+  const f = await fixture(t);
+  await f.register('tracked');
+  const { store } = await saveRun(f, 'z', { thread: 'late' });
+  for (const id of ['a', 'b', 'c', 'd', 'e']) await saveRun(f, id);
+  const open = fs.open;
+  let checks = 0;
+  t.mock.method(fs, 'open', async (file, ...args) => {
+    if (file === f.store.statePath && ++checks === 2) await store.archive('z');
+    return open(file, ...args);
+  });
+  const stopped = await discoverHistory({ stateDir: f.stateDir });
+  assert.equal(checks, 2);
+  assert.equal(stopped.reason, 'source_changed');
+  assert.deepEqual(await fs.readdir(path.join(f.stateDir, 'history-readers')), []);
+  const next = await readPage(await discoverHistory({ stateDir: f.stateDir }));
+  assert.deepEqual(next.chats.map(c => c.id).sort(), ['thread', 'tracked']);
+});
+
+test('the initial chat address remains a link when a completed run ended elsewhere', async t => {
+  const f = await fixture(t);
+  const route = id => locationFromConversationUrl('https://chatgpt.com/g/g-p-origin/c/' + id);
+  await changeRun(f, 'final', raw => { raw.location = route('initial'); });
+  await changeRun(f, 'mismatch', raw => {
+    raw.location = route('wrong');
+    raw.completionReceipt.conversationUrl = 'https://chatgpt.com/c/elsewhere';
+  });
+  const hidden = await f.register('hidden');
+  await f.store.forget(hidden.id);
+  await changeRun(f, 'other', raw => { raw.location = route('hidden'); });
+  const { result } = await discover(f);
+  const data = await readPage(result);
+  assert.deepEqual(data.chats.map(c => c.id).sort(), ['final', 'initial', 'other']);
+  const initial = data.chats.find(c => c.id === 'initial');
+  assert.deepEqual(initial.projectIds, ['g-p-origin']);
+  assert.equal(initial.unverified, true);
+  assert.equal(data.chats.find(c => c.id === 'final').unverified, undefined);
+  assert.equal(result.unverified, 1);
+  const archive = await exportHistory({ stateDir: f.stateDir });
+  assert.equal(archive.knownChats, 2);
+});
+
+test('plain URLs keep their exact boundaries when mixed with Markdown', () => {
+  for (const url of [
+    '/c/id-_x_', '/c/id-_x_?x=*/c/fake*', 'https://chatgpt.com/c/id-_x_#**/c/fake**',
+    'https://chatgpt.com/c/id-_x_?next=_app_/c/fake'
+  ]) {
+    const text = '[a](/c/real) ' + url + ' https://other.invalid/_docs_/c/phantom\n\n    /c/indented';
+    assert.deepEqual(links({ text }).chats.map(c => c.id).sort(), ['id-_x_', 'indented', 'real']);
+  }
+});
+
+test('query fields are withheld before embedding either tracked or imported titles', async t => {
+  const f = await fixture(t);
+  const title = 'See https://example.invalid/docs ?sig=' + 'x'.repeat(16);
+  const location = locationFromConversationUrl('https://chatgpt.com/c/first');
+  await f.store.register({
+    identity: identityFromOwnedLocation('profile-main', location), label: title, key: 'first', tags: [],
+    target: { kind: 'owned-conversation', location }
+  });
+  await importZip(f, [{ ...record('second'), title: title.replace(' ?', '\t?') }]);
+  const { result } = await discover(f);
+  const data = await readPage(result);
+  assert.equal(data.knownChats, 2);
+  assert.ok(data.chats.every(c => !c.title));
+  assert.ok(!(await fs.readFile(result.readerPath, 'utf8')).includes('x'.repeat(16)));
+});
+
+test('a snapshot belongs to one chat and agrees with every reference to its files', async t => {
+  const f = await fixture(t);
+  const source = await f.register('a');
+  const live = await f.capture(source);
+  await f.capture(source);
+  await f.capture(await f.register('b'));
+  const { renderTranscript } = await import('../transcript-contract.mjs');
+  await saveRun(f, 'answer', { thread: 'a', text: renderTranscript(live.snapshot) });
+  const { manifestPath } = await exportHistory({ stateDir: f.stateDir });
+  const text = await fs.readFile(manifestPath, 'utf8');
+  assert.equal(readJson(text).listed.size, 2);
+  for (const change of [
+    (first, second) => { second.sources[0].snapshot = first; },
+    (first, second) => { second.sources[0].snapshot.original = first.original; },
+    (first, second, answer) => { answer.bytes++; },
+    first => { first.capturedAt = '2026-02-29T00:00:00.000Z'; },
+    first => { first.contentHash = 'a'.repeat(64); }
+  ]) {
+    const data = JSON.parse(text);
+    const [a, b] = data.chats;
+    const first = a.sources.find(s => s.kind === 'tracked').snapshot;
+    const answer = a.sources.find(s => s.kind === 'run').answer;
+    assert.deepEqual(first.text, answer);
+    change(first, b, answer);
+    assert.throws(() => readJson(JSON.stringify(data)), /Invalid archive/);
+  }
+});
+
+test('attaching a final transcript cannot remove the initial link', async t => {
+  const f = await fixture(t);
+  const source = await f.register('final');
+  const live = await f.capture(source);
+  await changeRun(f, 'final', raw => {
+    raw.location = locationFromConversationUrl('https://chatgpt.com/g/g-p-previous/c/initial');
+  });
+  const earlier = await readPage(await discoverHistory({ stateDir: f.stateDir }));
+  assert.equal(earlier.unverified, 1);
+  const { createRunStore } = await import('../run-store.mjs');
+  const store = createRunStore(f.stateDir);
+  await store.load();
+  await store.attachTranscript('final', {
+    state: 'ready', liveSourceId: source.id, snapshotPath: live.file, snapshotHash: live.ref.hash,
+    contentHash: live.ref.contentHash, providerMessageId: 'message-1'
+  });
+  const later = await readPage(await discoverHistory({ stateDir: f.stateDir }));
+  assert.deepEqual(later.chats, earlier.chats);
+});
+
+test('one Markdown destination cannot contribute a different URL from inside it', () => {
+  const cases = [
+    ['[one](/c/chat?x=(one)(/c/wrong))', ['chat']],
+    ['[one](<https://chatgpt.com/c/chat?read /c/fake now>)', ['chat']],
+    ['[one](<https://example.invalid/with /c/fake in url>)', []],
+    ['[one](#(/c/wrong))', []],
+    ['[one](/share/c(/c/wrong))', []],
+    ['[one](/c/wrong.)', []],
+    ['[one](/c/id\\_z)', ['id_z']],
+    ['[one](/c/id&#95;z)', ['id_z']],
+    ['[see /c/wrong?tags[]=topic plus /c/fake](/c/real)', ['real']],
+    ['**https://chatgpt.com/c/other**', ['other']],
+    ['/c/real?tag=[one](/c/wrong)', ['real']]
+  ];
+  const wrong = [];
+  for (const [sample, expected] of cases) {
+    const { chats } = links({ text: '[control](/c/control) ' + sample });
+    if (chats.map(c => c.id).join(',') !== ['control', ...expected].join(',')) wrong.push(sample);
+  }
+  assert.deepEqual(wrong, []);
+});
+
+test('inline Markdown cannot turn a bare query into another destination', () => {
+  const cases = [
+    ['/c/real?tag=&#32;/c/wrong', ['real']],
+    ['/c/real?tag=&quot;/c/wrong&quot;', ['real']],
+    ['https://other.invalid/?q=&Tab;/c/fake', []],
+    ['https://other.invalid/#`/c/fake`', []],
+    ['/c/real?x=[a](/c/wrong)&y=[b](/c/second)', ['real']],
+    ['**/c/real?tag=[one](/c/wrong)**', ['real']],
+    ['"/c/real?tag=x"[next](/c/good)', ['real', 'good']],
+    ['(/c/left),(/c/right)', ['left', 'right']],
+    ['(/c/real): follow-up', ['real']]
+  ];
+  const failed = cases.filter(([sample, expected]) => {
+    const result = links({ text: '[control](/c/control) ' + sample });
+    return result.chats.map(c => c.id).join(',') !== ['control', ...expected].join(',');
+  });
+  assert.deepEqual(failed, []);
+});
+
+test('URL boundaries preserve code and adjacent links while excluding hidden text', () => {
+  const cases = [
+    ['https://other.invalid/a(b)?x=(/c/wrong)', []],
+    ['https://other.invalid/a(b)?x=[one](/c/wrong)', []],
+    ["https://other.invalid/?ref='/c/wrong'", []],
+    ['[one](/c/a?x=1),(/c/b)', ['a', 'b']],
+    ['[one](https://example.invalid/?x=1),(/c/b)', ['b']],
+    ['https://other.invalid/path)(/c/wrong)', []],
+    ['/c/real?x=[a](/c/wrong "title /c/fake")', ['real']],
+    ['/c/real?tag=[a\n/c/fake](/c/wrong)', ['real']],
+    ['<!-- /c/wrong -->', []],
+    ['<i title="/c/ignored">https://chatgpt.com/c/b</i>', ['b']],
+    ['`https://chatgpt.com/c/id-_x_`', ['id-_x_']],
+    ['``/c/a /c/b``', ['a', 'b']],
+    ['(/c/a?ref=x),(/c/b)', ['a', 'b']],
+    ['(/c/a#x),(/c/b)', ['a', 'b']],
+    ['(/c/a?next=(/c/wrong)),(/c/b)', ['a', 'b']]
+  ];
+  const failures = [];
+  for (const prefix of ['', '[first](/c/control) ']) {
+    const failed = cases.filter(([sample, expected]) => {
+      const rows = links({ text: prefix + sample, uris: '/c/control' }).chats;
+      return rows.map(c => c.id).join(',') !== ['control', ...expected].join(',');
+    });
+    failures.push(...failed.map(([sample]) => prefix + sample));
+  }
+  assert.deepEqual(failures, []);
+});
+
+test('unscoped shortcuts identify only unclaimed chats and never authorize an export', async t => {
+  const f = await fixture(t);
+  const u = id => 'https://chatgpt.com/c/' + id;
+  const shortcut = id => ({ location: locationFromConversationUrl(u(id)), conversationUrl: u(id) });
+  await f.store.forget((await f.register('forgotten')).id);
+  await f.store.setEnabled((await f.register('disabled')).id, false);
+  await f.register('elsewhere', 'work');
+  await importZip(f, [record('other-import')], { profileScopeId: 'work' });
+  await saveRun(f, 'work-run', { thread: 'other-run', scope: 'work' });
+  await saveRun(f, 'prior', { thread: 'retained', archived: true });
+  await saveRun(f, 'archived', { thread: 'hidden', archived: true });
+  const items = {
+    'private sentinel': { location: locationFromConversationUrl('https://chatgpt.com/g/g-p-notes/c/found?drop=yes') },
+    another: shortcut('found'),
+    other: { conversationUrl: u('link-only') },
+    retained: shortcut('retained'),
+    archivedElsewhere: { ...shortcut('hidden-label'), profileScopeId: 'work' },
+    foreign: { ...shortcut('wrong-provider'), vendorId: 'gemini' },
+    shared: { conversationUrl: 'https://chatgpt.com/share/shared' },
+    conflict: { ...shortcut('conflicting'), conversationUrl: u('different') },
+    dot: { ...shortcut('dot'), recipient: { kind: 'dot' } },
+    invalid: { location: { kind: 'home' }, conversationUrl: u('stale') }
+  };
+  for (const id of ['forgotten', 'disabled', 'elsewhere', 'other-import', 'other-run']) items[id] = shortcut(id);
+  await fs.writeFile(path.join(f.stateDir, 'projects.json'), JSON.stringify(items), { mode: 0o644 });
+  const data = await readPage((await discover(f)).result);
+  assert.deepEqual(data.chats.map(c => c.id).sort(), ['found', 'link-only', 'retained']);
+  assert.equal(data.unverified, 3);
+  assert.ok(data.chats.every(c => c.scopeInferred && c.unverified && !c.snapshot && !c.title));
+  assert.deepEqual(data.chats.find(c => c.id === 'found').projectIds, ['g-p-notes']);
+  const other = await readPage((await discover(f, '--profile-scope-id', 'work')).result);
+  assert.deepEqual(other.chats.map(c => c.id).sort(), ['elsewhere', 'other-import', 'other-run']);
+  assert.equal((await exportHistory({ stateDir: f.stateDir })).knownChats, 0);
+});
+
+test('shortcut changes before publication block a stale reader', async t => {
+  const f = await fixture(t);
+  const file = path.join(f.stateDir, 'projects.json');
+  const save = () => fs.writeFile(file, JSON.stringify({ item: { conversationUrl: 'https://chatgpt.com/c/candidate' } }));
+  await save();
+  const open = fs.open;
+  let reads = 0;
+  t.mock.method(fs, 'open', async (name, ...args) => {
+    if (name === file && ++reads === 2) await fs.writeFile(file, '{}');
+    return open(name, ...args);
+  });
+  const result = await discoverHistory({ stateDir: f.stateDir });
+  assert.equal(result.reason, 'source_changed');
+  assert.deepEqual(await fs.readdir(path.join(f.stateDir, 'history-readers')), []);
+  await save();
+  assert.equal((await discoverHistory({ stateDir: f.stateDir })).unverified, 1);
+});
+
+test('a linked shortcut file cannot introduce a chat', async t => {
+  const f = await fixture(t);
+  const source = path.join(f.stateDir, 'elsewhere.json');
+  await fs.writeFile(source, JSON.stringify({ item: { conversationUrl: 'https://chatgpt.com/c/candidate' } }));
+  await fs.symlink(source, path.join(f.stateDir, 'projects.json'));
+  assert.equal((await discover(f)).result.status, 'failed');
+  assert.equal((await exportHistory({ stateDir: f.stateDir })).status, 'empty');
+});
+
+test('visible links after block markup in a text list are still discoverable', () => {
+  const samples = [
+    '<p title="/c/wrong"> https://chatgpt.com/c/a </p>',
+    '<hr>\nhttps://chatgpt.com/c/a',
+    '<!-- /c/wrong --> /c/a',
+    '<div>\n[chat](/c/a)\n</div>',
+    '<script> /c/wrong </script>\n/c/a',
+    '<style> /c/wrong </style>\n/c/a'
+  ];
+  const failed = samples.filter(text => {
+    const found = links({ text, uris: '/c/control' }).chats;
+    return found.map(c => c.id).join(',') !== 'control,a';
+  });
+  assert.deepEqual(failed, []);
+});
+
+test('saved tab destinations respect untracked profile evidence', async t => {
+  const f = await fixture(t);
+  const address = id => 'https://chatgpt.com/c/' + id;
+  const shortcuts = { control: { conversationUrl: address('control') } };
+  for (const [id, scope] of [['local', 'profile-main'], ['other', 'work']]) {
+    const conversationUrl = address(id);
+    const identity = identityFromOwnedLocation(scope, locationFromConversationUrl(conversationUrl));
+    await f.store.recordMutationStart(identity, { expectedDocumentUrl: conversationUrl });
+    await f.store.resolveMutationState(identity);
+    shortcuts[id] = { conversationUrl };
+  }
+  await fs.writeFile(path.join(f.stateDir, 'projects.json'), JSON.stringify(shortcuts));
+  const data = await readPage(await discoverHistory({ stateDir: f.stateDir }));
+  assert.deepEqual(data.chats.map(c => c.id).sort(), ['control', 'local']);
+  assert.equal(data.unverified, 2);
+  assert.equal((await exportHistory({ stateDir: f.stateDir })).status, 'empty');
+});
+
+test('comments spanning a blank line cannot contribute chat IDs', () => {
+  const text = '<div><!-- /c/wrong\n\n--> /c/real</div>';
+  assert.deepEqual(links({ text }).chats.map(c => c.id), ['real']);
+});
+
+test('unscoped links respect saved file ownership and untracked sends in other profiles', async t => {
+  const f = await fixture(t);
+  const url = id => 'https://chatgpt.com/c/' + id;
+  const identity = id => identityFromOwnedLocation('work', locationFromConversationUrl(url(id)));
+  const source = { identity: identity('saved-file') };
+  const bytes = Buffer.from('test');
+  await registerFile(f, source, attachment(source, 0, bytes.length), bytes);
+  await f.store.recordMutationStart(identity('sent'), { expectedDocumentUrl: url('sent') });
+  await f.store.resolveMutationState(identity('sent'));
+  for (const id of ['sent', 'control']) {
+    await changeRun(f, id, raw => {
+      raw.kind = 'send';
+      raw.logicalRequest.kind = 'send';
+      delete raw.completionReceipt;
+    });
+  }
+  await fs.writeFile(path.join(f.stateDir, 'projects.json'), JSON.stringify({ saved: { conversationUrl: url('saved-file') } }));
+  const page = await readPage(await discoverHistory({ stateDir: f.stateDir }));
+  assert.deepEqual(page.chats.map(c => c.id), ['control']);
+});
+
+test('a comment opener in literal code cannot hide later chat links', () => {
+  const cases = [
+    ['[Why /c/wrong and `<!--`?](https://chatgpt.com/c/real)\n\nhttps://chatgpt.com/c/other', ['real', 'other']],
+    ['Use `<!--` to comment out a link.\n\n[good](/c/good)', ['good']],
+    ['Use `<!--`.\n\n[good](/c/good)\n\nEnd with `-->`.', ['good']],
+    ['```\n<!--\n```\n/c/visible', ['visible']],
+    ['<div><!-- /c/wrong\n\n/c/hidden\n\n--> /c/real</div>', ['real']],
+    ['<!-- /c/ignored\n\n /c/hidden -->\n/c/visible', ['visible']]
+  ];
+  const failed = cases.filter(([text, expected]) => {
+    const ids = links({ text, uris: '/c/control' }).chats.slice(1).map(c => c.id);
+    return ids.join(',') !== expected.join(',');
+  });
+  assert.deepEqual(failed, []);
+});
+
+test('reference definitions and indentation inside HTML comments cannot change other links', () => {
+  const cases = [
+    ['[Meeting][notes]\n\n<div><!-- archived\n\n[notes]: /c/old\n\n--></div>\n\n[notes]: /c/current', ['current']],
+    ['[first](/c/first) <!--\n\n[id]: /c/hidden\n\n-->\n\n[second][id]\n\n[id]: /c/real', ['first', 'real']],
+    ['First <!--\n\n    -->\n\n/c/good', ['good']],
+    ['<div><!-- /c/hidden\n\n    -->\nhttps://chatgpt.com/c/good</div>', ['good']],
+    ['<div><!-- <script>\n\n/c/hidden\n\n--> /c/real</div>', ['real']],
+    ['[first](/c/first) <!--\n\n    -->\n\n[good](/c/good)', ['first', 'good']]
+  ];
+  const failed = cases.filter(([text, expected]) => {
+    const ids = links({ text, uris: '/c/control' }).chats.slice(1).map(c => c.id);
+    return ids.join(',') !== expected.join(',');
+  });
+  assert.deepEqual(failed, []);
+});
+
+test('literal openers and leading spaces cannot turn a link label into an address', () => {
+  const cases = [
+    ['[Why /c/wrong <!-- syntax](/c/real)', ['real']],
+    ['~~~html\n<!--\n~~~\n\n[good](/c/good)', ['good']],
+    ['    <!--\n\nhttps://chatgpt.com/c/good', ['good']],
+    ['  <!-- done --> [title /c/wrong and notes](/c/real)', ['real']],
+    ['  <!-- done --> [title /c/wrong and notes][link]\n\n[link]: /c/real', ['real']],
+    ['~~~html\n<!--\n~~~\n\n[good](/c/good)\n\n<!-- /c/hidden -->', ['good']],
+    ['    <!--\n\n[visible](/c/good)\n\n<!-- /c/hidden -->', ['good']],
+    ['[first](/c/good)\n\n<!-- /c/hidden', ['good']]
+  ];
+  const failed = cases.filter(([text, expected]) => {
+    const ids = links({ text, uris: '/c/control' }).chats.slice(1).map(c => c.id);
+    return ids.join(',') !== expected.join(',');
+  });
+  assert.deepEqual(failed, []);
+});
+
+test('an HTML comment beside a wrapped label cannot supply a destination', () => {
+  const cases = [
+    ['<!-- a --> [title /c/wrong and\nnotes](/c/real)', ['real']],
+    ['<!-- a --> [title /c/wrong and\nnotes][ref]\n\n[ref]: /c/real', ['real']],
+    ['<p title="<!-- syntax"> /c/real </p>\n<!-- /c/hidden -->', ['real']],
+    ['<div title="<!--"> /c/real </div>\n\n<!-- /c/hidden -->', ['real']],
+    ['[good](/c/real)\n\n<div><!-- /c/hidden', ['real']],
+    ['/c/one<!-- removed -->/c/two', ['one', 'two']]
+  ];
+  const failed = cases.filter(([text, expected]) => {
+    const ids = links({ text, uris: '/c/control' }).chats.slice(1).map(c => c.id);
+    return ids.join(',') !== expected.join(',');
+  });
+  assert.deepEqual(failed, []);
+});
+
+test('a standalone comment keeps the next reference definition separate', () => {
+  const label = '[Notes https://chatgpt.com/c/wrong about meetings][meeting]';
+  const ref = '[meeting]: https://chatgpt.com/c/real';
+  const examples = [
+    [label, '', '<!-- references -->', ref],
+    ['  <!-- references -->  ', ref, '', label],
+    ['- ' + label, '', '<!-- first --> <!-- second -->', ref]
+  ];
+  const failed = [];
+  for (const lines of examples) {
+    for (const newline of ['\n', '\r\n']) {
+      const text = lines.join(newline);
+      const ids = links({ text }).chats.map(c => c.id);
+      if (ids.join(',') !== 'real') failed.push(text);
+    }
+  }
+  assert.deepEqual(failed, []);
+});
+
+test('a comment after a list marker cannot indent its link into a code block', () => {
+  for (const marker of ['- ', '1. ', '  - ', '> - ']) {
+    const text = marker + '<!-- note -->   [title /c/wrong and notes](/c/real)';
+    assert.deepEqual(links({ text }).chats.map(c => c.id), ['real']);
+  }
+});

@@ -6,6 +6,9 @@ import {
   LIBRARY_LOCAL_ID_PATTERN, formatConversationIdentity, identityFromOwnedLocation, parseProfileScopeId, sameConversationIdentity
 } from './conversation-identity.mjs';
 import { locationFromConversationUrl } from './provider-location.mjs';
+import { chatGptProjectIdFromUrl } from './providers/chatgpt/location.mjs';
+import { normalizePersistedKeyMeta, projectsPath } from './state.mjs';
+import reader from './ui/history-reader.cjs';
 import { artifactsRoot } from './artifact-store.mjs';
 import { createLocalArtifactIndex } from './local-artifact-index.mjs';
 import { assertWithin } from './path-containment.mjs';
@@ -15,7 +18,7 @@ import { createConversationCatalogStore } from './conversation-catalog-store.mjs
 import { archiveRecordIdentity } from './chatgpt-export-reader.mjs';
 import { createPrivateLibraryBlobStore } from './library-blob-store.mjs';
 import { privateFileSystem as disk } from './private-filesystem.mjs';
-import { assertNoForbiddenSecrets } from './privacy-projection.mjs';
+import { assertNoForbiddenSecrets, redactForbiddenSecrets } from './privacy-projection.mjs';
 import { renderTranscript } from './transcript-contract.mjs';
 import { canIssueSourceId, createTranscriptStore } from './transcript-store.mjs';
 import {
@@ -100,18 +103,28 @@ function sourceFiles(stateDir, signal) {
   async function recheck() {
     if (changed) rejectChange();
     const selected = [...observations].reverse();
-    for (const [file, { options }] of selected) await compareContents(file, options);
+    // Rechecks stream the contents. Keep the filesystem workers busy without
+    // buffering several whole runs or opening the entire library at once.
+    async function each(check) {
+      let next = 0;
+      async function worker() {
+        while (!changed && next < selected.length) {
+          signal?.throwIfAborted();
+          await check(selected[next++]);
+        }
+      }
+      const results = await Promise.allSettled(Array.from({ length: 4 }, worker));
+      for (const result of results) if (result.status === 'rejected') throw result.reason;
+    }
+    await each(([file, { options }]) => compareContents(file, options));
 
     // The last digest marks the cutoff. An earlier file may have changed
     // while we hashed a later one. Confirm all revisions across that point.
-    for (const [file, { options, revision }] of selected) {
-      signal?.throwIfAborted();
-      if (revision === undefined) await compareContents(file, options);
-      else {
-        const stat = await disk.statStoredFile(file, { ...options, boundaryPath: stateDir }).catch(rejectChange);
-        if (fileStamp(stat) !== revision) rejectChange();
-      }
-    }
+    await each(async ([file, { options, revision }]) => {
+      if (revision === undefined) return compareContents(file, options);
+      const stat = await disk.statStoredFile(file, { ...options, boundaryPath: stateDir }).catch(rejectChange);
+      if (fileStamp(stat) !== revision) rejectChange();
+    });
     if (runs) {
       const current = await storedRunFiles(stateDir).catch(rejectChange);
       if (JSON.stringify(runs) !== JSON.stringify(current)) rejectChange();
@@ -347,19 +360,25 @@ async function copyFiles(ctx, chat, snapshot) {
   return incomplete;
 }
 
-async function copySnapshot(ctx, chat, read, check) {
+async function checkedSnapshot(identity, read, check) {
   let file;
   try {
     file = await read();
-    if (!sameConversationIdentity(file.snapshot.identity, chat.identity) || !check(file.snapshot)) {
+    if (!sameConversationIdentity(file.snapshot.identity, identity) || !check(file.snapshot)) {
       return { reason: 'invalid' };
     }
     // Canonical JSON can still contain escaped, unpaired UTF-16 surrogates.
     // Inspect decoded values before UTF-8 rendering can replace them.
     decodeJson(file.bytes, { inspect: true });
+    return file;
   } catch (error) {
     return problem(error);
   }
+}
+
+async function copySnapshot(ctx, chat, read, check) {
+  const file = await checkedSnapshot(chat.identity, read, check);
+  if (file.reason) return file;
   const { snapshotHash, contentHash, capturedAt } = file.snapshot;
   const stage = await ctx.getStage();
   const incompleteFiles = await copyFiles(ctx, chat, file.snapshot);
@@ -371,16 +390,21 @@ async function copySnapshot(ctx, chat, read, check) {
   };
 }
 
+function trackedSnapshots(source) {
+  const pinned = [];
+  if (source.historyBaseSnapshot) pinned.push({ ref: source.historyBaseSnapshot });
+  for (const attempt of source.attempts) {
+    if (attempt.outcome?.kind === 'complete') pinned.push({ ref: attempt.outcome.snapshot, attemptId: attempt.id });
+  }
+  return pinned;
+}
+
 async function copyTracked(ctx) {
   for (const [key, source] of ctx.live) {
     if (!source.enabled) continue;
     const chat = { identity: source.identity, sources: [] };
     ctx.chats.set(key, chat);
-    const pinned = [];
-    if (source.historyBaseSnapshot) pinned.push({ ref: source.historyBaseSnapshot });
-    for (const attempt of source.attempts) {
-      if (attempt.outcome?.kind === 'complete') pinned.push({ ref: attempt.outcome.snapshot, attemptId: attempt.id });
-    }
+    const pinned = trackedSnapshots(source);
     if (!source.latestLiveSnapshot) pinned.push({ ref: null });
     const snapshots = new Map();
     for (const [index, { ref, attemptId }] of pinned.entries()) {
@@ -459,37 +483,62 @@ function acceptRunReferences(ctx, key, source, run) {
   return true;
 }
 
-async function copyRuns(ctx) {
-  const unverified = [];
+async function* selectedRuns(ctx, options) {
   for (const file of ctx.runFiles) {
     let run;
     let identity;
     try {
       const raw = decodeJson(await ctx.inputs.read(file, { privateMode: false, maxBytes: Number.MAX_SAFE_INTEGER }));
-      run = savedRunEvidence(raw, file);
+      if (options?.discovery && raw?.vendorId === 'chatgpt' && raw.logicalRequest?.profileScopeId != null &&
+          raw.logicalRequest.profileScopeId !== ctx.profileScopeId) {
+        for (const url of [raw.conversationUrl, raw.location?.conversationUrl, raw.logicalRequest.chatUrl,
+          raw.sourceChatUrl, raw.destination?.url, raw.completionReceipt?.conversationUrl]) {
+          if (typeof url !== 'string') continue;
+          try { ctx.elsewhere.add(ownedIdentity(ctx.profileScopeId, url).providerConversationId); } catch {}
+        }
+      }
+      run = savedRunEvidence(raw, file, options);
       if (!run) continue;
       const scope = run.profileScopeId === undefined ? 'profile-main' : parseProfileScopeId(run.profileScopeId, { provider: 'chatgpt' });
       if (scope !== ctx.profileScopeId) continue;
-      if (!run.conversationUrl && run.status !== 'success') continue;
-      identity = ownedIdentity(scope, run.conversationUrl);
+      if (!run.linksOnly) {
+        if (!run.conversationUrl && run.status !== 'success') continue;
+        identity = ownedIdentity(scope, run.conversationUrl);
+      }
     } catch (error) {
       if (error instanceof ExportError) throw error;
       ctx.unreadable++;
       continue;
     }
+    if (run.linksOnly) {
+      yield { run };
+      continue;
+    }
     const key = formatConversationIdentity(identity);
     const source = ctx.live.get(key);
     if (!acceptRunReferences(ctx, key, source, run)) continue;
-    const entry = {
-      kind: 'run', runId: run.id, revision: run.revision, operation: run.kind,
-      scopeInferred: run.profileScopeId === undefined, warnings: run.warnings
-    };
     let matches = false;
     if (run.status === 'success') {
       try {
         matches = sameConversationIdentity(identity, ownedIdentity(ctx.profileScopeId, run.completionReceipt.conversationUrl));
       } catch {}
     }
+    yield { run, identity, key, source, matches };
+  }
+}
+
+function pinContainsAnswer(run, snap) {
+  return snap.origin.kind === 'live-capture' && snap.turns.some(turn =>
+    turn.role === 'assistant' && turn.identity.providerMessageId === run.pin.answerId);
+}
+
+async function copyRuns(ctx) {
+  const unverified = [];
+  for await (const { run, identity, key, source, matches } of selectedRuns(ctx)) {
+    const entry = {
+      kind: 'run', runId: run.id, revision: run.revision, operation: run.kind,
+      scopeInferred: run.profileScopeId === undefined, warnings: run.warnings
+    };
     if (!matches) {
       unverified.push({ key, entry, mismatch: run.status === 'success' });
       continue;
@@ -505,9 +554,7 @@ async function copyRuns(ctx) {
     entry.answer = await copyAnswer(ctx, run);
     if (run.pin) {
       entry.snapshot = source && run.pin.sourceId === source.id && run.pin.answerId
-        ? await copySnapshot(ctx, chat, () => ctx.blobs.readPinnedSnapshot(run.pin),
-          snap => snap.origin.kind === 'live-capture' && snap.turns.some(turn =>
-            turn.role === 'assistant' && turn.identity.providerMessageId === run.pin.answerId))
+        ? await copySnapshot(ctx, chat, () => ctx.blobs.readPinnedSnapshot(run.pin), snap => pinContainsAnswer(run, snap))
         : { reason: 'invalid' };
     }
     chat.sources.push(entry);
@@ -532,6 +579,18 @@ async function copyRawRecord(ctx, row) {
   return (await ctx.getStage()).write('json', bytes);
 }
 
+function excludedUnbound(ctx, identity) {
+  if (identity.provider !== 'chatgpt' || identity.profileScopeId !== ctx.profileScopeId) fail('unavailable');
+  const key = formatConversationIdentity(identity);
+  return ctx.forgotten.has(key) || ctx.live.get(key)?.enabled === false;
+}
+
+function matchesImport(row, value) {
+  return value.origin.kind === 'chatgpt-export' && value.origin.importId === row.importId &&
+    value.origin.rawRecord.hash === row.rawRecord.hash && value.origin.rawRecord.byteLength === row.rawRecord.byteLength &&
+    value.capturedAt === row.observedAt;
+}
+
 async function copyImports(ctx) {
   const { records, imports } = ctx.catalog;
   const hidden = new Set();
@@ -539,13 +598,9 @@ async function copyImports(ctx) {
   for (const row of records) {
     const { importId, recordIndex, identity } = row;
     const locator = { kind: 'import', importId, recordIndex };
-    if (identity) {
-      const key = formatConversationIdentity(identity);
-      if (identity.provider !== 'chatgpt') fail('unavailable');
-      if (ctx.forgotten.has(key) || ctx.live.get(key)?.enabled === false) {
-        hidden.add(importId);
-        continue;
-      }
+    if (identity && excludedUnbound(ctx, identity)) {
+      hidden.add(importId);
+      continue;
     }
     visible.add(importId);
     if (!identity) {
@@ -555,10 +610,7 @@ async function copyImports(ctx) {
     const chat = group(ctx, identity);
     const raw = await copyRawRecord(ctx, row);
     const snapshot = row.importedSnapshot
-      ? await copySnapshot(ctx, chat, () => ctx.blobs.readSnapshotFile(row.importedSnapshot), value =>
-        value.origin.kind === 'chatgpt-export' && value.origin.importId === importId &&
-        value.origin.rawRecord.hash === row.rawRecord.hash && value.origin.rawRecord.byteLength === row.rawRecord.byteLength &&
-        value.capturedAt === row.observedAt)
+      ? await copySnapshot(ctx, chat, () => ctx.blobs.readSnapshotFile(row.importedSnapshot), value => matchesImport(row, value))
       : { reason: row.problem ? 'unsupported' : 'incomplete' };
     chat.sources.push({ ...locator, raw, snapshot, problem: row.problem });
   }
@@ -573,12 +625,40 @@ async function copyImports(ctx) {
   });
 }
 
+// Saved tab destinations have no profile. A shortcut can suggest a missing
+// address, never a title, transcript, or a different scope for a known chat.
+async function readShortcuts(stateDir, profileScopeId, inputs) {
+  const shortcuts = new Map();
+  let data;
+  try {
+    data = decodeJson(await inputs.read(projectsPath(stateDir), { privateMode: false, maxBytes: Number.MAX_SAFE_INTEGER }));
+  } catch (error) {
+    if (error.code === 'ENOENT') return shortcuts;
+    throw error;
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) fail('unavailable');
+  for (const raw of Object.values(data)) {
+    if (!raw || typeof raw !== 'object' || (raw.vendorId != null && raw.vendorId !== 'chatgpt') ||
+        raw.profileScopeId != null || raw.recipient?.kind === 'dot') continue;
+    try {
+      const { conversationUrl } = normalizePersistedKeyMeta(raw);
+      if (!conversationUrl) continue;
+      const identity = ownedIdentity(profileScopeId, conversationUrl);
+      if (raw.conversationUrl != null && !sameConversationIdentity(identity, ownedIdentity(profileScopeId, raw.conversationUrl))) continue;
+      const id = identity.providerConversationId;
+      if (!shortcuts.has(id)) shortcuts.set(id, { identity, urls: new Set() });
+      shortcuts.get(id).urls.add(conversationUrl);
+    } catch { /* A stale or invalid destination supplies no evidence. */ }
+  }
+  return shortcuts;
+}
+
 async function selectSources(stateDir, profileScopeId, inputs) {
   const blobs = createPrivateLibraryBlobStore({
     stateDir, fileSystem: { readPrivateFile: inputs.read }, maxCacheEntries: 0
   });
   const store = createTranscriptStore({ stateDir, blobs });
-  const { sources, deleted, hasState } = await store.readInventory(inputs.readJson);
+  const { sources, deleted, hasState, untrackedKeys } = await store.readInventory(inputs.readJson);
   const catalog = await createConversationCatalogStore({ stateDir, blobs }).readInventory(profileScopeId, inputs.readJson);
   const downloads = await createLocalArtifactIndex({ stateDir }).readInventory(inputs.readJson);
   const selected = id => id.provider === 'chatgpt' && id.profileScopeId === profileScopeId;
@@ -589,13 +669,19 @@ async function selectSources(stateDir, profileScopeId, inputs) {
   for (const [key, source] of live) if (!source.enabled) excluded.add(key);
   const runFiles = await inputs.listRuns();
   return {
-    stateDir, inputs, runFiles, blobs, live, forgotten, boundSources, profileScopeId, catalog, unassigned: [],
-    hasTranscriptState: hasState, downloads, seenAssets: new Set(), copiedFiles: new Map(),
+    stateDir, inputs, runFiles, blobs, live, forgotten, boundSources, profileScopeId, catalog, downloads, unassigned: [],
+    scopedKeys: [...sources, ...deleted].map(s => formatConversationIdentity(s.identity)).concat(untrackedKeys),
+    hasTranscriptState: hasState, seenAssets: new Set(), copiedFiles: new Map(),
     excluded: excluded.size, unreadable: 0, unfinishedImports: 0, chats: new Map()
   };
 }
 
-export async function exportHistory({ stateDir, profileScopeId = 'profile-main', signal } = {}) {
+function inventoryFailure(error) {
+  if (error instanceof ExportError) throw error;
+  fail('unavailable');
+}
+
+async function withHistory({ stateDir, profileScopeId = 'profile-main', signal } = {}, operation) {
   try {
     parseProfileScopeId(profileScopeId, { provider: 'chatgpt' });
     assertNoForbiddenSecrets(profileScopeId);
@@ -603,18 +689,29 @@ export async function exportHistory({ stateDir, profileScopeId = 'profile-main',
   } catch {
     return failure('invalid_input');
   }
-  let stage;
   try {
     signal?.throwIfAborted();
     await directory(stateDir, { privateMode: false });
     const inputs = sourceFiles(stateDir, signal);
-    let ctx;
-    try {
-      ctx = await selectSources(stateDir, profileScopeId, inputs);
-    } catch (error) {
-      if (error instanceof ExportError) throw error;
-      fail('unavailable');
-    }
+    const ctx = await selectSources(stateDir, profileScopeId, inputs).catch(inventoryFailure);
+    return await operation(ctx, signal);
+  } catch (error) {
+    if (signal?.aborted) return failure('cancelled');
+    if (error instanceof ExportError) return failure(error.message);
+    if (error.code === 'ENOENT') return failure('unavailable');
+    if (error.code?.startsWith('private_')) return failure('unsafe_storage');
+    return failure('io');
+  }
+}
+
+export function exportHistory(options) {
+  return withHistory(options, copyHistory);
+}
+
+async function copyHistory(ctx, signal) {
+  const { stateDir, profileScopeId, inputs } = ctx;
+  let stage;
+  try {
     ctx.getStage = async () => stage ??= await stageCopy(stateDir, profileScopeId, signal);
     await copyTracked(ctx);
     await copyImports(ctx);
@@ -626,14 +723,160 @@ export async function exportHistory({ stateDir, profileScopeId = 'profile-main',
     }
     const output = await ctx.getStage();
     return await output.publish(manifest, inputs.recheck);
-  } catch (error) {
-    if (signal?.aborted) return failure('cancelled');
-    if (error instanceof ExportError) return failure(error.message);
-    if (error.code === 'ENOENT') return failure('unavailable');
-    if (error.code?.startsWith('private_')) return failure('unsafe_storage');
-    return failure('io');
   } finally {
     // Cancellation after rename leaves the published copy intact.
     if (stage) await stage.discard().catch(() => {});
   }
+}
+
+export function discoverHistory(options) {
+  return withHistory(options, buildReader);
+}
+
+// A successful run can identify a chat without a transcript when its
+// conversation URL and completion receipt agree.
+async function buildReader(ctx, signal) {
+  const { stateDir, profileScopeId, inputs, catalog, blobs } = ctx;
+  const chats = new Map();
+  // A send or a saved file can record a profile without a tracked source.
+  // Use that evidence only to rule out an inferred assignment.
+  ctx.elsewhere = new Set();
+  function checkScope(key) {
+    const [provider, scope, id] = key.split('/');
+    if (provider === 'chatgpt' && scope !== profileScopeId) ctx.elsewhere.add(id);
+  }
+  for (const key of ctx.scopedKeys) checkScope(key);
+  for (const file of Object.values(ctx.downloads)) checkScope(file.identityKey);
+  const inferredOnly = new Set();
+  function noteProject(chat, url) {
+    const project = url && chatGptProjectIdFromUrl(url);
+    if (project && /^g-p-[A-Za-z0-9_-]+$/.test(project)) chat.projectIds.add(project);
+  }
+  function include(identity, title, url) {
+    const id = identity.providerConversationId;
+    if (!chats.has(id)) chats.set(id, { id, projectIds: new Set(), snapshot: false });
+    const chat = chats.get(id);
+    const safe = reader.label(title);
+    if (safe && redactForbiddenSecrets(safe) === safe) chat.title = safe;
+    noteProject(chat, url);
+    return chat;
+  }
+  const verified = new Set();
+  async function check(chat, identity, read, accepts) {
+    const file = await checkedSnapshot(identity, read, accepts);
+    if (file.reason) chat.unavailable = true;
+    else {
+      chat.snapshot = true;
+      verified.add(chat.id + '/' + file.snapshot.snapshotHash);
+      noteProject(chat, file.snapshot.origin.conversationUrl);
+    }
+  }
+  for (const source of ctx.live.values()) {
+    if (!source.enabled) continue;
+    const title = source.label === 'Auto-tracked conversation' ? source.key : source.label;
+    const chat = include(source.identity, title, source.conversationUrl);
+    for (const { ref } of trackedSnapshots(source)) {
+      if (verified.has(chat.id + '/' + ref.hash)) continue;
+      await check(chat, source.identity, () => blobs.readSnapshotFile(ref), snap => snap.origin.kind === 'live-capture');
+    }
+  }
+  let unassigned = 0;
+  for (const row of catalog.records) {
+    if (!row.identity) { unassigned++; continue; }
+    if (excludedUnbound(ctx, row.identity)) continue;
+    const chat = include(row.identity, row.title);
+    if (!chat.snapshot && row.importedSnapshot) {
+      await check(chat, row.identity, () => blobs.readSnapshotFile(row.importedSnapshot), snap => matchesImport(row, snap));
+    }
+  }
+  for (const { identity, urls } of catalog.routes) {
+    if (excludedUnbound(ctx, identity)) continue;
+    const chat = chats.get(identity.providerConversationId);
+    for (const url of urls) noteProject(chat, url);
+  }
+  for await (const { run, identity, source, matches } of selectedRuns(ctx, { discovery: true })) {
+    if (!run.linksOnly && !matches) {
+      ctx.unreadable++;
+      continue;
+    }
+    // A run can finish in a different chat from the one it started in.
+    // Only the final, matching URL has a receipt.
+    for (const url of run.links) {
+      let candidate;
+      try { candidate = ownedIdentity(profileScopeId, url); } catch { continue; }
+      if (excludedUnbound(ctx, candidate)) continue;
+      const known = chats.has(candidate.providerConversationId);
+      const chat = include(candidate, null, url);
+      if (!known) chat.unverified = true;
+      if (run.profileScopeId === undefined) {
+        chat.scopeInferred = true;
+        if (!known) inferredOnly.add(chat.id);
+      } else inferredOnly.delete(chat.id);
+    }
+    if (run.linksOnly) continue;
+    const chat = include(identity, null, run.conversationUrl);
+    delete chat.unverified;
+    noteProject(chat, run.completionReceipt.conversationUrl);
+    if (run.profileScopeId === undefined) chat.scopeInferred = true;
+    if (source && run.pin?.sourceId === source.id && run.pin.answerId &&
+        (typeof run.pin.snapshotHash !== 'string' || !verified.has(chat.id + '/' + run.pin.snapshotHash))) {
+      await check(chat, identity, () => blobs.readPinnedSnapshot(run.pin), snap => pinContainsAnswer(run, snap));
+    }
+  }
+  if (profileScopeId === 'profile-main') {
+    const elsewhere = id => ctx.elsewhere.has(id) || catalog.assignedElsewhere(id);
+    // Another run can claim the ID after the unscoped link was first seen.
+    for (const id of inferredOnly) if (chats.get(id).unverified && elsewhere(id)) chats.delete(id);
+    const shortcuts = await readShortcuts(stateDir, profileScopeId, inputs).catch(inventoryFailure);
+    for (const [id, { identity, urls }] of shortcuts) {
+      if (chats.has(id) || elsewhere(id) || excludedUnbound(ctx, identity)) continue;
+      const chat = include(identity);
+      chat.unverified = chat.scopeInferred = true;
+      for (const url of urls) noteProject(chat, url);
+    }
+  }
+  const rows = Array.from(chats.values(), chat => ({ ...chat, projectIds: [...chat.projectIds] }));
+  const counts = {
+    knownChats: rows.length, withSnapshot: rows.filter(row => row.snapshot).length,
+    unverified: rows.filter(row => row.unverified).length,
+    unreadable: ctx.unreadable, unassigned, unavailable: rows.filter(row => row.unavailable).length,
+    incompleteImports: catalog.imports.filter(item => item.status !== 'complete').length,
+    accountCoverage: 'unknown'
+  };
+  const data = { profileScopeId, chats: rows, ...counts };
+  assertNoForbiddenSecrets(data);
+  const html = await readerPage(data);
+  const root = path.join(stateDir, 'history-readers');
+  const readerPath = path.join(root, sha256(html) + '.html');
+  await directory(root, { create: true });
+  await inputs.recheck();
+  signal?.throwIfAborted();
+  await disk.publishImmutable(readerPath, html, { boundaryPath: stateDir });
+  const saved = await disk.readPrivateFile(readerPath, { boundaryPath: stateDir, maxBytes: html.length });
+  if (!saved.equals(html)) fail('archive_invalid');
+  return { status: 'ready', ...counts, readerPath };
+}
+
+async function readerPage(data) {
+  const template = await fs.readFile(new URL('./ui/history-reader.html', import.meta.url), 'utf8');
+  const commonmark = new URL('../', import.meta.resolve('commonmark'));
+  const license = await fs.readFile(new URL('LICENSE', commonmark), 'utf8');
+  const parser = await fs.readFile(new URL('dist/commonmark.min.js', commonmark), 'utf8');
+  const client = await fs.readFile(new URL('./ui/history-reader.cjs', import.meta.url), 'utf8');
+  const script = ('/*\n' + license + '\n*/\n' + parser + '\n' + client).replaceAll('\r\n', '\n');
+  if (/<\/?script\b/i.test(script) || license.includes('*/')) fail('unavailable');
+  const digest = createHash('sha256').update(script).digest('base64');
+  const substitutions = new Map([
+    ["script-src 'self'", "script-src 'sha256-" + digest + "'"],
+    ['<script src="../node_modules/commonmark/dist/commonmark.min.js"></script>', ''],
+    ['<script src="./history-reader.cjs"></script>', '<script>' + script + '</script>'],
+    ['<script id="local" type="application/json">null</script>',
+      '<script id="local" type="application/json">' + JSON.stringify(data).replaceAll('<', '\\u003c') + '</script>']
+  ]);
+  let html = template;
+  for (const [marker, replacement] of substitutions) {
+    if (html.split(marker).length !== 2) fail('unavailable');
+    html = html.replace(marker, () => replacement);
+  }
+  return Buffer.from(html);
 }

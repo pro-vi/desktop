@@ -868,6 +868,7 @@ export function createTranscriptStore({
     const raw = await readJson(filePath, maxStateBytes);
     const state = raw === undefined ? emptyState() : parseState(raw);
     const generations = await readJson(generationsPath, maxStateBytes);
+    const untrackedKeys = [];
     const byKey = new Map(state.sources.map(source => [formatConversationIdentity(source.identity), source.id]));
     if (generations !== undefined) {
       const { byIdentity, revokedLifetimes } = parseGenerationsPayload(generations);
@@ -879,6 +880,7 @@ export function createTranscriptStore({
         // A send can leave a generation without tracking. A recorded
         // capture, however, belonged to a tracked source for this identity.
         const captured = entry.freshnessGeneration !== null || entry.lastFreshAt !== null;
+        if (entry.sourceId === null) untrackedKeys.push(key);
         if ((byKey.get(key) ?? null) !== entry.sourceId || revokedLifetimes.includes(entry.sourceLifetimeId) ||
             (captured && entry.sourceId === null && !deletedKeys.has(key))) {
           throw storeError('transcript_store_corrupt_state');
@@ -888,9 +890,10 @@ export function createTranscriptStore({
     const attempts = new Map(state.sources.map(source => [source.id, []]));
     for (const attempt of state.attempts) attempts.get(attempt.sourceId).push(attempt);
     return {
-      hasState: raw !== undefined,
-      sources: state.sources.map(({ id, identity, enabled, latestLiveSnapshot, historyBaseSnapshot }) =>
-        ({ id, identity, enabled, latestLiveSnapshot, historyBaseSnapshot, attempts: attempts.get(id) })),
+      hasState: raw !== undefined, untrackedKeys,
+      sources: state.sources.map(({ id, identity, enabled, latestLiveSnapshot, historyBaseSnapshot, label, key, target }) =>
+        ({ id, identity, enabled, latestLiveSnapshot, historyBaseSnapshot, attempts: attempts.get(id),
+          label, key, conversationUrl: target.location.conversationUrl })),
       deleted: state.deletedSources.map(({ source }) => ({ id: source.id, identity: source.identity }))
     };
   }

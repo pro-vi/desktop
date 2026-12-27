@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Chat inventory — Agentify</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0d12; --paper: #131720; --line: #2a303c; --text: #e9ecf2;
+      --dim: #acb6c9; --blue: #a9cbff; --green: #83dfb4; --amber: #f4c784; --focus: #78adff;
+      font: 15px/1.5 -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    }
+    * { box-sizing: border-box }
+    body, h1, h2, p, ul { margin: 0 }
+    body { background: var(--bg); color: var(--text); overflow-wrap: anywhere }
+    header { border-bottom: 1px solid var(--line) }
+    main, header > div { width: min(1080px, 92%); margin: auto }
+    header > div, .bar, .brand, .actions, .drop, .filters, footer, .feedback {
+      display: flex; gap: 12px; align-items: center; justify-content: space-between;
+    }
+    header > div { min-height: 56px; padding: 10px 0 }
+    .brand { font-weight: 650; letter-spacing: .15px }
+    .logo {
+      display: grid; place-items: center; width: 32px; height: 32px; border-radius: 10px;
+      background: radial-gradient(circle at 30% 30%, #8b5cf6, #2563eb); color: white; font-size: 18px;
+    }
+    .offline { color: var(--green); font-size: 13px; display: flex; gap: 7px; align-items: center }
+    .offline::before { content: ""; width: 7px; height: 7px; background: currentColor; border-radius: 50% }
+    main { padding: 24px 0 80px }
+    .bar, .actions, footer, .feedback { flex-wrap: wrap }
+    .bar { margin-bottom: 16px }
+    .actions { gap: 8px }
+    h1 { font-size: clamp(25px, 3.7vw, 34px); line-height: 1.25; letter-spacing: -.8px }
+    h2 { font-size: 17px; font-weight: 600 }
+    small, .help, footer, #scope, .feedback { font-size: 13px; color: var(--dim) }
+    #scope { margin-top: 4px; max-width: 56ch }
+    button, input, select { color: inherit; font: inherit; font-size: 14px; border-radius: 9px; min-width: 0 }
+    button, select, input { min-height: 40px; padding: 8px 13px; border: 1px solid #3c4657; background: var(--paper) }
+    button, select, summary { cursor: pointer }
+    button { font-weight: 550 }
+    button:enabled:hover, select:hover { border-color: var(--focus) }
+    button:disabled { opacity: .5; cursor: default }
+    button.primary { background: #275ed9; color: white; border-color: #477fee }
+    button.primary:enabled:hover { background: #326ae8 }
+    :focus-visible { outline: 3px solid var(--focus); outline-offset: 3px }
+    .drop {
+      justify-content: flex-start; gap: 18px; padding: 18px; border: 1px dashed #5574a6;
+      background: #111b2c; border-radius: 14px; color: #e0ecff;
+    }
+    .drop.active, .drop:focus-visible { border-color: var(--focus); background: #172f54 }
+    .drop svg { color: var(--blue); flex-shrink: 0 }
+    .drop div { flex: 1 }
+    .drop .help { margin-top: 3px; color: #bfcee4 }
+    .privacy { margin: 10px 2px 0 }
+    .privacy summary, .quiet { color: var(--blue); font-weight: 500 }
+    .privacy summary { width: fit-content }
+    .privacy p { margin-top: 6px; max-width: 80ch }
+    .feedback { justify-content: flex-start; gap: 4px 9px; margin-top: 4px }
+    .feedback:has(#notice:empty):has(button[hidden]) { display: none }
+    .warning { color: var(--amber); font-size: 14px; margin-top: 10px }
+    .feedback .warning { margin-top: 0 }
+    .quiet { border: 0; background: transparent; padding: 4px 6px; min-height: 32px; text-decoration: underline }
+    .metrics {
+      display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); margin: 16px 0 12px;
+      padding: 13px 0; border-block: 1px solid var(--line); gap: 14px;
+    }
+    .metrics div { color: var(--dim); font-size: 13px }
+    .metrics strong { display: block; color: var(--text); font-size: 26px; line-height: 1.25; font-variant-numeric: tabular-nums }
+    .filters { margin: 12px 0; flex-wrap: wrap; gap: 10px }
+    input[type=search] { flex: 1 1 220px }
+    select { max-width: min(100%, 280px); text-overflow: ellipsis }
+    ul { padding: 0; list-style: none; border-block: 1px solid var(--line) }
+    li + li { border-top: 1px solid var(--line) }
+    li:hover { background: #121620 }
+    li summary {
+      list-style: none; display: grid; align-items: center; grid-template-columns: minmax(0, 1.8fr) minmax(0, 1fr) minmax(0, 1fr) 14px;
+      gap: 16px; padding: 14px 8px; font-size: 14px;
+    }
+    summary::-webkit-details-marker { display: none }
+    li summary::after { content: "›"; font-size: 22px; line-height: 1; color: var(--dim); text-align: center }
+    li details[open] summary::after { transform: rotate(90deg) }
+    .name, .project { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+    .name { font-weight: 560; font-size: 15px }
+    .name code { display: block; font: 12px/1.5 ui-monospace, monospace; color: var(--dim); overflow: hidden; text-overflow: ellipsis }
+    .project { color: var(--dim) }
+    .evidence { justify-self: end; text-align: right; color: var(--dim); font-size: 13px }
+    .yes { color: var(--green) }
+    .no { color: var(--amber) }
+    .detail { padding: 0 8px 16px; font-size: 14px; color: var(--dim) }
+    .detail strong { color: var(--text) }
+    .detail input { width: 100%; font: 13px ui-monospace, monospace; margin-top: 8px; color: var(--text) }
+    #noMatch { padding: 26px 0 }
+    footer { margin-top: 16px; gap: 10px }
+    [hidden] { display: none !important }
+    @media (max-width: 680px) {
+      main { padding-top: 14px }
+      button, input, select { min-height: 44px }
+      .bar { gap: 6px; margin-bottom: 12px }
+      .drop { padding: 12px; gap: 8px }
+      .drop .help { display: none }
+      .drop h2 { font-size: 15px }
+      .drop svg { display: none }
+      .metrics { grid-template-columns: 1fr 1fr; gap: 10px 8px; margin: 12px 0; padding: 10px 0 }
+      .metrics strong { font-size: 22px }
+      .filters > * { flex: 1 1 155px; max-width: 100% }
+      select { padding-inline: 8px; font-size: 13px }
+      input[type=search] { flex-basis: 100%; font-size: 16px }
+      li summary { grid-template-columns: minmax(0, 1fr) minmax(80px, 38%) 12px; gap: 3px 9px; padding-inline: 2px }
+      .project { grid-area: 2 / 1; font-size: 13px }
+      .evidence { grid-area: 1 / 2 / 3 }
+      li summary::after { grid-area: 1 / 3 / 3 }
+    }
+  </style>
+</head>
+<body>
+  <header><div>
+    <div class="brand"><span class="logo" aria-hidden="true">A</span>Agentify</div>
+    <span class="offline">Offline</span>
+  </div></header>
+  <main>
+    <div class="bar">
+      <div><h1>Chat inventory</h1><p id="scope"></p></div>
+      <button type="button" id="save" class="primary" hidden>Save list</button>
+    </div>
+    <section id="drop" class="drop" tabindex="0" aria-labelledby="heading" aria-describedby="how">
+      <svg width="36" height="36" viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M18 4v18m-7-7 7 7 7-7M5 22v6a3 3 0 0 0 3 3h20a3 3 0 0 0 3-3v-6"/>
+      </svg>
+      <div>
+        <h2 id="heading">Paste or drop chat links</h2>
+        <p class="help" id="how">Copy a group from the ChatGPT sidebar or a Project. Add more groups in any order.</p>
+      </div>
+      <input id="files" type="file" multiple hidden accept=".html,.htm,.txt,.md,.json">
+      <button type="button" id="choose">Choose files</button>
+    </section>
+    <details class="privacy help">
+      <summary>Supported files and privacy</summary>
+      <p>Add copied sidebar links, HTML bookmarks, text or Markdown lists, saved lists, or conversation JSON from an unpacked ChatGPT export. Choose files up to 64 MiB each. To compare with an archive, add its Agentify manifest.json.</p>
+      <p>Use one account per list. Project links identify a Project, but cannot reveal its other chats. Older and archived chats may be missing.</p>
+      <p>This page opens no chats. Changes stay in this tab until you save a list. Saved JSON contains private titles and links in plaintext. Reopening a list restores links. Add the manifest again to compare.</p>
+    </details>
+    <div class="feedback">
+      <p id="notice" role="status" aria-live="polite"></p>
+      <button type="button" id="undo" class="quiet" hidden>Undo last import</button>
+    </div>
+    <p id="issues" class="warning" hidden></p>
+    <noscript>Enable JavaScript to read local links.</noscript>
+    <section id="results" aria-label="Discovered chats" hidden>
+      <div class="metrics">
+        <div><strong id="total"></strong>Chats found</div>
+        <div><strong id="projectCount"></strong>Projects identified</div>
+        <div><strong id="covered"></strong><span id="coveredLabel"></span></div>
+        <div><strong id="missing"></strong><span id="missingLabel"></span></div>
+      </div>
+      <p class="help" id="limits"></p>
+      <div class="filters">
+        <input type="search" id="search" aria-label="Search chats" placeholder="Search by title, chat ID or Project" autocomplete="off" spellcheck="false">
+        <select id="project" aria-label="Filter by Project"></select>
+        <select id="filter" aria-label="Filter by transcript status"></select>
+      </div>
+      <p id="noMatch" hidden></p>
+      <ul id="chats" aria-label="Chats"></ul>
+      <footer>
+        <span id="range" role="status"></span>
+        <div class="actions">
+          <button id="previous" type="button">Previous</button>
+          <button id="next" type="button">Next</button>
+        </div>
+      </footer>
+    </section>
+  </main>
+  <script id="local" type="application/json">null</script>
+  <script src="../node_modules/commonmark/dist/commonmark.min.js"></script>
+  <script src="./history-reader.cjs"></script>
+</body>
+</html>

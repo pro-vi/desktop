@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 
 import { atomicWriteFile } from './fs-utils.mjs';
 import { LIBRARY_LOCAL_ID_PATTERN, PROFILE_SCOPE_ID_PATTERN } from './conversation-identity.mjs';
-import { destinationFromUrl } from './provider-location.mjs';
+import { conversationUrlForLocation, destinationFromUrl } from './provider-location.mjs';
 import { assertNoForbiddenSecrets, detectForbiddenSecret } from './privacy-projection.mjs';
 import {
   TRANSCRIPT_SEARCH_PREVIEW_CHARS, endOffset, findTextOccurrence, matchFields, passageStart, textMatchExcerpt, transcriptSearchPattern
@@ -304,19 +304,44 @@ export async function storedRunFiles(stateDir) {
   return names.filter(name => name.endsWith('.json')).sort().map(name => path.join(dir, name));
 }
 
-// Project only the authored request and its proof. Packed retry material,
-// preview text and diagnostic fields never leave the run reader.
-export function savedRunEvidence(raw, file) {
+// Discovery needs addresses even when a run cannot supply any text.
+// Only the archive receives authored content and its completion proof.
+export function savedRunEvidence(raw, file, { discovery = false } = {}) {
   const run = parseStoredRun(raw);
   if (run.recipient?.kind === 'dot' || run.archivedAt || run.vendorId !== 'chatgpt' ||
-      !['query', 'research'].includes(run.kind)) return null;
+      (!['query', 'research'].includes(run.kind) && !(discovery && run.kind === 'send'))) return null;
+  const linksOnly = discovery && (run.status !== 'success' || run.kind === 'send');
   // Normalization tolerates absent fields and stringifies inputs for the
   // ordinary run list. A copy needs explicit provenance in the saved record.
   if (raw.id !== run.id || !LIBRARY_LOCAL_ID_PATTERN.test(run.id) || path.basename(file) !== run.id + '.json' ||
-      raw.kind !== run.kind || raw.vendorId !== run.vendorId || raw.revision !== run.revision ||
+      raw.kind !== run.kind || raw.vendorId !== run.vendorId ||
+      (raw.revision !== run.revision && !(linksOnly && !Object.hasOwn(raw, 'revision'))) ||
       !Number.isSafeInteger(run.revision) || (raw.archivedAt != null && !run.archivedAt) ||
       (raw.conversationUrl != null && raw.conversationUrl !== run.conversationUrl) ||
       (raw.logicalRequest != null && !run.logicalRequest)) throw new Error('invalid_run_record');
+  const transcript = run.outputManifest?.transcript;
+  const pin = transcript?.state === 'ready' ? transcript : null;
+  const profileScopeId = run.logicalRequest?.profileScopeId;
+  const liveSourceId = run.logicalRequest?.liveSourceId;
+  function recordedLinks() {
+    // An unverified run cannot establish its source lifetime. A completed
+    // run's binding is checked against the final chat before using any links.
+    if (linksOnly && (liveSourceId != null || pin)) return [];
+    const urls = [
+      conversationUrlForLocation(run.location), run.destination?.url,
+      raw.sourceChatUrl, run.logicalRequest?.chatUrl
+    ];
+    if (linksOnly) urls.unshift(run.conversationUrl);
+    return [...new Set(urls.filter(url => typeof url === 'string' && url))];
+  }
+  if (linksOnly) {
+    // Some older runs have no revision or receipt. A failed send can also
+    // clear its final URL while retaining the intended destination. Neither
+    // case proves that a message was sent.
+    if (!isTerminalRunStatus(run.status) || raw.completionReceipt != null ||
+        (run.completionVerification && run.completionVerification.reason !== 'missing_completion_receipt')) return null;
+    return { profileScopeId, linksOnly, links: recordedLinks() };
+  }
   if (run.status === 'success') {
     const receipt = raw.completionReceipt;
     if (raw.status !== run.status || receipt.kind !== run.completionReceipt.kind ||
@@ -329,21 +354,22 @@ export function savedRunEvidence(raw, file) {
     if (typeof value !== 'string') return { reason: 'invalid' };
     return canQuoteRequest(run, value) ? value : { reason: 'withheld' };
   }
-  const transcript = run.outputManifest?.transcript;
-  const pin = transcript?.state === 'ready' ? transcript : null;
-  return {
-    id: run.id, revision: run.revision, kind: run.kind, status: run.status,
-    profileScopeId: run.logicalRequest?.profileScopeId,
-    liveSourceId: run.logicalRequest?.liveSourceId,
-    conversationUrl: run.conversationUrl, completionReceipt: run.completionReceipt,
-    request: authoredPart(run.logicalRequest?.prompt),
-    promptPrefix: run.kind === 'query' ? authoredPart(run.logicalRequest?.promptPrefix) : null,
-    warnings: answerWarnings(run),
+  const binding = {
+    profileScopeId, liveSourceId, status: run.status, conversationUrl: run.conversationUrl,
     pin: pin ? {
       sourceId: pin.liveSourceId, snapshotHash: pin.snapshotHash,
       contentHash: pin.contentHash, answerId: publishedAnswerId(run),
       hasSnapshotPath: typeof pin.snapshotPath === 'string' && path.isAbsolute(pin.snapshotPath)
     } : null
+  };
+  if (discovery) return {
+    ...binding, links: recordedLinks(), completionReceipt: { conversationUrl: run.completionReceipt.conversationUrl }
+  };
+  return {
+    ...binding, id: run.id, revision: run.revision, kind: run.kind, completionReceipt: run.completionReceipt,
+    request: authoredPart(run.logicalRequest?.prompt),
+    promptPrefix: run.kind === 'query' ? authoredPart(run.logicalRequest?.promptPrefix) : null,
+    warnings: answerWarnings(run)
   };
 }
 

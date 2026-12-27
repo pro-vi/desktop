@@ -740,7 +740,7 @@ export function createConversationCatalogStore({
   // record in its current scope, including those without a usable branch.
   async function readInventory(profileScopeId, readJson) {
     const raw = await readJson(filePath, maxStateBytes);
-    if (raw === undefined) return { imports: [], records: [] };
+    if (raw === undefined) return { imports: [], records: [], routes: [], assignedElsewhere: () => false };
     const state = parseState(raw);
     if (capacityProjectionByteLength(state) > maxStateBytes) throw storeError('catalog_store_corrupt_state');
     const counts = countRecordsByImport(state.records);
@@ -751,11 +751,23 @@ export function createConversationCatalogStore({
       }));
     const ids = new Set(imports.map(item => item.importId));
     const records = state.records.filter(row => ids.has(row.importId)).map(row => ({
-      importId: row.importId, recordIndex: row.recordIndex, identity: row.identity,
+      importId: row.importId, recordIndex: row.recordIndex, identity: row.identity, title: row.title,
       rawRecord: row.rawRecord, importedSnapshot: row.importedSnapshot, observedAt: row.observedAt,
       problem: row.problem?.reason ?? null
     }));
-    return { imports, records };
+    // Route observations can outlive a scope reassignment. Only return
+    // routes still backed by a committed row in the requested profile.
+    const assigned = new Set(records.filter(r => r.identity).map(r => formatConversationIdentity(r.identity)));
+    const routes = state.routeHistories.filter(h => assigned.has(formatConversationIdentity(h.identity)))
+      .map(({ identity, observations }) => ({
+        identity, urls: observations.map(o => o.canonicalUrl ?? o.previousUrl).filter(Boolean)
+      }));
+    // Check a proposed address without returning records from other profiles.
+    const elsewhere = new Set();
+    for (const { identity } of state.records) {
+      if (identity && identity.profileScopeId !== profileScopeId) elsewhere.add(identity.providerConversationId);
+    }
+    return { imports, records, routes, assignedElsewhere: id => elsewhere.has(id) };
   }
 
   async function loadOnce() {
