@@ -971,6 +971,8 @@ test('transcript query service hits tail cache by bare providerMessageId, expose
   const rawLocalIndex = createLocalArtifactIndex({ stateDir });
   const tailCache = createTailCaptureCache();
 
+  const pendingObserved = Promise.withResolvers();
+  let persistedAt;
   let getGenerationStateCalls = 0;
   let callsAtTailCaptureStart = null;
   let lookupManyCalls = 0;
@@ -982,7 +984,14 @@ test('transcript query service hits tail cache by bare providerMessageId, expose
     ...rawStore,
     async getGenerationState(identityOrSourceId) {
       getGenerationStateCalls += 1;
-      return await rawStore.getGenerationState(identityOrSourceId);
+      const state = await rawStore.getGenerationState(identityOrSourceId);
+      if (state.mutationState === 'pending_send') pendingObserved.resolve();
+      return state;
+    },
+    async resolveMutationState(...args) {
+      const state = await rawStore.resolveMutationState(...args);
+      persistedAt = performance.now();
+      return state;
     }
   };
   const localArtifactIndex = {
@@ -1114,13 +1123,12 @@ test('transcript query service hits tail cache by bare providerMessageId, expose
   await service.onMutationStart(snapIdentity, { expectedDocumentUrl: snapUrl });
   getGenerationStateCalls = 0;
   callsAtTailCaptureStart = null;
-  const startedAt = Date.now();
   const pendingQuery = service.query({ chatUrl: snapUrl, tail: 1, pendingWaitMs: 5_000 });
-  setTimeout(() => {
-    service.onMutationResolved(snapIdentity, 'idle').catch(() => {});
-  }, 60);
+  await pendingObserved.promise;
+  await service.onMutationResolved(snapIdentity, 'idle');
   const afterWake = await pendingQuery;
-  const elapsedMs = Date.now() - startedAt;
+  // Notification follows the durable generation write, which can itself take a second.
+  const elapsedMs = performance.now() - persistedAt;
   assert.ok(elapsedMs < 1_000, `expected prompt wake after mutation resolve, took ${elapsedMs}ms`);
   assert.equal(callsAtTailCaptureStart, 2);
   assert.equal(afterWake.turns.length, 1);
