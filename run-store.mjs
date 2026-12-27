@@ -323,6 +323,8 @@ export function savedRunEvidence(raw, file, { discovery = false } = {}) {
   const pin = transcript?.state === 'ready' ? transcript : null;
   const profileScopeId = run.logicalRequest?.profileScopeId;
   const liveSourceId = run.logicalRequest?.liveSourceId;
+  // Normalization supplies the current time when the original date is missing.
+  const startedAt = raw.startedAt === run.startedAt ? run.startedAt : null;
   function recordedLinks() {
     // An unverified run cannot establish its source lifetime. A completed
     // run's binding is checked against the final chat before using any links.
@@ -340,7 +342,7 @@ export function savedRunEvidence(raw, file, { discovery = false } = {}) {
     // case proves that a message was sent.
     if (!isTerminalRunStatus(run.status) || raw.completionReceipt != null ||
         (run.completionVerification && run.completionVerification.reason !== 'missing_completion_receipt')) return null;
-    return { profileScopeId, linksOnly, links: recordedLinks() };
+    return { profileScopeId, linksOnly, links: recordedLinks(), startedAt };
   }
   if (run.status === 'success') {
     const receipt = raw.completionReceipt;
@@ -363,7 +365,7 @@ export function savedRunEvidence(raw, file, { discovery = false } = {}) {
     } : null
   };
   if (discovery) return {
-    ...binding, links: recordedLinks(), completionReceipt: { conversationUrl: run.completionReceipt.conversationUrl }
+    ...binding, links: recordedLinks(), startedAt, completionReceipt: { conversationUrl: run.completionReceipt.conversationUrl }
   };
   return {
     ...binding, id: run.id, revision: run.revision, kind: run.kind, completionReceipt: run.completionReceipt,
@@ -516,6 +518,7 @@ function mergeResearchMeta(current, patchData) {
 
 export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) {
   const records = new Map();
+  const missingStarts = new Set();
   let unreadableCount = 0;
   let lastSelection = null;
   const answerPages = new Map();
@@ -549,7 +552,10 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
     });
     if (!next.id) throw new Error('missing_run_id');
     assertRunLifecycle(next, { requireCompletionReceipt: true });
-    await writeFile(runRecordPath(stateDir, next.id), `${JSON.stringify(next, null, 2)}\n`);
+    // Loading an undated run gives it a working clock for lifecycle math.
+    // Attaching a transcript later must not persist that as its start.
+    const saved = missingStarts.has(next.id) ? { ...next, startedAt: null } : next;
+    await writeFile(runRecordPath(stateDir, next.id), `${JSON.stringify(saved, null, 2)}\n`);
     remember(next);
     for (const listener of listeners) listener(safeClone(next));
     return safeClone(next);
@@ -557,6 +563,7 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
 
   async function load() {
     records.clear();
+    missingStarts.clear();
     lastSelection = null;
     answerPages.clear();
     unreadableCount = 0;
@@ -571,7 +578,10 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
       if (!name.endsWith('.json')) continue;
       try {
         const raw = JSON.parse(await fs.readFile(path.join(runsDir(stateDir), name), 'utf8'));
-        remember(parseStoredRun(raw));
+        const run = parseStoredRun(raw);
+        if (raw.startedAt !== run.startedAt) missingStarts.add(run.id);
+        else missingStarts.delete(run.id);
+        remember(run);
       } catch {
         unreadableCount++;
       }

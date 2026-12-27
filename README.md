@@ -791,17 +791,26 @@ It checks for other profile assignments, disabled chats and forgotten chats firs
 an independent tab shortcut intact. Shortcuts never supply titles, text or export entries.
 Each local profile can include more than one account.
 
+The reader puts the oldest dated chats first within each group. Filter by month or search for a day
+such as `2025-04-01`. The date is the earliest UTC day among the available run starts, tracking
+registrations and supplied browser visits. A chat can be older. Undated entries come last.
+
 - Paste or drag groups of links from the same account. The last group appears first.
   If a copy contains only titles, try dragging the selected links.
 - Choose UTF-8 HTML bookmarks, text or Markdown URL lists, or `conversations.json` and numbered parts like
   `conversations-001.json` from an unpacked export. The page accepts files up to 64 MiB each. A record with
   a clear ID can identify a chat even when it has no messages. Use the separate
   [ZIP import](#import-and-direct-route-verification) for transcripts.
+- To find older links, choose a JSON file with one top-level `Browser History` array. Each visit
+  needs an absolute HTTPS `url`. An optional numeric `time_usec` gives microseconds since the Unix epoch.
+  The reader keeps only conversation IDs, Project IDs and visit days. It accepts `chatgpt.com` links
+  and older `chat.openai.com/c/…` addresses. Browser history can span accounts. A visit alone cannot
+  establish ownership or access. Use **No local match** to see IDs missing from the selected profile.
 - Add an archive's `manifest.json` to compare all known IDs with its entries. The latest manifest sets
   the comparison. **Archive gaps** includes entries without a transcript and chats absent from the manifest.
   The page does not open archive members.
 - **Save list** downloads every row as JSON, including rows hidden by filters. Adding a saved list later restores
-  chat IDs, Project links and eligible titles. Recheck local transcripts and add the manifest again to compare.
+  chat IDs, Project links, dates and eligible titles. Recheck local transcripts and add the manifest again to compare.
 
 For a blank list, open [the reader](ui/history-reader.html) from a checkout with dependencies installed.
 The page never visits the links. Only links and records you supply can extend the local list.
@@ -810,7 +819,7 @@ both and never assigns chats by title or proximity to a Project heading. Sidebar
 archived chats. Account coverage stays unknown.
 
 The generated page under `history-readers` in the state directory and any downloaded lists are private plaintext.
-They contain titles or local labels and identifiers. Keep them private. Forgetting a chat leaves earlier copies intact.
+They contain dates, identifiers and titles or local labels. Keep them private. Forgetting a chat leaves earlier copies intact.
 
 ### Export saved ChatGPT history offline
 

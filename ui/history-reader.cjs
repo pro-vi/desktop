@@ -22,7 +22,8 @@ function label(text) {
 // chat address must never supply a second identity or a downloadable URL.
 function address(value) {
   if (typeof value !== 'string' || /[\s\\]/.test(value)) return null;
-  const route = value.split(/[?#]/, 1)[0].replace(/^(?:https:\/\/)?chatgpt\.com(?::443)?(?=\/)/i, '');
+  const route = value.split(/[?#]/, 1)[0]
+    .replace(/^(?:https:\/\/)?(?:chatgpt\.com(?::443)?(?=\/)|chat\.openai\.com(?::443)?(?=\/c\/))/i, '');
   const match = /^(?:\/g\/(g-p-[^/]+))?\/(?:c\/([A-Za-z0-9_-]+)|project)\/?$/.exec(route);
   if (!match) return null;
   const [, segment, id] = match;
@@ -36,7 +37,7 @@ function* plainLinks(text, spans = []) {
   // Process the first address in full. Its label or query can overlap
   // another token, even a Markdown link with a multi-line label.
   spans.sort((a, b) => a.start - b.start);
-  const pattern = /(?<=^|[\s(<>"'])([*_]*)(https?:\/\/|chatgpt\.com\/|\/(?:g|c)\/)/gi;
+  const pattern = /(?<=^|[\s(<>"'])([*_]*)(https?:\/\/|chatgpt\.com\/|chat\.openai\.com\/|\/(?:g|c)\/)/gi;
   let index = 0, cursor = 0;
   for (;;) {
     const match = pattern.exec(text);
@@ -310,6 +311,39 @@ function archive(data) {
   return { profileScopeId: data.profileScopeId, listed, chats: Array.from(listed.keys(), id => ({ id })) };
 }
 
+// Keep only the calendar day. An undated record must not sort as the oldest.
+function recordDate(ms) {
+  if (!Number.isSafeInteger(ms) || ms < 0) return;
+  const date = new Date(ms);
+  if (date.getUTCFullYear() <= 9999) return date.toISOString().slice(0, 10);
+}
+
+function browserHistory(visits) {
+  const byId = new Map();
+  try {
+    for (const visit of visits) {
+      // Unlike a sidebar selection, history can contain links from any site.
+      if (typeof visit?.url !== 'string' || !/^https:\/\//i.test(visit.url)) continue;
+      const link = address(visit.url);
+      if (!link?.id) continue;
+      if (!byId.has(link.id)) byId.set(link.id, { id: link.id, projects: new Set() });
+      const chat = byId.get(link.id);
+      if (link.project) chat.projects.add(link.project);
+      const time = visit.time_usec;
+      if (Number.isSafeInteger(time) && time > 0) {
+        const date = recordDate(Math.floor(time / 1000));
+        if (date && (!chat.recordDate || date < chat.recordDate)) chat.recordDate = date;
+      }
+    }
+  } finally {
+    // RegExp.input can retain the last visited URL even after Undo.
+    /^$/.test('');
+  }
+  if (!byId.size) throw Error('No ChatGPT conversation links found in this history.');
+  const chats = Array.from(byId.values(), ({ id, projects, recordDate }) => ({ id, projectIds: [...projects], recordDate }));
+  return structuredClone({ chats });
+}
+
 function readJson(text, filename) {
   let data;
   // Count object members before and after parsing, including escaped key
@@ -328,6 +362,10 @@ function readJson(text, filename) {
   }
   catch { throw Error('Cannot read this JSON. Choose an intact file.'); }
   if (keys) throw Error('Cannot use JSON with duplicate fields.');
+  if (data && Object.hasOwn(data, 'Browser History')) {
+    if (Object.keys(data).length !== 1 || !Array.isArray(data['Browser History'])) throw Error('Invalid browser history.');
+    return browserHistory(data['Browser History']);
+  }
   if (Array.isArray(data)) {
     if (!/^conversations(?:-\d{3,})?\.json$/i.test(filename)) throw Error('Choose a conversation file from an unpacked export.');
     const chats = [];
@@ -347,7 +385,9 @@ function readJson(text, filename) {
   if ((data.profileScopeId !== null && !validScope(data.profileScopeId)) ||
       !Array.isArray(data.chats) || !Array.isArray(data.projects) ||
       data.projects.some(p => !validProject(p?.id)) ||
-      data.chats.some(c => !validChat(c?.id) || !Array.isArray(c.projectIds) || !c.projectIds.every(validProject))) {
+      data.chats.some(c => !validChat(c?.id) || !Array.isArray(c.projectIds) || !c.projectIds.every(validProject) ||
+        (c.recordDate !== undefined && (typeof c.recordDate !== 'string' ||
+          recordDate(Date.parse(c.recordDate)) !== c.recordDate)))) {
     throw Error('Invalid chat list. Choose an intact copy.');
   }
   // A saved list carries links across sessions. It cannot attest that files
@@ -355,7 +395,7 @@ function readJson(text, filename) {
   return {
     profileScopeId: data.profileScopeId,
     projects: data.projects.map(p => ({ id: p.id, title: label(p.title) })),
-    chats: data.chats.map(c => ({ id: c.id, title: label(c.title), projectIds: c.projectIds }))
+    chats: data.chats.map(c => ({ id: c.id, title: label(c.title), projectIds: c.projectIds, recordDate: c.recordDate }))
   };
 }
 
@@ -373,7 +413,7 @@ function combine(local, batches) {
   // Show the last group first even with thousands of existing rows. A
   // comparison should not move the links the user is checking off screen.
   const additions = batches.filter(batch => !batch.listed);
-  for (const batch of [...additions, local, ...batches.filter(batch => batch.listed)]) {
+  for (const [group, batch] of [...additions, local, ...batches.filter(batch => batch.listed)].entries()) {
     if (!batch) continue;
     profileScopeId = checkedScope(profileScopeId, batch);
     if (batch.listed) listed ||= batch.listed;
@@ -384,23 +424,30 @@ function combine(local, batches) {
       const { id } = row;
       let chat = chats.get(id);
       if (!chat) {
-        chat = { id, title: '', projects: new Set(), local: null, supplied: false };
+        chat = { id, group, title: '', projects: new Set(), local: null, supplied: false };
         chats.set(id, chat);
       }
       if (batch === local) chat.local = row;
       else if (!batch.listed) chat.supplied = true;
       if (row.title && !chat.title) chat.title = row.title;
+      if (row.recordDate && (!chat.recordDate || row.recordDate < chat.recordDate)) chat.recordDate = row.recordDate;
       for (const project of row.projectIds || []) {
         chat.projects.add(project);
         if (!projects.has(project)) projects.set(project, project);
       }
     }
   }
-  const entries = Array.from(chats.values(), chat => {
+  const ordered = [...chats.values()].sort((a, b) => {
+    if (a.group !== b.group) return a.group - b.group;
+    if (a.recordDate === b.recordDate) return 0;
+    if (!a.recordDate || !b.recordDate) return a.recordDate ? -1 : 1;
+    return a.recordDate < b.recordDate ? -1 : 1;
+  });
+  const entries = ordered.map(chat => {
     const projectIds = [...chat.projects];
     const prefix = projectIds.length === 1 ? '/g/' + projectIds[0] : '';
     return {
-      id: chat.id, title: chat.title, projectIds, chatUrl: ORIGIN + prefix + '/c/' + chat.id,
+      id: chat.id, title: chat.title, projectIds, chatUrl: ORIGIN + prefix + '/c/' + chat.id, recordDate: chat.recordDate,
       supplied: chat.supplied, local: !local ? null : !chat.local ? 'absent'
         : chat.local.snapshot ? 'snapshot' : chat.local.unavailable ? 'unavailable' : chat.local.unverified ? 'unverified' : 'record',
       scopeInferred: !!chat.local?.scopeInferred,
@@ -467,6 +514,11 @@ function installReader() {
     const name = add(summary, 'span', chat.title || chat.id, 'name');
     name.dir = 'auto';
     if (chat.title && titleCounts.get(visibleTitle(chat.title)) > 1) add(name, 'code', chat.id).dir = 'ltr';
+    if (chat.recordDate) {
+      const time = add(name, 'time', chat.recordDate);
+      time.dir = 'ltr';
+      time.title = 'Earliest record (UTC)';
+    }
     add(summary, 'span', chat.projectIds.length > 1 ? 'Conflicting Projects' : project || 'Project unknown', 'project');
     const showLocal = !chat.archive || ['local', 'noLocal', 'unverified', 'new'].includes(get('filter').value);
     const level = showLocal ? chat.local : chat.archive;
@@ -503,7 +555,9 @@ function installReader() {
     const query = get('search').value.trim().toLowerCase();
     const project = get('project').value;
     const state = get('filter').value;
+    const month = get('month').value;
     visible = list.chats.filter(chat => {
+      if (month && month !== (chat.recordDate?.slice(0, 7) || 'undated')) return false;
       if (project === 'unknown' ? chat.projectIds.length : project && !chat.projectIds.includes(project)) return false;
       if (state === 'missing' && chat.archive === 'snapshot') return false;
       if (state === 'notListed' && chat.archive !== 'absent') return false;
@@ -512,7 +566,7 @@ function installReader() {
       if (state === 'noLocal' && chat.local === 'snapshot') return false;
       if (state === 'unverified' && chat.local !== 'unverified') return false;
       if (state === 'new' && chat.local !== 'absent') return false;
-      return !query || chat.title.toLowerCase().includes(query) || chat.chatUrl.toLowerCase().includes(query) ||
+      return !query || chat.recordDate?.includes(query) || chat.title.toLowerCase().includes(query) || chat.chatUrl.toLowerCase().includes(query) ||
         chat.projectIds.some(id => names.get(id).toLowerCase().includes(query) || id.toLowerCase().includes(query));
     });
     page(0);
@@ -554,6 +608,14 @@ function installReader() {
     get('limits').textContent = list.compared
       ? 'Comparing the latest manifest. Archive files have not been checked. Account coverage is unknown.'
       : 'Account coverage is unknown. Older and archived chats may be missing.';
+    const months = new Set(list.chats.map(chat => chat.recordDate?.slice(0, 7)));
+    const undated = months.delete(undefined);
+    const dates = [['', 'All months'], ...[...months].sort().map(month => [month, month])];
+    if (months.size) {
+      if (undated) dates.push(['undated', 'Undated']);
+      get('limits').textContent += ' Each group starts with its earliest records (UTC). Chats may be older.';
+    }
+    options('month', dates);
     const issues = [];
     if (local?.unverified) issues.push(count(local.unverified, 'unverified local link'));
     if (local?.unavailable) issues.push(count(local.unavailable, 'chat') + ' with unavailable snapshots');
@@ -651,7 +713,7 @@ function installReader() {
     setTimeout(() => URL.revokeObjectURL(url), 60_000);
     notify('Download requested for the whole list. Keep the JSON file private.');
   };
-  get('search').oninput = get('filter').onchange = get('project').onchange = filter;
+  get('search').oninput = get('filter').onchange = get('project').onchange = get('month').onchange = filter;
   function move(offset) {
     page(offset);
     get('chats').querySelector('summary')?.focus();
@@ -661,5 +723,5 @@ function installReader() {
   render();
 }
 
-if (typeof module !== 'undefined') module.exports = { label, address, links, readJson, readFile, combine };
+if (typeof module !== 'undefined') module.exports = { label, address, links, readJson, readFile, combine, recordDate };
 else window.addEventListener('DOMContentLoaded', installReader);

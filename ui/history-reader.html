@@ -83,7 +83,7 @@
     li details[open] summary::after { transform: rotate(90deg) }
     .name, .project { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
     .name { font-weight: 560; font-size: 15px }
-    .name code { display: block; font: 12px/1.5 ui-monospace, monospace; color: var(--dim); overflow: hidden; text-overflow: ellipsis }
+    .name code, .name time { display: block; font: 12px/1.5 ui-monospace, monospace; color: var(--dim); overflow: hidden; text-overflow: ellipsis }
     .project { color: var(--dim) }
     .evidence { justify-self: end; text-align: right; color: var(--dim); font-size: 13px }
     .yes { color: var(--green) }
@@ -137,7 +137,9 @@
     </section>
     <details class="privacy help">
       <summary>Supported files and privacy</summary>
-      <p>Add copied sidebar links, HTML bookmarks, text or Markdown lists, saved lists, or conversation JSON from an unpacked ChatGPT export. Choose files up to 64 MiB each. To compare with an archive, add its Agentify manifest.json.</p>
+      <p>Add copied sidebar links, HTML bookmarks, text or Markdown lists, saved lists, browser history JSON, or conversation JSON from an unpacked ChatGPT export. Choose files up to 64 MiB each. To compare with an archive, add its Agentify manifest.json.</p>
+      <p>History files need a “Browser History” array of visits with a url. Only ChatGPT conversation links and visit dates are kept. A browser can have visits from several accounts.</p>
+      <p>Dates show the earliest saved run, tracking record or supplied visit in UTC. You can search by day using YYYY-MM-DD.</p>
       <p>Use one account per list. Project links identify a Project, but cannot reveal its other chats. Older and archived chats may be missing.</p>
       <p>This page opens no chats. Changes stay in this tab until you save a list. Saved JSON contains private titles and links in plaintext. Reopening a list restores links. Add the manifest again to compare.</p>
     </details>
@@ -156,7 +158,8 @@
       </div>
       <p class="help" id="limits"></p>
       <div class="filters">
-        <input type="search" id="search" aria-label="Search chats" placeholder="Search by title, chat ID or Project" autocomplete="off" spellcheck="false">
+        <input type="search" id="search" aria-label="Search chats" placeholder="Title, ID, Project or date" autocomplete="off" spellcheck="false">
+        <select id="month" aria-label="Filter by earliest record month in UTC"></select>
         <select id="project" aria-label="Filter by Project"></select>
         <select id="filter" aria-label="Filter by transcript status"></select>
       </div>

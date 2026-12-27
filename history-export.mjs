@@ -747,18 +747,23 @@ async function buildReader(ctx, signal) {
   }
   for (const key of ctx.scopedKeys) checkScope(key);
   for (const file of Object.values(ctx.downloads)) checkScope(file.identityKey);
-  const inferredOnly = new Set();
+  const inferredLinks = new Map();
   function noteProject(chat, url) {
     const project = url && chatGptProjectIdFromUrl(url);
     if (project && /^g-p-[A-Za-z0-9_-]+$/.test(project)) chat.projectIds.add(project);
   }
-  function include(identity, title, url) {
-    const id = identity.providerConversationId;
-    if (!chats.has(id)) chats.set(id, { id, projectIds: new Set(), snapshot: false });
-    const chat = chats.get(id);
+  function addLink(rows, id, url, date) {
+    if (!rows.has(id)) rows.set(id, { id, projectIds: new Set(), snapshot: false, unverified: true });
+    const chat = rows.get(id);
+    if (date && (!chat.recordDate || date < chat.recordDate)) chat.recordDate = date;
+    noteProject(chat, url);
+    return chat;
+  }
+  function include(identity, title, url, date) {
+    const chat = addLink(chats, identity.providerConversationId, url, date);
+    delete chat.unverified;
     const safe = reader.label(title);
     if (safe && redactForbiddenSecrets(safe) === safe) chat.title = safe;
-    noteProject(chat, url);
     return chat;
   }
   const verified = new Set();
@@ -774,7 +779,7 @@ async function buildReader(ctx, signal) {
   for (const source of ctx.live.values()) {
     if (!source.enabled) continue;
     const title = source.label === 'Auto-tracked conversation' ? source.key : source.label;
-    const chat = include(source.identity, title, source.conversationUrl);
+    const chat = include(source.identity, title, source.conversationUrl, reader.recordDate(Date.parse(source.createdAt)));
     for (const { ref } of trackedSnapshots(source)) {
       if (verified.has(chat.id + '/' + ref.hash)) continue;
       await check(chat, source.identity, () => blobs.readSnapshotFile(ref), snap => snap.origin.kind === 'live-capture');
@@ -801,21 +806,15 @@ async function buildReader(ctx, signal) {
     }
     // A run can finish in a different chat from the one it started in.
     // Only the final, matching URL has a receipt.
+    const date = reader.recordDate(run.startedAt);
     for (const url of run.links) {
       let candidate;
       try { candidate = ownedIdentity(profileScopeId, url); } catch { continue; }
       if (excludedUnbound(ctx, candidate)) continue;
-      const known = chats.has(candidate.providerConversationId);
-      const chat = include(candidate, null, url);
-      if (!known) chat.unverified = true;
-      if (run.profileScopeId === undefined) {
-        chat.scopeInferred = true;
-        if (!known) inferredOnly.add(chat.id);
-      } else inferredOnly.delete(chat.id);
+      addLink(run.profileScopeId === undefined ? inferredLinks : chats, candidate.providerConversationId, url, date);
     }
     if (run.linksOnly) continue;
-    const chat = include(identity, null, run.conversationUrl);
-    delete chat.unverified;
+    const chat = include(identity, null, run.conversationUrl, date);
     noteProject(chat, run.completionReceipt.conversationUrl);
     if (run.profileScopeId === undefined) chat.scopeInferred = true;
     if (source && run.pin?.sourceId === source.id && run.pin.answerId &&
@@ -825,13 +824,19 @@ async function buildReader(ctx, signal) {
   }
   if (profileScopeId === 'profile-main') {
     const elsewhere = id => ctx.elsewhere.has(id) || catalog.assignedElsewhere(id);
-    // Another run can claim the ID after the unscoped link was first seen.
-    for (const id of inferredOnly) if (chats.get(id).unverified && elsewhere(id)) chats.delete(id);
+    // A later run can claim the ID for another profile. Its date and
+    // Projects must also stay out of an independently known local row.
+    for (const [id, link] of inferredLinks) {
+      if (elsewhere(id)) continue;
+      const chat = addLink(chats, id, null, link.recordDate);
+      chat.scopeInferred = true;
+      for (const project of link.projectIds) chat.projectIds.add(project);
+    }
     const shortcuts = await readShortcuts(stateDir, profileScopeId, inputs).catch(inventoryFailure);
     for (const [id, { identity, urls }] of shortcuts) {
       if (chats.has(id) || elsewhere(id) || excludedUnbound(ctx, identity)) continue;
-      const chat = include(identity);
-      chat.unverified = chat.scopeInferred = true;
+      const chat = addLink(chats, id);
+      chat.scopeInferred = true;
       for (const url of urls) noteProject(chat, url);
     }
   }

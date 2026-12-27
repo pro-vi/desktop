@@ -342,6 +342,190 @@ async function changeRun(f, id, update) {
   await fs.writeFile(file, JSON.stringify(raw));
 }
 
+test('oldest eligible run or tracking date orders local chats without confirming old links', async t => {
+  const f = await fixture(t);
+  const source = await f.register('tracked');
+  const when = iso => Date.parse(iso + 'T23:59:59.999Z');
+  await changeRun(f, 'later', raw => { raw.startedAt = when('2025-05-01'); });
+  await changeRun(f, 'early', raw => {
+    delete raw.completionReceipt;
+    delete raw.revision;
+    raw.startedAt = when('2024-02-29');
+    raw.sourceChatUrl = 'https://chatgpt.com/c/also-early';
+  });
+  await changeRun(f, 'repeat', raw => {
+    delete raw.completionReceipt;
+    raw.logicalRequest.profileScopeId = 'profile-main';
+    raw.conversationUrl = 'https://chatgpt.com/c/later';
+    raw.startedAt = when('2024-03-01');
+  });
+  for (const [id, field] of [['hidden', 'archive'], ['foreign', 'profile'], ['contradiction', 'mismatch']]) {
+    await changeRun(f, id, raw => {
+      raw.startedAt = when('2022-01-01');
+      raw.conversationUrl = 'https://chatgpt.com/c/later';
+      if (field !== 'mismatch') raw.completionReceipt.conversationUrl = raw.conversationUrl;
+      if (field === 'archive') raw.archivedAt = raw.finishedAt;
+      if (field === 'profile') raw.logicalRequest.profileScopeId = 'work';
+    });
+  }
+  const local = await readPage((await discover(f)).result);
+  const rows = combine(local, []).chats;
+  assert.deepEqual(rows.map(c => [c.id, c.recordDate]), [
+    ['early', '2024-02-29'], ['also-early', '2024-02-29'], ['later', '2024-03-01'],
+    ['tracked', source.createdAt.slice(0, 10)]
+  ]);
+  assert.equal(rows[0].local, 'unverified');
+  assert.equal(rows[2].local, 'record');
+  assert.doesNotMatch(JSON.stringify(local), /23:59:59|2022-01-01/);
+});
+
+test('an earlier unscoped link cannot change an independent local record claimed by another profile', async t => {
+  const f = await fixture(t);
+  const registered = await f.register('local');
+  for (const [run, thread, scope] of [
+    ['a-foreign', 'early', 'work'], ['b-claim', 'early', 'profile-main'],
+    ['b-record', 'late', 'profile-main'], ['z-foreign', 'late', 'work'],
+    ['z-claim', 'local', 'work']
+  ]) {
+    await changeRun(f, run, raw => {
+      raw.logicalRequest.profileScopeId = scope;
+      raw.startedAt = Date.UTC(2025, 0, 1);
+      raw.conversationUrl = raw.completionReceipt.conversationUrl = 'https://chatgpt.com/c/' + thread;
+    });
+  }
+  for (const id of ['early', 'late', 'local', 'control']) {
+    await changeRun(f, 'm-' + id, raw => {
+      delete raw.completionReceipt;
+      raw.conversationUrl = 'https://chatgpt.com/g/g-p-unscoped/c/' + id;
+      raw.startedAt = Date.UTC(2023, 4, 4);
+    });
+  }
+  const local = await readPage(await discoverHistory({ stateDir: f.stateDir }));
+  const byId = new Map(local.chats.map(chat => [chat.id, chat]));
+  assert.equal(byId.size, 4);
+  assert.deepEqual(byId.get('control').projectIds, ['g-p-unscoped']);
+  assert.equal(byId.get('control').recordDate, '2023-05-04');
+  for (const id of ['early', 'late', 'local']) {
+    const chat = byId.get(id);
+    assert.equal(chat.recordDate, id === 'local' ? registered.createdAt.slice(0, 10) : '2025-01-01');
+    assert.deepEqual(chat.projectIds, []);
+    assert.equal(chat.scopeInferred, undefined);
+    assert.equal(chat.unverified, undefined);
+  }
+});
+
+test('an update to an old run cannot turn its load time into a saved start date', async t => {
+  const f = await fixture(t);
+  await changeRun(f, 'absent', raw => { delete raw.startedAt; });
+  await changeRun(f, 'string', raw => { raw.startedAt = '1000'; });
+  await changeRun(f, 'real', raw => { raw.startedAt = Date.UTC(2024, 8, 20); });
+  const earlier = await readPage(await discoverHistory({ stateDir: f.stateDir }));
+  const { createRunStore } = await import('../run-store.mjs');
+  const store = createRunStore(f.stateDir);
+  for (const state of ['pending', 'failed']) {
+    await store.load();
+    for (const id of ['absent', 'string', 'real']) await store.attachTranscript(id, { state });
+    const later = await readPage(await discoverHistory({ stateDir: f.stateDir }));
+    assert.equal(later.chats.length, 3);
+    assert.deepEqual(later.chats, earlier.chats);
+  }
+});
+
+test('a tracking clock outside the supported date range cannot spoil a saved list', async t => {
+  const base = await fixture(t);
+  const f = historyFixture(base.stateDir, { clock: () => '1969-12-31T23:59:59.999Z' });
+  await f.register('skewed');
+  const local = await readPage(await discoverHistory({ stateDir: f.stateDir }));
+  const list = combine(local, []);
+  assert.equal(list.chats[0].id, 'skewed');
+  assert.equal(list.chats[0].recordDate, undefined);
+  assert.equal(readJson(JSON.stringify(list)).chats.length, 1);
+});
+
+test('missing and invalid run dates stay undated instead of using the scan time', async t => {
+  const f = await fixture(t);
+  for (const [id, time] of [['missing', undefined], ['out-of-range', 9e15], ['invalid', '1000']]) {
+    await changeRun(f, id, raw => { raw.startedAt = time; });
+  }
+  await changeRun(f, 'recent', raw => { raw.startedAt = Date.UTC(2025, 3, 7); });
+  const page = await readPage((await discover(f)).result);
+  assert.equal(page.chats.length, 4);
+  const rows = combine(page, []).chats;
+  assert.equal(rows[0].id, 'recent');
+  assert.equal(rows[0].recordDate, '2025-04-07');
+  assert.ok(rows.slice(1).every(row => !row.recordDate));
+});
+
+test('a supplied browser history finds older visits without keeping browsing data or claiming local access', async () => {
+  const body = { 'Browser History': [
+    { url: 'https://chatgpt.com/g/g-p-work/c/moved?discard=true', title: 'do not keep', time_usec: Date.UTC(2025, 5, 1) * 1000 },
+    { url: 'https://chat.openai.com/c/moved#private', time_usec: Date.UTC(2023, 6, 4) * 1000 },
+    { url: 'https://chatgpt.com/c/newer', time_usec: Date.UTC(2024, 11, 15) * 1000 },
+    { url: 'https://chatgpt.com/c/undated', time_usec: 'not a date' },
+    { url: '/c/unrelated' }, { url: 'http://chatgpt.com/c/insecure' },
+    { url: 'https://other.invalid/?next=https://chatgpt.com/c/redirected' },
+    { url: 'https://chat.openai.com.invalid/c/lookalike' },
+    { url: 'https://chat.openai.com@other.invalid/c/misleading' },
+    { url: 'https://chatgpt.com/share/public' }, { url: 'https://chatgpt.com/g/g-p-unused/project' },
+    { url: 'https://chatgpt.com/c/local-chatgpt%3Atemporary' }, { title: 'https://chatgpt.com/c/label' }, null
+  ] };
+  const batch = await readFile(new File([JSON.stringify(body)], 'BrowserHistory.json'));
+  const local = { profileScopeId: 'home', chats: [
+    { id: 'moved', title: 'From local data', recordDate: '2025-01-01', unverified: true },
+    { id: 'oldest-local', recordDate: '2022-01-01', snapshot: true }
+  ] };
+  const combined = combine(local, [batch]);
+  assert.deepEqual(combined.chats.map(c => [c.id, c.recordDate ?? null, c.local]), [
+    ['moved', '2023-07-04', 'unverified'], ['newer', '2024-12-15', 'absent'],
+    ['undated', null, 'absent'], ['oldest-local', '2022-01-01', 'snapshot']
+  ]);
+  assert.equal(combined.chats[0].title, 'From local data');
+  assert.equal(combined.chats[0].chatUrl, 'https://chatgpt.com/g/g-p-work/c/moved');
+  assert.doesNotMatch(JSON.stringify([batch, combined]), /time_usec|private|do not keep|discard|unused|openai\.com|other\.invalid/);
+  const restored = combine(null, [readJson(JSON.stringify(combined))]);
+  assert.equal(restored.chats.find(c => c.id === 'moved').recordDate, '2023-07-04');
+  assert.ok(restored.chats.every(c => !c.local));
+  assert.throws(() => readJson('{"Browser History":[{"url":"https://chatgpt.com/c/a","url":"https://chatgpt.com/c/b"}]}'), /duplicate/);
+  assert.throws(() => readJson('{"Browser History":[{"url":"https://other.invalid/c/test"}]}'), /No ChatGPT/);
+  assert.throws(() => readJson(JSON.stringify({ ...combined, 'Browser History': body['Browser History'] })), /Invalid/);
+  combined.chats[0].recordDate = '2025-02-29';
+  assert.throws(() => readJson(JSON.stringify(combined)), /Invalid/);
+});
+
+test('repeated visits occupy one undo row with all Projects and the earliest valid day', () => {
+  const visits = Array.from({ length: 1000 }, (_, i) => ({
+    url: 'https://chatgpt.com/g/g-p-' + i % 3 + '/c/revisited?visit=' + i,
+    time_usec: i ? Date.UTC(i === 999 ? 2024 : 2025, 0, 1) * 1000 : null
+  }));
+  const batch = readJson(JSON.stringify({ 'Browser History': visits }));
+  assert.equal(batch.chats.length, 1);
+  assert.equal(batch.chats[0].recordDate, '2024-01-01');
+  assert.deepEqual(batch.chats[0].projectIds, ['g-p-0', 'g-p-1', 'g-p-2']);
+  assert.deepEqual(combine(null, [batch]).chats[0].chatUrl, 'https://chatgpt.com/c/revisited');
+});
+
+test('irrelevant visits leave no URL in the last regular expression match', () => {
+  const unrelated = { url: 'https://other.invalid/page?drop=private' };
+  const chat = { url: 'https://chatgpt.com/c/first' };
+  for (const visits of [[chat, unrelated], [unrelated]]) {
+    let accepted = true;
+    try { readJson(JSON.stringify({ 'Browser History': visits })); }
+    catch { accepted = false; }
+    assert.equal(accepted, visits.length === 2);
+    assert.equal(RegExp.input.includes('drop=private'), false);
+  }
+});
+
+test('historical conversation addresses in copied bookmarks resolve to local list links only', () => {
+  const input = links({ text: 'https://chat.openai.com/c/past?next=/c/wrong https://chatgpt.com/c/past#again' });
+  const rows = combine(null, [input]).chats;
+  assert.deepEqual(rows.map(c => c.chatUrl), ['https://chatgpt.com/c/past']);
+  assert.equal(rows[0].local, null);
+  assert.equal(address('https://chat.openai.com/share/old'), null);
+  assert.equal(address('https://chat.openai.com/g/g-p-test/c/old'), null);
+  assert.equal(address('https://chat.openai.com/c/past')?.id, 'past');
+});
+
 test('past links without receipts identify possible chats without changing the archive', async t => {
   const f = await fixture(t);
   const before = await f.register('tracked');
