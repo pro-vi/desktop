@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import child, { spawn, spawnSync } from 'node:child_process';
 import dns from 'node:dns';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import files from 'node:fs/promises';
 import http from 'node:http';
@@ -138,10 +139,7 @@ export async function offlineCli(stateDir, {
       cli.stdin.end('continue');
     });
   } else cli.stdin.end(input);
-  const { code, signal } = await new Promise((resolve, reject) => {
-    cli.on('error', reject);
-    cli.on('close', (code, signal) => resolve({ code, signal }));
-  });
+  const [code, signal] = await once(cli, 'close');
   if (error) throw error;
   if (beforeRecheck) assert.ok(changed, 'launcher never reached the pre-publication check');
   const [stdout, stderr, probe, followed] = streams;
@@ -153,7 +151,8 @@ export async function offlineCli(stateDir, {
   else if (!expectLaunch) assert.equal(stderr, '');
   assert.equal(signal, interrupt ? 'SIGKILL' : null);
   const run = { stdout, code, peakKiB, elapsedMs: Math.round(performance.now() - start) };
-  if (interrupt || args.includes('--help') || expectLaunch || input) return run;
+  const help = args.length === 2 && args[0] === 'export-history' && ['--help', '-h'].includes(args[1]);
+  if (interrupt || help || expectLaunch || input) return run;
   assert.equal(stdout.split('\n').length, 2);
   assert.doesNotMatch(stdout, /sentinel|never export|private title|private last turn|private repeated name/i);
   return { ...run, result: JSON.parse(stdout) };
@@ -213,7 +212,7 @@ async function seed(stateDir, { chats, turns, mixed }) {
     });
     if (mixed && i === 0) await registerFile(f, source, rawTurns[0].attachments[0], asset);
     originals.set(id, {
-      file, sha256: digest(await files.readFile(file)),
+      sha256: digest(await files.readFile(file)),
       turns: rawTurns.map(row => [row.role, row.providerMessageId, row.text])
     });
   }
@@ -382,10 +381,7 @@ async function baseline(stateDir, standIn, expected) {
   });
   const streams = ['', '', ''];
   worker.stdio.slice(1).forEach((stream, i) => stream.setEncoding('utf8').on('data', s => { streams[i] += s; }));
-  const code = await new Promise((resolve, reject) => {
-    worker.once('error', reject);
-    worker.once('close', resolve);
-  });
+  const [code] = await once(worker, 'close');
   const elapsedMs = Math.round(performance.now() - start);
   const [stdout, stderr, probe] = streams;
   assert.equal(code, 0, stderr.slice(0, 900));

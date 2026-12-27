@@ -6,7 +6,6 @@ import { formatConversationIdentity, identityFromOwnedLocation, parseProfileScop
 import { locationFromConversationUrl } from './provider-location.mjs';
 import { artifactsRoot } from './artifact-store.mjs';
 import { createLocalArtifactIndex } from './local-artifact-index.mjs';
-import { parseTurnFileDescriptor } from './conversation-artifact-contract.mjs';
 import { assertWithin } from './path-containment.mjs';
 import { savedRunEvidence, storedRunFiles } from './run-store.mjs';
 import { verifiedAnswer } from './http/saved-runs.mjs';
@@ -50,23 +49,26 @@ function sourceFiles(stateDir, signal) {
   async function observe(file, options, consume) {
     signal?.throwIfAborted();
     const old = observations.get(file);
-    let stamp;
+    let revision;
+    let fingerprint;
     let result;
     let error;
     try {
       result = await disk.withStoredFile(file, { ...options, boundaryPath: stateDir }, async (handle, stat) => {
         const { digest, value } = await consume(handle, stat);
-        stamp = fileStamp(stat) + '/' + digest;
+        revision = fileStamp(stat);
+        fingerprint = digest;
         return value;
       });
     } catch (cause) {
       if (cause instanceof ExportError) throw cause;
       if (cause.code === 'private_file_changed') rejectChange();
-      stamp = 'error/' + cause.code;
+      revision = undefined;
+      fingerprint = 'error/' + cause.code;
       error = cause;
     }
-    if (old && old.stamp !== stamp) rejectChange();
-    observations.set(file, { stamp, options });
+    if (old && (old.revision !== revision || old.fingerprint !== fingerprint)) rejectChange();
+    if (!old) observations.set(file, { revision, fingerprint, options });
     if (error) throw error;
     return result;
   }
@@ -83,16 +85,27 @@ function sourceFiles(stateDir, signal) {
       if (error.code !== 'ENOENT') throw error;
     }
   };
+  async function compareContents(file, options) {
+    try {
+      await observe(file, options, async handle => ({ digest: await hashFile(handle, signal) }));
+    } catch (error) {
+      if (error instanceof ExportError) throw error;
+      // observe already compared the original error with this one.
+    }
+  }
   async function recheck() {
     if (changed) rejectChange();
-    // The selection indexes come first in the original read, last here.
-    for (const [file, { options }] of [...observations].reverse()) {
+    const selected = [...observations].reverse();
+    for (const [file, { options }] of selected) await compareContents(file, options);
+
+    // The last digest marks the cutoff. An earlier file may have changed
+    // while we hashed a later one. Confirm all revisions across that point.
+    for (const [file, { options, revision }] of selected) {
       signal?.throwIfAborted();
-      try {
-        await observe(file, options, async handle => ({ digest: await hashFile(handle, signal) }));
-      } catch (error) {
-        if (error instanceof ExportError) throw error;
-        // observe already compared the original error with this one.
+      if (revision === undefined) await compareContents(file, options);
+      else {
+        const stat = await disk.statStoredFile(file, { ...options, boundaryPath: stateDir }).catch(rejectChange);
+        if (fileStamp(stat) !== revision) rejectChange();
       }
     }
     if (runs) {
@@ -131,17 +144,22 @@ async function directory(directoryPath, { create = false, privateMode = true } =
   return stat;
 }
 
+async function treeNames(root, files, count) {
+  const entries = await fs.readdir(root);
+  if (entries.length !== 2 || !entries.includes('manifest.json') || !entries.includes('members')) fail('archive_invalid');
+  const names = await fs.readdir(files);
+  if (names.length !== count) fail('archive_invalid');
+  return names;
+}
+
 async function checkTree(root, stateDir, manifest, signal) {
   await directory(root);
   const files = path.join(root, 'members');
   await directory(files);
-  const entries = await fs.readdir(root);
-  if (entries.length !== 2 || !entries.includes('manifest.json') || !entries.includes('members')) fail('archive_invalid');
+  const names = await treeNames(root, files, manifest.members.size);
   const manifestPath = path.join(root, 'manifest.json');
   const bytes = await disk.readPrivateFile(manifestPath, { boundaryPath: stateDir, maxBytes: manifest.bytes.length });
   if (!bytes.equals(manifest.bytes)) fail('archive_invalid');
-  const names = await fs.readdir(files);
-  if (names.length !== manifest.members.size) fail('archive_invalid');
   for (const name of names) {
     signal?.throwIfAborted();
     const member = manifest.members.get('members/' + name);
@@ -160,6 +178,7 @@ async function stageCopy(stateDir, profileScopeId, signal) {
   const root = await directory(stateDir, { privateMode: false });
   for (const dir of [exportsDir, parent]) {
     if ((await directory(dir, { create: true })).dev !== root.dev) fail('unsafe_storage');
+    await disk.syncDirectory(path.dirname(dir));
   }
   const staging = await fs.mkdtemp(path.join(parent, '.stage-'));
   const own = await directory(staging);
@@ -238,19 +257,26 @@ async function stageCopy(stateDir, profileScopeId, signal) {
     await checkTree(staging, stateDir, manifest, signal);
     await recheck();
     await checkStage();
+    await treeNames(staging, files, manifest.members.size);
+    for (const [name, expected] of written) {
+      signal?.throwIfAborted();
+      const stat = await fs.lstat(path.join(staging, name)).catch(() => fail('archive_invalid'));
+      if (fileStamp(stat) !== expected) fail('archive_invalid');
+    }
     signal?.throwIfAborted();
     const kind = await disk.pathKind(target, { boundaryPath: stateDir });
     if (kind === 'missing') {
       signal?.throwIfAborted();
       try {
         await fs.rename(staging, target);
-        await disk.syncDirectory(parent);
       } catch (error) {
         if (!['EEXIST', 'ENOTEMPTY'].includes(error.code)) throw error;
       }
     } else if (kind !== 'directory') {
       fail('archive_invalid');
     }
+    // A prior writer can lose its acknowledgement between rename and sync.
+    await disk.syncDirectory(parent);
     try {
       return await checkTree(target, stateDir, manifest, signal);
     } catch {
@@ -271,15 +297,20 @@ async function stageCopy(stateDir, profileScopeId, signal) {
 async function copyAsset(ctx, chat, descriptor) {
   const registration = ctx.downloads[descriptor.fileKey];
   if (!registration) return { reason: 'missing' };
-  if (registration.identityKey !== formatConversationIdentity(chat.identity) ||
-      registration.kind !== descriptor.kind) return { reason: 'invalid' };
-  if (registration.bytes === null || !registration.sha256) return { reason: 'incomplete' };
+  const key = formatConversationIdentity(chat.identity);
+  if (registration.identityKey !== key || registration.kind !== descriptor.kind) return { reason: 'invalid' };
+  // Registrations have no lifetime. A stale entry can survive a failed
+  // cleanup and match exactly the same turn when tracking starts again.
+  if (ctx.forgotten.has(key) || registration.bytes === null || !registration.sha256) return { reason: 'incomplete' };
   if (descriptor.bytes !== null && registration.bytes !== descriptor.bytes) return { reason: 'changed' };
+  if (ctx.copiedFiles.has(registration)) return ctx.copiedFiles.get(registration);
   let file;
   try { file = artifactPath(ctx.stateDir, registration.path); }
   catch { return { reason: 'invalid' }; }
   const member = memberFor('bin', registration.sha256, registration.bytes);
-  return (await ctx.getStage()).writeBinary(ctx.inputs, file, member);
+  const result = await (await ctx.getStage()).writeBinary(ctx.inputs, file, member);
+  ctx.copiedFiles.set(registration, result);
+  return result;
 }
 
 async function copyFiles(ctx, chat, snapshot) {
@@ -289,8 +320,7 @@ async function copyFiles(ctx, chat, snapshot) {
     const { turnId } = turn;
     const state = observation?.filesStateByTurn[turnId];
     if (state === 'enumeration_unverified' || state === 'partial_unavailable') incomplete.push({ turnId, state });
-    for (const value of [...(turn.attachments ?? []), ...(turn.artifacts ?? [])]) {
-      const descriptor = parseTurnFileDescriptor(value, { expectedIdentity: chat.identity, expectedTurnId: turnId });
+    for (const descriptor of [...(turn.attachments ?? []), ...(turn.artifacts ?? [])]) {
       const fileKey = descriptor.fileKey;
       const locator = snapshotHash + '/' + turnId + '/' + fileKey;
       if (ctx.seenAssets.has(locator)) continue;
@@ -337,10 +367,14 @@ async function copyTracked(ctx) {
       if (attempt.outcome?.kind === 'complete') pinned.push({ ref: attempt.outcome.snapshot, attemptId: attempt.id });
     }
     if (!source.latestLiveSnapshot) pinned.push({ ref: null });
+    const snapshots = new Map();
     for (const [index, { ref, attemptId }] of pinned.entries()) {
-      const snapshot = ref
-        ? await copySnapshot(ctx, chat, () => ctx.blobs.readSnapshotFile(ref), value => value.origin.kind === 'live-capture')
-        : { reason: 'missing' };
+      const revision = ref && [ref.hash, ref.contentHash, ref.byteLength].join('/');
+      if (ref && !snapshots.has(revision)) {
+        snapshots.set(revision, await copySnapshot(ctx, chat, () => ctx.blobs.readSnapshotFile(ref),
+          value => value.origin.kind === 'live-capture'));
+      }
+      const snapshot = ref ? snapshots.get(revision) : { reason: 'missing' };
       chat.sources.push({
         kind: 'tracked', sourceId: source.id, ...(attemptId && { attemptId }),
         latest: index === pinned.length - 1, snapshot
@@ -406,6 +440,11 @@ async function copyRuns(ctx) {
     const key = formatConversationIdentity(identity);
     const source = ctx.live.get(key);
     const bindings = [run.liveSourceId, run.pin?.sourceId].filter(id => id != null);
+    // A live continuation or published snapshot requires a retained source
+    // or its tombstone. A newly initialized library can be missing both.
+    if ((bindings.length && !ctx.hasTranscriptState) ||
+        (run.liveSourceId != null && !ctx.boundSources.has(run.liveSourceId)) ||
+        (run.pin?.snapshotHash && !ctx.boundSources.has(run.pin.sourceId))) fail('unavailable');
     if (source?.enabled === false || (ctx.forgotten.has(key) &&
         (!source || !bindings.length || bindings.some(id => id !== source.id)))) continue;
     const entry = {
@@ -427,10 +466,12 @@ async function copyRuns(ctx) {
       continue;
     }
     const chat = group(ctx, identity);
-    if (typeof run.request === 'string') {
-      entry.request = await (await ctx.getStage()).write('txt', Buffer.from(run.request));
-    } else {
-      entry.request = run.request || { reason: 'missing' };
+    for (const field of ['promptPrefix', 'request']) {
+      const value = run[field];
+      if (field === 'promptPrefix' && !value) continue;
+      entry[field] = typeof value === 'string'
+        ? await (await ctx.getStage()).write('txt', Buffer.from(value))
+        : value ?? { reason: 'missing' };
     }
     entry.answer = await copyAnswer(ctx, run);
     if (run.pin) {
@@ -492,7 +533,15 @@ async function copyImports(ctx) {
       : { reason: row.problem ? 'unsupported' : 'incomplete' };
     chat.sources.push({ ...locator, raw, snapshot, problem: row.problem });
   }
-  ctx.imports = imports.filter(item => !hidden.has(item.importId) || visible.has(item.importId));
+  ctx.imports = imports.filter(item => {
+    if (!hidden.has(item.importId) || visible.has(item.importId)) return true;
+    // The committed prefix tells us nothing about unseen rows. Keep the
+    // gap anonymous when all the known records are excluded.
+    if (item.status === 'open' || item.suspension || (item.status === 'partial' && item.readOnlyReason)) {
+      ctx.unfinishedImports++;
+    }
+    return false;
+  });
 }
 
 async function selectSources(stateDir, profileScopeId, inputs) {
@@ -500,7 +549,7 @@ async function selectSources(stateDir, profileScopeId, inputs) {
     stateDir, fileSystem: { readPrivateFile: inputs.read }, maxCacheEntries: 0
   });
   const store = createTranscriptStore({ stateDir, blobs });
-  const { sources, deleted } = await store.readInventory(inputs.readJson);
+  const { sources, deleted, hasState } = await store.readInventory(inputs.readJson);
   const catalog = await createConversationCatalogStore({ stateDir, blobs }).readInventory(profileScopeId, inputs.readJson);
   const downloads = await createLocalArtifactIndex({ stateDir }).readInventory(inputs.readJson);
   const selected = id => id.provider === 'chatgpt' && id.profileScopeId === profileScopeId;
@@ -512,7 +561,8 @@ async function selectSources(stateDir, profileScopeId, inputs) {
   const runFiles = await inputs.listRuns();
   return {
     stateDir, inputs, runFiles, blobs, live, forgotten, boundSources, profileScopeId, catalog, unassigned: [],
-    downloads, seenAssets: new Set(), excluded: excluded.size, unreadable: 0, chats: new Map()
+    hasTranscriptState: hasState, downloads, seenAssets: new Set(), copiedFiles: new Map(),
+    excluded: excluded.size, unreadable: 0, unfinishedImports: 0, chats: new Map()
   };
 }
 
@@ -554,7 +604,7 @@ export async function exportHistory({ stateDir, profileScopeId = 'profile-main',
     if (error.code?.startsWith('private_')) return failure('unsafe_storage');
     return failure('io');
   } finally {
-    // An interrupted attempt can leave only its own private staging directory.
+    // Cancellation after rename leaves the published copy intact.
     if (stage) await stage.discard().catch(() => {});
   }
 }

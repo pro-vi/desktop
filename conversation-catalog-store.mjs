@@ -331,26 +331,29 @@ function emptyState() {
   };
 }
 
+function countRecordsByImport(records) {
+  const counts = new Map();
+  for (const { importId } of records) counts.set(importId, (counts.get(importId) ?? 0) + 1);
+  return counts;
+}
+
+function effectiveReadOnlyReason(item, count) {
+  return item.readOnlyReason ?? (item.capacity === null && count > MAX_CATALOG_IMPORT_RECORDS
+    ? 'legacy-record-limit' : null);
+}
+
 function terminalImportProjection(state) {
   let openCount = 0;
-  const recordCountsByImport = new Map();
-  for (const { importId } of state.records) {
-    recordCountsByImport.set(importId, (recordCountsByImport.get(importId) ?? 0) + 1);
-  }
+  const recordCountsByImport = countRecordsByImport(state.records);
   const imports = state.imports.map((catalogImport) => {
     if (catalogImport.status !== 'open') return catalogImport;
     openCount += 1;
+    const readOnlyReason = effectiveReadOnlyReason(catalogImport, recordCountsByImport.get(catalogImport.id) ?? 0);
     return {
       ...catalogImport,
       status: 'partial',
-      readOnlyReason: catalogImport.capacity === null &&
-        (recordCountsByImport.get(catalogImport.id) ?? 0) > MAX_CATALOG_IMPORT_RECORDS
-        ? 'legacy-record-limit'
-        : null,
-      suspension: catalogImport.capacity === null &&
-          (recordCountsByImport.get(catalogImport.id) ?? 0) > MAX_CATALOG_IMPORT_RECORDS
-        ? null
-        : { reason: 'interrupted', observedAt: catalogImport.updatedAt }
+      readOnlyReason,
+      suspension: readOnlyReason ? null : { reason: 'interrupted', observedAt: catalogImport.updatedAt }
     };
   });
   if (state.revision > Number.MAX_SAFE_INTEGER - openCount) {
@@ -490,11 +493,7 @@ function isOverLimitLegacyImport(state, catalogImport) {
 }
 
 function publicImport(catalogImport, records) {
-  const readOnlyReason = catalogImport.readOnlyReason ?? (
-    catalogImport.capacity === null && records.length > MAX_CATALOG_IMPORT_RECORDS
-      ? 'legacy-record-limit'
-      : null
-  );
+  const readOnlyReason = effectiveReadOnlyReason(catalogImport, records.length);
   return {
     schemaVersion: catalogImport.schemaVersion,
     id: catalogImport.id,
@@ -744,10 +743,11 @@ export function createConversationCatalogStore({
     if (raw === undefined) return { imports: [], records: [] };
     const state = parseState(raw);
     if (capacityProjectionByteLength(state) > maxStateBytes) throw storeError('catalog_store_corrupt_state');
+    const counts = countRecordsByImport(state.records);
     const imports = state.imports.filter(item => item.assignment.profileScopeId === profileScopeId)
       .map(item => ({
         importId: item.id, status: item.status, cursor: item.cursor.recordIndex,
-        suspension: item.suspension?.reason ?? null, readOnlyReason: item.readOnlyReason
+        suspension: item.suspension?.reason ?? null, readOnlyReason: effectiveReadOnlyReason(item, counts.get(item.id) ?? 0)
       }));
     const ids = new Set(imports.map(item => item.importId));
     const records = state.records.filter(row => ids.has(row.importId)).map(row => ({

@@ -11,8 +11,8 @@ import { createElectronExportImportGrants } from '../../export-import-grants.mjs
 import { buildZip } from './zip-archive.mjs';
 import { createTurnFileDescriptor } from '../../conversation-artifact-contract.mjs';
 import { createLocalArtifactIndex } from '../../local-artifact-index.mjs';
-import { createPrivateLibraryBlobStore, makeTranscriptSnapshotV2 } from '../../library-blob-store.mjs';
-import { normalizeLiveCaptureV2 } from '../../transcript-contract.mjs';
+import { createPrivateLibraryBlobStore } from '../../library-blob-store.mjs';
+import { buildLiveCaptureSnapshotV2 } from '../../transcript-sync.mjs';
 import { locationFromConversationUrl } from '../../providers/chatgpt/location.mjs';
 import { identityFromOwnedLocation } from '../../conversation-identity.mjs';
 
@@ -37,19 +37,16 @@ export function historyFixture(stateDir, options = {}) {
     }));
     const { identity } = source;
     const input = {
-      identity, capturedAt: '2026-12-20T00:00:00.000Z',
-      origin: {
-        kind: 'live-capture', conversationUrl: url(identity.providerConversationId),
-        captureEvidence: {
-          topBoundary: true, bottomBoundary: true, orderedWindowStitching: true,
-          scrollPasses: 1, windowCount: 1, messageCount: texts.length, providerIdCount: texts.length,
-          byteCount: rawTurns.reduce((sum, turn) => sum + Buffer.byteLength(turn.text + turn.role + turn.providerMessageId), 0)
-        }
+      capturedAt: '2026-12-20T00:00:00.000Z', conversationUrl: url(identity.providerConversationId),
+      turns: rawTurns,
+      evidence: {
+        topBoundary: true, bottomBoundary: true, orderedWindowStitching: true,
+        scrollPasses: 1, windowCount: 1, messageCount: texts.length, providerIdCount: texts.length,
+        byteCount: rawTurns.reduce((sum, turn) => sum + Buffer.byteLength(turn.text + turn.role + turn.providerMessageId), 0)
       }
     };
     prepare(input, rawTurns);
-    const normalizedTranscript = normalizeLiveCaptureV2({ identity, rawTurns });
-    const snapshot = makeTranscriptSnapshotV2({ ...input, normalizedTranscript });
+    const { snapshot } = buildLiveCaptureSnapshotV2(input, { identity });
     const attempt = await store.beginAttempt(source.id);
     const ref = await blobs.putSnapshot(snapshot);
     await store.commitComplete(attempt.id, ref, ref.contentHash);

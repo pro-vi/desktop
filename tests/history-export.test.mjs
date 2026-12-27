@@ -8,7 +8,8 @@ import { declaredBins, offlineCli, sourceTree } from '../scripts/e2e-history-exp
 import { exportHistory } from '../history-export.mjs';
 import { decodeJson, resultFor } from '../history-export-contract.mjs';
 import { createSavedRuns } from '../http/saved-runs.mjs';
-import { buildLiveCaptureSnapshotV2 } from '../transcript-sync.mjs';
+import { buildLiveCaptureSnapshotV2, createTranscriptSyncService } from '../transcript-sync.mjs';
+import { createProviderTabOperationLeases } from '../provider-tab-operation-leases.mjs';
 import {
   answer, attachment, hash, historyFixture, importZip, prompt, record, registerFile, saveRun, url
 } from './fixtures/history.mjs';
@@ -1042,3 +1043,300 @@ test('a send without a tracked capture does not imply a deletion', async t => {
   assert.equal(result.fragmentsOnly, 1);
   assert.equal(result.verifiedAnswers, 1);
 });
+
+test('a ready pin cannot revive an answer when both deletion records are missing', async t => {
+  const f = await fixture(t);
+  const old = await f.register();
+  const { ref, file } = await f.capture(old);
+  await saveRun(f, 'prior', { transcript: {
+    state: 'ready', snapshotPath: file, liveSourceId: old.id,
+    snapshotHash: ref.hash, contentHash: ref.contentHash, providerMessageId: 'message-1'
+  } });
+  assert.equal((await f.run()).verifiedAnswers, 1);
+  await f.store.forget(old.id);
+  assert.equal((await f.run()).status, 'empty');
+  await fs.unlink(f.store.statePath);
+  await fs.unlink(f.store.generationsPath);
+  const { code, result } = await offlineCli(f.stateDir);
+  assert.equal(result.reason, 'unavailable');
+  assert.equal(code, 1);
+  assert.equal(result.manifestPath, undefined);
+});
+
+test('a leftover download registration cannot revive a file on re-tracking', async t => {
+  const f = await fixture(t);
+  const old = await f.register();
+  const bytes = Buffer.from('prior attachment');
+  const descriptor = attachment(old, 0, bytes.length);
+  const prepare = (_, turns) => { turns[0].attachments = [descriptor]; };
+  await f.capture(old, [prompt], prepare);
+  const { index, file } = await registerFile(f, old, descriptor, bytes);
+  assert.equal((await f.run()).filesCopied, 1);
+  const sync = createTranscriptSyncService({
+    store: f.store, blobs: f.blobs, localArtifactIndex: index,
+    capture: { captureOwnedSource: assert.fail }, providerTabOperations: createProviderTabOperationLeases()
+  });
+  const rename = fs.rename;
+  let interrupted = false;
+  t.mock.method(fs, 'rename', async (from, to) => {
+    if (to === index.indexPath) {
+      interrupted = true;
+      throw Object.assign(new Error('full'), { code: 'ENOSPC' });
+    }
+    return rename(from, to);
+  });
+  await sync.forget(old.id);
+  assert.equal(interrupted, true);
+  assert.equal((await f.run()).status, 'empty');
+  const fresh = await f.register();
+  assert.notEqual(old.id, fresh.id);
+  assert.equal(attachment(fresh, 0, bytes.length).fileKey, descriptor.fileKey);
+  await f.capture(fresh, ['fresh'], prepare);
+  const { result } = await offlineCli(f.stateDir);
+  const copy = await openCopy(result);
+  assert.equal(result.filesCopied, 0);
+  assert.equal(result.missingFiles, 1);
+  assert.equal(copy.data.chats[0].sources.find(s => s.kind === 'asset').file.reason, 'incomplete');
+  assert.equal((await fs.readdir(path.join(copy.root, 'members'))).some(n => n.endsWith('.bin')), false);
+  assert.deepEqual(await fs.readFile(file), bytes);
+});
+
+test('explicit prompt prefixes remain separate from the prompt and from packed replay', async t => {
+  const f = await fixture(t);
+  const prefix = 'Only include 2025.\n保留前缀  ';
+  const original = await saveRun(f, 'original');
+  const blocked = await saveRun(f, 'blocked');
+  const invalid = await saveRun(f, 'invalid');
+  const empty = await saveRun(f, 'empty');
+  await alterRecord(original.file, r => {
+    r.logicalRequest.promptPrefix = prefix;
+    r.materializedReplay.promptPrefix = 'packed context';
+  });
+  await alterRecord(blocked.file, r => { r.logicalRequest.promptPrefix = 'Bearer ' + 'x'.repeat(16); });
+  await alterRecord(invalid.file, r => { r.logicalRequest.promptPrefix = ['unexpected']; });
+  await alterRecord(empty.file, r => { r.logicalRequest.promptPrefix = ''; });
+  const { result } = await offlineCli(f.stateDir);
+  const { read, data, root } = await openCopy(result);
+  const byId = new Map(data.chats[0].sources.map(s => [s.runId, s]));
+  assert.ok(byId.get('original').promptPrefix, 'missing authored prefix');
+  assert.deepEqual(await read(byId.get('original').promptPrefix), Buffer.from(prefix));
+  assert.deepEqual(byId.get('blocked').promptPrefix, { reason: 'withheld' });
+  assert.deepEqual(byId.get('invalid').promptPrefix, { reason: 'invalid' });
+  assert.equal(Object.hasOwn(byId.get('empty'), 'promptPrefix'), false);
+  for (const source of byId.values()) {
+    assert.deepEqual(await read(source.request), Buffer.from(prompt));
+    assert.deepEqual(await read(source.answer), Buffer.from(answer));
+  }
+  assert.equal(result.gaps, 3);
+  assert.equal(result.verifiedAnswers, 4);
+  assert.equal((await fs.readdir(path.join(root, 'members'))).length, 3);
+});
+
+for (const state of ['open', 'interrupted']) {
+  test('an ' + state + ' import still counts a gap when its committed rows are excluded', async t => {
+    const f = await fixture(t);
+    const revoked = await f.register('excluded-thread');
+    await f.store.forget(revoked.id);
+    const { store, outcome } = await importZip(f, [record('excluded-thread')]);
+    assert.equal((await f.run()).status, 'empty');
+    await f.capture(await f.register('visible'));
+    assert.equal((await f.run()).status, 'saved');
+    await alterRecord(store.statePath, raw => {
+      const [item] = raw.imports;
+      item.capacity.recordCount = 2;
+      item.status = state === 'open' ? 'open' : 'partial';
+      if (state === 'interrupted') item.suspension = { reason: 'interrupted', observedAt: item.updatedAt };
+    });
+    const { result, code } = await offlineCli(f.stateDir);
+    const { data, bytes } = await openCopy(result);
+    assert.equal(result.status, 'partial');
+    assert.equal(code, 3);
+    assert.equal(result.gaps, 1);
+    assert.equal(result.rawRecords, 0);
+    assert.equal(data.imports.length, 0);
+    assert.equal(data.unfinishedImports, 1);
+    assert.equal(bytes.includes(outcome.importId), false);
+    assert.equal(bytes.includes('excluded-thread'), false);
+  });
+}
+
+for (const change of ['archived run', 'changed answer', 'changed member', 'added member']) {
+  test('publication observes a late change during source verification for ' + change, async t => {
+    const f = await fixture(t);
+    await f.capture(await f.register());
+    const { store, responsePath } = await saveRun(f, 'late');
+    const base = path.join(f.stateDir, 'history-exports');
+    const open = fs.open;
+    let checks = 0;
+    let modified;
+    t.mock.method(fs, 'open', async (file, ...args) => {
+      if (file === f.store.statePath && ++checks === 2) {
+        if (change === 'archived run') await store.archive('late');
+        else if (change === 'changed answer') await fs.writeFile(responsePath, Buffer.alloc(Buffer.byteLength(answer)));
+        else {
+          const [scope] = await fs.readdir(base);
+          const [stage] = await fs.readdir(path.join(base, scope));
+          const members = path.join(base, scope, stage, 'members');
+          if (change === 'changed member') {
+            modified = path.join(members, (await fs.readdir(members))[0]);
+            await fs.writeFile(modified, Buffer.alloc((await fs.stat(modified)).size));
+          } else {
+            modified = path.join(members, 'unrelated');
+            await fs.writeFile(modified, 'other writer', { mode: 0o600, flag: 'wx' });
+          }
+        }
+      }
+      return open(file, ...args);
+    });
+    const result = await f.run();
+    assert.ok(checks >= 2);
+    assert.equal(result.reason, modified ? 'archive_invalid' : 'source_changed');
+    const [scope] = await fs.readdir(base);
+    const siblings = await fs.readdir(path.join(base, scope));
+    assert.ok(siblings.every(name => name.startsWith('.stage-')), 'published the rejected tree');
+    if (modified) await fs.access(modified);
+    const retry = await f.run();
+    await openCopy(retry);
+    assert.equal(retry.verifiedAnswers, modified ? 1 : 0);
+  });
+}
+
+test('publication syncs every destination parent, including reuse after lost acknowledgement', async t => {
+  const f = await fixture(t);
+  await f.capture(await f.register());
+  const synced = new Set();
+  const open = fs.open;
+  const rename = fs.rename;
+  let committed;
+  t.mock.method(fs, 'open', async (file, ...args) => {
+    const handle = await open(file, ...args);
+    const sync = handle.sync.bind(handle);
+    handle.sync = async () => {
+      await sync();
+      synced.add(file);
+    };
+    return handle;
+  });
+  t.mock.method(fs, 'rename', async (src, dst) => {
+    await rename(src, dst);
+    if (path.basename(src).startsWith('.stage-')) {
+      committed = dst;
+      throw new Error('lost acknowledgement');
+    }
+  });
+  assert.equal((await f.run()).reason, 'io');
+  assert.ok(committed);
+  const parent = path.dirname(committed);
+  const ancestors = [f.stateDir, path.dirname(parent)];
+  const established = ancestors.map(dir => synced.has(dir));
+  synced.clear();
+  const { root } = await openCopy(await f.run());
+  assert.equal(root, committed);
+  assert.deepEqual([...established, synced.has(parent)], [true, true, true]);
+});
+
+function countReads(t, paths) {
+  const reads = new Map(paths.map(file => [file, 0]));
+  const open = fs.open;
+  t.mock.method(fs, 'open', async (file, ...args) => {
+    const handle = await open(file, ...args);
+    if (reads.has(file)) {
+      for (const name of ['readFile', 'createReadStream']) {
+        const read = handle[name].bind(handle);
+        handle[name] = (...options) => {
+          reads.set(file, reads.get(file) + 1);
+          return read(...options);
+        };
+      }
+    }
+    return handle;
+  });
+  return () => [...reads.values()];
+}
+
+test('each registered path is verified once plus the cutoff check across versions', async t => {
+  const f = await fixture(t);
+  const s = await f.register();
+  const bytes = Buffer.alloc(512 * 1024, 0xa5);
+  const attachments = [attachment(s, 0, bytes.length), attachment(s, 1, bytes.length)];
+  const paths = [];
+  for (const item of attachments) paths.push((await registerFile(f, s, item, bytes)).file);
+  for (let i = 0; i < 4; i++) {
+    await f.capture(s, [prompt, 'version ' + i], (_, turns) => { turns[0].attachments = attachments; });
+  }
+  const reads = countReads(t, paths);
+  const result = await f.run();
+  const { data, read } = await openCopy(result);
+  const refs = data.chats[0].sources.filter(ref => ref.kind === 'asset');
+  assert.equal(refs.length, 8);
+  assert.equal(result.filesCopied, 2);
+  assert.deepEqual(await read(refs[0].file), bytes);
+  assert.deepEqual(reads(), [2, 2]);
+  await fs.writeFile(paths[1], Buffer.alloc(bytes.length));
+  const changed = await f.run();
+  assert.equal(changed.missingFiles, 1);
+  assert.equal(changed.filesCopied, 1);
+});
+
+test('repeated attempts keep all references while reading one snapshot plus its cutoff check', async t => {
+  const f = await fixture(t);
+  const s = await f.register();
+  const { ref, file } = await f.capture(s);
+  for (let i = 0; i < 3; i++) {
+    const attempt = await f.store.beginAttempt(s.id);
+    await f.store.commitUnchangedFreshness(attempt.id, { contentHash: ref.contentHash });
+  }
+  const reads = countReads(t, [file]);
+  const { data, read } = await openCopy(await f.run());
+  const refs = data.chats[0].sources;
+  assert.equal(new Set(refs.map(r => r.attemptId)).size, 4);
+  assert.deepEqual(refs.map(r => r.snapshot.snapshotHash), Array(4).fill(ref.hash));
+  assert.equal(refs.filter(r => r.latest).length, 1);
+  assert.deepEqual(reads(), [2]);
+  assert.deepEqual(await read(refs[0].snapshot.original), await fs.readFile(file));
+});
+
+for (const options of [['-h'], ['--profile-scope-id', '--help'], ['--destination', '/invalid', '--help'],
+  ['--help', '--help'], ['--unknown', '--help'], ['-h', '--profile-scope-id', 'work']]) {
+  test('offline help and argument validation for ' + options.join(' '), async t => {
+    const f = await fixture(t);
+    const dir = await fs.realpath(f.stateDir);
+    const [launcher] = await declaredBins(dir);
+    const call = await offlineCli(dir, { launcher, args: ['export-history', ...options], chain: true });
+    if (options.length === 1) {
+      assert.equal(call.code, 0);
+      assert.match(call.stdout, /export-history \[--profile-scope-id ID\]/);
+    } else {
+      assert.equal(call.code, 2);
+      assert.equal(call.result.reason, 'invalid_input');
+    }
+    assert.deepEqual(await fs.readdir(dir), ['bin']);
+  });
+}
+
+for (const binding of ['ready snapshot', 'explicit source']) {
+  test('a new library cannot replace missing deletion history for a run with ' + binding, async t => {
+    const f = await fixture(t);
+    const old = await f.register();
+    const { ref, file } = await f.capture(old);
+    const run = await saveRun(f, 'prior', { transcript: binding === 'ready snapshot' ? {
+      state: 'ready', snapshotPath: file, liveSourceId: old.id,
+      snapshotHash: ref.hash, contentHash: ref.contentHash, providerMessageId: 'message-1'
+    } : undefined });
+    if (binding === 'explicit source') {
+      await alterRecord(run.file, record => { record.logicalRequest.liveSourceId = old.id; });
+    }
+    assert.equal((await f.run()).verifiedAnswers, 1);
+    await f.store.forget(old.id);
+    assert.equal((await f.run()).status, 'empty');
+    await fs.unlink(f.store.statePath);
+    await fs.unlink(f.store.generationsPath);
+    const fresh = historyFixture(f.stateDir);
+    const source = await fresh.register();
+    assert.notEqual(source.id, old.id);
+    await fresh.capture(source, ['fresh']);
+    const { result } = await offlineCli(f.stateDir);
+    assert.equal(result.reason, 'unavailable');
+    assert.equal(result.manifestPath, undefined);
+  });
+}

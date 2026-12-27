@@ -124,13 +124,9 @@ function runGui(args) {
 
 const invokedName = path.basename(process.argv[1] || 'agentify-desktop');
 const argv = process.argv.slice(2);
-if (argv.includes('--help') || argv.includes('-h')) {
-  printHelp();
-  process.exit(0);
-}
-
 const { mode, args } = resolveMode(invokedName, argv);
-if (mode === 'help') {
+const help = argv.includes('--help') || argv.includes('-h');
+if (mode === 'help' || (help && (mode !== 'export-history' || args.length === 1))) {
   printHelp();
 } else if (mode === 'mcp') {
   await runMcp(args);

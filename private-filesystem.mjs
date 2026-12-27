@@ -226,7 +226,7 @@ export function createPrivateFileSystem({
 
   // Run and artifact folders predate the private library. Check their boundaries
   // too, without requiring (or changing) the modes of files that Desktop owns.
-  async function withStoredFile(filePath, { boundaryPath, maxBytes, privateMode = true }, consume) {
+  async function statStoredFile(filePath, { boundaryPath, maxBytes, privateMode = true }) {
     const limit = Number.isSafeInteger(maxBytes) && maxBytes >= 0 ? maxBytes : 64 * 1024 * 1024;
     const parentExists = await walkPrivateDirectories(path.dirname(filePath), {
       boundaryPath,
@@ -247,6 +247,12 @@ export function createPrivateFileSystem({
     if (!Number.isSafeInteger(before.size) || before.size < 0 || before.size > limit) {
       throw privateFileError('private_file_size_limit');
     }
+    return before;
+  }
+
+  async function withStoredFile(filePath, options, consume) {
+    const { boundaryPath, privateMode = true } = options;
+    const before = await statStoredFile(filePath, options);
     const noFollow = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
     let handle;
     try {
@@ -355,6 +361,7 @@ export function createPrivateFileSystem({
 
   return Object.freeze({
     ensurePrivateDirectory,
+    statStoredFile,
     withStoredFile,
     syncDirectory,
     publishImmutable,

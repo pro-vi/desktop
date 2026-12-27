@@ -324,14 +324,19 @@ export function savedRunEvidence(raw, file) {
         receipt.conversationUrl !== run.completionReceipt.conversationUrl ||
         typeof receipt.responseSha256 !== 'string') throw new Error('invalid_run_record');
   }
-  const text = requestText(run);
+  function authoredPart(value) {
+    if (value == null || value === '') return null;
+    if (typeof value !== 'string') return { reason: 'invalid' };
+    return canQuoteRequest(run, value) ? value : { reason: 'withheld' };
+  }
   const transcript = run.outputManifest?.transcript;
   return {
     id: run.id, revision: run.revision, kind: run.kind, status: run.status,
     profileScopeId: run.logicalRequest?.profileScopeId,
     liveSourceId: run.logicalRequest?.liveSourceId,
     conversationUrl: run.conversationUrl, completionReceipt: run.completionReceipt,
-    request: !text ? null : canQuoteRequest(run, text) ? text : { reason: 'withheld' },
+    request: authoredPart(run.logicalRequest?.prompt),
+    promptPrefix: run.kind === 'query' ? authoredPart(run.logicalRequest?.promptPrefix) : null,
     warnings: answerWarnings(run),
     pin: transcript?.state === 'ready' ? {
       sourceId: transcript.liveSourceId, snapshotHash: transcript.snapshotHash,

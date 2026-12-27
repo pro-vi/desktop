@@ -11,7 +11,7 @@ import { assertNoForbiddenSecrets } from './privacy-projection.mjs';
 
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 export const encode = value => Buffer.from(canonicalJson(value));
-export const compareKeys = (a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b));
+const compareKeys = (a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b));
 
 // JSON.parse keeps only the last spelling of a repeated key. A repeated key
 // could hide either an identity or content from the decoded privacy check.
@@ -99,7 +99,7 @@ const source = z.discriminatedUnion('kind', [
   }),
   strict({
     kind: z.literal('run'), runId: localId, revision: count, operation: z.enum(['query', 'research']),
-    scopeInferred: z.boolean(), request: fragment.optional(), answer: fragment,
+    scopeInferred: z.boolean(), request: fragment.optional(), promptPrefix: fragment.optional(), answer: fragment,
     warnings, snapshot: snapshot.optional()
   })
 ]);
@@ -118,7 +118,7 @@ const counters = {
 
 const manifest = strict({
   ...coverageShape, provider: z.literal('chatgpt'), profileScopeId: scope,
-  limitations: z.array(z.string()), excluded: count, unreadable: count,
+  limitations: z.array(z.string()), excluded: count, unreadable: count, unfinishedImports: count.positive().optional(),
   imports: z.array(strict({
     importId: localId, status: z.enum(['open', 'partial', 'complete']), cursor: count,
     suspension: z.enum(['interrupted', 'scope-reassigned']).nullable(), readOnlyReason: z.literal('legacy-record-limit').nullable()
@@ -165,7 +165,7 @@ function account(data) {
   const counts = {
     knownChats: data.chats.length, withSnapshot: 0, fragmentsOnly: 0, noText: 0,
     verifiedAnswers: 0, rawRecords: 0, missingIds: 0, filesCopied: 0, missingFiles: 0,
-    excluded: data.excluded, gaps: data.unreadable
+    excluded: data.excluded, gaps: data.unreadable + (data.unfinishedImports ?? 0)
   };
   const members = new Map();
   const imports = new Map();
@@ -231,7 +231,7 @@ function account(data) {
           }
           break;
         case 'run':
-          for (const part of [ref.request, ref.answer]) {
+          for (const part of [ref.promptPrefix, ref.request, ref.answer]) {
             if (!part) continue;
             if (part.reason) counts.gaps++;
             else {
@@ -269,9 +269,10 @@ function account(data) {
   return { counts, members };
 }
 
-export function buildManifest({ profileScopeId, chats, excluded, unreadable, imports, unassigned }) {
+export function buildManifest({ profileScopeId, chats, excluded, unreadable, unfinishedImports, imports, unassigned }) {
   const data = {
     ...coverage, provider: 'chatgpt', profileScopeId, limitations: limits, excluded, unreadable,
+    ...(unfinishedImports && { unfinishedImports }),
     imports: imports.sort((a, b) => compareKeys(a.importId, b.importId)),
     unassigned: unassigned.sort(compareSources),
     chats: [...chats.keys()].sort(compareKeys).map(key => {

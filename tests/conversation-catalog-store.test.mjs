@@ -1615,3 +1615,26 @@ test('catalog store: the archive record ceiling fits worst accepted metadata sha
   assert.equal(catalogImport.counts.recordsSeen, MAX_CHATGPT_EXPORT_CONVERSATION_RECORDS);
   assert.equal(catalogImport.counts.problems, 10_000);
 });
+
+test('saved inventory reports the effective read-only limit for older imports', async t => {
+  const stateDir = await tempState(t, 'saved-inventory');
+  const blobs = createPrivateLibraryBlobStore({ stateDir });
+  const store = makeStore({ stateDir, blobs });
+  const started = await store.beginImport(manifest(), assignment(), importCapacity());
+  const { record } = await completePrepared({ blobs, importId: started.id, conversationId: 'saved' });
+  await commitOne(store, started.id, record, nextImportCursor(started.cursor));
+  const state = await rewriteCatalogStateAsLegacyV1(store.statePath);
+  const [item] = state.imports;
+  item.status = 'partial';
+  item.suspension = { reason: 'interrupted', observedAt: NOW };
+  const [template] = state.records;
+  for (const expected of [null, 'legacy-record-limit']) {
+    const length = MAX_CHATGPT_EXPORT_CONVERSATION_RECORDS + Number(expected !== null);
+    state.records = Array.from({ length }, (_, recordIndex) => ({ ...template, recordIndex }));
+    item.cursor.recordIndex = length;
+    const { imports, records } = await store.readInventory('profile-main', async () => state);
+    assert.equal(records.length, length);
+    assert.equal(imports[0].suspension, 'interrupted');
+    assert.equal(imports[0].readOnlyReason, expected);
+  }
+});

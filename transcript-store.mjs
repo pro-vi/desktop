@@ -880,6 +880,7 @@ export function createTranscriptStore({
     const attempts = new Map(state.sources.map(source => [source.id, []]));
     for (const attempt of state.attempts) attempts.get(attempt.sourceId).push(attempt);
     return {
+      hasState: raw !== undefined,
       sources: state.sources.map(({ id, identity, enabled, latestLiveSnapshot, historyBaseSnapshot }) =>
         ({ id, identity, enabled, latestLiveSnapshot, historyBaseSnapshot, attempts: attempts.get(id) })),
       deleted: state.deletedSources.map(({ source }) => ({ id: source.id, identity: source.identity }))

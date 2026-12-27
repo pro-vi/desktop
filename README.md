@@ -780,6 +780,8 @@ node bin/agentify-desktop.mjs export-history
 ```
 
 The package command is `agentify-desktop export-history`. Both default to `profile-main`.
+Runs without a recorded profile appear in `profile-main` with `scopeInferred: true`.
+A local profile cannot establish which account used it.
 Use `--profile-scope-id chatgpt-personal` to select a different local profile.
 `AGENTIFY_DESKTOP_STATE_DIR` selects the state directory as usual.
 
@@ -788,7 +790,7 @@ Standard output is one JSON line. Only a verified copy gets an absolute `manifes
 | Exit | Status | What to do |
 |---:|---|---|
 | 0 | `saved` | Open the manifest for the selected local records. |
-| 3 | `partial` | Keep the copy. Check `gaps` and the reasons on individual sources. |
+| 3 | `partial` | Keep the copy. Check import progress, anonymous gaps and each chat’s missing transcript or source errors. |
 | 4 | `empty` | Check the profile and state directory. There was nothing eligible to copy. |
 | 2 | `failed` | Correct the arguments. |
 | 1 | `failed` | Check `reason`. After `source_changed`, retry when local writes have finished. |
@@ -797,14 +799,25 @@ Standard output is one JSON line. Only a verified copy gets an absolute `manifes
 An answer can survive without the rest of its conversation. `accountCoverage` and `attachmentCoverage`
 stay `unknown` even when everything available locally was copied. A missing chat may never have been saved.
 
+The manifest counts unreadable records in `unreadable` and lists records with missing IDs in `unassigned`.
+Check `imports` for incomplete progress. When every committed row is excluded, `unfinishedImports`
+counts unfinished imports without identifying them.
+
 **The archive is private plaintext.** Keep the whole directory containing `manifest.json` together.
 Inside `chats`, follow relative paths in `sources` to the original snapshots, readable text, saved requests,
-verified answers, imported records and verified local files. Different versions stay separate.
-Treat attachments as untrusted. The command requires private directories and files on a POSIX filesystem.
+verified answers, imported records and verified local files. A query’s explicit `promptPrefix` is separate
+from its `request`. Different versions stay separate. Treat attachments as untrusted.
+Archive directories and files require owner-only permissions on a POSIX filesystem.
+The command leaves source permissions unchanged.
 
 Copies live under `history-exports` in the state directory. Unchanged inputs reuse a verified copy.
 Disabled and forgotten chats are excluded from new copies. Forgetting a chat leaves earlier copies intact.
-After an interruption, repeat the command. It checks the destination again and leaves damaged copies and abandoned staging directories alone.
+After you track a forgotten chat again, the download index cannot distinguish new files from old ones.
+The exporter marks even a new registration incomplete. A saved run that requires missing deletion
+history stops the export with `unavailable`.
+
+A copy can survive interruption. Repeat the command to verify it. The command leaves damaged copies
+and abandoned staging directories alone.
 
 If you receive a provider ZIP, keep the original, [import it separately](#import-and-direct-route-verification)
 under the intended profile and run the command again. Only committed conversation records are eligible.
