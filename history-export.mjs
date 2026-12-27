@@ -2,7 +2,12 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 
-import { formatConversationIdentity, parseProfileScopeId, sameConversationIdentity } from './conversation-identity.mjs';
+import { formatConversationIdentity, identityFromOwnedLocation, parseProfileScopeId, sameConversationIdentity } from './conversation-identity.mjs';
+import { locationFromConversationUrl } from './provider-location.mjs';
+import { artifactsRoot } from './artifact-store.mjs';
+import { assertWithin } from './path-containment.mjs';
+import { savedRunEvidence, storedRunFiles } from './run-store.mjs';
+import { verifiedAnswer } from './http/saved-runs.mjs';
 import { createPrivateLibraryBlobStore } from './library-blob-store.mjs';
 import { privateFileSystem as disk } from './private-filesystem.mjs';
 import { assertNoForbiddenSecrets } from './privacy-projection.mjs';
@@ -24,6 +29,7 @@ async function hashFile(handle, signal) {
 // export changes the inventory just as much as a replacement does.
 function sourceFiles(stateDir, signal) {
   const observations = new Map();
+  let runs;
   // Blob readers translate filesystem errors. Keep a change fatal even when
   // the store maps it to an ordinary unavailable member.
   let changed = false;
@@ -79,12 +85,15 @@ function sourceFiles(stateDir, signal) {
         // observe already compared the original error with this one.
       }
     }
+    if (runs && JSON.stringify(runs) !== JSON.stringify(await storedRunFiles(stateDir))) rejectChange();
+    signal?.throwIfAborted();
   }
-  return { read, readJson, recheck };
+  return { read, readJson, recheck, listRuns: async () => runs = await storedRunFiles(stateDir) };
 }
 
 function problem(error) {
   if (error instanceof ExportError) throw error;
+  if (error.message === 'run_answer_changed') return { reason: 'changed' };
   if (error.code === 'privacy_projection_forbidden') return { reason: 'withheld' };
   if (error.code === 'ENOENT' || error.code === 'library_blob_not_found') return { reason: 'missing' };
   if (error.code === 'library_blob_schema_unsupported') return { reason: 'unsupported' };
@@ -210,10 +219,10 @@ async function stageCopy(stateDir, profileScopeId, signal) {
   return { write, publish, discard };
 }
 
-async function copySnapshot(ctx, chat, ref, check) {
+async function copySnapshot(ctx, chat, read, check) {
   let file;
   try {
-    file = await ctx.blobs.readSnapshotFile(ref);
+    file = await read();
     if (!sameConversationIdentity(file.snapshot.identity, chat.identity) || !check(file.snapshot)) {
       return { reason: 'invalid' };
     }
@@ -244,7 +253,7 @@ async function copyTracked(ctx) {
     if (!source.latestLiveSnapshot) pinned.push({ ref: null });
     for (const [index, { ref, attemptId }] of pinned.entries()) {
       const snapshot = ref
-        ? await copySnapshot(ctx, chat, ref, value => value.origin.kind === 'live-capture')
+        ? await copySnapshot(ctx, chat, () => ctx.blobs.readSnapshotFile(ref), value => value.origin.kind === 'live-capture')
         : { reason: 'missing' };
       chat.sources.push({
         kind: 'tracked', sourceId: source.id, ...(attemptId && { attemptId }),
@@ -261,6 +270,99 @@ async function copyTracked(ctx) {
   }
 }
 
+function artifactPath(stateDir, file) {
+  if (!path.isAbsolute(file) || path.resolve(file) !== file) throw new Error('invalid_artifact_path');
+  assertWithin({ filePath: file, allowedRoots: [artifactsRoot(stateDir)] });
+  return file;
+}
+
+function group(ctx, identity) {
+  const key = formatConversationIdentity(identity);
+  if (!ctx.chats.has(key)) ctx.chats.set(key, { identity, sources: [] });
+  return ctx.chats.get(key);
+}
+
+async function copyAnswer(ctx, run) {
+  let answer;
+  try {
+    answer = await verifiedAnswer(run, file => ctx.inputs.read(artifactPath(ctx.stateDir, file), {
+      privateMode: false, maxBytes: Number.MAX_SAFE_INTEGER
+    }));
+  } catch (error) {
+    return problem(error);
+  }
+  return (await ctx.getStage()).write('txt', answer.bytes);
+}
+
+function ownedIdentity(profileScopeId, url) {
+  const location = locationFromConversationUrl(url, { provider: 'chatgpt' });
+  return identityFromOwnedLocation(profileScopeId, location);
+}
+
+async function copyRuns(ctx) {
+  const unverified = [];
+  for (const file of ctx.runFiles) {
+    let run;
+    let identity;
+    try {
+      const raw = decodeJson(await ctx.inputs.read(file, { privateMode: false, maxBytes: Number.MAX_SAFE_INTEGER }));
+      run = savedRunEvidence(raw, file);
+      if (!run) continue;
+      const scope = run.profileScopeId === undefined ? 'profile-main' : parseProfileScopeId(run.profileScopeId, { provider: 'chatgpt' });
+      if (scope !== ctx.profileScopeId) continue;
+      if (!run.conversationUrl && run.status !== 'success') continue;
+      identity = ownedIdentity(scope, run.conversationUrl);
+    } catch (error) {
+      if (error instanceof ExportError) throw error;
+      ctx.unreadable++;
+      continue;
+    }
+    const key = formatConversationIdentity(identity);
+    const source = ctx.live.get(key);
+    const bindings = [run.liveSourceId, run.pin?.sourceId].filter(id => id != null);
+    if (source?.enabled === false || (ctx.forgotten.has(key) &&
+        (!source || !bindings.length || bindings.some(id => id !== source.id)))) continue;
+    const entry = {
+      kind: 'run', runId: run.id, revision: run.revision, operation: run.kind,
+      scopeInferred: run.profileScopeId === undefined, warnings: run.warnings
+    };
+    let matches = false;
+    if (run.status === 'success') {
+      try {
+        matches = sameConversationIdentity(identity, ownedIdentity(ctx.profileScopeId, run.completionReceipt.conversationUrl));
+      } catch {}
+    }
+    if (bindings.some(id => ctx.boundSources.has(id) && id !== source?.id)) {
+      ctx.unreadable++;
+      continue;
+    }
+    if (!matches) {
+      unverified.push({ key, entry, mismatch: run.status === 'success' });
+      continue;
+    }
+    const chat = group(ctx, identity);
+    if (typeof run.request === 'string') {
+      entry.request = await (await ctx.getStage()).write('txt', Buffer.from(run.request));
+    } else {
+      entry.request = run.request || { reason: 'missing' };
+    }
+    entry.answer = await copyAnswer(ctx, run);
+    if (run.pin) {
+      entry.snapshot = source && run.pin.sourceId === source.id && run.pin.answerId
+        ? await copySnapshot(ctx, chat, () => ctx.blobs.readPinnedSnapshot(run.pin),
+          snap => snap.origin.kind === 'live-capture' && snap.turns.some(turn =>
+            turn.role === 'assistant' && turn.identity.providerMessageId === run.pin.answerId))
+        : { reason: 'invalid' };
+    }
+    chat.sources.push(entry);
+  }
+  for (const { key, entry, mismatch } of unverified) {
+    const chat = ctx.chats.get(key);
+    if (chat) chat.sources.push({ ...entry, answer: { reason: mismatch ? 'invalid' : 'incomplete' } });
+    else if (mismatch) ctx.unreadable++;
+  }
+}
+
 async function selectSources(stateDir, profileScopeId, inputs) {
   const blobs = createPrivateLibraryBlobStore({
     stateDir, fileSystem: { readPrivateFile: inputs.read }, maxCacheEntries: 0
@@ -269,10 +371,15 @@ async function selectSources(stateDir, profileScopeId, inputs) {
   const { sources, deleted } = await store.readInventory(inputs.readJson);
   const selected = id => id.provider === 'chatgpt' && id.profileScopeId === profileScopeId;
   const live = new Map(sources.filter(s => selected(s.identity)).map(s => [formatConversationIdentity(s.identity), s]));
-  const forgotten = new Set(deleted.filter(selected).map(formatConversationIdentity));
+  const forgotten = new Set(deleted.filter(s => selected(s.identity)).map(s => formatConversationIdentity(s.identity)));
+  const boundSources = new Set([...sources, ...deleted].map(s => s.id));
   const excluded = new Set(forgotten);
   for (const [key, source] of live) if (!source.enabled) excluded.add(key);
-  return { blobs, live, forgotten, profileScopeId, excluded: excluded.size, unreadable: 0, chats: new Map() };
+  const runFiles = await inputs.listRuns();
+  return {
+    stateDir, inputs, runFiles, blobs, live, forgotten, boundSources, profileScopeId,
+    excluded: excluded.size, unreadable: 0, chats: new Map()
+  };
 }
 
 export async function exportHistory({ stateDir, profileScopeId = 'profile-main', signal } = {}) {
@@ -297,6 +404,7 @@ export async function exportHistory({ stateDir, profileScopeId = 'profile-main',
     }
     ctx.getStage = async () => stage ??= await stageCopy(stateDir, profileScopeId, signal);
     await copyTracked(ctx);
+    await copyRuns(ctx);
     const manifest = buildManifest(ctx);
     if (!manifest.counts.knownChats && !manifest.counts.gaps) {
       await inputs.recheck();

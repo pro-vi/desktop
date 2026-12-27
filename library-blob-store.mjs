@@ -687,7 +687,7 @@ export function createPrivateLibraryBlobStore({
     } catch (error) {
       throw mapIoError(error);
     }
-    if (bytes.length !== ref.byteLength) throw blobError('library_blob_corrupt');
+    if (ref.byteLength !== undefined && bytes.length !== ref.byteLength) throw blobError('library_blob_corrupt');
     let raw;
     try {
       raw = JSON.parse(bytes.toString('utf8'));
@@ -805,6 +805,12 @@ export function createPrivateLibraryBlobStore({
     createSnapshotV2: (input) => makeTranscriptSnapshotV2(input, { hashBytes }),
     async readSnapshotFile(value) {
       const ref = parseSnapshotRef(value);
+      return readSnapshotAt(filePathFor('snapshot', ref.hash), ref, { original: true });
+    },
+    // Ready run pins have logical hashes but no byte length. Never follow
+    // their saved path. The canonical encoding and both hashes still bind.
+    async readPinnedSnapshot({ snapshotHash, contentHash }) {
+      const ref = { hash: parseSha256(snapshotHash), contentHash: parseSha256(contentHash) };
       return readSnapshotAt(filePathFor('snapshot', ref.hash), ref, { original: true });
     },
     async getRaw(value) {

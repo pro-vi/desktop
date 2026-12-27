@@ -8,6 +8,8 @@ import { createHash } from 'node:crypto';
 import { exportHistory } from '../history-export.mjs';
 import { decodeJson, resultFor } from '../history-export-contract.mjs';
 import { createTranscriptStore } from '../transcript-store.mjs';
+import { createRunStore, runRecordPath } from '../run-store.mjs';
+import { createSavedRuns } from '../http/saved-runs.mjs';
 import { createPrivateLibraryBlobStore, makeTranscriptSnapshotV2 } from '../library-blob-store.mjs';
 import { normalizeLiveCaptureV2 } from '../transcript-contract.mjs';
 import { locationFromConversationUrl } from '../providers/chatgpt/location.mjs';
@@ -320,4 +322,176 @@ test('loss of acknowledgement after rename is recoverable without duplicate outp
   const retry = await openCopy(await f.run());
   assert.equal(retry.root, committed);
   assert.deepEqual(await fs.readdir(path.dirname(committed)), [path.basename(committed)]);
+});
+
+async function saveRun(f, id, {
+  thread = 'thread', receiptId = thread, kind = 'query', text = answer, request = prompt,
+  scope, transcript, archived = false, warnings = false
+} = {}) {
+  const store = createRunStore(f.stateDir);
+  await store.load();
+  const responsePath = path.join(f.stateDir, 'artifacts', id + '.md');
+  await fs.mkdir(path.dirname(responsePath), { recursive: true });
+  await fs.writeFile(responsePath, text);
+  await store.create({
+    id, kind, status: 'running', vendorId: 'chatgpt',
+    logicalRequest: { prompt: request, ...(scope !== undefined && { profileScopeId: scope }) },
+    materializedReplay: { prompt: 'replay must stay out' }, promptPreview: 'never export preview'
+  });
+  await store.finalize(id, {
+    status: 'success', conversationUrl: url(thread),
+    completionReceipt: {
+      version: 1, kind: kind === 'query' ? 'assistant-response' : 'research-report',
+      responsePath, responseSha256: hash(text), capturedAt: 42, conversationUrl: url(receiptId)
+    },
+    outputManifest: { transcript, ...(warnings && { modeVerification: 'unverified', captureNotes: { sourcesComplete: false } }) }
+  });
+  if (archived) await store.archive(id);
+  return { store, responsePath, file: runRecordPath(f.stateDir, id) };
+}
+
+async function alterRecord(file, edit) {
+  const record = JSON.parse(await fs.readFile(file));
+  edit(record);
+  await fs.writeFile(file, JSON.stringify(record));
+}
+
+test('untruncated verified query and research fragments survive without a library', async t => {
+  const f = await fixture(t);
+  const long = '\ufeff' + '🦊\n'.repeat(600) + answer;
+  const { store, responsePath } = await saveRun(f, 'first', { text: long, warnings: true });
+  await saveRun(f, 'second', { kind: 'research', scope: 'profile-main' });
+  const result = await f.run();
+  assert.deepEqual(await f.run(), result);
+  const { data, read, bytes } = await openCopy(result);
+  assert.equal(result.verifiedAnswers, 2);
+  assert.equal(result.fragmentsOnly, 1);
+  assert.equal(result.gaps, 1);
+  assert.equal(result.withSnapshot, 0);
+  const [first, second] = data.chats[0].sources;
+  assert.equal(first.scopeInferred, true);
+  assert.equal(second.scopeInferred, false);
+  assert.deepEqual(first.warnings, { modeUnverified: true, sourcesIncomplete: true });
+  assert.equal(second.operation, 'research');
+  assert.deepEqual(await read(first.answer), Buffer.from(long));
+  assert.deepEqual(await read(first.request), Buffer.from(prompt));
+  assert.deepEqual(await read(second.answer), Buffer.from(answer));
+  assert.equal(bytes.includes('replay'), false);
+  assert.equal(bytes.includes('preview'), false);
+  const http = createSavedRuns({ stateDir: f.stateDir });
+  assert.equal(await http.verifiedAnswerText(store.get('first')), long);
+  await fs.writeFile(responsePath, 'edited');
+  await assert.rejects(http.verifiedAnswerText(store.get('first')), /run_answer_changed/);
+  const changed = await f.run();
+  assert.equal(changed.verifiedAnswers, 1);
+  const retained = await openCopy(changed);
+  assert.equal(retained.data.chats[0].sources[0].answer.reason, 'changed');
+  assert.deepEqual(await retained.read(retained.data.chats[0].sources[0].request), Buffer.from(prompt));
+});
+
+test('ready pins require the owned source and assistant turn and ignore stored paths', async t => {
+  const f = await fixture(t, { maxTerminalAttemptsPerSource: 1 });
+  const source = await f.register();
+  const initial = await f.capture(source);
+  await f.capture(source, [prompt, 'middle']);
+  await f.capture(source, [prompt, 'latest']);
+  const transcript = {
+    state: 'ready', snapshotPath: path.join(f.stateDir, 'never-open'), liveSourceId: source.id,
+    snapshotHash: initial.ref.hash, contentHash: initial.ref.contentHash, providerMessageId: 'message-1'
+  };
+  await saveRun(f, 'valid', { transcript });
+  await saveRun(f, 'user-turn', { transcript: { ...transcript, providerMessageId: 'message-0' } });
+  await saveRun(f, 'poll', { transcript: { ...transcript, providerMessageIdFromPoll: true } });
+  await saveRun(f, 'bad-hash', { transcript: { ...transcript, contentHash: 'a'.repeat(64) } });
+  const result = await f.run();
+  const { data, read } = await openCopy(result);
+  assert.equal(result.knownChats, 1);
+  assert.equal(result.withSnapshot, 1);
+  assert.equal(result.verifiedAnswers, 4);
+  const runs = data.chats[0].sources.filter(ref => ref.kind === 'run');
+  assert.equal(runs.filter(r => r.snapshot.reason === 'invalid').length, 3);
+  const pinned = runs.find(r => r.runId === 'valid').snapshot;
+  assert.equal(pinned.snapshotHash, initial.ref.hash);
+  assert.deepEqual(await read(pinned.original), await fs.readFile(initial.file));
+  await f.store.forget(source.id);
+  assert.equal((await f.run()).status, 'empty');
+  await f.capture(await f.register(), ['after forget']);
+  assert.equal((await f.run()).verifiedAnswers, 0);
+});
+
+test('mismatched, archived and other-scope records never supply a fragment', async t => {
+  const f = await fixture(t);
+  await saveRun(f, 'wrong', { receiptId: 'elsewhere' });
+  await saveRun(f, 'archived', { archived: true });
+  await saveRun(f, 'other', { scope: 'other-account' });
+  await saveRun(f, 'bad-scope', { scope: '' });
+  const legacy = await saveRun(f, 'legacy');
+  await alterRecord(legacy.file, record => { record.completionReceipt.kind = 'research-report'; });
+  await fs.writeFile(path.join(f.stateDir, 'runs', 'malformed.json'), '{');
+  const before = await f.run();
+  assert.equal(before.noText, 0);
+  assert.equal(before.verifiedAnswers, 0);
+  assert.equal(before.knownChats, 0);
+  assert.equal(before.gaps, 3);
+  await f.capture(await f.register());
+  const result = await f.run();
+  const { data, root } = await openCopy(result);
+  assert.equal(result.knownChats, 1);
+  assert.equal(result.verifiedAnswers, 0);
+  assert.equal(result.gaps, 4);
+  assert.deepEqual(data.chats[0].sources.filter(s => s.kind === 'run').map(s => s.runId), ['legacy', 'wrong']);
+  assert.equal((await fs.readdir(path.join(root, 'members'))).length, 2);
+});
+
+test('invalid answer bytes, forbidden prompts and unsafe links are independent gaps', async t => {
+  const f = await fixture(t);
+  await saveRun(f, 'utf8', { text: Buffer.from([0xc0, 0xaf]) });
+  await saveRun(f, 'hidden', { request: 'Bearer ' + 'x'.repeat(16) });
+  const linked = await saveRun(f, 'link');
+  const out = path.join(f.stateDir, 'unrelated');
+  await fs.writeFile(out, answer);
+  await fs.unlink(linked.responsePath);
+  await fs.symlink(out, linked.responsePath);
+  const outside = await saveRun(f, 'outside');
+  await alterRecord(outside.file, record => { record.completionReceipt.responsePath = out; });
+  const result = await f.run();
+  const { data, read } = await openCopy(result);
+  const refs = Object.fromEntries(data.chats[0].sources.map(r => [r.runId, r]));
+  assert.equal(result.verifiedAnswers, 1);
+  assert.equal(refs.hidden.request.reason, 'withheld');
+  assert.deepEqual(await read(refs.hidden.answer), Buffer.from(answer));
+  assert.equal(refs.utf8.answer.reason, 'invalid');
+  assert.equal(refs.link.answer.reason, 'invalid');
+  assert.equal(refs.outside.answer.reason, 'invalid');
+});
+
+for (const change of ['archive run', 'new run', 'edit answer']) {
+  test('run selection is rechecked on ' + change, async t => {
+    const f = await fixture(t);
+    const { store, responsePath } = await saveRun(f, 'original');
+    const observed = atManifestWrite(t, async () => {
+      if (change === 'archive run') await store.archive('original');
+      if (change === 'new run') await saveRun(f, 'added');
+      if (change === 'edit answer') await fs.writeFile(responsePath, 'edited');
+    });
+    const result = await f.run();
+    observed();
+    assert.equal(result.reason, 'source_changed');
+    assert.equal(result.manifestPath, undefined);
+  });
+}
+
+test('a stale pin leaves its independent answer while a conflicting account cannot contribute', async t => {
+  const f = await fixture(t);
+  const other = await f.register('thread', 'other');
+  const transcript = { state: 'ready', liveSourceId: 'missing-source' };
+  await saveRun(f, 'independent', { transcript });
+  await saveRun(f, 'crossed', { transcript: { ...transcript, liveSourceId: other.id } });
+  const result = await f.run();
+  const { data } = await openCopy(result);
+  assert.equal(result.fragmentsOnly, 1);
+  assert.equal(result.verifiedAnswers, 1);
+  assert.equal(data.chats[0].sources.length, 1);
+  assert.equal(data.chats[0].sources[0].runId, 'independent');
+  assert.equal(data.chats[0].sources[0].snapshot.reason, 'invalid');
 });

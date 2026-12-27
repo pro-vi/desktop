@@ -875,7 +875,7 @@ export function createTranscriptStore({
     return {
       sources: state.sources.map(({ id, identity, enabled, latestLiveSnapshot, historyBaseSnapshot }) =>
         ({ id, identity, enabled, latestLiveSnapshot, historyBaseSnapshot, attempts: attempts.get(id) })),
-      deleted: state.deletedSources.map(({ source }) => source.identity)
+      deleted: state.deletedSources.map(({ source }) => ({ id: source.id, identity: source.identity }))
     };
   }
 

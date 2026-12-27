@@ -68,11 +68,21 @@ const snapshot = z.union([gap, strict({
   snapshotHash: digest, contentHash: digest, capturedAt: z.string().datetime(),
   original: member('json'), text: member('txt')
 })]);
+const fragment = z.union([gap, member('txt')]);
+const warnings = strict({
+  promptDeliveryIncomplete: z.literal(true).optional(), modeUnverified: z.literal(true).optional(),
+  modeDowngraded: z.literal(true).optional(), sourcesIncomplete: z.literal(true).optional()
+});
 
 const source = z.discriminatedUnion('kind', [
   strict({
     kind: z.literal('tracked'), sourceId: localId, attemptId: localId.optional(),
     latest: z.boolean(), snapshot
+  }),
+  strict({
+    kind: z.literal('run'), runId: localId, revision: count, operation: z.enum(['query', 'research']),
+    scopeInferred: z.boolean(), request: fragment.optional(), answer: fragment,
+    warnings, snapshot: snapshot.optional()
   })
 ]);
 
@@ -111,6 +121,7 @@ export function failure(reason) {
 function sourceKey(item) {
   switch (item.kind) {
     case 'tracked': return [item.kind, item.sourceId, item.attemptId ?? ''];
+    case 'run': return [item.kind, item.runId, item.revision];
     default: throw new Error('invalid_source');
   }
 }
@@ -145,13 +156,26 @@ function account(data) {
     previous = key;
     let prior;
     let hasSnapshot = false;
+    let hasFragment = false;
     for (const ref of chat.sources) {
       if (prior && compareSources(prior, ref) >= 0) throw new Error('invalid_reference_order');
       prior = ref;
       switch (ref.kind) {
         case 'tracked': break;
+        case 'run':
+          for (const part of [ref.request, ref.answer]) {
+            if (!part) continue;
+            if (part.reason) counts.gaps++;
+            else {
+              hasFragment = true;
+              collect(part);
+            }
+          }
+          if (ref.answer.path) counts.verifiedAnswers++;
+          break;
         default: throw new Error('invalid_source');
       }
+      if (!ref.snapshot) continue;
       if (ref.snapshot.reason) {
         counts.gaps++;
       } else {
@@ -163,7 +187,8 @@ function account(data) {
     if (chat.missingTranscript === hasSnapshot) throw new Error('invalid_coverage');
     if (hasSnapshot) counts.withSnapshot++;
     else {
-      counts.noText++;
+      if (hasFragment) counts.fragmentsOnly++;
+      else counts.noText++;
       counts.gaps++;
     }
   }

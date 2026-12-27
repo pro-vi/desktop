@@ -39,6 +39,25 @@ const outputManifestForRun = (run) => {
   return queryManifest || researchManifest || null;
 };
 
+// Verify the entire original before returning even a prefix. The HTTP
+// reader and the offline archive each enforce their own file boundaries.
+export async function verifiedAnswer(run, readBytes) {
+  const receipt = run.completionReceipt;
+  if (run.status !== 'success' || !['query', 'research'].includes(run.kind) || !receipt || run.recipient?.kind === 'dot') {
+    throw new Error('run_answer_unavailable');
+  }
+  const bytes = await readBytes(receipt.responsePath);
+  if (createHash('sha256').update(bytes).digest('hex') !== receipt.responseSha256) throw new Error('run_answer_changed');
+  let text;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    throw new Error('run_answer_unavailable');
+  }
+  assertNoForbiddenSecrets(text, { field: 'run.answer' });
+  return { bytes, text };
+}
+
 export function createSavedRuns({
   stateDir, onShow, runStore, emitRunsChanged, runsReady, getRunRecordOrThrow, getRunSummaryOrThrow,
   revisionNoticeFor, withDotTarget, withRunLocation, getPersistedKeyMeta
@@ -86,29 +105,13 @@ export function createSavedRuns({
     }
   };
 
-  // The current conversation can have a different answer. Verify the bytes
-  // that completed this run before returning even a prefix of them.
-  const verifiedAnswerText = async (run) => {
-    const receipt = run.completionReceipt;
-    if (run.status !== 'success' || !['query', 'research'].includes(run.kind) || !receipt || run.recipient?.kind === 'dot') {
-      throw new Error('run_answer_unavailable');
-    }
-    let bytes;
+  const verifiedAnswerText = async run => (await verifiedAnswer(run, async file => {
     try {
-      bytes = await fs.readFile(await artifactFileInsideRoot(receipt.responsePath));
+      return await fs.readFile(await artifactFileInsideRoot(file));
     } catch {
       throw new Error('run_answer_unavailable');
     }
-    if (createHash('sha256').update(bytes).digest('hex') !== receipt.responseSha256) throw new Error('run_answer_changed');
-    let text;
-    try {
-      text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
-    } catch {
-      throw new Error('run_answer_unavailable');
-    }
-    assertNoForbiddenSecrets(text, { field: 'run.answer' });
-    return text;
-  };
+  })).text;
 
   const verifiedRange = async (run, textStart, maxOutputChars) => {
     const text = await verifiedAnswerText(run);

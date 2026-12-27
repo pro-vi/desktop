@@ -3,7 +3,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 
 import { atomicWriteFile } from './fs-utils.mjs';
-import { PROFILE_SCOPE_ID_PATTERN } from './conversation-identity.mjs';
+import { LIBRARY_LOCAL_ID_PATTERN, PROFILE_SCOPE_ID_PATTERN } from './conversation-identity.mjs';
 import { destinationFromUrl } from './provider-location.mjs';
 import { assertNoForbiddenSecrets, detectForbiddenSecret } from './privacy-projection.mjs';
 import {
@@ -284,6 +284,51 @@ function assertRunId(runId) {
   return id;
 }
 
+function parseStoredRun(raw) {
+  const record = normalizeLoadedRun(raw);
+  assertRunId(record.id);
+  assertRunLifecycle(record, { requireCompletionReceipt: true });
+  return record;
+}
+
+export async function storedRunFiles(stateDir) {
+  const dir = runsDir(stateDir);
+  const before = await fs.lstat(dir).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  if (!before) return [];
+  if (!before.isDirectory()) throw new Error('invalid_runs_directory');
+  const names = await fs.readdir(dir);
+  const after = await fs.lstat(dir);
+  if (after.dev !== before.dev || after.ino !== before.ino) throw new Error('invalid_runs_directory');
+  return names.filter(name => name.endsWith('.json')).sort().map(name => path.join(dir, name));
+}
+
+// Project only the authored request and its proof. Packed retry material,
+// preview text and diagnostic fields never leave the run reader.
+export function savedRunEvidence(raw, file) {
+  const run = parseStoredRun(raw);
+  if (run.recipient?.kind === 'dot' || run.archivedAt || run.vendorId !== 'chatgpt' ||
+      !['query', 'research'].includes(run.kind)) return null;
+  if (!LIBRARY_LOCAL_ID_PATTERN.test(run.id) || path.basename(file) !== run.id + '.json' ||
+      !Number.isSafeInteger(run.revision) || (raw.archivedAt != null && !run.archivedAt) ||
+      (raw.logicalRequest != null && !run.logicalRequest)) throw new Error('invalid_run_record');
+  const text = requestText(run);
+  const transcript = run.outputManifest?.transcript;
+  return {
+    id: run.id, revision: run.revision, kind: run.kind, status: run.status,
+    profileScopeId: run.logicalRequest?.profileScopeId,
+    liveSourceId: run.logicalRequest?.liveSourceId,
+    conversationUrl: run.conversationUrl, completionReceipt: run.completionReceipt,
+    request: !text ? null : canQuoteRequest(run, text) ? text : { reason: 'withheld' },
+    warnings: answerWarnings(run),
+    pin: transcript?.state === 'ready' ? {
+      sourceId: transcript.liveSourceId, snapshotHash: transcript.snapshotHash,
+      contentHash: transcript.contentHash, answerId: publishedAnswerId(run)
+    } : null
+  };
+}
+
 function summarizeResearchMeta(researchMeta) {
   const meta = normalizeObject(researchMeta);
   if (!meta) return null;
@@ -482,10 +527,7 @@ export function createRunStore(stateDir, { writeFile = defaultWriteFile } = {}) 
       if (!name.endsWith('.json')) continue;
       try {
         const raw = JSON.parse(await fs.readFile(path.join(runsDir(stateDir), name), 'utf8'));
-        const record = normalizeLoadedRun(raw);
-        assertRunId(record.id);
-        assertRunLifecycle(record, { requireCompletionReceipt: true });
-        remember(record);
+        remember(parseStoredRun(raw));
       } catch {
         unreadableCount++;
       }
