@@ -331,11 +331,6 @@ export function savedRunEvidence(raw, file) {
   }
   const transcript = run.outputManifest?.transcript;
   const pin = transcript?.state === 'ready' ? transcript : null;
-  for (const id of [run.logicalRequest?.liveSourceId, pin?.liveSourceId]) {
-    if (id != null && (typeof id !== 'string' || !LIBRARY_LOCAL_ID_PATTERN.test(id))) {
-      throw new Error('invalid_run_record');
-    }
-  }
   return {
     id: run.id, revision: run.revision, kind: run.kind, status: run.status,
     profileScopeId: run.logicalRequest?.profileScopeId,

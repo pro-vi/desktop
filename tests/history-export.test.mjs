@@ -1479,3 +1479,78 @@ test('standalone help works for the launcher and its existing command names', as
   }
   assert.deepEqual(await fs.readdir(dir), ['bin']);
 });
+
+for (const selection of ['foreign', 'disabled', 'forgotten', 'tracked again']) {
+  for (const issue of ['invalid', 'missing']) {
+    test(issue + ' references cannot affect an export when the chat is ' + selection, async t => {
+      const f = await fixture(t);
+      await f.capture(await f.register('visible'));
+      const s = await f.register('hidden', selection === 'foreign' ? 'other' : 'profile-main');
+      if (selection === 'disabled') await f.store.setEnabled(s.id, false);
+      if (selection === 'forgotten' || selection === 'tracked again') await f.store.forget(s.id);
+      if (selection === 'tracked again') await f.capture(await f.register('hidden'), ['new']);
+      const before = await f.run();
+      assert.equal(before.status, 'saved');
+      const options = { thread: 'hidden', scope: s.identity.profileScopeId };
+      const run = await saveRun(f, 'bad-request', options);
+      await alterRecord(run.file, record => {
+        record.logicalRequest.liveSourceId = issue === 'invalid' ? {} : 'source-absent';
+      });
+      await saveRun(f, 'bad-pin', { ...options, transcript: {
+        state: 'ready', liveSourceId: issue === 'invalid' ? [] : 'source-absent', contentHash: 'c'.repeat(64)
+      } });
+      assert.deepEqual(await f.run(), before);
+    });
+  }
+}
+
+for (const damage of ['upper case', 'truncation', 'source ID alone']) {
+  test('a registered source still requires deletion history with ' + damage, async t => {
+    const f = await fixture(t);
+    const old = await f.register();
+    const { ref } = await f.capture(old);
+    const pin = { state: 'ready', liveSourceId: old.id };
+    if (damage === 'upper case') pin.snapshotHash = ref.hash.toUpperCase();
+    if (damage === 'truncation') pin.snapshotHash = ref.hash.slice(0, -1);
+    await saveRun(f, 'lost', { transcript: pin });
+    const before = await f.run();
+    assert.equal(before.verifiedAnswers, 1);
+    await f.store.forget(old.id);
+    assert.equal((await f.run()).status, 'empty');
+    await fs.unlink(f.store.statePath);
+    await fs.unlink(f.store.generationsPath);
+    const fresh = historyFixture(f.stateDir);
+    await fresh.capture(await fresh.register('unrelated'), ['fresh']);
+    const { code, result } = await offlineCli(f.stateDir);
+    assert.equal(result.reason, 'unavailable');
+    assert.equal(code, 1);
+    assert.equal(result.manifestPath, undefined);
+    assert.deepEqual(await fs.readdir(path.dirname(path.dirname(before.manifestPath))),
+      [path.basename(path.dirname(before.manifestPath))]);
+  });
+}
+
+for (const damage of ['only answer ID', 'only hash', 'only path', 'malformed source ID', 'malformed after re-tracking']) {
+  test('a current request retains its answer despite pin damage: ' + damage, async t => {
+    const f = await fixture(t);
+    if (damage === 'malformed after re-tracking') await f.store.forget((await f.register()).id);
+    const s = await f.register();
+    const { ref, file } = await f.capture(s);
+    const pin = { state: 'ready' };
+    if (damage === 'only answer ID') pin.providerMessageId = 'message-1';
+    if (damage === 'only hash') pin.contentHash = ref.contentHash;
+    if (damage === 'only path') pin.snapshotPath = file;
+    if (damage.startsWith('malformed')) pin.liveSourceId = [s.id];
+    const run = await saveRun(f, 'bound', { transcript: pin });
+    await alterRecord(run.file, record => { record.logicalRequest.liveSourceId = s.id; });
+    const result = await f.run();
+    const { data, read } = await openCopy(result);
+    assert.equal(result.verifiedAnswers, 1);
+    assert.equal(result.gaps, 1);
+    assert.equal(data.unreadable, 0);
+    const entry = data.chats[0].sources.find(ref => ref.kind === 'run');
+    assert.equal(entry.snapshot.reason, 'invalid');
+    assert.deepEqual(await read(entry.request), Buffer.from(prompt));
+    assert.deepEqual(await read(entry.answer), Buffer.from(answer));
+  });
+}

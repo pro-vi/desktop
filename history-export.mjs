@@ -2,7 +2,9 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 
-import { formatConversationIdentity, identityFromOwnedLocation, parseProfileScopeId, sameConversationIdentity } from './conversation-identity.mjs';
+import {
+  LIBRARY_LOCAL_ID_PATTERN, formatConversationIdentity, identityFromOwnedLocation, parseProfileScopeId, sameConversationIdentity
+} from './conversation-identity.mjs';
 import { locationFromConversationUrl } from './provider-location.mjs';
 import { artifactsRoot } from './artifact-store.mjs';
 import { createLocalArtifactIndex } from './local-artifact-index.mjs';
@@ -15,7 +17,7 @@ import { createPrivateLibraryBlobStore } from './library-blob-store.mjs';
 import { privateFileSystem as disk } from './private-filesystem.mjs';
 import { assertNoForbiddenSecrets } from './privacy-projection.mjs';
 import { renderTranscript } from './transcript-contract.mjs';
-import { createTranscriptStore } from './transcript-store.mjs';
+import { canIssueSourceId, createTranscriptStore } from './transcript-store.mjs';
 import {
   buildManifest, decodeJson, encode, failure, hasSnapshotEvidence, memberFor, resultFor, sha256
 } from './history-export-contract.mjs';
@@ -432,6 +434,31 @@ function ownedIdentity(profileScopeId, url) {
   return identityFromOwnedLocation(profileScopeId, location);
 }
 
+function acceptRunReferences(ctx, key, source, run) {
+  if (source?.enabled === false) return false;
+  const validId = id => typeof id === 'string' && LIBRARY_LOCAL_ID_PATTERN.test(id);
+  const requestId = run.liveSourceId;
+  const requestBound = source && requestId === source.id;
+  // An independently bound request survives a malformed optional pin.
+  // A different, well-formed source ID still conflicts with it.
+  const pinId = requestBound && !validId(run.pin?.sourceId) ? null : run.pin?.sourceId;
+  const ids = [requestId, pinId].filter(id => id != null);
+  if (ctx.forgotten.has(key)) return !!source && ids.length > 0 && ids.every(id => id === source.id);
+  if (ids.some(id => !validId(id) || (ctx.boundSources.has(id) && id !== source?.id))) {
+    ctx.unreadable++;
+    return false;
+  }
+
+  // A new library can lack both the original source and its tombstone.
+  // Even a damaged pin can still name a source the store issued.
+  if (requestId != null && !requestBound) fail('unavailable');
+  if (run.pin && !ctx.boundSources.has(pinId)) {
+    if (pinId != null && (!ctx.hasTranscriptState || source || canIssueSourceId(pinId))) fail('unavailable');
+    if (!requestBound && hasSnapshotEvidence(run.pin)) fail('unavailable');
+  }
+  return true;
+}
+
 async function copyRuns(ctx) {
   const unverified = [];
   for (const file of ctx.runFiles) {
@@ -452,15 +479,7 @@ async function copyRuns(ctx) {
     }
     const key = formatConversationIdentity(identity);
     const source = ctx.live.get(key);
-    const bindings = [run.liveSourceId, run.pin?.sourceId].filter(id => id != null);
-    // A live continuation or published snapshot requires a retained source
-    // or its tombstone. A newly initialized library can be missing both.
-    if (bindings.length && !ctx.hasTranscriptState) fail('unavailable');
-    if (run.liveSourceId != null && !ctx.boundSources.has(run.liveSourceId)) fail('unavailable');
-    if (run.pin && !ctx.boundSources.has(run.pin.sourceId) &&
-        ((source && run.pin.sourceId) || hasSnapshotEvidence(run.pin))) fail('unavailable');
-    if (source?.enabled === false || (ctx.forgotten.has(key) &&
-        (!source || !bindings.length || bindings.some(id => id !== source.id)))) continue;
+    if (!acceptRunReferences(ctx, key, source, run)) continue;
     const entry = {
       kind: 'run', runId: run.id, revision: run.revision, operation: run.kind,
       scopeInferred: run.profileScopeId === undefined, warnings: run.warnings
@@ -470,10 +489,6 @@ async function copyRuns(ctx) {
       try {
         matches = sameConversationIdentity(identity, ownedIdentity(ctx.profileScopeId, run.completionReceipt.conversationUrl));
       } catch {}
-    }
-    if (bindings.some(id => ctx.boundSources.has(id) && id !== source?.id)) {
-      ctx.unreadable++;
-      continue;
     }
     if (!matches) {
       unverified.push({ key, entry, mismatch: run.status === 'success' });

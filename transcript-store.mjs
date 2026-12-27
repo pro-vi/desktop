@@ -411,6 +411,14 @@ function encodeState(state) {
   return Buffer.from(`${JSON.stringify(state, null, 2)}\n`);
 }
 
+const SOURCE_ID_PREFIX = 'source-';
+
+// The reader accepts any local ID. Registration always uses this prefix,
+// so a missing ID outside this format cannot come from registration.
+export function canIssueSourceId(id) {
+  return typeof id === 'string' && id.startsWith(SOURCE_ID_PREFIX) && LIBRARY_LOCAL_ID_PATTERN.test(id);
+}
+
 function parseRegisterInput(value, randomId, now) {
   if (!exactKeys(value, ['identity', 'label', 'tags', 'key', 'target'])) throw storeError('transcript_source_invalid');
   const identity = parseConversationIdentity(value.identity);
@@ -422,7 +430,7 @@ function parseRegisterInput(value, randomId, now) {
   }
   return parseSource({
     schemaVersion: TRANSCRIPT_STORE_SCHEMA_VERSION,
-    id: `source-${randomId()}`,
+    id: `${SOURCE_ID_PREFIX}${randomId()}`,
     identity,
     label: parseTranscriptSourceLabel(value.label),
     tags: parseTranscriptSourceTags(value.tags),
