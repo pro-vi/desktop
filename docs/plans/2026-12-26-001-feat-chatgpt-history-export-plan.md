@@ -2,7 +2,7 @@
 title: Export saved ChatGPT history offline
 objective: Preserve every eligible local conversation record and show which parts of the history remain unverified in one low-token request.
 type: feat
-status: active
+status: completed
 builder: cold
 date: 2026-12-26
 origin: conversation
