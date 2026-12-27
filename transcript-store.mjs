@@ -854,6 +854,31 @@ export function createTranscriptStore({
     return durableState;
   }
 
+  // A separate process must see the persisted lifetimes, without creating
+  // directories, reconciling a torn write or recovering an open attempt.
+  async function readInventory(readJson) {
+    const raw = await readJson(filePath, maxStateBytes);
+    const state = raw === undefined ? emptyState() : parseState(raw);
+    const generations = await readJson(generationsPath, maxStateBytes);
+    const byKey = new Map(state.sources.map(source => [formatConversationIdentity(source.identity), source.id]));
+    if (generations !== undefined) {
+      const { byIdentity, revokedLifetimes } = parseGenerationsPayload(generations);
+      if (raw === undefined && revokedLifetimes.length) throw storeError('transcript_store_corrupt_state');
+      for (const [key, entry] of Object.entries(byIdentity)) {
+        if ((byKey.get(key) ?? null) !== entry.sourceId || revokedLifetimes.includes(entry.sourceLifetimeId)) {
+          throw storeError('transcript_store_corrupt_state');
+        }
+      }
+    }
+    const attempts = new Map(state.sources.map(source => [source.id, []]));
+    for (const attempt of state.attempts) attempts.get(attempt.sourceId).push(attempt);
+    return {
+      sources: state.sources.map(({ id, identity, enabled, latestLiveSnapshot, historyBaseSnapshot }) =>
+        ({ id, identity, enabled, latestLiveSnapshot, historyBaseSnapshot, attempts: attempts.get(id) })),
+      deleted: state.deletedSources.map(({ source }) => source.identity)
+    };
+  }
+
   async function settleIfPresent(targetPath, { requirePresent = false } = {}) {
     if (!requirePresent) {
       const kind = await fileSystem.pathKind(targetPath, { boundaryPath: stateDir });
@@ -1318,6 +1343,7 @@ export function createTranscriptStore({
 
   return Object.freeze({
     load,
+    readInventory,
     register,
     list,
     getSource,

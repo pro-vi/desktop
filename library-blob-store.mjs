@@ -125,7 +125,7 @@ function parseIsoDateTime(value) {
   return value;
 }
 
-function canonicalJson(value) {
+export function canonicalJson(value) {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
   if (isRecord(value)) {
     return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(',')}}`;
@@ -680,7 +680,7 @@ export function createPrivateLibraryBlobStore({
     return bytes;
   }
 
-  async function readSnapshotAt(filePath, ref) {
+  async function readSnapshotAt(filePath, ref, { original = false } = {}) {
     let bytes;
     try {
       bytes = await fileSystem.readPrivateFile(filePath, { maxBytes: maxSnapshotBytes, boundaryPath: stateDir });
@@ -706,6 +706,7 @@ export function createPrivateLibraryBlobStore({
     }
     const canonicalBytes = Buffer.from(canonicalJson(snapshot));
     if (!canonicalBytes.equals(bytes)) throw blobError('library_blob_corrupt');
+    if (original) return { bytes, snapshot };
     if (typeof fileSystem.statPrivateFile === 'function') {
       try {
         const stat = await fileSystem.statPrivateFile(filePath, { maxBytes: maxSnapshotBytes, boundaryPath: stateDir });
@@ -802,6 +803,10 @@ export function createPrivateLibraryBlobStore({
     putSnapshot,
     createSnapshot: (input) => makeTranscriptSnapshot(input, { hashBytes }),
     createSnapshotV2: (input) => makeTranscriptSnapshotV2(input, { hashBytes }),
+    async readSnapshotFile(value) {
+      const ref = parseSnapshotRef(value);
+      return readSnapshotAt(filePathFor('snapshot', ref.hash), ref, { original: true });
+    },
     async getRaw(value) {
       const ref = parseRawRecordRef(value);
       await ensureLayout();

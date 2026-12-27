@@ -49,7 +49,7 @@ export function createPrivateFileSystem({
     return relative ? relative.split(path.sep).filter(Boolean) : [];
   }
 
-  async function walkPrivateDirectories(directoryPath, { boundaryPath, create }) {
+  async function walkPrivateDirectories(directoryPath, { boundaryPath, create, privateMode = true }) {
     const segments = relativeSegments(boundaryPath, directoryPath);
     const boundaryStat = await operations.lstat(boundaryPath);
     if (boundaryStat.isSymbolicLink()) throw privateFileError('private_boundary_symlink');
@@ -75,7 +75,7 @@ export function createPrivateFileSystem({
       if (!stat.isDirectory()) throw privateFileError('private_path_not_directory');
       if (create) {
         await operations.chmod(currentPath, PRIVATE_DIRECTORY_MODE);
-      } else if (process.platform !== 'win32' && (stat.mode & 0o777) !== PRIVATE_DIRECTORY_MODE) {
+      } else if (privateMode && process.platform !== 'win32' && (stat.mode & 0o777) !== PRIVATE_DIRECTORY_MODE) {
         throw privateFileError('private_directory_mode');
       }
       if (create) await syncDirectory(parentPath);
@@ -224,14 +224,13 @@ export function createPrivateFileSystem({
     });
   }
 
-  async function readPrivateFile(filePath, {
-    maxBytes = 64 * 1024 * 1024,
-    boundaryPath
-  } = {}) {
-    const limit = Number.isSafeInteger(maxBytes) && maxBytes > 0 ? maxBytes : 64 * 1024 * 1024;
+  // Run and artifact folders predate the private library. Check their boundaries
+  // too, without requiring (or changing) the modes of files that Desktop owns.
+  async function withStoredFile(filePath, { boundaryPath, maxBytes, privateMode = true }, consume) {
+    const limit = Number.isSafeInteger(maxBytes) && maxBytes >= 0 ? maxBytes : 64 * 1024 * 1024;
     const parentExists = await walkPrivateDirectories(path.dirname(filePath), {
       boundaryPath,
-      create: false
+      create: false, privateMode
     });
     if (!parentExists) {
       const error = new Error('private_file_missing');
@@ -242,7 +241,7 @@ export function createPrivateFileSystem({
     if (before.isSymbolicLink()) throw privateFileError('private_file_symlink');
     if (!before.isFile()) throw privateFileError('private_path_not_file');
     if (Number(before.nlink || 1) !== 1) throw privateFileError('private_file_link_count');
-    if (process.platform !== 'win32' && (before.mode & 0o777) !== PRIVATE_FILE_MODE) {
+    if (privateMode && process.platform !== 'win32' && (before.mode & 0o777) !== PRIVATE_FILE_MODE) {
       throw privateFileError('private_file_mode');
     }
     if (!Number.isSafeInteger(before.size) || before.size < 0 || before.size > limit) {
@@ -251,7 +250,7 @@ export function createPrivateFileSystem({
     const noFollow = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
     let handle;
     try {
-      handle = await operations.open(filePath, fsConstants.O_RDONLY | noFollow);
+      handle = await operations.open(filePath, fsConstants.O_RDONLY | noFollow | fsConstants.O_NONBLOCK);
     } catch (error) {
       if (error?.code === 'ELOOP') throw privateFileError('private_file_symlink');
       throw error;
@@ -260,23 +259,31 @@ export function createPrivateFileSystem({
       const opened = await handle.stat();
       if (!opened.isFile()) throw privateFileError('private_path_not_file');
       if (Number(opened.nlink || 1) !== 1) throw privateFileError('private_file_link_count');
-      if (process.platform !== 'win32' && (opened.mode & 0o777) !== PRIVATE_FILE_MODE) {
+      if (privateMode && process.platform !== 'win32' && (opened.mode & 0o777) !== PRIVATE_FILE_MODE) {
         throw privateFileError('private_file_mode');
       }
-      if (
-        opened.dev !== before.dev ||
-        opened.ino !== before.ino ||
-        opened.size !== before.size ||
-        opened.size > limit
-      ) {
+      const matches = stat => stat.dev === before.dev && stat.ino === before.ino &&
+        stat.size === before.size && stat.mtimeMs === before.mtimeMs &&
+        stat.ctimeMs === before.ctimeMs && stat.mode === before.mode && stat.nlink === 1;
+      if (!matches(opened)) throw privateFileError('private_file_changed');
+      const result = await consume(handle, opened);
+      if (!matches(await handle.stat()) ||
+          !await walkPrivateDirectories(path.dirname(filePath), { boundaryPath, create: false, privateMode }) ||
+          !matches(await operations.lstat(filePath))) {
         throw privateFileError('private_file_changed');
       }
-      const bytes = await handle.readFile();
-      if (bytes.length !== opened.size) throw privateFileError('private_file_changed');
-      return Buffer.from(bytes);
+      return result;
     } finally {
       await handle.close().catch(() => {});
     }
+  }
+
+  async function readPrivateFile(filePath, { maxBytes, boundaryPath } = {}) {
+    return withStoredFile(filePath, { boundaryPath, maxBytes }, async (handle, stat) => {
+      const bytes = await handle.readFile();
+      if (bytes.length !== stat.size) throw privateFileError('private_file_changed');
+      return bytes;
+    });
   }
 
   async function pathKind(filePath, { boundaryPath } = {}) {
@@ -348,6 +355,8 @@ export function createPrivateFileSystem({
 
   return Object.freeze({
     ensurePrivateDirectory,
+    withStoredFile,
+    syncDirectory,
     publishImmutable,
     replaceFile,
     settleReplacement,
