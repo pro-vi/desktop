@@ -1341,17 +1341,24 @@ for (const binding of ['ready snapshot', 'explicit source']) {
   });
 }
 
-for (const evidence of ['content hash', 'path', 'answer ID', 'conflicting source']) {
+for (const evidence of [
+  'snapshot hash', 'content hash', 'path', 'answer ID', 'conflicting source',
+  'uppercase hash', 'truncated hash', 'source ID alone'
+]) {
   test('a damaged ready pin still needs deletion history for its ' + evidence, async t => {
     const f = await fixture(t);
     const old = await f.register();
     const { ref, file } = await f.capture(old);
     const pin = { state: 'ready', liveSourceId: old.id };
+    if (evidence === 'snapshot hash') pin.snapshotHash = ref.hash;
     if (evidence === 'content hash') pin.contentHash = ref.contentHash;
     if (evidence === 'path') pin.snapshotPath = file;
     if (evidence === 'answer ID') pin.providerMessageId = 'message-1';
-    await saveRun(f, 'old', { transcript: pin });
-    assert.equal((await f.run()).verifiedAnswers, 1);
+    if (evidence === 'uppercase hash') pin.snapshotHash = ref.hash.toUpperCase();
+    if (evidence === 'truncated hash') pin.snapshotHash = ref.hash.slice(0, -1);
+    const run = await saveRun(f, 'old', { transcript: pin });
+    const before = await f.run();
+    assert.equal(before.verifiedAnswers, 1);
     await f.store.forget(old.id);
     assert.equal((await f.run()).status, 'empty');
     await fs.unlink(f.store.statePath);
@@ -1359,9 +1366,17 @@ for (const evidence of ['content hash', 'path', 'answer ID', 'conflicting source
     const fresh = historyFixture(f.stateDir);
     const thread = evidence === 'conflicting source' ? 'thread' : 'unrelated';
     await fresh.capture(await fresh.register(thread), ['fresh']);
-    const { result } = await offlineCli(f.stateDir);
+    const { code, result } = await offlineCli(f.stateDir);
     assert.equal(result.reason, 'unavailable');
+    assert.equal(code, 1);
     assert.equal(result.manifestPath, undefined);
+    if (['snapshot hash', 'content hash', 'path', 'answer ID'].includes(evidence)) {
+      // Each surviving publication field must work without the source ID.
+      await alterRecord(run.file, record => { delete record.outputManifest.transcript.liveSourceId; });
+      assert.equal((await f.run()).reason, 'unavailable');
+    }
+    const root = path.dirname(before.manifestPath);
+    assert.deepEqual(await fs.readdir(path.dirname(root)), [path.basename(root)]);
   });
 }
 
@@ -1502,32 +1517,6 @@ for (const selection of ['foreign', 'disabled', 'forgotten', 'tracked again']) {
       assert.deepEqual(await f.run(), before);
     });
   }
-}
-
-for (const damage of ['upper case', 'truncation', 'source ID alone']) {
-  test('a registered source still requires deletion history with ' + damage, async t => {
-    const f = await fixture(t);
-    const old = await f.register();
-    const { ref } = await f.capture(old);
-    const pin = { state: 'ready', liveSourceId: old.id };
-    if (damage === 'upper case') pin.snapshotHash = ref.hash.toUpperCase();
-    if (damage === 'truncation') pin.snapshotHash = ref.hash.slice(0, -1);
-    await saveRun(f, 'lost', { transcript: pin });
-    const before = await f.run();
-    assert.equal(before.verifiedAnswers, 1);
-    await f.store.forget(old.id);
-    assert.equal((await f.run()).status, 'empty');
-    await fs.unlink(f.store.statePath);
-    await fs.unlink(f.store.generationsPath);
-    const fresh = historyFixture(f.stateDir);
-    await fresh.capture(await fresh.register('unrelated'), ['fresh']);
-    const { code, result } = await offlineCli(f.stateDir);
-    assert.equal(result.reason, 'unavailable');
-    assert.equal(code, 1);
-    assert.equal(result.manifestPath, undefined);
-    assert.deepEqual(await fs.readdir(path.dirname(path.dirname(before.manifestPath))),
-      [path.basename(path.dirname(before.manifestPath))]);
-  });
 }
 
 for (const damage of ['only answer ID', 'only hash', 'only path', 'malformed source ID', 'malformed after re-tracking']) {
