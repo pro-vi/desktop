@@ -1461,3 +1461,77 @@ test('a comment after a list marker cannot indent its link into a code block', (
     assert.deepEqual(links({ text }).chats.map(c => c.id), ['real']);
   }
 });
+
+test('archive Project links survive a detached list without promoting a destination', async t => {
+  const f = await fixture(t);
+  const project = 'g-p-' + 'a'.repeat(32);
+  const other = 'g-p-' + 'b'.repeat(32);
+  await importZip(f, [{ ...record('imported'), project_id: project }]);
+  for (const [id, value] of [['one', project], ['two', project], ['three', other]]) {
+    const { file } = await saveRun(f, id, { thread: 'moved' });
+    const row = JSON.parse(await fs.readFile(file));
+    row.completionReceipt.conversationUrl = 'https://chatgpt.com/g/' + value + '-name/c/moved';
+    await fs.writeFile(file, JSON.stringify(row));
+  }
+  const { manifestPath } = await exportHistory({ stateDir: f.stateDir });
+  const manifest = readJson(await fs.readFile(manifestPath, 'utf8'));
+  const list = combine(null, [manifest]);
+  assert.deepEqual(reader.listProjects(list).map(p => [p.id, p.knownChats, p.tentative, p.conflicts]),
+    [[project, 2, 2, 1], [other, 1, 1, 1]]);
+  assert.ok(list.chats.every(c => c.chatUrl === 'https://chatgpt.com/c/' + c.id));
+  const saved = reader.projectList(list, project);
+  const restored = combine(null, [readJson(JSON.stringify(saved))]);
+  assert.equal(reader.listProjects(restored).find(p => p.id === project).tentative, 2);
+  assert.equal(restored.compared, false);
+  const link = links({ text: '/g/' + project + '/c/imported' });
+  for (const batches of [[manifest, link], [link, manifest]]) {
+    const supported = combine(null, batches);
+    const chat = supported.chats.find(c => c.id === 'imported');
+    assert.deepEqual(chat.tentativeProjectIds, []);
+    assert.equal(chat.chatUrl, 'https://chatgpt.com/g/' + project + '/c/imported');
+    assert.equal(reader.listProjects(supported).find(p => p.id === project).tentative, 1);
+  }
+  assert.throws(() => combine({ profileScopeId: 'work', chats: [] }, [manifest]), /different profile/);
+});
+
+test('archive Project links reject malformed IDs and unsupported source kinds', async t => {
+  const f = await fixture(t);
+  await f.capture(await f.register());
+  await saveRun(f, 'one');
+  const { manifestPath } = await exportHistory({ stateDir: f.stateDir });
+  const data = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
+  const byKind = kind => data.chats[0].sources.find(source => source.kind === kind);
+  assert.deepEqual(combine(null, [readJson(JSON.stringify(data))]).projects, []);
+  for (const value of [null, ['g-p-fake'], 'g-custom', 'g-p-test?query', 'g-p-test/c/elsewhere']) {
+    byKind('run').project = value;
+    assert.throws(() => readJson(JSON.stringify(data)), /Invalid archive/);
+  }
+  delete byKind('run').project;
+  byKind('tracked').project = 'g-p-test';
+  assert.throws(() => readJson(JSON.stringify(data)), /Invalid archive/);
+});
+
+test('archive Project links on imports require a raw record and a provider Project ID', async t => {
+  const { encode, parseManifest } = await import('../history-export-contract.mjs');
+  const f = await fixture(t);
+  const project = 'g-p-' + 'e'.repeat(32);
+  await importZip(f, [{ ...record('linked'), project_id: project }]);
+  const { manifestPath } = await exportHistory({ stateDir: f.stateDir });
+  const data = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
+  const source = data.chats[0].sources.find(s => s.kind === 'import');
+  assert.equal(source.project, project);
+  const rejects = () => {
+    assert.throws(() => readJson(JSON.stringify(data)), /Invalid archive/);
+    assert.throws(() => parseManifest(encode(data)), /invalid_project/);
+  };
+  source.project = 'g-p-unknown';
+  rejects();
+  delete source.project;
+  source.raw = { reason: 'withheld' };
+  data.counts.rawRecords--;
+  data.counts.gaps++;
+  assert.ok(parseManifest(encode(data)));
+  assert.deepEqual(combine(null, [readJson(JSON.stringify(data))]).projects, []);
+  source.project = project;
+  rejects();
+});

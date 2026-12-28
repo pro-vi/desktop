@@ -693,3 +693,115 @@ test('a manual hard link with a partial temp name never belongs to a crashed pub
   await assert.rejects(privateFileSystem.settleImmutable(file, { boundaryPath: stateDir }), /private_file_link_count/);
   assert.equal((await fs.stat(manual)).nlink, 2);
 });
+
+test('archive occurrence selects a distant correction in each entry, independent of versions', async t => {
+  const f = await fixture(t);
+  const source = await f.register();
+  const text = 'Status pending.\n' + 'More notes 📝.\n'.repeat(160) + 'STATUS confirmed.';
+  await f.capture(source, ['First question', text]);
+  await f.capture(source, ['Second question', text]);
+  await saveRun(f, 'log', { thread: 'elsewhere', request: 'Any change?', text });
+  await readArtifact(f, 'print', text);
+  const { manifestPath } = await exportHistory({ stateDir: f.stateDir });
+  const { indexPath } = await f.run(['index-history', manifestPath]);
+  const reads = await f.run(['index-history', '--reads']);
+  for (const [index, count] of [[indexPath, 2], [reads.indexPath, 1]]) {
+    const args = ['search-history', index];
+    const first = await f.run(args, 'status');
+    assert.equal(first.total, count);
+    assert.ok(first.hits.every(hit => hit.start === 0 && !('matchNumber' in hit) && !('preview' in hit)));
+    const last = await f.run([...args, '--occurrence', 'last', '--preview', '48'], 'status');
+    assert.equal(last.total, count);
+    for (const hit of last.hits) {
+      assert.equal(hit.matchNumber, 2);
+      assert.equal(hit.occurrences, hit.kind === 'snapshot' ? 2 : 1);
+      assert.equal(hit.start, text.indexOf('STATUS'));
+      assert.equal(hit.end, hit.start + 6);
+      assert.equal(hit.nextMatchStart, undefined);
+      assert.equal(hit.preview, text.slice(hit.previewStart, hit.previewStart + 48));
+      assert.ok(hit.preview.endsWith('confirmed.'));
+      const read = await f.run(['read-history', index, String(hit.hit), '--start', String(hit.start)]);
+      assert.equal(read.text, 'STATUS confirmed.');
+    }
+  }
+  const versions = ['search-history', indexPath, '--chat', 'thread', '--versions', '--occurrence', '2', '--limit', '1'];
+  const page = await f.run(versions, 'status');
+  assert.equal(page.total, 2);
+  assert.equal(page.hits[0].occurrences, 1);
+  assert.equal(page.hits[0].preview, undefined);
+  const next = await f.run([...versions, '--offset', String(page.next)], 'status');
+  assert.notEqual(next.hits[0].hit, page.hits[0].hit);
+  assert.equal(next.hits[0].start, text.indexOf('STATUS'));
+  assert.equal(next.next, undefined);
+});
+
+test('archive occurrence counts overlapping matches without splitting Unicode text', async t => {
+  const f = await fixture(t);
+  await f.register();
+  const text = '🔭🔭🔭🔭';
+  await readArtifact(f, 'print', text);
+  const { indexPath } = await f.run(['index-history', '--reads']);
+  const args = ['search-history', indexPath, '--occurrence'];
+  const second = await f.run([...args, '2', '--preview', '8'], '🔭🔭');
+  const [hit] = second.hits;
+  assert.equal(hit.previewStart, 0);
+  assert.equal(hit.preview, text);
+  assert.deepEqual([hit.matchNumber, hit.start, hit.end, hit.nextMatchStart], [2, 2, 6, 4]);
+  const last = await f.run([...args, 'last'], '🔭🔭');
+  assert.deepEqual([last.hits[0].matchNumber, last.hits[0].start, last.hits[0].end], [3, 4, 8]);
+  const missing = await f.run([...args, '4'], '🔭🔭');
+  assert.equal(missing.total, 0);
+});
+
+test('archive flexible whitespace returns original ranges even across a long separator', async t => {
+  const f = await fixture(t);
+  await f.register();
+  const text = 'Map\n  drawer (1). 🗂 map' + '\t'.repeat(1100) + 'drawer (1).';
+  await readArtifact(f, 'print', text);
+  const { indexPath } = await f.run(['index-history', '--reads']);
+  const args = ['search-history', indexPath];
+  const phrase = 'map drawer (1).';
+  assert.equal((await f.run(args, phrase)).total, 0);
+  const flexible = [...args, '--flexible-whitespace'];
+  const [first] = (await f.run(flexible, phrase)).hits;
+  assert.equal(first.start, 0);
+  assert.equal(first.end, text.indexOf(' 🗂'));
+  assert.equal(first.matchTruncated, undefined);
+  assert.equal(first.preview, undefined);
+  const [last] = (await f.run([...flexible, '--preview', '20', '--occurrence', 'last'], phrase)).hits;
+  assert.equal(last.start, text.indexOf('map'));
+  assert.equal(last.end, text.length);
+  assert.equal(last.matchTruncated, true);
+  assert.equal(last.preview, text.slice(last.start, last.start + 20));
+  assert.equal(last.matchNumber, 2);
+});
+
+test('archive occurrence preserves the reply paired to the selected question version', async t => {
+  const f = await fixture(t);
+  const source = await f.register();
+  const question = 'Map drawer or map\ndrawer?';
+  await f.capture(source, [question, 'First cabinet.']);
+  await f.capture(source, [question, 'Second cabinet.']);
+  const { manifestPath } = await exportHistory({ stateDir: f.stateDir });
+  const { indexPath } = await f.run(['index-history', manifestPath]);
+  const args = ['search-history', indexPath, '--role', 'user', '--flexible-whitespace', '--occurrence', '2'];
+  const [hit] = (await f.run(args, 'map drawer')).hits;
+  assert.equal(hit.occurrences, 2);
+  assert.equal(hit.start, question.indexOf('map'));
+  assert.equal((await f.run(['read-history', indexPath, String(hit.hit), '--reply'])).text, 'Second cabinet.');
+});
+
+test('archive occurrence rejects invalid ordinals and options outside literal search', async t => {
+  const f = await fixture(t);
+  await f.register();
+  await readArtifact(f, 'print', 'sample');
+  const { indexPath } = await f.run(['index-history', '--reads']);
+  for (const flags of [
+    ...['0', '-1', '1.5', '01', '9007199254740992', 'LAST'].map(value => ['--occurrence', value]),
+    ['--occurrence'], ['--occurrence', '1', '--occurrence', '2'], ['--flexible-whitespace', '--flexible-whitespace'],
+    ...['--list', '--meaning'].flatMap(mode => [[mode, '--occurrence', 'last'], [mode, '--flexible-whitespace']])
+  ]) {
+    const { code } = await offlineCli(f.stateDir, { args: ['search-history', indexPath, ...flags], query: 'sample' });
+    assert.equal(code, 2, flags.join(' '));
+  }
+});
