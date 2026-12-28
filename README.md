@@ -849,9 +849,10 @@ A page listing alone never changes a chat’s URL. A Project in a chat URL or a
 top-level `gizmo_id` or `project_id` of the form `g-p-` followed by 32 lowercase hex digits
 provides separate evidence. The presence of those fields in a provider export is unknown.
 A chat linked to different Projects appears in each, so Project totals can overlap.
-**Unconfirmed Project links** shows destinations without a matching Project in a tracked record,
-verified route, snapshot, import or completed run. The CLI counts these associations under `tentative`.
-A separate transcript can exist for that chat. `unverified` counts chats without an independent local record.
+**Unconfirmed Project links** shows associations supported only by a saved destination or a list
+that lacks evidence about the link. A supplied Project chat URL can support that association.
+The CLI counts uncertain associations under `tentative`. A separate transcript can exist for that chat.
+`unverified` counts chats without an independent local record.
 **Save Project** saves every chat for the selected Project, including rows hidden by filters.
 Lists larger than 64 MiB can still be saved as JSON but exceed the reader’s input limit.
 

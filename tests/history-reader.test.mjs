@@ -318,6 +318,27 @@ test('a Project destination alone stays tentative when a standalone chat has a t
   }
 });
 
+test('a list without Project evidence cannot promote a destination when reopened', () => {
+  const projectIds = ['g-p-unconfirmed'];
+  const chat = { id: 'one', projectIds };
+  const local = { profileScopeId: 'home', chats: [{ ...chat, snapshot: true, tentativeProjectIds: projectIds }] };
+  const direct = links({ text: '/g/g-p-unconfirmed/c/one' });
+  for (const status of ['snapshot', 'unverified', null]) {
+    const saved = readJson(JSON.stringify({
+      kind: 'agentify-chat-list', profileScopeId: 'home', projects: [{ id: projectIds[0] }],
+      chats: [{ ...chat, local: status, chatUrl: 'https://chatgpt.com/g/g-p-unconfirmed/c/one' }]
+    }));
+    for (const seed of [null, local]) {
+      const list = combine(seed, [saved]);
+      assert.deepEqual(list.chats[0].tentativeProjectIds, projectIds);
+      assert.equal(list.chats[0].chatUrl, 'https://chatgpt.com/c/one');
+      for (const batches of [[saved, direct], [direct, saved]]) {
+        assert.deepEqual(combine(seed, batches).chats[0].tentativeProjectIds, []);
+      }
+    }
+  }
+});
+
 test('imported turns without any file observations have uncertain coverage in Project reads', async t => {
   const f = await fixture(t);
   const id = 'g-p-' + 'f'.repeat(32);

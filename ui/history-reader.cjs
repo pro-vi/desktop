@@ -501,7 +501,8 @@ function readJson(text, filename) {
     profileScopeId: data.profileScopeId,
     projects: data.projects.map(p => ({ id: p.id, title: label(p.title), pageFileNames: p.pageFileNames })),
     chats: data.chats.map(c => ({
-      id: c.id, title: label(c.title), projectIds: c.projectIds, tentativeProjectIds: c.tentativeProjectIds,
+      id: c.id, title: label(c.title), projectIds: c.projectIds,
+      tentativeProjectIds: c.tentativeProjectIds ?? c.projectIds,
       pageIds: c.pageIds, recordDate: c.recordDate
     }))
   };
@@ -705,14 +706,22 @@ function installReader() {
     const location = relatedProjects(chat).length > 1 ? 'Conflicting Projects'
       : chat.tentativeProjectIds.length ? 'Unconfirmed · ' + project : project || (pages ? 'On page · ' + pages : 'Project unknown');
     add(summary, 'span', location, 'project');
-    const showLocal = !chat.archive || ['local', 'noLocal', 'unverified', 'new', 'files'].includes(get('filter').value);
-    const level = showLocal ? chat.local : chat.archive;
-    const badge = (showLocal ? status : inArchive)[level] || 'Link only';
-    add(summary, 'span', badge, 'evidence ' + (level ? (level === 'snapshot' ? 'yes' : 'no') : ''));
+    const state = get('filter').value;
+    if (state === 'fileGaps') {
+      const missing = chat.files.filter(file => file.archive !== 'listed').length;
+      add(summary, 'span', count(missing, 'file gap'), 'evidence no');
+    } else if (state === 'partialFiles') {
+      add(summary, 'span', 'File list uncertain', 'evidence no');
+    } else {
+      const showLocal = !chat.archive || ['local', 'noLocal', 'unverified', 'new', 'files'].includes(state);
+      const level = showLocal ? chat.local : chat.archive;
+      const badge = (showLocal ? status : inArchive)[level] || 'Link only';
+      add(summary, 'span', badge, 'evidence ' + (level ? (level === 'snapshot' ? 'yes' : 'no') : ''));
+    }
     const body = add(details, 'div', '', 'detail');
     add(body, 'strong', chat.title || chat.id).dir = 'auto';
     if (project) add(body, 'p', 'Project in link or record — ' + project);
-    if (chat.tentativeProjectIds.length) add(body, 'p', 'Saved destination only — ' +
+    if (chat.tentativeProjectIds.length) add(body, 'p', 'Unconfirmed Project links — ' +
       chat.tentativeProjectIds.map(id => names.get(id)).join(', '), 'warning');
     if (pages) add(body, 'p', 'Listed on a saved page — ' + pages);
     if (chat.local) add(body, 'p', status[chat.local] + (chat.scopeInferred ? ' (includes a link with inferred profile)' : ''));
