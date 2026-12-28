@@ -89,7 +89,7 @@ const warnings = strict({
 });
 
 const importLocator = { kind: z.literal('import'), importId: localId, recordIndex: count };
-const project = z.string().refine(reader.validProject).optional();
+const project = z.string().optional();
 const source = z.discriminatedUnion('kind', [
   strict({
     kind: z.literal('asset'), snapshotHash: digest, turnId: z.string().min(1),
@@ -112,7 +112,7 @@ const source = z.discriminatedUnion('kind', [
     scopeInferred: z.boolean(), request: fragment.optional(), promptPrefix: fragment.optional(), answer: fragment,
     warnings, snapshot: snapshot.optional(), project, capturedAt: z.string().datetime().optional()
   })
-]);
+]).refine(ref => ref.project === undefined || reader.validArchiveProject(ref), 'invalid_project');
 
 const limits = [
   'Only eligible local records are included. Earlier or alternate turns can be missing.',

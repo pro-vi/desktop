@@ -849,8 +849,10 @@ A page listing alone never changes a chat’s URL. A Project in a chat URL or a
 top-level `gizmo_id` or `project_id` of the form `g-p-` followed by 32 lowercase hex digits
 provides separate evidence. The presence of those fields in a provider export is unknown.
 A chat linked to different Projects appears in each, so Project totals can overlap.
-**Unconfirmed Project links** shows associations supported only by a saved destination or a list
-that lacks evidence about the link. A supplied Project chat URL can support that association.
+**Unconfirmed Project links** includes IDs from an archive manifest's run and import
+records. The reader cannot verify a manifest's underlying files on its own. It also
+marks links from saved destinations or lists without supporting evidence as
+unconfirmed. A matching Project chat URL can confirm the association.
 The CLI counts uncertain associations under `tentative`. A separate transcript can exist for that chat.
 `unverified` counts chats without an independent local record.
 **Save Project** saves every chat for the selected Project, including rows hidden by filters.
@@ -943,9 +945,20 @@ and receipt dates missing from older run records or Project IDs missing from
 older imported records. A run can have
 `scopeInferred: true` when its original local profile was missing.
 
+For a correction later in the same reply, use `--occurrence last --preview 160`.
+A number selects the one-based match in each entry. Overlaps count. Entries
+without that match drop out. The default is the first match. Add
+`--flexible-whitespace` to match a space in the query against a line break or
+another run of whitespace. Both options apply only to literal search.
+
+Either option returns `matchNumber`, `start` and exclusive `end` in the original
+text. `nextMatchStart` gives the next match in that entry when present.
+`matchTruncated` means the requested preview cannot fit the entire match.
+`occurrences` counts grouped entries, even if the phrase repeats within one.
+
 For text, search groups identical results by chat, role and Project. The latest
 tracked version at export takes priority, followed by newer dated captures.
-`--versions` shows the first match in each entry. Duplicate file names stay
+`--versions` shows the selected match in each entry. Duplicate file names stay
 separate. `--list` needs no phrase and lists every entry, including files without
 names. File searches match names. Reading a copied
 file returns its private path after rechecking its bytes. Treat it as untrusted.

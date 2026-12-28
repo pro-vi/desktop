@@ -20,7 +20,7 @@ function flags(args, allowed) {
   while (args.length) {
     const key = args.shift();
     if (!allowed.includes(key) || Object.hasOwn(options, key)) invalid();
-    if (['--reply', '--versions', '--meaning', '--list'].includes(key)) options[key] = true;
+    if (['--reply', '--versions', '--meaning', '--list', '--flexible-whitespace'].includes(key)) options[key] = true;
     else {
       if (!args.length) invalid();
       options[key] = args.shift();
@@ -84,7 +84,10 @@ function prefer(entry, previous) {
 }
 
 async function search({ stateDir, indexPath, data, stdin, args, signal }) {
-  const opts = flags(args, ['--chat', '--role', '--project', '--limit', '--preview', '--offset', '--versions', '--meaning', '--list']);
+  const opts = flags(args, [
+    '--chat', '--role', '--project', '--limit', '--preview', '--offset', '--versions', '--meaning', '--list',
+    '--occurrence', '--flexible-whitespace'
+  ]);
   const chat = opts['--chat'], role = opts['--role'], project = opts['--project'];
   if (chat !== undefined && !PROVIDER_CONVERSATION_ID_PATTERN.test(chat)) invalid();
   if (role !== undefined && !['user', 'assistant', 'file', 'system', 'tool', 'unknown', 'prefix'].includes(role)) invalid();
@@ -93,20 +96,23 @@ async function search({ stateDir, indexPath, data, stdin, args, signal }) {
   const preview = integer(opts['--preview'] ?? '0', 0, 1000);
   const offset = integer(opts['--offset'] ?? '0', 0);
   if (opts['--list'] && opts['--meaning']) invalid();
+  const selectMatch = opts['--occurrence'] !== undefined || opts['--flexible-whitespace'];
+  if (selectMatch && (opts['--list'] || opts['--meaning'])) invalid();
+  const wanted = opts['--occurrence'] === 'last' ? 'last' : integer(opts['--occurrence'] ?? '1', 1);
   const query = opts['--list'] ? null : await readQuery(stdin, signal);
   let candidates;
   if (opts['--meaning']) {
     const { meaningMatches } = await import('./history-meaning.mjs');
     candidates = await meaningMatches({ stateDir, indexPath, data, query, signal });
   }
-  const pattern = query && transcriptSearchPattern(query);
+  const pattern = query && transcriptSearchPattern(query, opts['--flexible-whitespace']);
   const matches = new Map(), groups = new Map();
   for (const [hit, entry] of data.entries.entries()) {
     if ((chat && entry.chat !== chat) || (role && entry.role !== role) || (project && entry.project !== project)) continue;
     if (pattern && !matches.has(entry.text)) {
-      matches.set(entry.text, findTextOccurrence(data.texts[entry.text], pattern, 1)?.matchStart ?? -1);
+      matches.set(entry.text, findTextOccurrence(data.texts[entry.text], pattern, wanted));
     }
-    const start = matches.get(entry.text) ?? 0;
+    const start = pattern ? matches.get(entry.text)?.matchStart ?? -1 : 0;
     const candidate = candidates?.get(entry.text);
     if (start < 0 && !candidate) continue;
     const key = opts['--list'] || opts['--versions'] || entry.member ? hit :
@@ -134,12 +140,20 @@ async function search({ stateDir, indexPath, data, stdin, args, signal }) {
       result.start = candidate.start;
       result.end = candidate.end;
       if (preview) result.preview = text.slice(candidate.start, endOffset(text, Math.min(candidate.end, candidate.start + preview)));
-    } else if (preview) {
+    } else if (preview || selectMatch) {
       const text = data.texts[entry.text];
-      const excerpt = text.length <= preview ? { text, textStart: 0 } :
-        textMatchExcerpt(text, pattern, { matchStart: start }, preview);
-      result.preview = excerpt.text;
-      result.previewStart = excerpt.textStart;
+      const match = matches.get(entry.text);
+      const excerpt = match.excerpt ??= textMatchExcerpt(text, pattern, match, preview);
+      if (selectMatch) {
+        result.matchNumber = excerpt.occurrence;
+        result.end = excerpt.matchEnd;
+        if (excerpt.nextMatchStart !== undefined) result.nextMatchStart = excerpt.nextMatchStart;
+        if (preview && excerpt.matchTruncated) result.matchTruncated = true;
+      }
+      if (preview) {
+        result.preview = text.length <= preview ? text : excerpt.text;
+        result.previewStart = text.length <= preview ? 0 : excerpt.textStart;
+      }
     }
     return result;
   });

@@ -20,8 +20,14 @@ function projectEvidence(projects) {
 }
 // Only a Project identifier can contribute membership. A custom GPT or a
 // Project name in a message is unrelated.
+const validRecordProject = id => typeof id === 'string' && /^g-p-[0-9a-f]{32}$/.test(id);
 function recordProjects(row) {
-  return [row.gizmo_id, row.project_id].filter(id => typeof id === 'string' && /^g-p-[0-9a-f]{32}$/.test(id));
+  return [row.gizmo_id, row.project_id].filter(validRecordProject);
+}
+
+function validArchiveProject(source) {
+  if (source.kind === 'run') return validProject(source.project);
+  return source.kind === 'import' && !!source.raw?.path && validRecordProject(source.project);
 }
 
 function fileName(value) {
@@ -345,7 +351,7 @@ function archive(data) {
   }
   if (data?.provider !== 'chatgpt' || !validScope(data.profileScopeId) ||
       !Array.isArray(data.chats) || data.counts?.knownChats !== data.chats.length) invalid();
-  const listed = new Map(), listedFiles = new Map(), partialFiles = new Set();
+  const chats = [], listed = new Map(), listedFiles = new Map(), partialFiles = new Set();
   let snapshots = 0, copied = 0, missing = 0;
   for (const row of data.chats) {
     const identity = row?.identity;
@@ -353,9 +359,13 @@ function archive(data) {
     if (identity?.provider !== 'chatgpt' || identity.profileScopeId !== data.profileScopeId ||
         !validChat(id) || listed.has(id) || !Array.isArray(row.sources) || !row.sources.length) invalid();
     let snapshot = false;
-    const files = new Map(), versions = new Set(), assets = new Set();
+    const files = new Map(), versions = new Set(), assets = new Set(), projects = new Set();
     for (const source of row.sources) {
       if (!['tracked', 'run', 'import', 'asset'].includes(source?.kind)) invalid();
+      if (Object.hasOwn(source, 'project')) {
+        if (!validArchiveProject(source)) invalid();
+        projects.add(source.project);
+      }
       // An answer or raw record can share a member with a snapshot.
       if (source.kind === 'run') {
         for (const key of ['request', 'promptPrefix', 'answer']) {
@@ -405,11 +415,14 @@ function archive(data) {
       }
     }
     listed.set(id, snapshot);
+    // The standalone reader cannot check the underlying run or import.
+    const projectIds = [...projects];
+    chats.push({ id, projectIds, tentativeProjectIds: projectIds });
     if (files.size) listedFiles.set(id, files);
   }
   if (data.counts.withSnapshot !== snapshots || data.counts.filesCopied !== copied ||
       data.counts.missingFiles !== missing) invalid();
-  return { profileScopeId: data.profileScopeId, listed, listedFiles, partialFiles, chats: Array.from(listed.keys(), id => ({ id })) };
+  return { profileScopeId: data.profileScopeId, listed, listedFiles, partialFiles, chats };
 }
 
 // Keep only the calendar day. An undated record must not sort as the oldest.
@@ -1007,7 +1020,7 @@ function installReader() {
 }
 
 if (typeof module !== 'undefined') module.exports = {
-  label, address, links, readJson, readFile, combine, recordDate, validProject, recordProjects, fileName,
+  label, address, links, readJson, readFile, combine, recordDate, validProject, recordProjects, validArchiveProject, fileName,
   noteProject, projectEvidence, projectPage, listProjects, projectList, projectLists
 };
 else window.addEventListener('DOMContentLoaded', installReader);

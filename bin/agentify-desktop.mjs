@@ -28,6 +28,7 @@ Usage:
   agentify-desktop embed-history INDEX [--reuse PREVIOUS_INDEX]
   agentify-desktop search-history INDEX [--chat ID] [--project ID] [--role ROLE]
                                 [--preview N] [--limit N] [--offset N] [--versions] [--meaning|--list]
+                                [--occurrence N|last] [--flexible-whitespace]
   agentify-desktop read-history INDEX HIT [--reply] [--start N] [--chars N]
 
 Commands:
@@ -43,8 +44,10 @@ Commands:
                     Exits 0 saved, 3 partial, 4 empty, 2 invalid input, 1 failed.
   index-history     Index an export or registered ChatGPT reads. Private plaintext survives forgetting.
   embed-history     Enable --meaning for an index using local model files on Apple Silicon.
-  search-history    Find a phrase from stdin or use --list for every occurrence without a query.
+  search-history    Find a phrase from stdin or use --list for every entry without a query.
                     Excerpts require --preview. Use --list --role file to find all file references.
+                    Literal search alone accepts --occurrence (one-based within each entry)
+                    and --flexible-whitespace to match across changes in spacing.
                     --meaning can suggest candidates even when the answer is absent.
   read-history      Return part of a hit or its reply. File paths require verified archived bytes.
 
