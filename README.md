@@ -819,7 +819,44 @@ both and never assigns chats by title or proximity to a Project heading. Sidebar
 archived chats. Account coverage stays unknown.
 
 The generated page under `history-readers` in the state directory and any downloaded lists are private plaintext.
-They contain dates, identifiers and titles or local labels. Keep them private. Forgetting a chat leaves earlier copies intact.
+They can contain dates, identifiers, file names, titles and local labels. Keep them private. Forgetting a chat leaves earlier copies intact.
+
+#### Read Projects offline
+
+```sh
+node bin/agentify-desktop.mjs list-projects
+node bin/agentify-desktop.mjs read-project g-p-example
+node bin/agentify-desktop.mjs list-projects --save
+```
+
+Use an ID from `list-projects` or a Project home URL in place of `g-p-example`. Append
+`--profile-scope-id ID` to select another profile. Each command checks the saved records again.
+`list-projects` prints IDs and counts. `read-project` returns the private JSON file at `projectPath`,
+or exits 4 when there is no local match. Use `list-projects --save` for all Projects in one scan.
+It writes the same lists as the individual reads. A later failure can leave individual lists intact.
+The commands print no chat titles or file names. Check `profileGaps` when present.
+
+To add chats from a saved page, open the HTML reader from `discover-history` and choose the Project HTML file.
+The reader recognizes a Project home address in a saved URL comment, canonical link or `og:url`.
+For a page without this address, paste the Project home link into the reader, select that Project
+and choose **Add Project page**. Use only pages from the selected account.
+The reader checks one main section, excludes navigation and keeps chat links and explicit file names.
+It recognizes download names, `data-file-name` and `data-filename`. It never follows a download link.
+A saved page can omit chats and files that were still loading.
+
+Select a Project to see its totals. **On Project pages** shows chats found on supplied pages.
+A standalone chat listed on a page keeps its standalone address. A Project in a chat URL or a
+top-level `gizmo_id` or `project_id` of the form `g-p-` followed by 32 lowercase hex digits
+provides separate evidence. The presence of those fields in a provider export is unknown.
+A chat linked to different Projects appears in each, so Project totals can overlap.
+**Save Project** saves every chat for the selected Project, including rows hidden by filters.
+
+**Chat files** shows upload and generated file references from checked snapshots or a supplied manifest.
+Search by file name and expand a chat to inspect the references. **File gaps** compares the latest
+manifest by chat ID and file key. A file listed in the manifest has not been opened by the reader.
+**Incomplete file lists** identifies chats where at least one turn had uncertain file coverage.
+Names on Project pages are listed separately. A matching name cannot prove a file was copied.
+Reopening a list restores page names and links. The current profile and manifest supply the file checks.
 
 ### Export saved ChatGPT history offline
 

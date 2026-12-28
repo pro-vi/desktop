@@ -16,7 +16,7 @@ Usage:
   agentify-desktop [gui] [options]
   agentify-desktop mcp [options]
   agentify-desktop discover-history [--profile-scope-id ID]
-  agentify-desktop list-projects [--profile-scope-id ID]
+  agentify-desktop list-projects [--save] [--profile-scope-id ID]
   agentify-desktop read-project PROJECT [--profile-scope-id ID]
   agentify-desktop export-history [--profile-scope-id ID]
 
@@ -25,6 +25,7 @@ Commands:
   mcp    Run the Agentify Desktop MCP server over stdio.
   discover-history  Build a private offline chat list. Open readerPath to add copied links.
   list-projects     List Project IDs and counts from saved ChatGPT records offline.
+                    Use --save to write a private JSON list for each Project in one scan.
   read-project      Save a private list of chats and file references for a Project ID or home URL.
                     Exits 4 if there is no local match. No chat or file is fetched.
   export-history    Copy local ChatGPT history offline (default profile-main).
@@ -99,6 +100,8 @@ async function runHistoryCommand(mode, args) {
   try {
     const { failure } = await import('../history-export-contract.mjs');
     const project = mode === 'read-project' ? args.shift() : undefined;
+    const save = mode === 'list-projects' && args[0] === '--save';
+    if (save) args.shift();
     if (args.length && (args.length !== 2 || args[0] !== '--profile-scope-id')) return failure('invalid_input');
     const { exportHistory, discoverHistory, listProjects, readProject } = await import('../history-export.mjs');
     const { defaultStateDir } = await import('../state.mjs');
@@ -107,7 +110,7 @@ async function runHistoryCommand(mode, args) {
       'list-projects': listProjects, 'read-project': readProject
     }[mode];
     return await run({
-      stateDir: path.resolve(defaultStateDir(process.env)), profileScopeId: args[1], signal: controller.signal, project
+      stateDir: path.resolve(defaultStateDir(process.env)), profileScopeId: args[1], signal: controller.signal, project, save
     });
   } finally {
     process.off('SIGINT', stop);

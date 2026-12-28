@@ -738,17 +738,7 @@ export function discoverHistory(options) {
 }
 
 export function listProjects(options) {
-  return withHistory(options, async (ctx, signal) => {
-    const data = await inventory(ctx);
-    const list = reader.combine(data, []);
-    await ctx.inputs.recheck();
-    signal?.throwIfAborted();
-    return {
-      status: 'ready', accountCoverage: 'unknown', attachmentCoverage: 'unknown',
-      knownChats: list.chats.length, unassignedChats: list.chats.filter(c => !c.projectIds.length).length,
-      projects: reader.listProjects(list)
-    };
-  });
+  return withHistory(options, (ctx, signal) => projectInventory(ctx, signal, options.save === true));
 }
 
 export async function readProject(options) {
@@ -756,18 +746,36 @@ export async function readProject(options) {
   if (typeof value !== 'string') return failure('invalid_input');
   const target = reader.address(reader.validProject(value) ? '/g/' + value + '/project' : value);
   if (!target?.project || target.id) return failure('invalid_input');
-  return withHistory(options, async (ctx, signal) => {
-    const list = reader.combine(await inventory(ctx), []);
-    const summary = reader.listProjects(list).find(p => p.id === target.project);
-    const coverage = { accountCoverage: 'unknown', attachmentCoverage: 'unknown' };
-    if (!summary) {
-      await ctx.inputs.recheck();
-      return { status: 'empty', ...coverage, knownChats: 0 };
+  return withHistory(options, (ctx, signal) => projectInventory(ctx, signal, true, target.project));
+}
+
+async function projectInventory(ctx, signal, save, projectId) {
+  const data = await inventory(ctx);
+  const list = reader.combine(data, []);
+  const projects = reader.listProjects(list).filter(p => !projectId || p.id === projectId)
+    .map(({ id, knownChats, withSnapshot, unverified, conflicts, fileReferences, partialFileLists }) =>
+      ({ id, knownChats, withSnapshot, unverified, conflicts, fileReferences, partialFileLists }));
+  const coverage = { accountCoverage: 'unknown', attachmentCoverage: 'unknown' };
+  const gaps = {
+    unreadableRuns: data.unreadable, chatsWithUnavailableSnapshots: data.unavailable, unassignedRecords: data.unassigned,
+    incompleteImports: data.incompleteImports, unreadableProjectRecords: data.unreadableProjectRecords
+  };
+  if (Object.values(gaps).some(Boolean)) coverage.profileGaps = gaps;
+  if (save && projects.length) {
+    const groups = reader.projectLists(list);
+    const publish = await readerWriter(ctx, signal);
+    for (const item of projects) {
+      const content = Buffer.from(JSON.stringify(groups.get(item.id)));
+      item.projectPath = await publish(content, 'json');
     }
-    const content = Buffer.from(JSON.stringify(reader.projectList(list, target.project)));
-    const projectPath = await publishReader(ctx, signal, content, 'json');
-    return { status: 'ready', ...coverage, ...summary, projectPath };
-  });
+  } else await ctx.inputs.recheck();
+  signal?.throwIfAborted();
+  if (projectId) return projects.length ? { status: 'ready', ...coverage, ...projects[0] }
+    : { status: 'empty', ...coverage, knownChats: 0 };
+  return {
+    status: 'ready', ...coverage, knownChats: list.chats.length,
+    unassignedChats: list.chats.filter(c => !c.projectIds.length).length, projects
+  };
 }
 
 // A successful run can identify a chat without a transcript when its
@@ -830,13 +838,14 @@ async function inventory(ctx) {
       await check(chat, source.identity, () => blobs.readSnapshotFile(ref), snap => snap.origin.kind === 'live-capture');
     }
   }
-  let unassigned = 0;
+  let unassigned = 0, unreadableProjectRecords = 0;
   for (const row of catalog.records) {
     if (!row.identity) { unassigned++; continue; }
     if (excludedUnbound(ctx, row.identity)) continue;
     const chat = include(row.identity, row.title);
     const raw = await checkedRawRecord(ctx, row);
     if (raw.record) for (const id of reader.recordProjects(raw.record)) chat.projectIds.add(id);
+    else unreadableProjectRecords++;
     if (row.importedSnapshot) {
       await check(chat, row.identity, () => blobs.readSnapshotFile(row.importedSnapshot), snap => matchesImport(row, snap));
     }
@@ -893,7 +902,7 @@ async function inventory(ctx) {
   const counts = {
     knownChats: rows.length, withSnapshot: rows.filter(row => row.snapshot).length,
     unverified: rows.filter(row => row.unverified).length,
-    unreadable: ctx.unreadable, unassigned, unavailable: rows.filter(row => row.unavailable).length,
+    unreadable: ctx.unreadable, unassigned, unreadableProjectRecords, unavailable: rows.filter(row => row.unavailable).length,
     incompleteImports: catalog.imports.filter(item => item.status !== 'complete').length,
     accountCoverage: 'unknown'
   };
@@ -904,21 +913,26 @@ async function inventory(ctx) {
 
 async function buildReader(ctx, signal) {
   const data = await inventory(ctx);
-  const readerPath = await publishReader(ctx, signal, await readerPage(data), 'html');
+  const html = await readerPage(data);
+  const publish = await readerWriter(ctx, signal);
+  const readerPath = await publish(html, 'html');
   const { chats, profileScopeId, ...counts } = data;
   return { status: 'ready', ...counts, readerPath };
 }
 
-async function publishReader({ stateDir, inputs }, signal, bytes, extension) {
+async function readerWriter({ stateDir, inputs }, signal) {
   const root = path.join(stateDir, 'history-readers');
-  const readerPath = path.join(root, sha256(bytes) + '.' + extension);
   await directory(root, { create: true });
+  // All files from this inventory share one observation cutoff.
   await inputs.recheck();
-  signal?.throwIfAborted();
-  await disk.publishImmutable(readerPath, bytes, { boundaryPath: stateDir });
-  const saved = await disk.readPrivateFile(readerPath, { boundaryPath: stateDir, maxBytes: bytes.length });
-  if (!saved.equals(bytes)) fail('archive_invalid');
-  return readerPath;
+  return async (bytes, extension) => {
+    signal?.throwIfAborted();
+    const file = path.join(root, sha256(bytes) + '.' + extension);
+    await disk.publishImmutable(file, bytes, { boundaryPath: stateDir });
+    const saved = await disk.readPrivateFile(file, { boundaryPath: stateDir, maxBytes: bytes.length });
+    if (!saved.equals(bytes)) fail('archive_invalid');
+    return file;
+  };
 }
 
 async function readerPage(data) {

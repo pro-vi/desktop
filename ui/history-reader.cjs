@@ -603,11 +603,19 @@ function listProjects(list) {
   return [...projects.values()];
 }
 
-function projectList(list, id) {
-  const project = list.projects.find(p => p.id === id);
-  if (!project) throw Error('Project not found in this list.');
+function projectLists(list) {
   // Keep conflicting IDs on the chat without copying any other Project's metadata.
-  return { ...list, projects: [project], chats: list.chats.filter(c => relatedProjects(c).includes(id)) };
+  const groups = new Map(list.projects.map(project => [project.id, { ...list, projects: [project], chats: [] }]));
+  for (const chat of list.chats) {
+    for (const id of relatedProjects(chat)) groups.get(id)?.chats.push(chat);
+  }
+  return groups;
+}
+
+function projectList(list, id) {
+  const project = projectLists(list).get(id);
+  if (!project) throw Error('Project not found in this list.');
+  return project;
 }
 
 async function readFile(file, expectedProject) {
@@ -824,6 +832,7 @@ function installReader() {
     if (local?.unavailable) issues.push(count(local.unavailable, 'chat') + ' with unavailable snapshots');
     if (local?.unreadable) issues.push(count(local.unreadable, 'unmatched run'));
     if (local?.unassigned) issues.push(count(local.unassigned, 'imported record') + ' without IDs');
+    if (local?.unreadableProjectRecords) issues.push(count(local.unreadableProjectRecords, 'imported record') + ' unavailable for Project matching');
     if (local?.incompleteImports) issues.push(count(local.incompleteImports, 'incomplete import'));
     const conflicts = list.chats.filter(chat => relatedProjects(chat).length > 1).length;
     if (conflicts) issues.push(count(conflicts, 'chat') + ' with conflicting Project links');
@@ -958,6 +967,6 @@ function installReader() {
 
 if (typeof module !== 'undefined') module.exports = {
   label, address, links, readJson, readFile, combine, recordDate, validProject, recordProjects, fileName,
-  projectPage, listProjects, projectList
+  projectPage, listProjects, projectList, projectLists
 };
 else window.addEventListener('DOMContentLoaded', installReader);

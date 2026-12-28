@@ -10,7 +10,7 @@ import { offlineCli } from '../scripts/e2e-history-export.mjs';
 import { attachment, hash, historyFixture, importZip, record, registerFile, saveRun } from './fixtures/history.mjs';
 import { identityFromOwnedLocation } from '../conversation-identity.mjs';
 import { chatGptProjectIdFromUrl, locationFromConversationUrl } from '../providers/chatgpt/location.mjs';
-import { discoverHistory, exportHistory } from '../history-export.mjs';
+import { discoverHistory, exportHistory, listProjects } from '../history-export.mjs';
 
 const { address, links, readJson, readFile, combine } = reader;
 
@@ -152,6 +152,92 @@ test('an invalid Project selector cannot fall through to the app or reveal anoth
     assert.equal(result.reason, 'invalid_input');
   }
   assert.deepEqual(await fs.readdir(f.stateDir), []);
+});
+
+test('one Project scan publishes exactly the individual private lists and rechecks once', async t => {
+  const f = await fixture(t);
+  for (const id of ['alpha', 'bravo', 'other']) {
+    const source = await f.register(id, id === 'other' ? 'work' : 'profile-main');
+    await f.capture(source, ['private request'], input => {
+      input.conversationUrl = 'https://chatgpt.com/g/g-p-' + id + '/c/' + id;
+    });
+  }
+  const run = (...args) => offlineCli(f.stateDir, { args });
+  const summary = await run('list-projects');
+  assert.equal(summary.code, 0);
+  assert.equal(summary.result.projects.length, 2);
+  await assert.rejects(fs.stat(path.join(f.stateDir, 'history-readers')), { code: 'ENOENT' });
+  const overview = await run('list-projects', '--save');
+  assert.equal(overview.code, 0);
+  assert.doesNotMatch(overview.stdout, /private request|private title|g-p-other/);
+  assert.equal(overview.result.projects.length, 2);
+  for (const { id, projectPath } of overview.result.projects) {
+    const single = await run('read-project', id);
+    assert.equal(projectPath, single.result.projectPath);
+    const page = JSON.parse(await fs.readFile(projectPath, 'utf8'));
+    assert.equal(page.chats.length, 1);
+    assert.equal(page.projects[0].id, id);
+  }
+  const other = await run('list-projects', '--save', '--profile-scope-id', 'work');
+  assert.deepEqual(other.result.projects.map(p => p.id), ['g-p-other']);
+  const output = path.join(f.stateDir, 'history-readers');
+  const prior = await fs.readdir(output);
+  const open = fs.open;
+  let reads = 0;
+  t.mock.method(fs, 'open', async (name, ...args) => {
+    if (name === f.store.statePath) reads++;
+    return open(name, ...args);
+  });
+  const local = await listProjects({ stateDir: f.stateDir, save: true });
+  assert.equal(reads, 2);
+  assert.deepEqual(local, overview.result);
+  assert.deepEqual(await fs.readdir(output), prior);
+});
+
+test('a changed source blocks Project publication and an unsafe copy cannot replace a private list', async t => {
+  const f = await fixture(t);
+  const source = await f.register('first');
+  await f.capture(source, ['private'], input => { input.conversationUrl = 'https://chatgpt.com/g/g-p-only/c/first'; });
+  const filename = path.join(f.stateDir, 'projects.json');
+  await fs.writeFile(filename, '{}');
+  const open = fs.open;
+  let reads = 0;
+  t.mock.method(fs, 'open', async (name, ...args) => {
+    if (name === filename && ++reads === 2) await fs.writeFile(filename, '{ }');
+    return open(name, ...args);
+  });
+  const publish = () => listProjects({ stateDir: f.stateDir, save: true });
+  const failed = await publish();
+  assert.equal(failed.reason, 'source_changed');
+  assert.deepEqual(await fs.readdir(path.join(f.stateDir, 'history-readers')), []);
+  const first = await publish();
+  assert.equal(first.status, 'ready');
+  const [{ projectPath }] = first.projects;
+  await fs.writeFile(projectPath, 'damaged');
+  const retry = await publish();
+  assert.equal(retry.status, 'failed');
+  assert.equal(retry.projects, undefined);
+  assert.equal(await fs.readFile(projectPath, 'utf8'), 'damaged');
+});
+
+test('unreadable import records leave Project membership unknown even when a transcript is readable', async t => {
+  const f = await fixture(t);
+  const id = 'g-p-' + '3'.repeat(32);
+  const records = [
+    { ...record('damaged'), gizmo_id: id },
+    { ...record('withheld'), project_id: id, hidden: 'Bearer ' + 'x'.repeat(20) }
+  ];
+  const { store } = await importZip(f, records);
+  const state = JSON.parse(await fs.readFile(store.statePath));
+  await fs.writeFile(f.blobs.pathFor(state.records[0].rawRecord), 'damaged');
+  const data = await readPage((await discover(f)).result);
+  assert.deepEqual(data.chats.map(c => [c.projectIds, c.snapshot]), [[[], true], [[], true]]);
+  assert.equal(data.unreadableProjectRecords, 2);
+  for (const args of [['list-projects'], ['read-project', id]]) {
+    const { result } = await offlineCli(f.stateDir, { args });
+    assert.equal(result.profileGaps.unreadableProjectRecords, 2);
+    assert.equal(result.projectPath, undefined);
+  }
 });
 
 test('distinct chat file references survive repeated snapshots, profile exclusion and conflicting Projects', async t => {
