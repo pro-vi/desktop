@@ -578,11 +578,6 @@ async function checkedRawRecord(ctx, row) {
   }
 }
 
-async function copyRawRecord(ctx, row) {
-  const raw = await checkedRawRecord(ctx, row);
-  return raw.reason ? raw : (await ctx.getStage()).write('json', raw.bytes);
-}
-
 function excludedUnbound(ctx, identity) {
   if (identity.provider !== 'chatgpt' || identity.profileScopeId !== ctx.profileScopeId) fail('unavailable');
   const key = formatConversationIdentity(identity);
@@ -612,7 +607,8 @@ async function copyImports(ctx) {
       continue;
     }
     const chat = group(ctx, identity);
-    const raw = await copyRawRecord(ctx, row);
+    const checked = await checkedRawRecord(ctx, row);
+    const raw = checked.reason ? checked : await (await ctx.getStage()).write('json', checked.bytes);
     const snapshot = row.importedSnapshot
       ? await copySnapshot(ctx, chat, () => ctx.blobs.readSnapshotFile(row.importedSnapshot), value => matchesImport(row, value))
       : { reason: row.problem ? 'unsupported' : 'incomplete' };
@@ -744,7 +740,7 @@ export function listProjects(options) {
 export async function readProject(options) {
   const value = options?.project;
   if (typeof value !== 'string') return failure('invalid_input');
-  const target = reader.address(reader.validProject(value) ? '/g/' + value + '/project' : value);
+  const target = reader.validProject(value) ? { project: value } : reader.address(value);
   if (!target?.project || target.id) return failure('invalid_input');
   return withHistory(options, (ctx, signal) => projectInventory(ctx, signal, true, target.project));
 }
@@ -753,8 +749,8 @@ async function projectInventory(ctx, signal, save, projectId) {
   const data = await inventory(ctx);
   const list = reader.combine(data, []);
   const projects = reader.listProjects(list).filter(p => !projectId || p.id === projectId)
-    .map(({ id, knownChats, withSnapshot, unverified, conflicts, fileReferences, partialFileLists }) =>
-      ({ id, knownChats, withSnapshot, unverified, conflicts, fileReferences, partialFileLists }));
+    .map(({ id, knownChats, withSnapshot, unverified, tentative, conflicts, fileReferences, partialFileLists }) =>
+      ({ id, knownChats, withSnapshot, unverified, tentative, conflicts, fileReferences, partialFileLists }));
   const coverage = { accountCoverage: 'unknown', attachmentCoverage: 'unknown' };
   const gaps = {
     unreadableRuns: data.unreadable, chatsWithUnavailableSnapshots: data.unavailable, unassignedRecords: data.unassigned,
@@ -793,19 +789,19 @@ async function inventory(ctx) {
   for (const key of ctx.scopedKeys) checkScope(key);
   for (const file of Object.values(ctx.downloads)) checkScope(file.identityKey);
   const inferredLinks = new Map();
-  function noteProject(chat, url) {
+  function noteProject(chat, url, tentative = false) {
     const project = url && chatGptProjectIdFromUrl(url);
-    if (reader.validProject(project)) chat.projectIds.add(project);
+    if (reader.validProject(project)) reader.noteProject(chat.projects, project, tentative);
   }
-  function addLink(rows, id, url, date) {
-    if (!rows.has(id)) rows.set(id, { id, projectIds: new Set(), snapshot: false, unverified: true });
+  function addLink(rows, id, url, date, tentative = true) {
+    if (!rows.has(id)) rows.set(id, { id, projects: new Map(), snapshot: false, unverified: true });
     const chat = rows.get(id);
     if (date && (!chat.recordDate || date < chat.recordDate)) chat.recordDate = date;
-    noteProject(chat, url);
+    noteProject(chat, url, tentative);
     return chat;
   }
   function include(identity, title, url, date) {
-    const chat = addLink(chats, identity.providerConversationId, url, date);
+    const chat = addLink(chats, identity.providerConversationId, url, date, false);
     delete chat.unverified;
     const safe = reader.label(title);
     if (safe && redactForbiddenSecrets(safe) === safe) chat.title = safe;
@@ -821,7 +817,7 @@ async function inventory(ctx) {
       noteProject(chat, file.snapshot.origin.conversationUrl);
       for (const turn of file.snapshot.turns) {
         const state = file.snapshot.observation?.filesStateByTurn[turn.turnId];
-        if (state === 'enumeration_unverified' || state === 'partial_unavailable') chat.partialFiles = true;
+        if (!state || state === 'enumeration_unverified' || state === 'partial_unavailable') chat.partialFiles = true;
         for (const { fileKey, name, kind, ownership } of [...(turn.attachments || []), ...(turn.artifacts || [])]) {
           chat.files ??= new Map();
           chat.files.set(fileKey, { fileKey, name: reader.fileName(name), kind, ownership });
@@ -839,13 +835,19 @@ async function inventory(ctx) {
     }
   }
   let unassigned = 0, unreadableProjectRecords = 0;
+  const checkedRecords = new Set();
   for (const row of catalog.records) {
     if (!row.identity) { unassigned++; continue; }
     if (excludedUnbound(ctx, row.identity)) continue;
     const chat = include(row.identity, row.title);
-    const raw = await checkedRawRecord(ctx, row);
-    if (raw.record) for (const id of reader.recordProjects(raw.record)) chat.projectIds.add(id);
-    else unreadableProjectRecords++;
+    const key = [chat.id, row.rawRecord.hash, row.rawRecord.byteLength].join('/');
+    if (!checkedRecords.has(key)) {
+      const raw = await checkedRawRecord(ctx, row);
+      if (raw.record) {
+        for (const id of reader.recordProjects(raw.record)) reader.noteProject(chat.projects, id, false);
+        checkedRecords.add(key);
+      } else unreadableProjectRecords++;
+    }
     if (row.importedSnapshot) {
       await check(chat, row.identity, () => blobs.readSnapshotFile(row.importedSnapshot), snap => matchesImport(row, snap));
     }
@@ -886,18 +888,18 @@ async function inventory(ctx) {
       if (elsewhere(id)) continue;
       const chat = addLink(chats, id, null, link.recordDate);
       chat.scopeInferred = true;
-      for (const project of link.projectIds) chat.projectIds.add(project);
+      for (const project of link.projects.keys()) reader.noteProject(chat.projects, project, true);
     }
     const shortcuts = await readShortcuts(stateDir, profileScopeId, inputs).catch(inventoryFailure);
     for (const [id, { identity, urls }] of shortcuts) {
       if (chats.has(id) || elsewhere(id) || excludedUnbound(ctx, identity)) continue;
       const chat = addLink(chats, id);
       chat.scopeInferred = true;
-      for (const url of urls) noteProject(chat, url);
+      for (const url of urls) noteProject(chat, url, true);
     }
   }
-  const rows = Array.from(chats.values(), chat => ({
-    ...chat, projectIds: [...chat.projectIds], ...(chat.files && { files: [...chat.files.values()] })
+  const rows = Array.from(chats.values(), ({ projects, files, ...chat }) => ({
+    ...chat, ...reader.projectEvidence(projects), ...(files && { files: [...files.values()] })
   }));
   const counts = {
     knownChats: rows.length, withSnapshot: rows.filter(row => row.snapshot).length,

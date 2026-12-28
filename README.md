@@ -845,16 +845,21 @@ It recognizes download names, `data-file-name` and `data-filename`. It never fol
 A saved page can omit chats and files that were still loading.
 
 Select a Project to see its totals. **On Project pages** shows chats found on supplied pages.
-A standalone chat listed on a page keeps its standalone address. A Project in a chat URL or a
+A page listing alone never changes a chat’s URL. A Project in a chat URL or a
 top-level `gizmo_id` or `project_id` of the form `g-p-` followed by 32 lowercase hex digits
 provides separate evidence. The presence of those fields in a provider export is unknown.
 A chat linked to different Projects appears in each, so Project totals can overlap.
+**Unconfirmed Project links** shows destinations without a matching Project in a tracked record,
+verified route, snapshot, import or completed run. The CLI counts these associations under `tentative`.
+A separate transcript can exist for that chat. `unverified` counts chats without an independent local record.
 **Save Project** saves every chat for the selected Project, including rows hidden by filters.
+Lists larger than 64 MiB can still be saved as JSON but exceed the reader’s input limit.
 
 **Chat files** shows upload and generated file references from checked snapshots or a supplied manifest.
 Search by file name and expand a chat to inspect the references. **File gaps** compares the latest
 manifest by chat ID and file key. A file listed in the manifest has not been opened by the reader.
-**Incomplete file lists** identifies chats where at least one turn had uncertain file coverage.
+**Possibly incomplete file lists** flags a missing or uncertain file observation in a local turn
+or an explicit warning in a supplied manifest. An empty list cannot prove there were no files.
 Names on Project pages are listed separately. A matching name cannot prove a file was copied.
 Reopening a list restores page names and links. The current profile and manifest supply the file checks.
 

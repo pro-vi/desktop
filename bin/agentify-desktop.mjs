@@ -7,7 +7,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const packageRoot = path.resolve(__dirname, '..');
-const historyModes = new Set(['discover-history', 'list-projects', 'read-project', 'export-history']);
+const historyModes = new Map([
+  ['discover-history', 'discoverHistory'], ['list-projects', 'listProjects'],
+  ['read-project', 'readProject'], ['export-history', 'exportHistory']
+]);
 
 function printHelp() {
   console.log(`Agentify Desktop
@@ -103,12 +106,9 @@ async function runHistoryCommand(mode, args) {
     const save = mode === 'list-projects' && args[0] === '--save';
     if (save) args.shift();
     if (args.length && (args.length !== 2 || args[0] !== '--profile-scope-id')) return failure('invalid_input');
-    const { exportHistory, discoverHistory, listProjects, readProject } = await import('../history-export.mjs');
+    const history = await import('../history-export.mjs');
     const { defaultStateDir } = await import('../state.mjs');
-    const run = {
-      'discover-history': discoverHistory, 'export-history': exportHistory,
-      'list-projects': listProjects, 'read-project': readProject
-    }[mode];
+    const run = history[historyModes.get(mode)];
     return await run({
       stateDir: path.resolve(defaultStateDir(process.env)), profileScopeId: args[1], signal: controller.signal, project, save
     });

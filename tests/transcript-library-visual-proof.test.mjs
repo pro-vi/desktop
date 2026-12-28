@@ -2,12 +2,14 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 import { electronInstalled } from '../mcp-lib.mjs';
+import { discoverHistory } from '../history-export.mjs';
 
 const execFileAsync = promisify(execFile);
 const repoDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -20,6 +22,20 @@ const runner = path.join(repoDir, 'scripts', 'visual-proof-transcript-library.mj
 const noRendererSkip = process.platform === 'linux' && !process.env.DISPLAY
   ? 'visual proof needs a real Electron renderer; no display server on this host — run on a GUI host (see BACKLOG.md GUI CI lane)'
   : !(await electronInstalled()) && 'visual proof needs a real Electron renderer; its binary is not installed — run npm run prepare';
+
+test('the offline reader recognizes saved Project HTML without running it', { skip: noRendererSkip, timeout: 45_000 }, async t => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'reader-renderer-'));
+  t.after(() => fs.rm(stateDir, { recursive: true, force: true }));
+  const result = await discoverHistory({ stateDir });
+  assert.equal(result.status, 'ready');
+  const { default: electron } = await import('electron');
+  const { stdout } = await execFileAsync(electron, [
+    '--user-data-dir=' + path.join(stateDir, 'renderer'),
+    path.join(repoDir, 'tests', 'fixtures', 'history-reader-window.cjs'), result.readerPath
+  ], { timeout: 35_000, cwd: repoDir });
+  assert.match(stdout, /^Project page checks passed$/m);
+});
+
 const evidencePrefix = 'agentify-transcript-library-visual-proof-';
 const forbiddenMarkers = [
   'VISUAL_PROOF_PRIVATE_TRANSCRIPT_SENTINEL',
