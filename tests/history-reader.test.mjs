@@ -87,6 +87,102 @@ test('a tracked Project survives in the reader and labels cannot add markup to t
   assert.doesNotMatch(await fs.readFile(result.readerPath, 'utf8'), /<iframe|discard=yes/);
 });
 
+test('Project commands list compact counts and write only the requested chats to a private list', async t => {
+  const f = await fixture(t);
+  const project = 'g-p-' + 'a'.repeat(32);
+  const source = await f.register('private-chat');
+  const file = attachment(source, 0, 3);
+  for (const answer of ['original', 'updated']) {
+    await f.capture(source, ['prompt', answer], (input, turns) => {
+      input.conversationUrl = 'https://chatgpt.com/g/' + project + '-renamed/c/private-chat';
+      turns[0].attachments = [file];
+    });
+  }
+  await f.capture(await f.register('standalone'));
+  for (const [id, scope] of [['second', 'profile-main'], ['not-here', 'work']]) {
+    await f.capture(await f.register(id, scope), ['other'], input => {
+      input.conversationUrl = 'https://chatgpt.com/g/g-p-other/c/' + id;
+    });
+  }
+  const run = (...args) => offlineCli(f.stateDir, { args });
+  const overview = await run('list-projects');
+  assert.equal(overview.code, 0);
+  assert.doesNotMatch(overview.stdout, /private-chat|standalone|not-here|readerPath/);
+  assert.equal(overview.result.unassignedChats, 1);
+  assert.deepEqual(overview.result.projects.map(p => [p.id, p.knownChats, p.withSnapshot, p.fileReferences]).sort(),
+    [[project, 1, 1, 1], ['g-p-other', 1, 1, 0]]);
+  const { result, stdout, code } = await run('read-project', 'https://chatgpt.com/g/' + project + '-old/project');
+  assert.equal(code, 0);
+  assert.doesNotMatch(stdout, /private-chat|standalone|not-here|name/);
+  assert.equal(result.accountCoverage, 'unknown');
+  assert.equal(result.attachmentCoverage, 'unknown');
+  assert.equal(result.knownChats, 1);
+  assert.equal(result.fileReferences, 1);
+  assert.deepEqual((await run('read-project', project)).result, result);
+  const json = await fs.readFile(result.projectPath, 'utf8');
+  assert.equal(path.basename(result.projectPath), hash(json) + '.json');
+  assert.equal((await fs.stat(result.projectPath)).mode & 0o777, 0o600);
+  assert.equal((await fs.stat(path.dirname(result.projectPath))).mode & 0o777, 0o700);
+  assert.doesNotMatch(json, /standalone|not-here|g-p-other|updated|prompt|providerAssetId|artifacts\/|renamed/);
+  const list = JSON.parse(json);
+  assert.deepEqual(list.chats.map(c => c.id), ['private-chat']);
+  assert.equal(list.chats[0].files.length, 1);
+  assert.equal(list.chats[0].files[0].name, file.name);
+  assert.equal(list.chats[0].files[0].fileKey, file.fileKey);
+  assert.equal(list.chats[0].local, 'snapshot');
+  assert.equal(combine(null, [readJson(json)]).chats[0].local, null);
+  const work = await run('read-project', 'g-p-other', '--profile-scope-id', 'work');
+  assert.deepEqual(JSON.parse(await fs.readFile(work.result.projectPath, 'utf8')).chats.map(c => c.id), ['not-here']);
+  const absent = await run('read-project', project, '--profile-scope-id', 'work');
+  assert.equal(absent.code, 4);
+  assert.equal(absent.result.status, 'empty');
+  assert.equal(absent.result.projectPath, undefined);
+});
+
+test('an invalid Project selector cannot fall through to the app or reveal another profile', async t => {
+  const f = await fixture(t);
+  for (const args of [
+    ['read-project'], ['read-project', 'g-p-'], ['read-project', 'https://other.invalid/g/g-p-demo/project'],
+    ['read-project', '/g/g-p-demo/c/abc'], ['read-project', 'g-p-demo', '--profile-scope-id', 'bad/scope'],
+    ['list-projects', 'g-p-demo'], ['read-project', 'g-p-demo/project?bad'],
+    ['read-project', 'g-p-demo/c/wrong?bad'], ['read-project', 'g-p-demo/project#bad']
+  ]) {
+    const { result, code } = await offlineCli(f.stateDir, { args });
+    assert.equal(code, 2);
+    assert.equal(result.reason, 'invalid_input');
+  }
+  assert.deepEqual(await fs.readdir(f.stateDir), []);
+});
+
+test('distinct chat file references survive repeated snapshots, profile exclusion and conflicting Projects', async t => {
+  const f = await fixture(t);
+  const source = await f.register('moved');
+  const files = [attachment(source, 0, 3), attachment(source, 1, 3)];
+  const output = attachment(source, 0, 3, true);
+  for (const project of ['one', 'two']) {
+    await f.capture(source, ['ask', project], (input, turns) => {
+      input.conversationUrl = 'https://chatgpt.com/g/g-p-' + project + '/c/moved';
+      turns[0].attachments = project === 'one' ? files : files.slice(1);
+      turns[1].artifacts = [output];
+    });
+  }
+  const disabled = await f.register('disabled');
+  await f.capture(disabled, ['hidden'], (input, turns) => {
+    input.conversationUrl = 'https://chatgpt.com/g/g-p-hidden/c/disabled';
+    turns[0].attachments = [attachment(disabled, 0, 3)];
+  });
+  await f.store.setEnabled(disabled.id, false);
+  const page = await readPage((await discover(f)).result);
+  const list = combine(page, []);
+  assert.deepEqual(list.chats[0].files.map(f => f.fileKey).sort(), [...files, output].map(f => f.fileKey).sort());
+  assert.equal(list.chats[0].files.filter(f => f.ownership === 'assistant-artifact').length, 1);
+  assert.deepEqual(reader.listProjects(list).map(p => [p.id, p.conflicts, p.fileReferences]).sort(),
+    [['g-p-one', 1, 3], ['g-p-two', 1, 3]]);
+  assert.equal(reader.projectList(list, 'g-p-two').chats[0].chatUrl, 'https://chatgpt.com/c/moved');
+  assert.deepEqual(reader.projectList(list, 'g-p-one').chats[0].projectIds.sort(), ['g-p-one', 'g-p-two']);
+  assert.equal(reader.listProjects(reader.projectList(list, 'g-p-one')).length, 1);
+});
+
 test('the reader works with an empty profile and refuses invalid scope and unsafe destinations', async t => {
   const f = await fixture(t);
   for (const args of [['--url'], ['--profile-scope-id', '../bad'], ['--profile-scope-id', 'main:acct-1']]) {
@@ -191,6 +287,74 @@ test('a supplied export contributes identity and title only, skipping ambiguous 
   await assert.rejects(readFile(new File([new Uint8Array([255])], 'text.txt')), /UTF-8/);
   await assert.rejects(readFile(new File(['[]'], 'account.zip')), /Unpack/);
   await assert.rejects(readFile({ name: 'big.json', size: 64 * 1024 * 1024 + 1 }), /64 MiB/);
+});
+
+test('Project fields in supplied and committed records use only explicit Project IDs', async t => {
+  const f = await fixture(t);
+  const one = 'g-p-' + '1'.repeat(32);
+  const two = 'g-p-' + '2'.repeat(32);
+  const records = [
+    { ...record('linked'), gizmo_id: one, project_id: two },
+    { ...record('plain'), gizmo_id: 'g-custom', project_id: 'not-a-project', mapping: { project_id: one } },
+    { ...record('bad'), gizmo_id: [two], project_id: one + '?private' }
+  ];
+  const unpacked = combine(null, [readJson(JSON.stringify(records), 'conversations.json')]);
+  const check = list => {
+    const byId = new Map(list.chats.map(c => [c.id, c.projectIds]));
+    assert.deepEqual(byId.get('linked').sort(), [one, two]);
+    assert.deepEqual(byId.get('plain'), []);
+    assert.deepEqual(byId.get('bad'), []);
+    assert.doesNotMatch(JSON.stringify(list), /g-custom|mapping|alternate reply|\?private/);
+  };
+  check(unpacked);
+  const source = await f.register('linked');
+  await f.capture(source);
+  await importZip(f, records);
+  check(combine(await readPage((await discover(f)).result), []));
+  assert.equal((await readPage((await discover(f, '--profile-scope-id', 'work')).result)).chats.length, 0);
+  await f.store.forget(source.id);
+  assert.doesNotMatch(JSON.stringify(await readPage((await discover(f)).result)), /g-p-/);
+});
+
+test('the project manifest comparison matches file keys within one chat and forgets old checks', async t => {
+  const f = await fixture(t);
+  const source = await f.register('one');
+  const a = attachment(source, 0, 3);
+  const b = attachment(source, 1, 3);
+  const capture = (text, files) => f.capture(source, ['ask', text], (input, turns) => {
+    input.conversationUrl = 'https://chatgpt.com/g/g-p-files/c/one';
+    turns[0].attachments = files;
+  });
+  await capture('earlier', [a]);
+  const first = await fs.readFile((await exportHistory({ stateDir: f.stateDir })).manifestPath, 'utf8');
+  await capture('later', [a, b]);
+  await registerFile(f, source, a, Buffer.from('abc'));
+  await f.capture(await f.register('two'));
+  const second = await fs.readFile((await exportHistory({ stateDir: f.stateDir })).manifestPath, 'utf8');
+  const local = await readPage((await discover(f)).result);
+  const compared = combine(local, [readJson(second), readJson(first)]);
+  const status = list => list.chats.find(c => c.id === 'one').files.map(f => f.archive);
+  assert.deepEqual(status(compared), ['listed', 'missing']);
+  assert.deepEqual(status(combine(local, [readJson(first)])), ['missing', 'absent']);
+  assert.deepEqual(status(combine(local, [readJson(JSON.stringify(compared))])), [null, null]);
+  assert.equal(combine(null, [readJson(JSON.stringify(compared))]).chats[0].files.length, 0);
+  const [summary] = reader.listProjects(compared);
+  assert.equal(summary.fileReferences, 2);
+  assert.equal(summary.fileGaps, 1);
+  assert.equal(summary.archiveGaps, 0);
+  for (const mutate of [
+    (data, asset) => { asset.fileKey = 'wrong'; },
+    (data, asset) => { asset.snapshotHash = '0'.repeat(64); },
+    (data, asset) => { asset.file = { reason: 'missing' }; },
+    data => { data.counts.filesCopied++; },
+    data => { data.counts.missingFiles--; },
+    (data, asset, chat) => { chat.sources.push({ ...asset, file: { reason: 'changed' } }); }
+  ]) {
+    const data = JSON.parse(second);
+    const chat = data.chats.find(c => c.identity.providerConversationId === 'one');
+    mutate(data, chat.sources.find(s => s.kind === 'asset' && s.file.path), chat);
+    assert.throws(() => readJson(JSON.stringify(data)), /Invalid archive/);
+  }
 });
 
 test('a large list can be merged twice without truncation or loss of the last identity', () => {

@@ -6,6 +6,16 @@ const ORIGIN = 'https://chatgpt.com';
 const LIST = 'agentify-chat-list';
 const validChat = id => typeof id === 'string' && CHAT.test(id);
 const validProject = id => typeof id === 'string' && PROJECT.test(id);
+// Only a Project identifier can contribute membership. A custom GPT or a
+// Project name in a message is unrelated.
+function recordProjects(row) {
+  return [row.gizmo_id, row.project_id].filter(id => typeof id === 'string' && /^g-p-[0-9a-f]{32}$/.test(id));
+}
+
+function fileName(value) {
+  const name = label(value);
+  return /[\\/:?#]|^\.{1,2}$/.test(name) ? '' : name;
+}
 const validScope = id => typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(id) &&
   !/:(?:acct-\d+|kimi-(?:ai|com))$/.test(id);
 
@@ -269,14 +279,15 @@ function archive(data) {
   }
   if (data?.provider !== 'chatgpt' || !validScope(data.profileScopeId) ||
       !Array.isArray(data.chats) || data.counts?.knownChats !== data.chats.length) invalid();
-  const listed = new Map();
-  let snapshots = 0;
+  const listed = new Map(), listedFiles = new Map();
+  let snapshots = 0, copied = 0, missing = 0;
   for (const row of data.chats) {
     const identity = row?.identity;
     const id = identity?.providerConversationId;
     if (identity?.provider !== 'chatgpt' || identity.profileScopeId !== data.profileScopeId ||
         !validChat(id) || listed.has(id) || !Array.isArray(row.sources) || !row.sources.length) invalid();
     let snapshot = false;
+    const files = new Map(), versions = new Set(), assets = new Set();
     for (const source of row.sources) {
       if (!['tracked', 'run', 'import', 'asset'].includes(source?.kind)) invalid();
       // An answer or raw record can share a member with a snapshot.
@@ -287,7 +298,13 @@ function archive(data) {
         }
       }
       if (source.kind === 'import' && !gap(source.raw)) member(source.raw, 'json');
-      if (source.kind === 'asset' && !gap(source.file)) member(source.file, 'bin');
+      if (source.kind === 'asset') {
+        if (!digest(source.snapshotHash) || typeof source.turnId !== 'string' || !source.turnId ||
+            typeof source.fileKey !== 'string' || !/^ca2_[a-f0-9]{64}$/.test(source.fileKey)) invalid();
+        if (!gap(source.file)) member(source.file, 'bin');
+        assets.add(source.snapshotHash);
+        record(files, source.fileKey, source.file.reason || source.file.path);
+      }
       if (!Object.hasOwn(source, 'snapshot') && (source.kind === 'run' || source.kind === 'asset')) continue;
       const ref = source.snapshot;
       if (source.kind === 'asset') invalid();
@@ -297,6 +314,7 @@ function archive(data) {
           new Date(ref.capturedAt).toISOString() !== ref.capturedAt) invalid();
       member(ref.original, 'json');
       member(ref.text, 'txt');
+      versions.add(ref.snapshotHash);
       record(originals, ref.original.sha256, ref.snapshotHash);
       record(snapshotsByHash, ref.snapshotHash, JSON.stringify([
         id, ref.contentHash, ref.capturedAt, ref.original.sha256, ref.text.sha256
@@ -305,10 +323,20 @@ function archive(data) {
     }
     if (row.missingTranscript !== !snapshot) invalid();
     if (snapshot) snapshots++;
+    for (const hash of assets) if (!versions.has(hash)) invalid();
+    for (const [key, value] of files) {
+      if (gaps.has(value)) missing++;
+      else {
+        copied++;
+        files.set(key, 'listed');
+      }
+    }
     listed.set(id, snapshot);
+    if (files.size) listedFiles.set(id, files);
   }
-  if (data.counts.withSnapshot !== snapshots) invalid();
-  return { profileScopeId: data.profileScopeId, listed, chats: Array.from(listed.keys(), id => ({ id })) };
+  if (data.counts.withSnapshot !== snapshots || data.counts.filesCopied !== copied ||
+      data.counts.missingFiles !== missing) invalid();
+  return { profileScopeId: data.profileScopeId, listed, listedFiles, chats: Array.from(listed.keys(), id => ({ id })) };
 }
 
 // Keep only the calendar day. An undated record must not sort as the oldest.
@@ -376,7 +404,7 @@ function readJson(text, filename) {
         skipped++;
         continue;
       }
-      chats.push({ id, title: label(row.title) });
+      chats.push({ id, title: label(row.title), projectIds: recordProjects(row) });
     }
     if (!chats.length) throw Error('No identifiable conversations. Choose conversations.json from an unpacked export.');
     return { chats, skipped };
@@ -409,14 +437,14 @@ function checkedScope(scope, batch) {
 function combine(local, batches) {
   const chats = new Map(), projects = new Map();
   let profileScopeId = local?.profileScopeId ?? null;
-  let listed = null;
+  const manifest = batches.find(batch => batch.listed);
+  const listed = manifest?.listed;
   // Show the last group first even with thousands of existing rows. A
   // comparison should not move the links the user is checking off screen.
   const additions = batches.filter(batch => !batch.listed);
   for (const [group, batch] of [...additions, local, ...batches.filter(batch => batch.listed)].entries()) {
     if (!batch) continue;
     profileScopeId = checkedScope(profileScopeId, batch);
-    if (batch.listed) listed ||= batch.listed;
     for (const { id, title } of batch.projects || []) {
       if (!projects.has(id) || projects.get(id) === id) projects.set(id, title || id);
     }
@@ -446,12 +474,16 @@ function combine(local, batches) {
   const entries = ordered.map(chat => {
     const projectIds = [...chat.projects];
     const prefix = projectIds.length === 1 ? '/g/' + projectIds[0] : '';
+    const files = manifest?.listedFiles.get(chat.id);
     return {
       id: chat.id, title: chat.title, projectIds, chatUrl: ORIGIN + prefix + '/c/' + chat.id, recordDate: chat.recordDate,
       supplied: chat.supplied, local: !local ? null : !chat.local ? 'absent'
         : chat.local.snapshot ? 'snapshot' : chat.local.unavailable ? 'unavailable' : chat.local.unverified ? 'unverified' : 'record',
       scopeInferred: !!chat.local?.scopeInferred,
-      archive: !listed ? null : !listed.has(chat.id) ? 'absent' : listed.get(chat.id) ? 'snapshot' : 'record'
+      archive: !listed ? null : !listed.has(chat.id) ? 'absent' : listed.get(chat.id) ? 'snapshot' : 'record',
+      files: (chat.local?.files || []).map(file => ({
+        ...file, archive: !listed ? null : files?.get(file.fileKey) || 'absent'
+      }))
     };
   });
   return {
@@ -459,6 +491,36 @@ function combine(local, batches) {
     projects: Array.from(projects, ([id, title]) => ({ id, title })), chats: entries,
     compared: !!listed, localChecked: !!local
   };
+}
+
+function listProjects(list) {
+  const projects = new Map(list.projects.map(({ id }) => [id, {
+    id, knownChats: 0, conflicts: 0, withSnapshot: 0, unverified: 0, fileReferences: 0,
+    ...(list.compared && { archiveGaps: 0, fileGaps: 0 })
+  }]));
+  for (const chat of list.chats) {
+    for (const id of chat.projectIds) {
+      const project = projects.get(id);
+      if (!project) continue;
+      project.knownChats++;
+      if (chat.projectIds.length > 1) project.conflicts++;
+      if (chat.local === 'snapshot') project.withSnapshot++;
+      if (chat.local === 'unverified') project.unverified++;
+      project.fileReferences += chat.files.length;
+      if (list.compared) {
+        if (chat.archive !== 'snapshot') project.archiveGaps++;
+        for (const file of chat.files) if (file.archive !== 'listed') project.fileGaps++;
+      }
+    }
+  }
+  return [...projects.values()];
+}
+
+function projectList(list, id) {
+  const project = list.projects.find(p => p.id === id);
+  if (!project) throw Error('Project not found in this list.');
+  // Keep conflicting IDs on the chat without copying any other Project's metadata.
+  return { ...list, projects: [project], chats: list.chats.filter(c => c.projectIds.includes(id)) };
 }
 
 async function readFile(file) {
@@ -723,5 +785,7 @@ function installReader() {
   render();
 }
 
-if (typeof module !== 'undefined') module.exports = { label, address, links, readJson, readFile, combine, recordDate };
+if (typeof module !== 'undefined') module.exports = {
+  label, address, links, readJson, readFile, combine, recordDate, validProject, recordProjects, fileName, listProjects, projectList
+};
 else window.addEventListener('DOMContentLoaded', installReader);

@@ -566,17 +566,21 @@ async function copyRuns(ctx) {
   }
 }
 
-async function copyRawRecord(ctx, row) {
-  let bytes;
+async function checkedRawRecord(ctx, row) {
   try {
-    bytes = await ctx.blobs.readRawFile(row.rawRecord);
+    const bytes = await ctx.blobs.readRawFile(row.rawRecord);
     const record = decodeJson(bytes, { inspect: true });
     const identity = archiveRecordIdentity(record, ctx.profileScopeId);
     if (!identity || !sameConversationIdentity(identity, row.identity)) return { reason: 'invalid' };
+    return { bytes, record };
   } catch (error) {
     return problem(error);
   }
-  return (await ctx.getStage()).write('json', bytes);
+}
+
+async function copyRawRecord(ctx, row) {
+  const raw = await checkedRawRecord(ctx, row);
+  return raw.reason ? raw : (await ctx.getStage()).write('json', raw.bytes);
 }
 
 function excludedUnbound(ctx, identity) {
@@ -733,9 +737,42 @@ export function discoverHistory(options) {
   return withHistory(options, buildReader);
 }
 
+export function listProjects(options) {
+  return withHistory(options, async (ctx, signal) => {
+    const data = await inventory(ctx);
+    const list = reader.combine(data, []);
+    await ctx.inputs.recheck();
+    signal?.throwIfAborted();
+    return {
+      status: 'ready', accountCoverage: 'unknown', attachmentCoverage: 'unknown',
+      knownChats: list.chats.length, unassignedChats: list.chats.filter(c => !c.projectIds.length).length,
+      projects: reader.listProjects(list)
+    };
+  });
+}
+
+export async function readProject(options) {
+  const value = options?.project;
+  if (typeof value !== 'string') return failure('invalid_input');
+  const target = reader.address(reader.validProject(value) ? '/g/' + value + '/project' : value);
+  if (!target?.project || target.id) return failure('invalid_input');
+  return withHistory(options, async (ctx, signal) => {
+    const list = reader.combine(await inventory(ctx), []);
+    const summary = reader.listProjects(list).find(p => p.id === target.project);
+    const coverage = { accountCoverage: 'unknown', attachmentCoverage: 'unknown' };
+    if (!summary) {
+      await ctx.inputs.recheck();
+      return { status: 'empty', ...coverage, knownChats: 0 };
+    }
+    const content = Buffer.from(JSON.stringify(reader.projectList(list, target.project)));
+    const projectPath = await publishReader(ctx, signal, content, 'json');
+    return { status: 'ready', ...coverage, ...summary, projectPath };
+  });
+}
+
 // A successful run can identify a chat without a transcript when its
 // conversation URL and completion receipt agree.
-async function buildReader(ctx, signal) {
+async function inventory(ctx) {
   const { stateDir, profileScopeId, inputs, catalog, blobs } = ctx;
   const chats = new Map();
   // A send or a saved file can record a profile without a tracked source.
@@ -750,7 +787,7 @@ async function buildReader(ctx, signal) {
   const inferredLinks = new Map();
   function noteProject(chat, url) {
     const project = url && chatGptProjectIdFromUrl(url);
-    if (project && /^g-p-[A-Za-z0-9_-]+$/.test(project)) chat.projectIds.add(project);
+    if (reader.validProject(project)) chat.projectIds.add(project);
   }
   function addLink(rows, id, url, date) {
     if (!rows.has(id)) rows.set(id, { id, projectIds: new Set(), snapshot: false, unverified: true });
@@ -774,6 +811,12 @@ async function buildReader(ctx, signal) {
       chat.snapshot = true;
       verified.add(chat.id + '/' + file.snapshot.snapshotHash);
       noteProject(chat, file.snapshot.origin.conversationUrl);
+      for (const turn of file.snapshot.turns) {
+        for (const { fileKey, name, kind, ownership } of [...(turn.attachments || []), ...(turn.artifacts || [])]) {
+          chat.files ??= new Map();
+          chat.files.set(fileKey, { fileKey, name: reader.fileName(name), kind, ownership });
+        }
+      }
     }
   }
   for (const source of ctx.live.values()) {
@@ -790,7 +833,9 @@ async function buildReader(ctx, signal) {
     if (!row.identity) { unassigned++; continue; }
     if (excludedUnbound(ctx, row.identity)) continue;
     const chat = include(row.identity, row.title);
-    if (!chat.snapshot && row.importedSnapshot) {
+    const raw = await checkedRawRecord(ctx, row);
+    if (raw.record) for (const id of reader.recordProjects(raw.record)) chat.projectIds.add(id);
+    if (row.importedSnapshot) {
       await check(chat, row.identity, () => blobs.readSnapshotFile(row.importedSnapshot), snap => matchesImport(row, snap));
     }
   }
@@ -840,7 +885,9 @@ async function buildReader(ctx, signal) {
       for (const url of urls) noteProject(chat, url);
     }
   }
-  const rows = Array.from(chats.values(), chat => ({ ...chat, projectIds: [...chat.projectIds] }));
+  const rows = Array.from(chats.values(), chat => ({
+    ...chat, projectIds: [...chat.projectIds], ...(chat.files && { files: [...chat.files.values()] })
+  }));
   const counts = {
     knownChats: rows.length, withSnapshot: rows.filter(row => row.snapshot).length,
     unverified: rows.filter(row => row.unverified).length,
@@ -850,16 +897,26 @@ async function buildReader(ctx, signal) {
   };
   const data = { profileScopeId, chats: rows, ...counts };
   assertNoForbiddenSecrets(data);
-  const html = await readerPage(data);
+  return data;
+}
+
+async function buildReader(ctx, signal) {
+  const data = await inventory(ctx);
+  const readerPath = await publishReader(ctx, signal, await readerPage(data), 'html');
+  const { chats, profileScopeId, ...counts } = data;
+  return { status: 'ready', ...counts, readerPath };
+}
+
+async function publishReader({ stateDir, inputs }, signal, bytes, extension) {
   const root = path.join(stateDir, 'history-readers');
-  const readerPath = path.join(root, sha256(html) + '.html');
+  const readerPath = path.join(root, sha256(bytes) + '.' + extension);
   await directory(root, { create: true });
   await inputs.recheck();
   signal?.throwIfAborted();
-  await disk.publishImmutable(readerPath, html, { boundaryPath: stateDir });
-  const saved = await disk.readPrivateFile(readerPath, { boundaryPath: stateDir, maxBytes: html.length });
-  if (!saved.equals(html)) fail('archive_invalid');
-  return { status: 'ready', ...counts, readerPath };
+  await disk.publishImmutable(readerPath, bytes, { boundaryPath: stateDir });
+  const saved = await disk.readPrivateFile(readerPath, { boundaryPath: stateDir, maxBytes: bytes.length });
+  if (!saved.equals(bytes)) fail('archive_invalid');
+  return readerPath;
 }
 
 async function readerPage(data) {

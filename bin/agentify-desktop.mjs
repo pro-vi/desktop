@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const packageRoot = path.resolve(__dirname, '..');
+const historyModes = new Set(['discover-history', 'list-projects', 'read-project', 'export-history']);
 
 function printHelp() {
   console.log(`Agentify Desktop
@@ -15,12 +16,17 @@ Usage:
   agentify-desktop [gui] [options]
   agentify-desktop mcp [options]
   agentify-desktop discover-history [--profile-scope-id ID]
+  agentify-desktop list-projects [--profile-scope-id ID]
+  agentify-desktop read-project PROJECT [--profile-scope-id ID]
   agentify-desktop export-history [--profile-scope-id ID]
 
 Commands:
   gui    Start the Agentify Desktop control center. This is the default.
   mcp    Run the Agentify Desktop MCP server over stdio.
   discover-history  Build a private offline chat list. Open readerPath to add copied links.
+  list-projects     List Project IDs and counts from saved ChatGPT records offline.
+  read-project      Save a private list of chats and file references for a Project ID or home URL.
+                    Exits 4 if there is no local match. No chat or file is fetched.
   export-history    Copy local ChatGPT history offline (default profile-main).
                     The private directory contains plaintext. Account coverage is unknown.
                     Exits 0 saved, 3 partial, 4 empty, 2 invalid input, 1 failed.
@@ -42,7 +48,7 @@ function resolveMode(invokedName, argv) {
   if (!first || first.startsWith('-')) return { mode: 'gui', args: argv };
   if (first === 'gui' || first === 'start') return { mode: 'gui', args: rest };
   if (first === 'mcp') return { mode: 'mcp', args: rest };
-  if (first === 'export-history' || first === 'discover-history') return { mode: first, args: rest };
+  if (historyModes.has(first)) return { mode: first, args: rest };
   if (first === 'help') return { mode: 'help', args: rest };
   return { mode: 'unknown', args: argv };
 }
@@ -92,12 +98,16 @@ async function runHistoryCommand(mode, args) {
   process.once('SIGTERM', stop);
   try {
     const { failure } = await import('../history-export-contract.mjs');
+    const project = mode === 'read-project' ? args.shift() : undefined;
     if (args.length && (args.length !== 2 || args[0] !== '--profile-scope-id')) return failure('invalid_input');
-    const { exportHistory, discoverHistory } = await import('../history-export.mjs');
+    const { exportHistory, discoverHistory, listProjects, readProject } = await import('../history-export.mjs');
     const { defaultStateDir } = await import('../state.mjs');
-    const run = mode === 'discover-history' ? discoverHistory : exportHistory;
+    const run = {
+      'discover-history': discoverHistory, 'export-history': exportHistory,
+      'list-projects': listProjects, 'read-project': readProject
+    }[mode];
     return await run({
-      stateDir: path.resolve(defaultStateDir(process.env)), profileScopeId: args[1], signal: controller.signal
+      stateDir: path.resolve(defaultStateDir(process.env)), profileScopeId: args[1], signal: controller.signal, project
     });
   } finally {
     process.off('SIGINT', stop);
@@ -129,7 +139,7 @@ const invokedName = path.basename(process.argv[1] || 'agentify-desktop');
 const argv = process.argv.slice(2);
 const { mode, args } = resolveMode(invokedName, argv);
 const help = argv.includes('--help') || argv.includes('-h');
-const historyCommand = mode === 'export-history' || mode === 'discover-history';
+const historyCommand = historyModes.has(mode);
 if (mode === 'help' || (help && (!historyCommand || args.length === 1))) {
   printHelp();
 } else if (mode === 'mcp') {
