@@ -812,6 +812,8 @@ async function inventory(ctx) {
       verified.add(chat.id + '/' + file.snapshot.snapshotHash);
       noteProject(chat, file.snapshot.origin.conversationUrl);
       for (const turn of file.snapshot.turns) {
+        const state = file.snapshot.observation?.filesStateByTurn[turn.turnId];
+        if (state === 'enumeration_unverified' || state === 'partial_unavailable') chat.partialFiles = true;
         for (const { fileKey, name, kind, ownership } of [...(turn.attachments || []), ...(turn.artifacts || [])]) {
           chat.files ??= new Map();
           chat.files.set(fileKey, { fileKey, name: reader.fileName(name), kind, ownership });

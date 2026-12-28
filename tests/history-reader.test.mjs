@@ -250,6 +250,67 @@ test('a saved list restores links and conflicting Project evidence, never an old
   assert.throws(() => readJson(JSON.stringify({ ...saved, chats: [{ id: 'abc?secret', projectIds: [] }] })), /Invalid/);
 });
 
+test('Project page links stay distinct from explicit routes, across repeated imports and scoped saves', () => {
+  const page = reader.projectPage('g-p-one', 'North', [
+    { href: '/c/untagged', title: 'Ideas' },
+    { href: 'https://chatgpt.com/g/g-p-one/c/known?discard=1', title: 'Plan' },
+    { href: '/c/untagged#again', title: 'Repeated' },
+    { href: '/g/g-p-two/c/foreign', title: 'Wrong Project' },
+    { href: '/c/later' }, { href: '/g/g-p-one/project' },
+    { href: 'https://other.invalid/c/fake' }, { href: '/share/unsupported' }
+  ], ['notes.txt', 'notes.txt', 'design.pdf', '../wrong.txt', 'https://other.invalid/file', 'wrong?discard=yes']);
+  assert.deepEqual(page.chats.map(c => c.id), ['untagged', 'known', 'later']);
+  const other = reader.projectPage('g-p-two', 'South', [{ href: '/c/other' }], ['foreign.txt']);
+  const local = { profileScopeId: 'home', chats: [
+    { id: 'known', snapshot: true, projectIds: ['g-p-one'] },
+    { id: 'later', snapshot: false, projectIds: ['g-p-two'] }
+  ] };
+  const list = combine(local, [page, other, page]);
+  const scoped = reader.projectList(list, 'g-p-one');
+  assert.deepEqual(scoped.chats.map(c => [c.id, c.local]), [
+    ['untagged', 'absent'], ['known', 'snapshot'], ['later', 'record']
+  ]);
+  assert.deepEqual(scoped.projects[0].pageFileNames, ['notes.txt', 'design.pdf']);
+  assert.deepEqual(scoped.chats[0].projectIds, []);
+  assert.deepEqual(scoped.chats[0].pageIds, ['g-p-one']);
+  assert.equal(scoped.chats[0].chatUrl, 'https://chatgpt.com/c/untagged');
+  assert.equal(scoped.chats[2].chatUrl, 'https://chatgpt.com/g/g-p-two/c/later');
+  const [project] = reader.listProjects(scoped);
+  assert.equal(project.knownChats, 3);
+  assert.equal(project.onPage, 3);
+  assert.equal(project.pageOnly, 2);
+  assert.equal(project.conflicts, 1);
+  assert.equal(project.noLocalMatch, 1);
+  const json = JSON.stringify(scoped);
+  assert.doesNotMatch(json, /discard|wrong|foreign|South|fake|unsupported/);
+  const restored = combine(null, [readJson(json)]);
+  assert.deepEqual(restored.projects[0].pageFileNames, scoped.projects[0].pageFileNames);
+  assert.deepEqual(restored.chats[0].pageIds, ['g-p-one']);
+  assert.ok(restored.chats.every(c => !c.local));
+  assert.equal(reader.listProjects(restored)[0].noLocalMatch, undefined);
+  assert.throws(() => combine({ profileScopeId: 'work', chats: [] }, [readJson(json)]), /different profile/);
+  const empty = reader.projectPage('g-p-empty', 'Empty', [], ['readme.txt']);
+  const [projectOnly] = reader.listProjects(combine(null, [empty]));
+  assert.equal(projectOnly.knownChats, 0);
+  assert.equal(projectOnly.pageFileNames, 1);
+});
+
+test('Project page evidence rejects malformed identities and file paths in saved lists', () => {
+  const saved = combine(null, [links({ text: '/g/g-p-one/c/a' })]);
+  for (const update of [
+    l => { l.projects[0].pageFileNames = ['../file']; },
+    l => { l.projects[0].pageFileNames = ['https://other.invalid/']; },
+    l => { l.projects[0].pageFileNames = [null]; },
+    l => { l.projects[0].pageFileNames = 'file.txt'; },
+    l => { l.chats[0].pageIds = ['g-p-test?unknown']; },
+    l => { l.chats[0].pageIds = 'g-p-test'; }
+  ]) {
+    const changed = structuredClone(saved);
+    update(changed);
+    assert.throws(() => readJson(JSON.stringify(changed)), /Invalid chat list/);
+  }
+});
+
 test('a real manifest contributes all chats and separates missing transcript from missing chat', async t => {
   const f = await fixture(t);
   await f.capture(await f.register('saved'));
@@ -355,6 +416,36 @@ test('the project manifest comparison matches file keys within one chat and forg
     mutate(data, chat.sources.find(s => s.kind === 'asset' && s.file.path), chat);
     assert.throws(() => readJson(JSON.stringify(data)), /Invalid archive/);
   }
+});
+
+test('Project summary keeps manifest-only file gaps separate from a partial file list', async t => {
+  const f = await fixture(t);
+  const source = await f.register('files');
+  await f.capture(source, ['request', 'response'], (input, turns) => {
+    input.conversationUrl = 'https://chatgpt.com/g/g-p-research/c/files';
+    input.filesStateByTurn = { 'provider:message-1': 'enumeration_unverified' };
+    turns[0].attachments = [attachment(source, 0, 4)];
+  });
+  const local = await readPage((await discover(f)).result);
+  const latest = combine(local, []);
+  assert.equal(latest.chats[0].partialFiles, true);
+  assert.equal(reader.listProjects(latest)[0].partialFileLists, 1);
+  const raw = await fs.readFile((await exportHistory({ stateDir: f.stateDir })).manifestPath, 'utf8');
+  const archive = readJson(raw);
+  const list = combine(null, [links({ text: '/g/g-p-research/c/files' }), archive]);
+  assert.equal(list.chats[0].files[0].archive, 'missing');
+  assert.equal(list.chats[0].files[0].name, '');
+  assert.equal(list.chats[0].local, null);
+  const [summary] = reader.listProjects(list);
+  assert.equal(summary.fileReferences, 1);
+  assert.equal(summary.fileGaps, 1);
+  assert.equal(summary.partialFileLists, 1);
+  const restored = combine(null, [readJson(JSON.stringify(list))]);
+  assert.equal(restored.chats[0].files.length, 0);
+  assert.ok(!restored.chats[0].partialFiles);
+  const invalid = JSON.parse(raw);
+  invalid.chats[0].sources.find(s => s.snapshot).snapshot.incompleteFiles[0].state = 'complete';
+  assert.throws(() => readJson(JSON.stringify(invalid)), /Invalid archive/);
 });
 
 test('a large list can be merged twice without truncation or loss of the last identity', () => {

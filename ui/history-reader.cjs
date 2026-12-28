@@ -89,12 +89,62 @@ function* plainLinks(text, spans = []) {
 
 const markup = /[<\[`]/;
 
-function htmlLinks(html) {
+function projectPage(id, title, anchors, names) {
+  if (!validProject(id)) throw Error('Invalid Project ID.');
+  const chats = new Map();
+  for (const { href, title } of anchors) {
+    const link = address(href.trim());
+    if (!link?.id || (link.project && link.project !== id)) continue;
+    // Being listed on a page is useful evidence even when the address
+    // itself is standalone. Only the latter decides the canonical URL.
+    const chat = chats.get(link.id) || { id: link.id, title: '', projectIds: [], pageIds: [id] };
+    chat.title ||= label(title);
+    if (link.project) chat.projectIds = [id];
+    chats.set(chat.id, chat);
+  }
+  const pageFileNames = [...new Set(names.map(fileName).filter(Boolean))];
+  return structuredClone({ page: id, projects: [{ id, title: label(title), pageFileNames }], chats: [...chats.values()] });
+}
+
+function savedProject(root, html, expected) {
+  const addresses = [];
+  const saved = /^\s*(?:<!doctype\s+html\s*>\s*)?<!--\s*saved from url=\(\d+\)(\S+?)\s*-->/i.exec(html);
+  if (saved) addresses.push(saved[1]);
+  for (const node of root.querySelectorAll('link[rel~="canonical" i][href],meta[property="og:url" i][content]')) {
+    addresses.push((node.getAttribute('href') ?? node.getAttribute('content')).trim());
+  }
+  const routes = addresses.filter(url => !/^https:\/\/chatgpt\.com\/?$/i.test(url)).map(address);
+  const id = expected || routes.find(route => route?.project && !route.id)?.project;
+  if (!id) return null;
+  if (routes.some(route => route?.project !== id || route.id)) {
+    throw Error('The saved page addresses disagree with this Project. Check the Project link.');
+  }
+  for (const node of root.querySelectorAll('nav,aside,footer,[role="navigation"],[role="complementary"],[hidden],[aria-hidden="true"]')) {
+    node.remove();
+  }
+  const sections = root.querySelectorAll('main,[role="main"]');
+  if (sections.length !== 1) throw Error('Cannot identify one main section. Paste the chat links instead.');
+  const main = sections[0];
+  const names = [];
+  for (const node of main.querySelectorAll('a[download],[data-file-name],[data-filename]')) {
+    const name = node.getAttribute('data-file-name') || node.getAttribute('data-filename') || node.getAttribute('download');
+    if (name) names.push(name);
+    else if (node.hasAttribute('download') && /\.[a-z0-9]+\s*$/i.test(node.textContent)) names.push(node.textContent);
+  }
+  const anchors = Array.from(main.querySelectorAll('a[href]:not([download])'), node => ({
+    href: node.getAttribute('href'), title: node.textContent
+  }));
+  return projectPage(id, main.querySelector('h1')?.textContent, anchors, names);
+}
+
+function htmlLinks(html, expected) {
   // Template contents remain inert. Never adopt nodes or resolve hrefs
   // against a pasted base URL.
   const template = document.createElement('template');
   template.innerHTML = html;
   for (const node of template.content.querySelectorAll('script, style, noscript, template')) node.remove();
+  const project = savedProject(template.content, html, expected);
+  if (project) return project;
   const blocks = 'br, div, p, li, td, pre, section';
   for (const block of template.content.querySelectorAll(blocks + ', [style]')) {
     if (!block.matches(blocks) && block.style.display !== 'block') continue;
@@ -215,7 +265,7 @@ function* textLinks(text) {
   }
 }
 
-function links({ html = '', text = '', uris = '' }) {
+function links({ html = '', text = '', uris = '', expectedProject }) {
   const chats = [], projects = [];
   const seen = new Set();
   const labels = new Set();
@@ -230,7 +280,8 @@ function links({ html = '', text = '', uris = '' }) {
     else projects.push({ id: link.project, title: label(title) });
   }
   if (html) {
-    const fragment = htmlLinks(html);
+    const fragment = htmlLinks(html, expectedProject);
+    if (fragment.page) return fragment;
     for (const anchor of fragment.anchors) {
       add(anchor.getAttribute('href'), anchor.textContent);
       // A rich copy repeats link labels in its plain text. Those labels
@@ -279,7 +330,7 @@ function archive(data) {
   }
   if (data?.provider !== 'chatgpt' || !validScope(data.profileScopeId) ||
       !Array.isArray(data.chats) || data.counts?.knownChats !== data.chats.length) invalid();
-  const listed = new Map(), listedFiles = new Map();
+  const listed = new Map(), listedFiles = new Map(), partialFiles = new Set();
   let snapshots = 0, copied = 0, missing = 0;
   for (const row of data.chats) {
     const identity = row?.identity;
@@ -314,6 +365,12 @@ function archive(data) {
           new Date(ref.capturedAt).toISOString() !== ref.capturedAt) invalid();
       member(ref.original, 'json');
       member(ref.text, 'txt');
+      if (ref.incompleteFiles !== undefined) {
+        if (!Array.isArray(ref.incompleteFiles) || ref.incompleteFiles.some(item =>
+          typeof item?.turnId !== 'string' || !item.turnId ||
+          !['partial_unavailable', 'enumeration_unverified'].includes(item.state))) invalid();
+        if (ref.incompleteFiles.length) partialFiles.add(id);
+      }
       versions.add(ref.snapshotHash);
       record(originals, ref.original.sha256, ref.snapshotHash);
       record(snapshotsByHash, ref.snapshotHash, JSON.stringify([
@@ -336,7 +393,7 @@ function archive(data) {
   }
   if (data.counts.withSnapshot !== snapshots || data.counts.filesCopied !== copied ||
       data.counts.missingFiles !== missing) invalid();
-  return { profileScopeId: data.profileScopeId, listed, listedFiles, chats: Array.from(listed.keys(), id => ({ id })) };
+  return { profileScopeId: data.profileScopeId, listed, listedFiles, partialFiles, chats: Array.from(listed.keys(), id => ({ id })) };
 }
 
 // Keep only the calendar day. An undated record must not sort as the oldest.
@@ -412,8 +469,10 @@ function readJson(text, filename) {
   if (data?.kind !== LIST) return archive(data);
   if ((data.profileScopeId !== null && !validScope(data.profileScopeId)) ||
       !Array.isArray(data.chats) || !Array.isArray(data.projects) ||
-      data.projects.some(p => !validProject(p?.id)) ||
+      data.projects.some(p => !validProject(p?.id) || (p.pageFileNames !== undefined &&
+        (!Array.isArray(p.pageFileNames) || p.pageFileNames.some(name => !name || fileName(name) !== name)))) ||
       data.chats.some(c => !validChat(c?.id) || !Array.isArray(c.projectIds) || !c.projectIds.every(validProject) ||
+        (c.pageIds !== undefined && (!Array.isArray(c.pageIds) || !c.pageIds.every(validProject))) ||
         (c.recordDate !== undefined && (typeof c.recordDate !== 'string' ||
           recordDate(Date.parse(c.recordDate)) !== c.recordDate)))) {
     throw Error('Invalid chat list. Choose an intact copy.');
@@ -422,8 +481,10 @@ function readJson(text, filename) {
   // are still on disk, or re-establish an earlier comparison.
   return {
     profileScopeId: data.profileScopeId,
-    projects: data.projects.map(p => ({ id: p.id, title: label(p.title) })),
-    chats: data.chats.map(c => ({ id: c.id, title: label(c.title), projectIds: c.projectIds, recordDate: c.recordDate }))
+    projects: data.projects.map(p => ({ id: p.id, title: label(p.title), pageFileNames: p.pageFileNames })),
+    chats: data.chats.map(c => ({
+      id: c.id, title: label(c.title), projectIds: c.projectIds, pageIds: c.pageIds, recordDate: c.recordDate
+    }))
   };
 }
 
@@ -436,6 +497,10 @@ function checkedScope(scope, batch) {
 
 function combine(local, batches) {
   const chats = new Map(), projects = new Map();
+  function project(id) {
+    if (!projects.has(id)) projects.set(id, { id, title: id, names: new Set() });
+    return projects.get(id);
+  }
   let profileScopeId = local?.profileScopeId ?? null;
   const manifest = batches.find(batch => batch.listed);
   const listed = manifest?.listed;
@@ -445,24 +510,24 @@ function combine(local, batches) {
   for (const [group, batch] of [...additions, local, ...batches.filter(batch => batch.listed)].entries()) {
     if (!batch) continue;
     profileScopeId = checkedScope(profileScopeId, batch);
-    for (const { id, title } of batch.projects || []) {
-      if (!projects.has(id) || projects.get(id) === id) projects.set(id, title || id);
+    for (const { id, title, pageFileNames } of batch.projects || []) {
+      const item = project(id);
+      if (title && item.title === id) item.title = title;
+      for (const name of pageFileNames || []) item.names.add(name);
     }
     for (const row of batch.chats) {
       const { id } = row;
       let chat = chats.get(id);
       if (!chat) {
-        chat = { id, group, title: '', projects: new Set(), local: null, supplied: false };
+        chat = { id, group, title: '', projects: new Set(), pages: new Set(), local: null, supplied: false };
         chats.set(id, chat);
       }
       if (batch === local) chat.local = row;
       else if (!batch.listed) chat.supplied = true;
       if (row.title && !chat.title) chat.title = row.title;
       if (row.recordDate && (!chat.recordDate || row.recordDate < chat.recordDate)) chat.recordDate = row.recordDate;
-      for (const project of row.projectIds || []) {
-        chat.projects.add(project);
-        if (!projects.has(project)) projects.set(project, project);
-      }
+      for (const id of row.projectIds || []) chat.projects.add(project(id).id);
+      for (const id of row.pageIds || []) chat.pages.add(project(id).id);
     }
   }
   const ordered = [...chats.values()].sort((a, b) => {
@@ -474,42 +539,64 @@ function combine(local, batches) {
   const entries = ordered.map(chat => {
     const projectIds = [...chat.projects];
     const prefix = projectIds.length === 1 ? '/g/' + projectIds[0] : '';
-    const files = manifest?.listedFiles.get(chat.id);
+    const archived = manifest?.listedFiles.get(chat.id);
+    const files = new Map();
+    for (const file of chat.local?.files || []) {
+      files.set(file.fileKey, { ...file, archive: !listed ? null : archived?.get(file.fileKey) || 'absent' });
+    }
+    for (const [fileKey, archive] of archived || []) {
+      if (!files.has(fileKey)) files.set(fileKey, { fileKey, archive, name: '' });
+    }
     return {
-      id: chat.id, title: chat.title, projectIds, chatUrl: ORIGIN + prefix + '/c/' + chat.id, recordDate: chat.recordDate,
+      id: chat.id, title: chat.title, projectIds, pageIds: [...chat.pages],
+      chatUrl: ORIGIN + prefix + '/c/' + chat.id, recordDate: chat.recordDate,
       supplied: chat.supplied, local: !local ? null : !chat.local ? 'absent'
         : chat.local.snapshot ? 'snapshot' : chat.local.unavailable ? 'unavailable' : chat.local.unverified ? 'unverified' : 'record',
       scopeInferred: !!chat.local?.scopeInferred,
       archive: !listed ? null : !listed.has(chat.id) ? 'absent' : listed.get(chat.id) ? 'snapshot' : 'record',
-      files: (chat.local?.files || []).map(file => ({
-        ...file, archive: !listed ? null : files?.get(file.fileKey) || 'absent'
-      }))
+      files: [...files.values()],
+      partialFiles: !!chat.local?.partialFiles || !!manifest?.partialFiles.has(chat.id)
     };
   });
   return {
     kind: LIST, profileScopeId, accountCoverage: 'unknown',
-    projects: Array.from(projects, ([id, title]) => ({ id, title })), chats: entries,
+    projects: Array.from(projects.values(), p => ({ id: p.id, title: p.title, pageFileNames: [...p.names] })),
+    chats: entries,
     compared: !!listed, localChecked: !!local
   };
 }
 
+function relatedProjects(chat) {
+  return chat.pageIds.length ? [...new Set([...chat.projectIds, ...chat.pageIds])] : chat.projectIds;
+}
+
 function listProjects(list) {
-  const projects = new Map(list.projects.map(({ id }) => [id, {
+  const projects = new Map(list.projects.map(({ id, pageFileNames }) => [id, {
     id, knownChats: 0, conflicts: 0, withSnapshot: 0, unverified: 0, fileReferences: 0,
+    ...(list.localChecked && { noLocalMatch: 0 }),
+    onPage: 0, pageOnly: 0, pageFileNames: pageFileNames.length, partialFileLists: 0,
     ...(list.compared && { archiveGaps: 0, fileGaps: 0 })
   }]));
   for (const chat of list.chats) {
-    for (const id of chat.projectIds) {
+    const ids = relatedProjects(chat);
+    const pages = new Set(chat.pageIds);
+    const direct = new Set(chat.projectIds);
+    const missing = list.compared ? chat.files.filter(file => file.archive !== 'listed').length : 0;
+    for (const id of ids) {
       const project = projects.get(id);
       if (!project) continue;
       project.knownChats++;
-      if (chat.projectIds.length > 1) project.conflicts++;
+      if (ids.length > 1) project.conflicts++;
+      if (pages.has(id)) project.onPage++;
+      if (!direct.has(id)) project.pageOnly++;
+      if (chat.local === 'absent') project.noLocalMatch++;
       if (chat.local === 'snapshot') project.withSnapshot++;
       if (chat.local === 'unverified') project.unverified++;
+      if (chat.partialFiles) project.partialFileLists++;
       project.fileReferences += chat.files.length;
       if (list.compared) {
         if (chat.archive !== 'snapshot') project.archiveGaps++;
-        for (const file of chat.files) if (file.archive !== 'listed') project.fileGaps++;
+        project.fileGaps += missing;
       }
     }
   }
@@ -520,18 +607,20 @@ function projectList(list, id) {
   const project = list.projects.find(p => p.id === id);
   if (!project) throw Error('Project not found in this list.');
   // Keep conflicting IDs on the chat without copying any other Project's metadata.
-  return { ...list, projects: [project], chats: list.chats.filter(c => c.projectIds.includes(id)) };
+  return { ...list, projects: [project], chats: list.chats.filter(c => relatedProjects(c).includes(id)) };
 }
 
-async function readFile(file) {
+async function readFile(file, expectedProject) {
   const ext = file.name.split('.').at(-1).toLowerCase();
+  const html = ext === 'html' || ext === 'htm';
+  if (expectedProject && !html) throw Error('Choose an HTML file saved from the selected Project.');
   if (!['json', 'txt', 'md', 'htm', 'html'].includes(ext)) throw Error('Choose a supported file. Unpack ZIP files first.');
   if (file.size > 64 * 1024 * 1024) throw Error('File over 64 MiB. For a larger export, import the ZIP in Transcript Library.');
   let text;
   try { text = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer()); }
   catch { throw Error('File unavailable or not UTF-8. Choose a readable copy.'); }
   if (ext === 'json') return readJson(text, file.name);
-  return links(ext === 'html' || ext === 'htm' ? { html: text } : { text });
+  return links(html ? { html: text, expectedProject } : { text });
 }
 
 function installReader() {
@@ -540,7 +629,7 @@ function installReader() {
   const groups = [];
   const pageSize = 50;
   let list = combine(local, []);
-  let names, titleCounts, visible, start, busy = false;
+  let names, summaries, titleCounts, visible, start, busy = false;
   const number = n => n.toLocaleString('en-US');
   const count = (n, word) => number(n) + ' ' + word + (n === 1 ? '' : 's');
   const status = {
@@ -573,6 +662,7 @@ function installReader() {
     const details = add(item, 'details', '');
     const summary = add(details, 'summary', '');
     const project = chat.projectIds.map(id => names.get(id)).join(', ');
+    const pages = chat.pageIds.map(id => names.get(id)).join(', ');
     const name = add(summary, 'span', chat.title || chat.id, 'name');
     name.dir = 'auto';
     if (chat.title && titleCounts.get(visibleTitle(chat.title)) > 1) add(name, 'code', chat.id).dir = 'ltr';
@@ -581,17 +671,33 @@ function installReader() {
       time.dir = 'ltr';
       time.title = 'Earliest record (UTC)';
     }
-    add(summary, 'span', chat.projectIds.length > 1 ? 'Conflicting Projects' : project || 'Project unknown', 'project');
-    const showLocal = !chat.archive || ['local', 'noLocal', 'unverified', 'new'].includes(get('filter').value);
+    if (chat.files.length) add(name, 'small', count(chat.files.length, 'file reference'));
+    const location = relatedProjects(chat).length > 1 ? 'Conflicting Projects'
+      : project || (pages ? 'On page · ' + pages : 'Project unknown');
+    add(summary, 'span', location, 'project');
+    const showLocal = !chat.archive || ['local', 'noLocal', 'unverified', 'new', 'files'].includes(get('filter').value);
     const level = showLocal ? chat.local : chat.archive;
     const badge = (showLocal ? status : inArchive)[level] || 'Link only';
     add(summary, 'span', badge, 'evidence ' + (level ? (level === 'snapshot' ? 'yes' : 'no') : ''));
     const body = add(details, 'div', '', 'detail');
     add(body, 'strong', chat.title || chat.id).dir = 'auto';
-    if (project) add(body, 'p', (chat.projectIds.length > 1 ? 'Different links name these Projects — ' : 'Project — ') + project);
+    if (project) add(body, 'p', 'Project in link or record — ' + project);
+    if (pages) add(body, 'p', 'Listed on a saved page — ' + pages);
     if (chat.local) add(body, 'p', status[chat.local] + (chat.scopeInferred ? ' (includes a link with inferred profile)' : ''));
     if (chat.local === 'unverified') add(body, 'p', 'A saved run or tab shortcut mentioned this address. It may have been only the intended destination.');
     if (chat.archive) add(body, 'p', inArchive[chat.archive]);
+    if (chat.partialFiles) add(body, 'p', 'At least one saved turn has an incomplete file list.', 'warning');
+    if (chat.files.length) {
+      const files = add(body, 'ul', '', 'fileNames');
+      for (const file of chat.files) {
+        const item = add(files, 'li', '');
+        add(item, 'bdi', file.name || (file.kind === 'image' ? 'Unnamed image' : 'Unnamed file'));
+        const kind = !file.ownership ? 'Manifest only' : file.ownership === 'user-attachment' ? 'Upload' : 'Generated';
+        const state = file.archive === 'listed' ? 'listed in manifest' : file.archive === 'absent'
+          ? 'not in manifest' : 'archive gap (' + file.archive + ')';
+        add(item, 'small', file.archive ? kind + ' · ' + state : kind, file.archive && file.archive !== 'listed' ? 'no' : '');
+      }
+    }
     const field = add(body, 'input', '');
     field.readOnly = true;
     field.setAttribute('aria-label', 'Chat URL');
@@ -599,6 +705,34 @@ function installReader() {
     field.addEventListener('focus', () => field.select());
     field.addEventListener('click', () => field.select());
     return item;
+  }
+  function renderProject() {
+    const id = get('project').value;
+    const summary = summaries.get(id);
+    get('projectDetail').hidden = !summary;
+    get('pageNames').replaceChildren();
+    get('pageFiles').open = false;
+    if (!summary) return;
+    get('projectTitle').textContent = names.get(id);
+    const stats = [count(summary.knownChats, 'chat')];
+    if (local) stats.push(count(summary.withSnapshot, 'local transcript'));
+    if (local || list.compared) stats.push(count(summary.fileReferences, 'chat file reference'));
+    if (list.compared) {
+      stats.push(count(summary.archiveGaps, 'transcript gap'));
+      stats.push(count(summary.fileGaps, 'file gap'));
+    }
+    get('projectStats').textContent = stats.join(' · ');
+    const evidence = [];
+    if (summary.onPage) evidence.push(number(summary.onPage) + ' on saved pages');
+    if (summary.pageOnly) evidence.push(number(summary.pageOnly) + ' linked here by page only');
+    if (summary.noLocalMatch) evidence.push(number(summary.noLocalMatch) + ' without a local match');
+    if (summary.unverified) evidence.push(count(summary.unverified, 'unverified link'));
+    if (summary.partialFileLists) evidence.push(count(summary.partialFileLists, 'chat') + ' with incomplete file lists');
+    if (summary.conflicts) evidence.push(count(summary.conflicts, 'Project conflict'));
+    get('projectEvidence').textContent = evidence.join(' · ');
+    get('pageFiles').hidden = !summary.pageFileNames;
+    get('pageFileCount').textContent = count(summary.pageFileNames, 'file name') + ' on saved pages';
+    for (const name of list.projects.find(p => p.id === id).pageFileNames) add(get('pageNames'), 'li', name).dir = 'auto';
   }
   function page(offset) {
     start = offset;
@@ -620,7 +754,8 @@ function installReader() {
     const month = get('month').value;
     visible = list.chats.filter(chat => {
       if (month && month !== (chat.recordDate?.slice(0, 7) || 'undated')) return false;
-      if (project === 'unknown' ? chat.projectIds.length : project && !chat.projectIds.includes(project)) return false;
+      const ids = relatedProjects(chat);
+      if (project === 'unknown' ? ids.length : project && !ids.includes(project)) return false;
       if (state === 'missing' && chat.archive === 'snapshot') return false;
       if (state === 'notListed' && chat.archive !== 'absent') return false;
       if (state === 'supplied' && !chat.supplied) return false;
@@ -628,8 +763,14 @@ function installReader() {
       if (state === 'noLocal' && chat.local === 'snapshot') return false;
       if (state === 'unverified' && chat.local !== 'unverified') return false;
       if (state === 'new' && chat.local !== 'absent') return false;
+      if (state === 'page' && !(project ? chat.pageIds.includes(project) : chat.pageIds.length)) return false;
+      if (state === 'conflicts' && ids.length < 2) return false;
+      if (state === 'files' && !chat.files.length) return false;
+      if (state === 'partialFiles' && !chat.partialFiles) return false;
+      if (state === 'fileGaps' && !chat.files.some(file => file.archive !== 'listed')) return false;
       return !query || chat.recordDate?.includes(query) || chat.title.toLowerCase().includes(query) || chat.chatUrl.toLowerCase().includes(query) ||
-        chat.projectIds.some(id => names.get(id).toLowerCase().includes(query) || id.toLowerCase().includes(query));
+        chat.files.some(file => file.name.toLowerCase().includes(query)) ||
+        ids.some(id => names.get(id).toLowerCase().includes(query) || id.toLowerCase().includes(query));
     });
     page(0);
   }
@@ -643,7 +784,7 @@ function installReader() {
     }
     return counts;
   }
-  function render() {
+  function render(selected) {
     const reserved = ['All Projects', 'Project unknown', 'Conflicting Projects'];
     const projects = countTitles(list.projects);
     names = new Map(list.projects.map(({ id, title }) => {
@@ -660,7 +801,7 @@ function installReader() {
     get('undo').hidden = !groups.length;
     get('total').textContent = number(list.chats.length);
     get('projectCount').textContent = number(names.size);
-    const projectChats = list.chats.filter(c => c.projectIds.length === 1).length;
+    const projectChats = list.chats.filter(c => c.projectIds.length === 1 && relatedProjects(c).length === 1).length;
     const covered = list.compared ? list.chats.filter(c => c.archive === 'snapshot').length
       : local ? local.withSnapshot : projectChats;
     get('covered').textContent = number(covered);
@@ -684,24 +825,38 @@ function installReader() {
     if (local?.unreadable) issues.push(count(local.unreadable, 'unmatched run'));
     if (local?.unassigned) issues.push(count(local.unassigned, 'imported record') + ' without IDs');
     if (local?.incompleteImports) issues.push(count(local.incompleteImports, 'incomplete import'));
-    const conflicts = list.chats.filter(chat => chat.projectIds.length > 1).length;
+    const conflicts = list.chats.filter(chat => relatedProjects(chat).length > 1).length;
     if (conflicts) issues.push(count(conflicts, 'chat') + ' with conflicting Project links');
     get('issues').hidden = !issues.length;
     get('issues').textContent = issues.length ? issues.join('. ') + '.' : '';
-    options('project', [['', 'All Projects'], ...names, ...(names.size ? [['unknown', 'Project unknown']] : [])]);
+    summaries = new Map(listProjects(list).map(p => [p.id, p]));
+    const projectsWithCounts = Array.from(names, ([id, title]) => [id, title + ' · ' + number(summaries.get(id).knownChats)]);
+    options('project', [['', 'All Projects'], ...projectsWithCounts, ...(names.size ? [['unknown', 'Project unknown']] : [])]);
     const choices = [['', 'All chats']];
     if (list.compared) choices.push(['missing', 'Archive gaps'], ['notListed', 'Not in archive']);
     if (local) choices.push(['local', 'Local transcripts'], ['noLocal', 'No local transcript'], ['new', 'No local match']);
     if (local?.unverified) choices.push(['unverified', 'Unverified links']);
+    if (list.chats.some(c => c.pageIds.length)) choices.push(['page', 'On Project pages']);
+    if (conflicts) choices.push(['conflicts', 'Project conflicts']);
+    if (list.chats.some(c => c.partialFiles)) choices.push(['partialFiles', 'Incomplete file lists']);
+    if (list.chats.some(c => c.files.length)) {
+      choices.push(['files', 'Chat files']);
+      if (list.compared) choices.push(['fileGaps', 'File gaps']);
+    }
     if (list.chats.some(c => c.supplied)) choices.push(['supplied', 'Links and files']);
     options('filter', choices);
+    if (selected) {
+      get('project').value = selected;
+      get('filter').value = get('month').value = get('search').value = '';
+    }
+    renderProject();
     filter();
   }
 
   async function ingest(inputs, read) {
     if (busy) return notify('Another group is loading. Add this one again when it finishes.', true);
     busy = true;
-    get('choose').disabled = get('undo').disabled = get('save').disabled = true;
+    for (const id of ['choose', 'undo', 'save', 'addPage', 'saveProject']) get(id).disabled = true;
     const before = list;
     const errors = new Set();
     const accepted = [];
@@ -721,19 +876,21 @@ function installReader() {
       if (accepted.length) {
         groups.unshift(accepted.reverse());
         list = combine(local, groups.flat());
-        render();
+        const pages = new Set(accepted.map(b => b.page).filter(Boolean));
+        render(pages.size === 1 ? pages.values().next().value : null);
         const newChats = list.chats.length - before.chats.length;
         const newProjects = list.projects.length - before.projects.length;
         if (compared) messages.push('Archive comparison updated.');
         if (newChats) messages.push(count(newChats, 'new chat') + ' added.');
         if (newProjects) messages.push(count(newProjects, 'new Project') + ' identified.');
+        if (pages.size) messages.push('Read ' + count(accepted.filter(b => b.page).length, 'Project page') + '.');
         if (!messages.length) messages.push('No new chats or Projects.');
       }
       if (skipped) messages.push(number(skipped) + ' skipped.');
       notify([...messages, ...errors].join(' '), !!errors.size || !!skipped);
     } finally {
       busy = false;
-      get('choose').disabled = get('undo').disabled = get('save').disabled = false;
+      for (const id of ['choose', 'undo', 'save', 'addPage', 'saveProject']) get(id).disabled = false;
     }
   }
   function transfer(data) {
@@ -760,22 +917,36 @@ function installReader() {
     e.target.value = '';
     if (files.length) ingest(files, readFile);
   };
+  get('addPage').onclick = () => {
+    const id = get('project').value;
+    const picker = get('projectFiles');
+    picker.onchange = () => {
+      const files = [...picker.files];
+      picker.value = '';
+      if (files.length) ingest(files, file => readFile(file, id));
+    };
+    picker.click();
+  };
   get('undo').onclick = () => {
     groups.shift();
     list = combine(local, groups.flat());
     render();
     notify('Last addition removed.');
   };
-  get('save').onclick = () => {
-    const url = URL.createObjectURL(new Blob([JSON.stringify(list)], { type: 'application/json' }));
+  function save(project) {
+    const data = project ? projectList(list, project) : list;
+    const url = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: 'application/json' }));
     const link = document.createElement('a');
     link.href = url;
-    link.download = 'chatgpt-inventory.json';
+    link.download = project ? 'chatgpt-project.json' : 'chatgpt-inventory.json';
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 60_000);
-    notify('Download requested for the whole list. Keep the JSON file private.');
-  };
-  get('search').oninput = get('filter').onchange = get('project').onchange = get('month').onchange = filter;
+    notify('Download requested for ' + (project ? 'this Project' : 'the whole list') + '. Keep the JSON file private.');
+  }
+  get('save').onclick = () => save();
+  get('saveProject').onclick = () => save(get('project').value);
+  get('project').onchange = () => { renderProject(); filter(); };
+  get('search').oninput = get('filter').onchange = get('month').onchange = filter;
   function move(offset) {
     page(offset);
     get('chats').querySelector('summary')?.focus();
@@ -786,6 +957,7 @@ function installReader() {
 }
 
 if (typeof module !== 'undefined') module.exports = {
-  label, address, links, readJson, readFile, combine, recordDate, validProject, recordProjects, fileName, listProjects, projectList
+  label, address, links, readJson, readFile, combine, recordDate, validProject, recordProjects, fileName,
+  projectPage, listProjects, projectList
 };
 else window.addEventListener('DOMContentLoaded', installReader);

@@ -69,6 +69,18 @@
     .metrics div { color: var(--dim); font-size: 13px }
     .metrics strong { display: block; color: var(--text); font-size: 26px; line-height: 1.25; font-variant-numeric: tabular-nums }
     .filters { margin: 12px 0; flex-wrap: wrap; gap: 10px }
+    #projectDetail {
+      border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px;
+      margin-bottom: 14px; background: var(--paper);
+    }
+    #projectDetail .bar { margin: 0; gap: 6px 16px }
+    #projectDetail .actions { flex-wrap: wrap; gap: 12px }
+    #projectDetail p { margin-top: 4px; font-size: 14px }
+    #pageFiles { margin-top: 8px; font-size: 14px }
+    #pageFiles summary { color: var(--blue) }
+    .fileNames { list-style: disc; padding: 4px 0 0 20px; border: 0 }
+    .fileNames li { padding: 2px; border: 0; font-size: 14px }
+    .fileNames li small { margin-left: 8px }
     input[type=search] { flex: 1 1 220px }
     select { max-width: min(100%, 280px); text-overflow: ellipsis }
     ul { padding: 0; list-style: none; border-block: 1px solid var(--line) }
@@ -83,6 +95,7 @@
     li details[open] summary::after { transform: rotate(90deg) }
     .name, .project { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
     .name { font-weight: 560; font-size: 15px }
+    .name small { display: block; font-weight: 400 }
     .name code, .name time { display: block; font: 12px/1.5 ui-monospace, monospace; color: var(--dim); overflow: hidden; text-overflow: ellipsis }
     .project { color: var(--dim) }
     .evidence { justify-self: end; text-align: right; color: var(--dim); font-size: 13px }
@@ -130,18 +143,19 @@
       </svg>
       <div>
         <h2 id="heading">Paste or drop chat links</h2>
-        <p class="help" id="how">Copy a group from the ChatGPT sidebar or a Project. Add more groups in any order.</p>
+        <p class="help" id="how">Copy sidebar links or add a saved Project page. Add more groups in any order.</p>
       </div>
       <input id="files" type="file" multiple hidden accept=".html,.htm,.txt,.md,.json">
       <button type="button" id="choose">Choose files</button>
     </section>
     <details class="privacy help">
       <summary>Supported files and privacy</summary>
-      <p>Add copied sidebar links, HTML bookmarks, text or Markdown lists, saved lists, browser history JSON, or conversation JSON from an unpacked ChatGPT export. Choose files up to 64 MiB each. To compare with an archive, add its Agentify manifest.json.</p>
+      <p>Add saved Project pages, HTML bookmarks, text or Markdown lists, saved lists, browser history JSON, or conversation JSON from an unpacked ChatGPT export. Choose files up to 64 MiB each. To compare with an archive, add its Agentify manifest.json.</p>
+      <p>If a saved HTML page lacks a Project address, paste its Project home link here, select the Project and choose Add Project page. Only the main section is read in this mode. A chat can appear on a page without a Project in its own link.</p>
       <p>History files need a “Browser History” array of visits with a url. Only ChatGPT conversation links and visit dates are kept. A browser can have visits from several accounts.</p>
       <p>Dates show the earliest saved run, tracking record or supplied visit in UTC. You can search by day using YYYY-MM-DD.</p>
       <p>Use one account per list. Project links identify a Project, but cannot reveal its other chats. Older and archived chats may be missing.</p>
-      <p>This page opens no chats. Changes stay in this tab until you save a list. Saved JSON contains private titles and links in plaintext. Reopening a list restores links. Add the manifest again to compare.</p>
+      <p>This page opens no chats or files from the site. Saved JSON contains private titles, links and file names in plaintext. Reopen a list in a fresh reader to check local records again. Add the manifest again to compare.</p>
     </details>
     <div class="feedback">
       <p id="notice" role="status" aria-live="polite"></p>
@@ -151,18 +165,35 @@
     <noscript>Enable JavaScript to read local links.</noscript>
     <section id="results" aria-label="Discovered chats" hidden>
       <div class="metrics">
-        <div><strong id="total"></strong>Chats found</div>
+        <div><strong id="total"></strong>All chats</div>
         <div><strong id="projectCount"></strong>Projects identified</div>
         <div><strong id="covered"></strong><span id="coveredLabel"></span></div>
         <div><strong id="missing"></strong><span id="missingLabel"></span></div>
       </div>
       <p class="help" id="limits"></p>
       <div class="filters">
-        <input type="search" id="search" aria-label="Search chats" placeholder="Title, ID, Project or date" autocomplete="off" spellcheck="false">
-        <select id="month" aria-label="Filter by earliest record month in UTC"></select>
+        <input type="search" id="search" aria-label="Search chats" placeholder="Title, file, ID, Project or date" autocomplete="off" spellcheck="false">
         <select id="project" aria-label="Filter by Project"></select>
+        <select id="month" aria-label="Filter by earliest record month in UTC"></select>
         <select id="filter" aria-label="Filter by transcript status"></select>
       </div>
+      <section id="projectDetail" aria-labelledby="projectTitle" hidden>
+        <div class="bar">
+          <h2 id="projectTitle" dir="auto"></h2>
+          <div class="actions">
+            <input id="projectFiles" type="file" multiple hidden accept=".html,.htm">
+            <button id="addPage" class="quiet" type="button">Add Project page</button>
+            <button id="saveProject" class="quiet" type="button">Save Project</button>
+          </div>
+        </div>
+        <p id="projectStats"></p>
+        <p id="projectEvidence" class="help"></p>
+        <details id="pageFiles">
+          <summary id="pageFileCount"></summary>
+          <ul id="pageNames" class="fileNames"></ul>
+          <p class="help">A name alone cannot identify an archived file. Only chat files with matching IDs can be compared.</p>
+        </details>
+      </section>
       <p id="noMatch" hidden></p>
       <ul id="chats" aria-label="Chats"></ul>
       <footer>
