@@ -944,6 +944,8 @@ Only a Project recorded with that source qualifies. Re-export to add Project IDs
 and receipt dates missing from older run records or Project IDs missing from
 older imported records. A run can have
 `scopeInferred: true` when its original local profile was missing.
+A run preview includes any recorded `warnings` about prompt delivery, mode or
+source completeness for the selected run. Other versions can carry different warnings.
 
 For a correction later in the same reply, use `--occurrence last --preview 160`.
 A number selects the one-based match in each entry. Overlaps count. Entries

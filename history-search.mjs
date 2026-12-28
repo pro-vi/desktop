@@ -1,12 +1,11 @@
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { runWarnings, sha256 } from './history-export-contract.mjs';
 import { privateFileSystem as disk } from './private-filesystem.mjs';
 import { assertNoForbiddenSecrets } from './privacy-projection.mjs';
 import { endOffset, findTextOccurrence, textMatchExcerpt, transcriptSearchPattern } from './transcript-query.mjs';
 import { PROVIDER_CONVERSATION_ID_PATTERN, parseProfileScopeId } from './conversation-identity.mjs';
 import reader from './ui/history-reader.cjs';
 
-const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const hash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const invalid = () => { throw Error('invalid_input'); };
 
@@ -33,7 +32,7 @@ async function loadIndex(stateDir, file) {
   if (!file || !/^[a-f0-9]{64}\.json$/.test(path.basename(file)) ||
       file !== path.join(stateDir, 'history-indexes', path.basename(file))) invalid();
   const bytes = await disk.readPrivateFile(file, { boundaryPath: stateDir, maxBytes: Number.MAX_SAFE_INTEGER });
-  if (digest(bytes) + '.json' !== path.basename(file)) throw Error('archive_invalid');
+  if (sha256(bytes) + '.json' !== path.basename(file)) throw Error('archive_invalid');
   const data = JSON.parse(bytes.toString('utf8'));
   if (data.kind !== 'agentify-history-index' || !Array.isArray(data.entries) || !Array.isArray(data.texts)) {
     throw Error('archive_invalid');
@@ -63,6 +62,14 @@ async function readQuery(stdin, signal) {
   catch { invalid(); }
   if (!query.trim() || query.includes('\0')) invalid();
   return query;
+}
+
+function checkedWarnings(entry) {
+  const { warnings } = entry;
+  if (entry.kind === 'run' ? !runWarnings.safeParse(warnings).success : warnings !== undefined) {
+    throw Error('archive_invalid');
+  }
+  return warnings;
 }
 
 function summary(entry, hit) {
@@ -131,6 +138,8 @@ async function search({ stateDir, indexPath, data, stdin, args, signal }) {
   const hits = ordered.slice(offset, offset + limit).map(({ hit, start, occurrences, candidate }) => {
     const entry = data.entries[hit];
     const result = { ...summary(entry, hit), start, occurrences };
+    const warnings = preview && checkedWarnings(entry);
+    if (warnings && Object.keys(warnings).length) result.warnings = warnings;
     if (!pattern) {
       const text = data.texts[entry.text];
       if (preview) result.preview = text.slice(0, endOffset(text, preview));
@@ -164,7 +173,7 @@ async function search({ stateDir, indexPath, data, stdin, args, signal }) {
 async function filePath(stateDir, info, member, signal) {
   if (member.reason) return undefined;
   if (!hash(info.archive) || !hash(member.sha256) || member.type !== 'bin') throw Error('archive_invalid');
-  const scope = digest(JSON.stringify(['chatgpt', info.profileScopeId]));
+  const scope = sha256(JSON.stringify(['chatgpt', info.profileScopeId]));
   const file = path.join(stateDir, 'history-exports', scope, info.archive, 'members', member.sha256 + '.bin');
   const { hashFile } = await import('./history-export.mjs');
   await disk.withStoredFile(file, { boundaryPath: stateDir, maxBytes: member.bytes }, async (handle, stat) => {
@@ -197,7 +206,7 @@ async function read(stateDir, data, args, signal) {
     moreReplies: entry.nextReply == null ? undefined : [entry.nextReply],
     capturedAt: entry.capturedAt, savedAt: entry.savedAt,
     latest: entry.latest, filesState: entry.filesState,
-    scopeInferred: entry.scopeInferred, warnings: entry.warnings, sha256: entry.sha256,
+    scopeInferred: entry.scopeInferred, warnings: checkedWarnings(entry), sha256: entry.sha256,
     ...(entry.member
       ? { fileKey: entry.fileKey, ownership: entry.ownership, filePath: await filePath(stateDir, data.info, entry.member, signal) }
       : { text: text.slice(start, end), start, chars: text.length, ...(end < text.length && { next: end }) })

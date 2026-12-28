@@ -83,7 +83,7 @@ const snapshot = z.union([gap, strict({
   original: member('json'), text: member('txt')
 })]);
 const fragment = z.union([gap, member('txt')]);
-const warnings = strict({
+export const runWarnings = strict({
   promptDeliveryIncomplete: z.literal(true).optional(), modeUnverified: z.literal(true).optional(),
   modeDowngraded: z.literal(true).optional(), sourcesIncomplete: z.literal(true).optional()
 });
@@ -110,7 +110,7 @@ const source = z.discriminatedUnion('kind', [
   strict({
     kind: z.literal('run'), runId: localId, revision: count, operation: z.enum(['query', 'research']),
     scopeInferred: z.boolean(), request: fragment.optional(), promptPrefix: fragment.optional(), answer: fragment,
-    warnings, snapshot: snapshot.optional(), project, capturedAt: z.string().datetime().optional()
+    warnings: runWarnings, snapshot: snapshot.optional(), project, capturedAt: z.string().datetime().optional()
   })
 ]).refine(ref => ref.project === undefined || reader.validArchiveProject(ref), 'invalid_project');
 

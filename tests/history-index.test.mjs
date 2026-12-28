@@ -805,3 +805,64 @@ test('archive occurrence rejects invalid ordinals and options outside literal se
     assert.equal(code, 2, flags.join(' '));
   }
 });
+
+test('archive previews preserve only the selected run’s warnings across versions', async t => {
+  const f = await fixture(t);
+  const message = { text: 'North road. Take the north\nroad.', request: 'Which road?' };
+  await saveRun(f, 'clean', message);
+  const { file } = await saveRun(f, 'warned', { ...message, warnings: true });
+  const row = JSON.parse(await fs.readFile(file));
+  row.completionReceipt.capturedAt++;
+  row.degradedFrom = { modeIntent: 'extended-pro' };
+  row.promptDelivery = { checked: true, complete: false, firstMissingLine: 'private line' };
+  await fs.writeFile(file, JSON.stringify(row));
+  const { manifestPath } = await exportHistory({ stateDir: f.stateDir });
+  const { indexPath } = await f.run(['index-history', manifestPath]);
+  const args = ['search-history', indexPath, '--role', 'assistant'];
+  const query = 'north road';
+  const location = (await f.run(args, query)).hits[0];
+  assert.equal(location.occurrences, 2);
+  assert.equal(location.warnings, undefined);
+  const selected = await f.run(['read-history', indexPath, String(location.hit)]);
+  assert.equal(selected.version, 'warned');
+  assert.deepEqual(selected.warnings, {
+    modeUnverified: true, sourcesIncomplete: true, modeDowngraded: true, promptDeliveryIncomplete: true
+  });
+  const show = [...args, '--preview', '48'];
+  for (const flags of [[], ['--flexible-whitespace', '--occurrence', 'last']]) {
+    const [answer] = (await f.run([...show, ...flags], query)).hits;
+    assert.equal(answer.hit, location.hit);
+    assert.deepEqual(answer.warnings, selected.warnings);
+  }
+  const split = await f.run([...show, '--versions'], query);
+  const listed = await f.run([...show, '--list']);
+  for (const page of [split, listed]) {
+    assert.equal(page.total, 2);
+    assert.deepEqual(page.hits.find(hit => hit.hit === location.hit).warnings, selected.warnings);
+    assert.equal(page.hits.find(hit => hit.hit !== location.hit).warnings, undefined);
+    assert.doesNotMatch(JSON.stringify(page), /private line/);
+  }
+  const [request] = (await f.run(['search-history', indexPath, '--role', 'user', '--preview', '10'], 'Which')).hits;
+  assert.deepEqual(request.warnings, selected.warnings);
+  assert.equal((await f.run(['read-history', indexPath, String(request.hit), '--reply'])).hit, location.hit);
+});
+
+test('a new index digest cannot turn arbitrary fields into run warnings', async t => {
+  const { stateDir } = await fixture(t);
+  const root = path.join(stateDir, 'history-indexes');
+  await fs.mkdir(root, { mode: 0o700 });
+  const { historyLookup } = await import('../history-search.mjs');
+  const info = { profileScopeId: 'profile-main', completeness: 'unknown' };
+  for (const [kind, warnings] of [
+    ['run', { firstMissingLine: 'unrelated details' }], ['run', { modeUnverified: 'unknown' }],
+    ['run', null], ['run', undefined], ['snapshot', { promptDeliveryIncomplete: true }]
+  ]) {
+    const entries = [{ chat: 'test', role: 'assistant', kind, text: 0, warnings }];
+    const bytes = JSON.stringify({ kind: 'agentify-history-index', entries, info, texts: ['A reply.'] });
+    const file = path.join(root, hash(bytes) + '.json');
+    await fs.writeFile(file, bytes, { mode: 0o600 });
+    for (const [mode, ...args] of [['search-history', '--list', '--preview', '30'], ['read-history', '0']]) {
+      await assert.rejects(historyLookup({ mode, args: [file, ...args], stateDir }), /archive_invalid/);
+    }
+  }
+});
