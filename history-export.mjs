@@ -18,18 +18,18 @@ import { createConversationCatalogStore } from './conversation-catalog-store.mjs
 import { archiveRecordIdentity } from './chatgpt-export-reader.mjs';
 import { createPrivateLibraryBlobStore } from './library-blob-store.mjs';
 import { privateFileSystem as disk } from './private-filesystem.mjs';
-import { assertNoForbiddenSecrets, redactForbiddenSecrets } from './privacy-projection.mjs';
+import { assertNoForbiddenSecrets, checkedHistoryText, redactForbiddenSecrets } from './privacy-projection.mjs';
 import { renderTranscript } from './transcript-contract.mjs';
 import { canIssueSourceId, createTranscriptStore } from './transcript-store.mjs';
 import {
-  buildManifest, decodeJson, encode, failure, hasSnapshotEvidence, memberFor, resultFor, sha256
+  buildManifest, decodeJson, encode, failure, hasSnapshotEvidence, memberFor, parseManifest, resultFor, sha256
 } from './history-export-contract.mjs';
 
 class ExportError extends Error {}
 const fail = reason => { throw new ExportError(reason); };
 const fileStamp = stat => [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs, stat.mode, stat.nlink].join('/');
 
-async function hashFile(handle, signal, output) {
+export async function hashFile(handle, signal, output) {
   const hash = createHash('sha256');
   for await (const chunk of handle.createReadStream({ autoClose: false, signal })) {
     hash.update(chunk);
@@ -43,7 +43,7 @@ async function hashFile(handle, signal, output) {
 
 // Pin failed observations too. A missing payload that appears during the
 // export changes the inventory just as much as a replacement does.
-function sourceFiles(stateDir, signal) {
+export function sourceFiles(stateDir, signal) {
   const observations = new Map();
   let runs;
   // Blob readers translate filesystem errors. Keep a change fatal even when
@@ -62,6 +62,9 @@ function sourceFiles(stateDir, signal) {
     let error;
     try {
       result = await disk.withStoredFile(file, { ...options, boundaryPath: stateDir }, async (handle, stat) => {
+        if (options.ownerOnly && (stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o600)) {
+          throw Object.assign(new Error('unsafe_storage'), { code: 'private_file_mode' });
+        }
         const { digest, value } = await consume(handle, stat);
         revision = fileStamp(stat);
         fingerprint = digest;
@@ -176,7 +179,7 @@ async function checkRevisions(root, revisions, signal) {
   }
 }
 
-async function checkTree(root, stateDir, manifest, signal, written) {
+async function checkTree(root, stateDir, manifest, signal, written, inspect) {
   await directory(root);
   await directory(path.join(root, 'members'));
   const revisions = written ?? new Map();
@@ -193,7 +196,16 @@ async function checkTree(root, stateDir, manifest, signal, written) {
   if (!bytes.equals(manifest.bytes)) fail('archive_invalid');
   for (const [name, member] of manifest.members) {
     signal?.throwIfAborted();
-    const hash = await read(name, member.bytes, (handle, stat) => stat.size === member.bytes && hashFile(handle, signal));
+    const hash = await read(name, member.bytes, async (handle, stat) => {
+      if (stat.size !== member.bytes) return null;
+      const accept = inspect?.get(name);
+      if (!accept) return hashFile(handle, signal);
+      const body = await handle.readFile({ signal });
+      const digest = sha256(body);
+      if (digest !== member.sha256) fail('archive_invalid');
+      accept(body);
+      return digest;
+    });
     if (hash !== member.sha256) fail('archive_invalid');
   }
   const result = resultFor(bytes, path.join(root, 'manifest.json'));
@@ -202,6 +214,22 @@ async function checkTree(root, stateDir, manifest, signal, written) {
   await checkNames(root, manifest.members);
   signal?.throwIfAborted();
   return result;
+}
+
+// Only the verified export owns the list of members. Check the whole copy,
+// including files the caller does not need to load into memory.
+export async function inspectHistoryArchive({ stateDir, manifestPath, signal }, select) {
+  const root = path.dirname(manifestPath);
+  const parent = path.dirname(root);
+  const base = path.join(stateDir, 'history-exports');
+  if (path.dirname(parent) !== base || path.join(root, 'manifest.json') !== manifestPath ||
+      ![root, parent].every(p => /^[0-9a-f]{64}$/.test(path.basename(p)))) fail('invalid_input');
+  const bytes = await disk.readPrivateFile(manifestPath, { boundaryPath: stateDir, maxBytes: Number.MAX_SAFE_INTEGER });
+  if (sha256(bytes) !== path.basename(root)) fail('archive_invalid');
+  const manifest = parseManifest(bytes);
+  if (path.basename(parent) !== sha256(encode(['chatgpt', manifest.data.profileScopeId]))) fail('archive_invalid');
+  const inspect = select(manifest.data);
+  await checkTree(root, stateDir, manifest, signal, null, inspect);
 }
 
 async function stageCopy(stateDir, profileScopeId, signal) {
@@ -447,6 +475,7 @@ async function copyAnswer(ctx, run) {
     answer = await verifiedAnswer(run, file => ctx.inputs.read(artifactPath(ctx.stateDir, file), {
       privateMode: false, maxBytes: Number.MAX_SAFE_INTEGER
     }));
+    checkedHistoryText(answer.text);
   } catch (error) {
     return problem(error);
   }
@@ -532,6 +561,13 @@ function pinContainsAnswer(run, snap) {
     turn.role === 'assistant' && turn.identity.providerMessageId === run.pin.answerId);
 }
 
+// Project membership belongs to one observed destination. A source link
+// can name a different chat and two conflicting destinations prove neither.
+function projectEvidence(ids) {
+  const projects = new Set(ids.filter(reader.validProject));
+  return projects.size === 1 ? { project: [...projects][0] } : {};
+}
+
 async function copyRuns(ctx) {
   const unverified = [];
   for await (const { run, identity, key, source, matches } of selectedRuns(ctx)) {
@@ -544,12 +580,17 @@ async function copyRuns(ctx) {
       continue;
     }
     const chat = group(ctx, identity);
+    const time = new Date(run.completionReceipt.capturedAt);
+    if (Number.isFinite(time.getTime()) && time.getUTCFullYear() <= 9999) entry.capturedAt = time.toISOString();
     for (const field of ['promptPrefix', 'request']) {
       const value = run[field];
       if (field === 'promptPrefix' && !value) continue;
-      entry[field] = typeof value === 'string'
-        ? await (await ctx.getStage()).write('txt', Buffer.from(value))
-        : value ?? { reason: 'missing' };
+      if (typeof value !== 'string') entry[field] = value ?? { reason: 'missing' };
+      else {
+        try { checkedHistoryText(value); }
+        catch (error) { entry[field] = problem(error); continue; }
+        entry[field] = await (await ctx.getStage()).write('txt', Buffer.from(value));
+      }
     }
     entry.answer = await copyAnswer(ctx, run);
     if (run.pin) {
@@ -557,7 +598,8 @@ async function copyRuns(ctx) {
         ? await copySnapshot(ctx, chat, () => ctx.blobs.readPinnedSnapshot(run.pin), snap => pinContainsAnswer(run, snap))
         : { reason: 'invalid' };
     }
-    chat.sources.push(entry);
+    const projects = [run.conversationUrl, run.completionReceipt.conversationUrl].map(chatGptProjectIdFromUrl);
+    chat.sources.push({ ...entry, ...projectEvidence(projects) });
   }
   for (const { key, entry, mismatch } of unverified) {
     const chat = ctx.chats.get(key);
@@ -612,7 +654,8 @@ async function copyImports(ctx) {
     const snapshot = row.importedSnapshot
       ? await copySnapshot(ctx, chat, () => ctx.blobs.readSnapshotFile(row.importedSnapshot), value => matchesImport(row, value))
       : { reason: row.problem ? 'unsupported' : 'incomplete' };
-    chat.sources.push({ ...locator, raw, snapshot, problem: row.problem });
+    const project = checked.record ? projectEvidence(reader.recordProjects(checked.record)) : {};
+    chat.sources.push({ ...locator, raw, snapshot, ...project, problem: row.problem });
   }
   ctx.imports = imports.filter(item => {
     if (!hidden.has(item.importId) || visible.has(item.importId)) return true;
@@ -922,15 +965,16 @@ async function buildReader(ctx, signal) {
   return { status: 'ready', ...counts, readerPath };
 }
 
-async function readerWriter({ stateDir, inputs }, signal) {
-  const root = path.join(stateDir, 'history-readers');
+export async function readerWriter({ stateDir, inputs }, signal, folder = 'history-readers') {
+  const root = path.join(stateDir, folder);
   await directory(root, { create: true });
   // All files from this inventory share one observation cutoff.
   await inputs.recheck();
   return async (bytes, extension) => {
     signal?.throwIfAborted();
     const file = path.join(root, sha256(bytes) + '.' + extension);
-    await disk.publishImmutable(file, bytes, { boundaryPath: stateDir });
+    const { published } = await disk.publishImmutable(file, bytes, { boundaryPath: stateDir });
+    if (!published) await disk.settleImmutable(file, { boundaryPath: stateDir });
     const saved = await disk.readPrivateFile(file, { boundaryPath: stateDir, maxBytes: bytes.length });
     if (!saved.equals(bytes)) fail('archive_invalid');
     return file;

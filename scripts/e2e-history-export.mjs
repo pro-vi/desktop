@@ -103,11 +103,12 @@ function readFlags(stateDir) {
 
 export async function offlineCli(stateDir, {
   args = ['export-history'], launcher = binary, relative = false, denyWrite = false, interrupt = '',
-  input = '', expectLaunch = false, chain = false, beforeRecheck, useHome = false
+  input = '', expectLaunch = false, chain = false, beforeRecheck, useHome = false, query
 } = {}) {
   if (useHome) assert.equal(path.basename(stateDir), '.agentify-desktop');
   const reader = ['discover-history', 'list-projects', 'read-project'].includes(args[0]);
-  const destination = path.join(stateDir, reader ? 'history-readers' : 'history-exports');
+  const indexed = ['index-history', 'search-history', 'read-history'].includes(args[0]);
+  const destination = path.join(stateDir, indexed ? 'history-indexes' : reader ? 'history-readers' : 'history-exports');
   const flags = [
     ...readFlags(stateDir),
     ...(!denyWrite ? ['--allow-fs-write=' + destination, '--allow-fs-write=' + destination + '/*'] : []),
@@ -139,7 +140,7 @@ export async function offlineCli(stateDir, {
       } catch (e) { error = e; }
       cli.stdin.end('continue');
     });
-  } else cli.stdin.end(input);
+  } else cli.stdin.end(query ?? input);
   const [code, signal] = await once(cli, 'close');
   if (error) throw error;
   if (beforeRecheck) assert.ok(changed, 'launcher never reached the pre-publication check');
@@ -153,7 +154,7 @@ export async function offlineCli(stateDir, {
   assert.equal(signal, interrupt ? 'SIGKILL' : null);
   const run = { stdout, code, peakKiB, elapsedMs: Math.round(performance.now() - start) };
   const isHelp = arg => arg === '--help' || arg === '-h';
-  const help = args[0] === 'export-history' || reader
+  const help = args[0] === 'export-history' || reader || indexed
     ? args.length === 2 && isHelp(args[1])
     : args[0] === 'help' || args.some(isHelp);
   if (interrupt || help || expectLaunch || input) return run;
@@ -496,14 +497,18 @@ encoder = tiktoken.get_encoding("o200k_base")
 print(json.dumps([len(encoder.encode_ordinary(s)) for s in json.load(sys.stdin)]))
 `;
 
-function measure({ calls, schemas = '', elapsedMs, peakKiB, diskBytes }) {
+export function countTokens(texts) {
   const { status, stdout } = spawnSync('uv', [
     'run', '--offline', '--no-project', '--with', 'tiktoken==0.14.0', '--', 'python', '-I', '-c', tokenizer
   ], {
-    input: JSON.stringify([schemas, ...calls.flatMap(c => [c.args, c.text, c.structured])]), encoding: 'utf8'
+    input: JSON.stringify(texts), encoding: 'utf8'
   });
   assert.equal(status, 0, 'requires uv with tiktoken 0.14.0 and the cached o200k_base vocabulary');
-  const [schemaTokens, ...tokens] = JSON.parse(stdout);
+  return JSON.parse(stdout);
+}
+
+function measure({ calls, schemas = '', elapsedMs, peakKiB, diskBytes }) {
+  const [schemaTokens, ...tokens] = countTokens([schemas, ...calls.flatMap(c => [c.args, c.text, c.structured])]);
   assert.equal(tokens.length, calls.length * 3);
   const total = column => calls.reduce((sum, _, i) => sum + tokens[3 * i + column], 0);
   return {

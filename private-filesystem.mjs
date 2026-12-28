@@ -328,7 +328,7 @@ export function createPrivateFileSystem({
     }
     const names = await operations.readdir(directoryPath);
     for (const name of names) {
-      if (!name.startsWith(tempPrefix)) continue;
+      if (!name.startsWith(tempPrefix) || !/^[0-9]+-.+$/u.test(name.slice(tempPrefix.length))) continue;
       const candidatePath = path.join(directoryPath, name);
       let candidateStat;
       try {
@@ -343,7 +343,8 @@ export function createPrivateFileSystem({
         candidateStat.dev === finalStat.dev &&
         candidateStat.ino === finalStat.ino
       ) {
-        await operations.unlink(candidatePath);
+        // A second writer can finish settling this same link first.
+        await ignoreMissing(() => operations.unlink(candidatePath));
       }
     }
     await syncDirectory(directoryPath);

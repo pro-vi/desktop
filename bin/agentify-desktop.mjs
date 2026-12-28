@@ -9,7 +9,9 @@ const __dirname = path.dirname(__filename);
 const packageRoot = path.resolve(__dirname, '..');
 const historyModes = new Map([
   ['discover-history', 'discoverHistory'], ['list-projects', 'listProjects'],
-  ['read-project', 'readProject'], ['export-history', 'exportHistory']
+  ['read-project', 'readProject'], ['export-history', 'exportHistory'],
+  ['index-history', 'historyLookup'], ['search-history', 'historyLookup'], ['read-history', 'historyLookup'],
+  ['embed-history', 'historyLookup']
 ]);
 
 function printHelp() {
@@ -22,6 +24,11 @@ Usage:
   agentify-desktop list-projects [--save] [--profile-scope-id ID]
   agentify-desktop read-project PROJECT [--profile-scope-id ID]
   agentify-desktop export-history [--profile-scope-id ID]
+  agentify-desktop index-history MANIFEST|--reads
+  agentify-desktop embed-history INDEX [--reuse PREVIOUS_INDEX]
+  agentify-desktop search-history INDEX [--chat ID] [--project ID] [--role ROLE]
+                                [--preview N] [--limit N] [--offset N] [--versions] [--meaning|--list]
+  agentify-desktop read-history INDEX HIT [--reply] [--start N] [--chars N]
 
 Commands:
   gui    Start the Agentify Desktop control center. This is the default.
@@ -34,6 +41,12 @@ Commands:
   export-history    Copy local ChatGPT history offline (default profile-main).
                     The private directory contains plaintext. Account coverage is unknown.
                     Exits 0 saved, 3 partial, 4 empty, 2 invalid input, 1 failed.
+  index-history     Index an export or registered ChatGPT reads. Private plaintext survives forgetting.
+  embed-history     Enable --meaning for an index using local model files on Apple Silicon.
+  search-history    Find a phrase from stdin or use --list for every occurrence without a query.
+                    Excerpts require --preview. Use --list --role file to find all file references.
+                    --meaning can suggest candidates even when the answer is absent.
+  read-history      Return part of a hit or its reply. File paths require verified archived bytes.
 
 Examples:
   npx @agentify/desktop
@@ -101,16 +114,31 @@ async function runHistoryCommand(mode, args) {
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
   try {
+    const { defaultStateDir } = await import('../state.mjs');
+    const stateDir = path.resolve(defaultStateDir(process.env));
+    if (historyModes.get(mode) === 'historyLookup') {
+      const { historyLookup } = await import('../history-search.mjs');
+      return await historyLookup({ mode, args, stateDir, signal: controller.signal }).catch(error => {
+        let reason = 'archive_invalid';
+        if (error.code === 'ENOENT') reason = 'unavailable';
+        else if (error.code === 'private_file_size_limit') reason = 'archive_invalid';
+        else if (error.code === 'ERR_STRING_TOO_LONG') reason = 'index_too_large';
+        else if (error.code?.startsWith('private_')) reason = 'unsafe_storage';
+        else if (error.syscall) reason = 'io';
+        else if (['invalid_input', 'unavailable', 'source_changed', 'unsafe_storage', 'io',
+          'model_unavailable', 'embeddings_missing', 'index_too_large'].includes(error.message)) reason = error.message;
+        return { status: 'failed', reason: controller.signal.aborted ? 'cancelled' : reason };
+      });
+    }
     const { failure } = await import('../history-export-contract.mjs');
     const project = mode === 'read-project' ? args.shift() : undefined;
     const save = mode === 'list-projects' && args[0] === '--save';
     if (save) args.shift();
     if (args.length && (args.length !== 2 || args[0] !== '--profile-scope-id')) return failure('invalid_input');
     const history = await import('../history-export.mjs');
-    const { defaultStateDir } = await import('../state.mjs');
     const run = history[historyModes.get(mode)];
     return await run({
-      stateDir: path.resolve(defaultStateDir(process.env)), profileScopeId: args[1], signal: controller.signal, project, save
+      stateDir, profileScopeId: args[1], signal: controller.signal, project, save
     });
   } finally {
     process.off('SIGINT', stop);

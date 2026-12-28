@@ -553,6 +553,12 @@ function searchPassages(turns, query) {
   return backward ? page.reverse() : page;
 }
 
+export function turnFilesState(turn, filesStateByTurn) {
+  const observed = (Array.isArray(turn.attachments) && turn.attachments.length) ||
+    (Array.isArray(turn.artifacts) && turn.artifacts.length);
+  return filesStateByTurn?.[turn.turnId] || turn.filesState || (observed ? 'observed' : 'enumeration_unverified');
+}
+
 function projectTurnForResponse(turn, {
   isPartial,
   filesStateByTurn,
@@ -568,10 +574,7 @@ function projectTurnForResponse(turn, {
   const text = previewChars === null ? remaining : prefix(remaining, previewChars);
   const rawAttachments = Array.isArray(turn.attachments) ? turn.attachments : [];
   const rawArtifacts = Array.isArray(turn.artifacts) ? turn.artifacts : [];
-  const filesState =
-    filesStateByTurn?.[turn.turnId] ||
-    turn.filesState ||
-    (rawAttachments.length > 0 || rawArtifacts.length > 0 ? 'observed' : 'enumeration_unverified');
+  const filesState = turnFilesState(turn, filesStateByTurn);
   const out = {
     turnId: turn.turnId,
     ordinal: isPartial ? null : turn.ordinal,
@@ -699,6 +702,21 @@ export function fitTranscriptPage(turns, pivot, maxBytes, envelope, around = fal
   return result;
 }
 
+// An exchange ID may be absent or derived on just one side. Prefer direct
+// matches and always stop at the next user, including the ordered fallback.
+export function pairedAssistantTurns(turns, index) {
+  const { exchangeId } = turns[index];
+  const ordered = [], paired = [];
+  for (let j = index + 1; j < turns.length; j++) {
+    const turn = turns[j];
+    if (turn.role === 'user') break;
+    if (turn.role !== 'assistant') continue;
+    ordered.push(turn);
+    if (exchangeId && turn.exchangeId === exchangeId) paired.push(turn);
+  }
+  return paired.length ? paired : ordered;
+}
+
 function selectQueryTurns({
   identityKey,
   sourceKind,
@@ -731,23 +749,7 @@ function selectQueryTurns({
       }
     }
     if (query.includeReply && target.role === 'user') {
-      const paired = [];
-      if (target.exchangeId) {
-        for (let j = idx + 1; j < turns.length; j += 1) {
-          if (turns[j].role === 'assistant' && turns[j].exchangeId === target.exchangeId) {
-            paired.push(turns[j]);
-          } else if (turns[j].role === 'user') {
-            break;
-          }
-        }
-      }
-      if (paired.length === 0) {
-        for (let j = idx + 1; j < turns.length; j += 1) {
-          if (turns[j].role === 'user') break;
-          if (turns[j].role === 'assistant') paired.push(turns[j]);
-        }
-      }
-      selectedRaw = [target, ...paired];
+      selectedRaw = [target, ...pairedAssistantTurns(turns, idx)];
     }
     return {
       selectedRaw,

@@ -534,6 +534,38 @@ measured paths read real files. The network, session-file and child-process
 checks detected zero attempts during export. Source bytes and modes stayed
 unchanged. The test uses no personal archive or provider session.
 
+#### Search an offline history copy
+
+Run `node scripts/e2e-history-search.mjs` with the same cached tokenizer as
+the export measurement and the [optional local model](../README.md#optional-local-search-by-meaning).
+The frozen [fixture](../tests/fixtures/history-search.json) has 40 synthetic
+passages, including 20 pairs of easily confused topics. Each language has
+four quoted phrases, ten paraphrases and two questions with no answer.
+The searches use only the phrase inside the quotes for literal questions
+and the complete question otherwise. Each method gets up to three results of up
+to 160 UTF-16 units each, within 512 output tokens. The expected passage
+must appear in full. An ID alone earns no credit.
+
+| Search | Quoted phrase first | Paraphrase first | Paraphrase in first three | Absent questions with results | Total response tokens |
+|---|---:|---:|---:|---:|---:|
+| Saved library | 8/8 | 0/20 | 0/20 | 0/4 | 3,168 |
+| Archive phrase | 8/8 | 0/20 | 0/20 | 0/4 | 1,332 |
+| Archive with meaning | 8/8 | 14/20 | 17/20 | 4/4 | 7,663 |
+
+Meaning search found 7 of 10 English and 10 of 10 Chinese paraphrases in
+the first three. All four unanswerable questions returned candidates. This
+small set measures same-language searches over short passages. It cannot
+establish recall on a personal archive. Prefer literal search for known
+wording. Check every proposed candidate against the source.
+
+The totals count one JSON result per question with `o200k_base`. They exclude
+query arguments, tool schemas, setup, further reads and model computation.
+Saved search uses `createTranscriptQueryService` with `scope: 'saved'` on
+the same synthetic library as the exported copy. The other methods run the
+launcher. Repeating the embedding command encoded zero new texts. No provider
+was contacted. Measured on macOS 26.7.1 arm64 with Node 24.14.0, uv 0.13.3,
+MLX 0.33.0, tokenizers 0.22.2 and tiktoken 0.14.0.
+
 ## Who polls `/runs/wait`
 
 - Measured: `tool-usage.json` held 3,639,412 `/runs/wait` calls, 1 of them an

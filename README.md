@@ -918,6 +918,105 @@ If you receive a provider ZIP, keep the original, [import it separately](#import
 under the intended profile and run the command again. Only committed conversation records are eligible.
 The copy can omit unassigned records, media and content withheld by the privacy checks.
 
+#### Search an offline history copy
+
+Pass the absolute `manifestPath` returned by `export-history`. Keep the resulting
+`indexPath` with the archive. A hit number belongs to that one index.
+`withheldMembers` counts distinct snapshots or text members that pass the old
+archive's integrity checks but fail the current privacy rules. The index omits
+those members and keeps eligible material. A damaged archive fails verification.
+
+```sh
+node bin/agentify-desktop.mjs index-history "$manifestPath"
+printf '%s' 'map drawer' | node bin/agentify-desktop.mjs search-history "$indexPath" --role user --limit 3
+node bin/agentify-desktop.mjs read-history "$indexPath" 0 --reply --chars 300
+node bin/agentify-desktop.mjs search-history "$indexPath" --list --role file
+```
+
+Replace `0` with a returned `hit`. Search accepts a case-insensitive literal phrase on
+stdin (up to 4,096 UTF-8 bytes). One trailing newline is removed. The default response
+contains up to five locations and no excerpts. Use `--preview 160` for text around a
+match. Repeat with `--offset` set to `next` to get the next page. Filter first with
+`--chat ID`, `--role user|assistant|prefix|system|tool|unknown|file` or `--project g-p-…`.
+Only a Project recorded with that source qualifies. Re-export to add Project IDs
+and receipt dates missing from older run records or Project IDs missing from
+older imported records. A run can have
+`scopeInferred: true` when its original local profile was missing.
+
+For text, search groups identical results by chat, role and Project. The latest
+tracked version at export takes priority, followed by newer dated captures.
+`--versions` shows the first match in each entry. Duplicate file names stay
+separate. `--list` needs no phrase and lists every entry, including files without
+names. File searches match names. Reading a copied
+file returns its private path after rechecking its bytes. Treat it as untrusted.
+
+Read a match at its `start` with `--start N`. Continue at the returned `next`.
+Positions and `--chars` count UTF-16 code units and keep surrogate pairs intact.
+A read defaults to 1,000 units and accepts 2 to 50,000. `--reply` opens the first
+paired assistant turn in the same version. The question gives the total in
+`replyCount` and the first ID in `replies`. Each reply with a successor gives
+that next ID in `moreReplies`. Follow one at a time. `missingReply` means that
+version has no available pairing.
+
+For older Markdown saved by conversation reads, use
+`node bin/agentify-desktop.mjs index-history --reads`. This separate index
+requires deletion history, unique registrations, matching addresses and verified
+private files. Disabled or forgotten ChatGPT IDs in any profile are excluded.
+`skipped` counts ineligible registrations. Rendered text has no reliable role
+boundaries, profile or completeness. It never becomes a library snapshot.
+
+**Indexes contain private plaintext.** Keep them under `history-indexes` in the
+original state directory. Each copy survives subsequent forgetting and disabling,
+just like the archive. Indexing an old manifest uses that historical copy.
+For current exclusions, make a new export and index. Rebuild the separate read
+index with `index-history --reads`. Search cannot establish account coverage,
+recover unsaved material or search inactive import branches.
+
+The current implementation reads one JSON index into memory per call. Prefer
+filters and short queries. For a bulk analysis read the private index once.
+An index exceeding the runtime string limit fails with `index_too_large`.
+On Node 24.14.0 that limit is 536,870,888 UTF-16 units including JSON
+metadata. The original archive remains usable.
+
+##### Optional local search by meaning
+
+On Apple Silicon, prepare the [multilingual E5 small checkpoint](https://huggingface.co/intfloat/multilingual-e5-small/tree/614241f622f53c4eeff9890bdc4f31cfecc418b3)
+and Python dependencies once. This setup downloads public files only. Use a
+fresh cache directory and keep existing verified files if already installed.
+
+```sh
+(
+  set -eu
+  umask 077
+  cache="$HOME/.cache/agentify-desktop/multilingual-e5-small"
+  mkdir -p "$(dirname "$cache")"
+  mkdir "$cache"
+  cd "$cache"
+  base=https://huggingface.co/intfloat/multilingual-e5-small/resolve/614241f622f53c4eeff9890bdc4f31cfecc418b3
+  for file in tokenizer.json model.safetensors; do
+    curl --fail --location --output "$file" "$base/$file"
+  done
+  uv run --no-config --no-project --with mlx==0.33.0 --with tokenizers==0.22.2 -- python -I -c 'import mlx.core, tokenizers'
+)
+```
+
+```sh
+node bin/agentify-desktop.mjs embed-history "$indexPath"
+printf '%s' 'where did we put the charts?' | node bin/agentify-desktop.mjs search-history "$indexPath" --meaning --limit 3 --preview 160
+```
+
+The helper checks both model digests and runs offline with network access
+denied. Shorten a meaning query on `invalid_input`. It must fit 512 model
+tokens including the prefix and special tokens. The helper saves a private
+`.e5` file beside the index. Use `--reuse "$oldIndexPath"`
+with `embed-history` to reuse identical texts from a previous index in the same
+scope. `model_unavailable` means the local helper could not run. An index without
+vectors reports `embeddings_missing`. Literal search works independently.
+
+Literal hits come first. A result marked `candidate` is an approximate passage.
+Even a question with no answer can return candidates. Check the text before
+using it. See the [measured search results](docs/token-cost-paths.md#search-an-offline-history-copy).
+
 ### Import and direct route verification
 
 Download your ChatGPT export yourself; Agentify does not request it, follow export emails, or download it for you. ZIP history import is optional. Ask your coding agent to import the export under the profile scope you choose. The agent uses this sequence:

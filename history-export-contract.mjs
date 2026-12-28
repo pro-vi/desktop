@@ -7,7 +7,8 @@ import { LIBRARY_LOCAL_ID_PATTERN, PROFILE_SCOPE_ID_PATTERN, PROVIDER_CONVERSATI
 import { canonicalJson } from './library-blob-store.mjs';
 import { CATALOG_IMPORT_PROBLEM_REASONS } from './conversation-catalog-contract.mjs';
 import { parseArtifactKey } from './conversation-artifact-contract.mjs';
-import { assertNoForbiddenSecrets } from './privacy-projection.mjs';
+import { assertNoForbiddenSecrets, checkedHistoryText } from './privacy-projection.mjs';
+import reader from './ui/history-reader.cjs';
 
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 export const encode = value => Buffer.from(canonicalJson(value));
@@ -26,13 +27,15 @@ export function decodeJson(bytes, { inspect = false } = {}) {
     else if (text[i] === '"') quoted = !quoted;
     else if (!quoted && text[i] === ':') keys++;
   }
+  // JSON spells a newline as two non-space characters. Check full URLs
+  // only in the decoded strings below, where that boundary is visible.
   if (inspect) assertNoForbiddenSecrets(text);
   const pending = [value];
   while (pending.length) {
     const item = pending.pop();
     if (typeof item === 'string') {
       if (inspect && !item.isWellFormed()) throw new Error('invalid_string');
-      if (inspect) assertNoForbiddenSecrets(item);
+      if (inspect) checkedHistoryText(item);
     } else if (item && typeof item === 'object') {
       if (Array.isArray(item)) {
         for (const child of item) pending.push(child);
@@ -86,6 +89,7 @@ const warnings = strict({
 });
 
 const importLocator = { kind: z.literal('import'), importId: localId, recordIndex: count };
+const project = z.string().refine(reader.validProject).optional();
 const source = z.discriminatedUnion('kind', [
   strict({
     kind: z.literal('asset'), snapshotHash: digest, turnId: z.string().min(1),
@@ -96,7 +100,7 @@ const source = z.discriminatedUnion('kind', [
     file: z.union([member('bin'), gap])
   }),
   strict({
-    ...importLocator, raw: z.union([member('json'), gap]), snapshot,
+    ...importLocator, raw: z.union([member('json'), gap]), snapshot, project,
     problem: z.enum(CATALOG_IMPORT_PROBLEM_REASONS).nullable()
   }),
   strict({
@@ -106,7 +110,7 @@ const source = z.discriminatedUnion('kind', [
   strict({
     kind: z.literal('run'), runId: localId, revision: count, operation: z.enum(['query', 'research']),
     scopeInferred: z.boolean(), request: fragment.optional(), promptPrefix: fragment.optional(), answer: fragment,
-    warnings, snapshot: snapshot.optional()
+    warnings, snapshot: snapshot.optional(), project, capturedAt: z.string().datetime().optional()
   })
 ]);
 
@@ -292,10 +296,15 @@ export function buildManifest({ profileScopeId, chats, excluded, unreadable, unf
   return { bytes: encode(parsed), members, counts };
 }
 
-export function resultFor(bytes, manifestPath) {
+export function parseManifest(bytes) {
   const data = manifest.parse(JSON.parse(bytes.toString('utf8')));
-  const { counts } = account(data);
+  const { counts, members } = account(data);
   if (!encode({ ...data, counts, limitations: limits }).equals(bytes)) throw new Error('invalid_manifest');
+  return { data, counts, members, bytes };
+}
+
+export function resultFor(bytes, manifestPath) {
+  const { counts } = parseManifest(bytes);
   if (!counts.knownChats && !counts.gaps) return summary.parse({ status: 'empty', ...coverage, ...counts });
   return summary.parse({ status: counts.gaps ? 'partial' : 'saved', ...coverage, ...counts, manifestPath });
 }

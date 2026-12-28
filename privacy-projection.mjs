@@ -101,6 +101,19 @@ export function sanitizeBrowserText(text) {
   return redactForbiddenSecrets(text, '[provider-file]');
 }
 
+// An archive withholds the whole member. It never needs to guess which
+// closing parenthesis belongs to Markdown and which belongs to the URL.
+export function checkedHistoryText(text) {
+  assertNoForbiddenSecrets(text);
+  for (const [link] of text.matchAll(/https?:\/\/[^\s"'<>]*/gi)) {
+    const decoded = link.replace(/&(?:amp|#0*38|#x0*26);/gi, '&');
+    if (SIGNATURE.test(decoded)) {
+      throw privacyError('privacy_projection_forbidden', 'history', 'signed_url_query_parameter');
+    }
+  }
+  return text;
+}
+
 export function redactStrings(value, transform = sanitizeBrowserText) {
   if (typeof value === 'string') return transform(value);
   if (Array.isArray(value)) return value.map((item) => redactStrings(item, transform));

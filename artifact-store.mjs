@@ -26,7 +26,7 @@ export function artifactsIndexPath(stateDir) {
   return path.join(artifactsRoot(stateDir), 'index.jsonl');
 }
 
-function tabArtifactsDir({ stateDir, tabId, tabKey = null, vendorId = null } = {}) {
+export function tabArtifactsDir({ stateDir, tabId, tabKey = null, vendorId = null } = {}) {
   const prefix = cleanSegment(tabKey || vendorId || 'tab');
   const suffix = cleanSegment(String(tabId || '').slice(0, 12), crypto.randomUUID().slice(0, 12));
   return path.join(artifactsRoot(stateDir), `${prefix}-${suffix}`);
