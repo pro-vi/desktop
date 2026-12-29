@@ -432,6 +432,27 @@ function recordDate(ms) {
   if (date.getUTCFullYear() <= 9999) return date.toISOString().slice(0, 10);
 }
 
+// Exports use Unix seconds. A timestamp supplied as text needs a zone so
+// opening the same list on another machine cannot change the UTC day.
+function chatTime(value) {
+  let ms;
+  if (typeof value === 'number') {
+    ms = Math.trunc(value * 1000);
+  } else if (typeof value === 'string' &&
+      /^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/.test(value)) {
+    const day = value.slice(0, 10);
+    if (recordDate(Date.parse(day)) !== day) return;
+    ms = Date.parse(value);
+  }
+  if (ms > 0 && recordDate(ms)) return new Date(ms).toISOString();
+}
+
+function earliestFirst(a, b) {
+  if (a === b) return 0;
+  if (!a || !b) return a ? -1 : 1;
+  return a < b ? -1 : 1;
+}
+
 function browserHistory(visits) {
   const byId = new Map();
   try {
@@ -490,7 +511,14 @@ function readJson(text, filename) {
         skipped++;
         continue;
       }
-      chats.push({ id, title: label(row.title), projectIds: recordProjects(row) });
+      const createdAt = chatTime(row.create_time);
+      const updatedAt = chatTime(row.update_time);
+      const chat = { id, title: label(row.title), projectIds: recordProjects(row) };
+      if (!createdAt || !updatedAt || createdAt <= updatedAt) {
+        if (createdAt) chat.createdAt = createdAt;
+        if (updatedAt) chat.updatedAt = updatedAt;
+      }
+      chats.push(chat);
     }
     if (!chats.length) throw Error('No identifiable conversations. Choose conversations.json from an unpacked export.');
     return { chats, skipped };
@@ -504,6 +532,9 @@ function readJson(text, filename) {
         (c.tentativeProjectIds !== undefined && (!Array.isArray(c.tentativeProjectIds) ||
           !new Set(c.tentativeProjectIds).isSubsetOf(new Set(c.projectIds)))) ||
         (c.pageIds !== undefined && (!Array.isArray(c.pageIds) || !c.pageIds.every(validProject))) ||
+        (c.createdAt !== undefined && chatTime(c.createdAt) !== c.createdAt) ||
+        (c.updatedAt !== undefined && chatTime(c.updatedAt) !== c.updatedAt) ||
+        (c.createdAt && c.updatedAt && c.createdAt > c.updatedAt) ||
         (c.recordDate !== undefined && (typeof c.recordDate !== 'string' ||
           recordDate(Date.parse(c.recordDate)) !== c.recordDate)))) {
     throw Error('Invalid chat list. Choose an intact copy.');
@@ -516,7 +547,7 @@ function readJson(text, filename) {
     chats: data.chats.map(c => ({
       id: c.id, title: label(c.title), projectIds: c.projectIds,
       tentativeProjectIds: c.tentativeProjectIds ?? c.projectIds,
-      pageIds: c.pageIds, recordDate: c.recordDate
+      pageIds: c.pageIds, recordDate: c.recordDate, createdAt: c.createdAt, updatedAt: c.updatedAt
     }))
   };
 }
@@ -559,18 +590,21 @@ function combine(local, batches) {
       else if (!batch.listed) chat.supplied = true;
       if (row.title && !chat.title) chat.title = row.title;
       if (row.recordDate && (!chat.recordDate || row.recordDate < chat.recordDate)) chat.recordDate = row.recordDate;
+      if (row.createdAt && (!chat.createdAt || row.createdAt < chat.createdAt)) chat.createdAt = row.createdAt;
+      if (row.updatedAt && (!chat.updatedAt || row.updatedAt > chat.updatedAt)) chat.updatedAt = row.updatedAt;
       const tentative = new Set(row.tentativeProjectIds);
       for (const id of row.projectIds || []) noteProject(chat.projects, project(id).id, tentative.has(id));
       for (const id of row.pageIds || []) chat.pages.add(project(id).id);
     }
   }
-  const ordered = [...chats.values()].sort((a, b) => {
-    if (a.group !== b.group) return a.group - b.group;
-    if (a.recordDate === b.recordDate) return 0;
-    if (!a.recordDate || !b.recordDate) return a.recordDate ? -1 : 1;
-    return a.recordDate < b.recordDate ? -1 : 1;
-  });
+  const ordered = [...chats.values()].sort((a, b) =>
+    a.group - b.group || earliestFirst(a.recordDate, b.recordDate));
   const entries = ordered.map(chat => {
+    // Partial inputs may disagree even if each record is valid alone.
+    if (chat.createdAt && chat.updatedAt && chat.createdAt > chat.updatedAt) {
+      delete chat.createdAt;
+      delete chat.updatedAt;
+    }
     const { projectIds, tentativeProjectIds } = projectEvidence(chat.projects);
     const prefix = projectIds.length === 1 && !tentativeProjectIds.length ? '/g/' + projectIds[0] : '';
     const archived = manifest?.listedFiles.get(chat.id);
@@ -584,6 +618,7 @@ function combine(local, batches) {
     return {
       id: chat.id, title: chat.title, projectIds, tentativeProjectIds, pageIds: [...chat.pages],
       chatUrl: ORIGIN + prefix + '/c/' + chat.id, recordDate: chat.recordDate,
+      createdAt: chat.createdAt, updatedAt: chat.updatedAt,
       supplied: chat.supplied, local: !local ? null : !chat.local ? 'absent'
         : chat.local.snapshot ? 'snapshot' : chat.local.unavailable ? 'unavailable' : chat.local.unverified ? 'unverified' : 'record',
       scopeInferred: !!chat.local?.scopeInferred,
@@ -669,10 +704,16 @@ async function readFile(file, expectedProject) {
 
 function installReader() {
   const get = id => document.getElementById(id);
-  const local = JSON.parse(get('local').textContent);
+  const source = get('local').textContent;
+  const seed = JSON.parse(source);
+  // A supplied list can start a standalone reader. Its saved local matches
+  // cannot establish which transcripts are still on this computer.
+  const local = seed?.kind === LIST ? null : seed;
+  const supplied = seed?.kind === LIST ? [readJson(source)] : [];
   const groups = [];
   const pageSize = 50;
-  let list = combine(local, []);
+  const currentList = () => combine(local, groups.flat().concat(supplied));
+  let list = currentList();
   let names, summaries, titleCounts, visible, start, busy = false;
   const number = n => n.toLocaleString('en-US');
   const count = (n, word) => number(n) + ' ' + word + (n === 1 ? '' : 's');
@@ -681,6 +722,7 @@ function installReader() {
     unavailable: 'Transcript unavailable', unverified: 'Unverified link'
   };
   const inArchive = { snapshot: 'Listed with transcript', record: 'Listed without transcript', absent: 'Not in archive' };
+  const dateLabels = { createdAt: 'Created', updatedAt: 'Updated', recordDate: 'First record' };
 
   function notify(text, problem = false) {
     get('notice').textContent = text;
@@ -710,10 +752,12 @@ function installReader() {
     const name = add(summary, 'span', chat.title || chat.id, 'name');
     name.dir = 'auto';
     if (chat.title && titleCounts.get(visibleTitle(chat.title)) > 1) add(name, 'code', chat.id).dir = 'ltr';
-    if (chat.recordDate) {
-      const time = add(name, 'time', chat.recordDate);
+    const fieldName = get('dateField').value;
+    if (chat[fieldName]) {
+      const time = add(name, 'time', dateLabels[fieldName] + ' · ' + chat[fieldName].slice(0, 10));
       time.dir = 'ltr';
-      time.title = 'Earliest record (UTC)';
+      time.dateTime = chat[fieldName];
+      time.title = chat[fieldName] + ' (UTC)';
     }
     if (chat.files.length) add(name, 'small', count(chat.files.length, 'file reference'));
     const location = relatedProjects(chat).length > 1 ? 'Conflicting Projects'
@@ -733,6 +777,9 @@ function installReader() {
     }
     const body = add(details, 'div', '', 'detail');
     add(body, 'strong', chat.title || chat.id).dir = 'auto';
+    for (const [key, label] of Object.entries(dateLabels)) {
+      if (chat[key]) add(body, 'p', label + ' · ' + chat[key].replace('T', ' ').replace(/Z$/, '') + ' UTC');
+    }
     if (project) add(body, 'p', 'Project in link or record — ' + project);
     if (chat.tentativeProjectIds.length) add(body, 'p', 'Unconfirmed Project links — ' +
       chat.tentativeProjectIds.map(id => names.get(id)).join(', '), 'warning');
@@ -805,13 +852,23 @@ function installReader() {
     get('next').disabled = end >= visible.length;
     get('previous').hidden = get('next').hidden = visible.length <= pageSize;
   }
+  function updateMonths() {
+    const field = get('dateField').value;
+    const months = new Set(list.chats.map(chat => chat[field]?.slice(0, 7)));
+    const undated = months.delete(undefined);
+    const dates = [['', 'All months'], ...[...months].sort().map(month => [month, month])];
+    if (undated && months.size) dates.push(['undated', 'Undated']);
+    options('month', dates);
+  }
   function filter() {
     const query = get('search').value.trim().toLowerCase();
     const project = get('project').value;
     const state = get('filter').value;
     const month = get('month').value;
+    const field = get('dateField').value;
     visible = list.chats.filter(chat => {
-      if (month && month !== (chat.recordDate?.slice(0, 7) || 'undated')) return false;
+      const day = chat[field]?.slice(0, 10);
+      if (month && month !== (day?.slice(0, 7) || 'undated')) return false;
       const ids = relatedProjects(chat);
       if (project === 'unknown' ? ids.length : project && !ids.includes(project)) return false;
       if (state === 'missing' && chat.archive === 'snapshot') return false;
@@ -827,10 +884,13 @@ function installReader() {
       if (state === 'files' && !chat.files.length) return false;
       if (state === 'partialFiles' && !chat.partialFiles) return false;
       if (state === 'fileGaps' && !chat.files.some(file => file.archive !== 'listed')) return false;
-      return !query || chat.recordDate?.includes(query) || chat.title.toLowerCase().includes(query) || chat.chatUrl.toLowerCase().includes(query) ||
+      return !query || day?.includes(query) || chat.title.toLowerCase().includes(query) || chat.chatUrl.toLowerCase().includes(query) ||
         chat.files.some(file => file.name.toLowerCase().includes(query)) ||
         ids.some(id => names.get(id).toLowerCase().includes(query) || id.toLowerCase().includes(query));
     });
+    if (field === 'createdAt' || field === 'updatedAt') {
+      visible.sort((a, b) => earliestFirst(a[field], b[field]));
+    }
     page(0);
   }
   // Compare the names as they appear with spaces collapsed in a single row.
@@ -855,6 +915,7 @@ function installReader() {
     }
     titleCounts = countTitles(list.chats);
     const any = list.chats.length > 0 || names.size > 0;
+    if (!any) get('search').value = '';
     get('scope').textContent = list.profileScopeId ? 'Local profile — ' + list.profileScopeId : 'Use links from one account.';
     get('results').hidden = get('save').hidden = !any;
     get('undo').hidden = !groups.length;
@@ -870,14 +931,10 @@ function installReader() {
     get('limits').textContent = list.compared
       ? 'Comparing the latest manifest. Archive files have not been checked. Account coverage is unknown.'
       : 'Account coverage is unknown. Older and archived chats may be missing.';
-    const months = new Set(list.chats.map(chat => chat.recordDate?.slice(0, 7)));
-    const undated = months.delete(undefined);
-    const dates = [['', 'All months'], ...[...months].sort().map(month => [month, month])];
-    if (months.size) {
-      if (undated) dates.push(['undated', 'Undated']);
-      get('limits').textContent += ' Each group starts with its earliest records (UTC). Chats may be older.';
-    }
-    options('month', dates);
+    const fields = Object.entries(dateLabels).filter(([key]) => list.chats.some(chat => chat[key]));
+    options('dateField', fields);
+    updateMonths();
+    if (fields.length) get('limits').textContent += ' Dates use UTC. A chat may predate its first record.';
     const issues = [];
     if (local?.unverified) issues.push(count(local.unverified, 'unverified local link'));
     if (local?.unavailable) issues.push(count(local.unavailable, 'chat') + ' with unavailable snapshots');
@@ -936,7 +993,7 @@ function installReader() {
       const messages = [];
       if (accepted.length) {
         groups.unshift(accepted.reverse());
-        list = combine(local, groups.flat());
+        list = currentList();
         const pages = new Set(accepted.map(b => b.page).filter(Boolean));
         render(pages.size === 1 ? pages.values().next().value : null);
         const newChats = list.chats.length - before.chats.length;
@@ -990,7 +1047,7 @@ function installReader() {
   };
   get('undo').onclick = () => {
     groups.shift();
-    list = combine(local, groups.flat());
+    list = currentList();
     render();
     notify('Last addition removed.');
   };
@@ -1009,6 +1066,7 @@ function installReader() {
   get('save').onclick = () => save();
   get('saveProject').onclick = () => save(get('project').value);
   get('project').onchange = () => { renderProject(); filter(); };
+  get('dateField').onchange = () => { get('month').value = ''; updateMonths(); filter(); };
   get('search').oninput = get('filter').onchange = get('month').onchange = filter;
   function move(offset) {
     page(offset);

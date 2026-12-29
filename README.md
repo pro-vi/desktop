@@ -791,11 +791,14 @@ It checks for other profile assignments, disabled chats and forgotten chats firs
 an independent tab shortcut intact. Shortcuts never supply titles, text or export entries.
 Each local profile can include more than one account.
 
-The reader puts the oldest dated chats first within each group. Filter by month or search for a day
-such as `2025-04-01`. The date is the earliest UTC day among the available run starts, tracking
-registrations and supplied browser visits. A chat can be older. Undated entries come last.
+Choose **Created**, **Updated** or **First record** when more than one date is available.
+Filter by month or search for a UTC day such as `2025-04-01`.
+Created and Updated use timestamps from conversation JSON or saved lists, oldest first across groups.
+For a repeated chat ID the reader keeps the earliest reported creation and the latest update.
+First record uses the earliest available run start, tracking registration or supplied browser visit
+within each group. The chat can be older. Undated rows come last.
 
-- Paste or drag groups of links from the same account. The last group appears first.
+- Paste or drag groups of links from the same account. With **First record**, the last group appears first.
   If a copy contains only titles, try dragging the selected links.
 - Choose UTF-8 HTML bookmarks, text or Markdown URL lists, or `conversations.json` and numbered parts like
   `conversations-001.json` from an unpacked export. The page accepts files up to 64 MiB each. A record with

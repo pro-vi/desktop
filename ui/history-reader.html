@@ -153,7 +153,7 @@
       <p>Add saved Project pages, HTML bookmarks, text or Markdown lists, saved lists, browser history JSON, or conversation JSON from an unpacked ChatGPT export. Choose files up to 64 MiB each. To compare with an archive, add its Agentify manifest.json.</p>
       <p>If a saved HTML page lacks a Project address, paste its Project home link here, select the Project and choose Add Project page. Only the main section is read in this mode. A chat can appear on a page without a Project in its own link.</p>
       <p>History files need a “Browser History” array of visits with a url. Only ChatGPT conversation links and visit dates are kept. A browser can have visits from several accounts.</p>
-      <p>Dates show the earliest saved run, tracking record or supplied visit in UTC. You can search by day using YYYY-MM-DD.</p>
+      <p>Created and Updated come from supplied chat records. First record is the earliest saved run, tracking record or supplied visit. Choose a date field to search by month or enter a day as YYYY-MM-DD. All dates use UTC.</p>
       <p>Use one account per list. Project links identify a Project, but cannot reveal its other chats. Older and archived chats may be missing.</p>
       <p>This page opens no chats or files from the site. Saved JSON contains private titles, links and file names in plaintext. Run <code>discover-history</code> again and open the list in the new reader to refresh local records. Add the manifest again to compare.</p>
     </details>
@@ -174,7 +174,8 @@
       <div class="filters">
         <input type="search" id="search" aria-label="Search chats" placeholder="Title, file, ID, Project or date" autocomplete="off" spellcheck="false">
         <select id="project" aria-label="Filter by Project"></select>
-        <select id="month" aria-label="Filter by earliest record month in UTC"></select>
+        <select id="dateField" aria-label="Date to search in UTC"></select>
+        <select id="month" aria-label="Filter by month in UTC"></select>
         <select id="filter" aria-label="Filter by transcript status"></select>
       </div>
       <section id="projectDetail" aria-labelledby="projectTitle" hidden>

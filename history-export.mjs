@@ -981,7 +981,7 @@ export async function readerWriter({ stateDir, inputs }, signal, folder = 'histo
   };
 }
 
-async function readerPage(data) {
+export async function readerPage(data) {
   const template = await fs.readFile(new URL('./ui/history-reader.html', import.meta.url), 'utf8');
   const commonmark = new URL('../', import.meta.resolve('commonmark'));
   const license = await fs.readFile(new URL('LICENSE', commonmark), 'utf8');

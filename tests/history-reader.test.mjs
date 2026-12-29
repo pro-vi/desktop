@@ -10,7 +10,7 @@ import { offlineCli } from '../scripts/e2e-history-export.mjs';
 import { attachment, hash, historyFixture, importZip, record, registerFile, saveRun } from './fixtures/history.mjs';
 import { identityFromOwnedLocation } from '../conversation-identity.mjs';
 import { chatGptProjectIdFromUrl, locationFromConversationUrl } from '../providers/chatgpt/location.mjs';
-import { discoverHistory, exportHistory, listProjects } from '../history-export.mjs';
+import { discoverHistory, exportHistory, listProjects, readerPage } from '../history-export.mjs';
 
 const { address, links, readJson, readFile, combine } = reader;
 
@@ -956,6 +956,76 @@ test('a supplied browser history finds older visits without keeping browsing dat
   assert.throws(() => readJson(JSON.stringify({ ...combined, 'Browser History': body['Browser History'] })), /Invalid/);
   combined.chats[0].recordDate = '2025-02-29';
   assert.throws(() => readJson(JSON.stringify(combined)), /Invalid/);
+});
+
+test('a standalone page embeds a saved list as data without exposing markup', async () => {
+  const list = combine(null, [readJson(JSON.stringify([
+    { id: 'copied', title: '</script><img src=x>', create_time: '2024-06-05T09:00:00Z' }
+  ]), 'conversations.json')]);
+  const html = (await readerPage(list)).toString();
+  const data = html.match(/<script id="local" type="application\/json">(.+?)<\/script>/)[1];
+  assert.doesNotMatch(data, /</);
+  const [chat] = readJson(data).chats;
+  assert.equal(chat.title, '</script><img src=x>');
+  assert.equal(chat.createdAt, '2024-06-05T09:00:00.000Z');
+});
+
+test('chat times survive a saved Project list without becoming visit dates or proof of a transcript', () => {
+  const project = 'g-p-' + '4'.repeat(32);
+  const data = [
+    { id: 'earlier', gizmo_id: project, create_time: Date.UTC(2024, 1, 29, 20) / 1000 + 0.125,
+      update_time: '2025-02-04T17:25:41.000019-08:00', mapping: { private: 'discard' } },
+    { id: 'elsewhere', create_time: '2022-03-19T10:02:00Z' }
+  ];
+  const visit = readJson(JSON.stringify({ 'Browser History': [
+    { url: 'https://chatgpt.com/c/earlier', time_usec: Date.UTC(2024, 4, 1) * 1000 }
+  ] }));
+  const list = combine(null, [readJson(JSON.stringify(data), 'conversations-010.json'), visit]);
+  const saved = JSON.stringify(reader.projectList(list, project));
+  assert.doesNotMatch(saved, /elsewhere|mapping|discard/);
+  const [chat] = combine(null, [readJson(saved)]).chats;
+  assert.equal(chat.createdAt, '2024-02-29T20:00:00.125Z');
+  assert.equal(chat.updatedAt, '2025-02-05T01:25:41.000Z');
+  assert.equal(chat.recordDate, '2024-05-01');
+  assert.equal(chat.local, null);
+  assert.equal(chat.archive, null);
+});
+
+test('merging the same chat keeps the earliest reported creation and latest update in either input order', () => {
+  const input = (create_time, update_time) => readJson(
+    JSON.stringify([{ id: 'same', create_time, update_time }]), 'conversations.json');
+  const older = input('2024-02-29T23:30:00Z', '2024-04-01T01:00:00Z');
+  const newer = input('2024-03-01T09:30:00+08:00', Date.UTC(2025, 6, 1) / 1000);
+  for (const batches of [[older, newer], [newer, older]]) {
+    const { chats } = combine(null, batches);
+    assert.equal(chats.length, 1);
+    assert.equal(chats[0].createdAt, '2024-02-29T23:30:00.000Z');
+    assert.equal(chats[0].updatedAt, '2025-07-01T00:00:00.000Z');
+    assert.equal(chats[0].recordDate, undefined);
+  }
+});
+
+test('bad chat times cannot fabricate a day or carry untrusted text through a saved list', () => {
+  const invalid = [null, 0, -1, 1e18, true, {}, '2024-03-01', '2025-02-29T11:22:33Z',
+    '2024-01-01T12:30:00', '2025-01-01T12:00:00Z extra'];
+  const rows = invalid.map((create_time, i) => ({ id: 'a' + i, create_time, update_time: '2025-10-11T10:00:00Z' }));
+  const saved = combine(null, [readJson(JSON.stringify(rows), 'conversations.json')]);
+  assert.equal(saved.chats.length, rows.length);
+  for (const chat of saved.chats) {
+    assert.equal(chat.createdAt, undefined);
+    assert.equal(chat.updatedAt, '2025-10-11T10:00:00.000Z');
+  }
+  for (const value of [...invalid, 1700000000]) {
+    const chat = { ...saved.chats[0], createdAt: value };
+    assert.throws(() => readJson(JSON.stringify({ ...saved, chats: [chat] })), /Invalid chat list/);
+  }
+  const chat = { ...saved.chats[0], createdAt: '2026-01-01T00:00:00.000Z' };
+  assert.throws(() => readJson(JSON.stringify({ ...saved, chats: [chat] })), /Invalid chat list/);
+  const different = readJson('[{"id":"a0","create_time":"2026-01-01T00:00:00Z"}]', 'conversations.json');
+  const combined = combine(null, [different, readJson(JSON.stringify(saved))]);
+  const first = readJson(JSON.stringify(combined)).chats.find(c => c.id === 'a0');
+  assert.equal(first.createdAt, undefined);
+  assert.equal(first.updatedAt, undefined);
 });
 
 test('repeated visits occupy one undo row with all Projects and the earliest valid day', () => {
